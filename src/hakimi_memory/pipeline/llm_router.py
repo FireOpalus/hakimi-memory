@@ -282,10 +282,14 @@ class VertexGeminiProvider:
         if client is None:
             raise LLMProviderError("vertex_unconfigured")
         model = self.s.llm_fallback_model.strip() or "gemini-4-hydrogen"
+        # Thinking models (e.g. gemini-4-hydrogen) count thought_tokens inside max_output_tokens;
+        # use LOW thinking + headroom so structured JSON never truncates at MAX_TOKENS.
+        effective_max_tokens = min(16384, max(int(max_tokens) + 4096, 6144))
         cfg_kwargs: dict[str, Any] = {
             "system_instruction": system_prompt,
             "temperature": temperature,
-            "max_output_tokens": int(max_tokens),
+            "max_output_tokens": effective_max_tokens,
+            "thinking_config": types.ThinkingConfig(thinking_level="LOW"),
             "response_mime_type": "application/json",
         }
         if json_schema is not None:
