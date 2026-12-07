@@ -1,0 +1,189 @@
+"""Typed environment configuration for hakimi-memory."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ZoneType = Literal["owner", "session", "world", "admin"]
+
+LEGACY_FROZEN_DRIVE_FOLDER_ID = "1WctDT2BK3osejwowFcoEuMy6cBD_PhEx"
+LEGACY_FROZEN_DRIVE_FOLDER_NAME = "Antigravity_Memory"
+
+SOURCE_BADGES: dict[str, str] = {
+    "antigravity_mac": "[AGY]",
+    "antigravity_cloud": "[AGY-Cloud]",
+    "qq_private": "[QQ]",
+    "tg_private": "[TG]",
+    "voice": "[Voice]",
+    "openclaw": "[OpenClaw]",
+    "hakimi_surf": "[Surf]",
+    "migration": "[AGY]",
+}
+
+
+def source_badge_for(source_client: str) -> str:
+    key = str(source_client or "").strip().lower()
+    if key in SOURCE_BADGES:
+        return SOURCE_BADGES[key]
+    if key.startswith("qq"):
+        return "[QQ]"
+    if key.startswith("tg") or key.startswith("telegram"):
+        return "[TG]"
+    if key.startswith("voice"):
+        return "[Voice]"
+    if key.startswith("openclaw"):
+        return "[OpenClaw]"
+    if key.startswith("antigravity_cloud") or key.startswith("cloud"):
+        return "[AGY-Cloud]"
+    if key.startswith("antigravity"):
+        return "[AGY]"
+    return f"[{source_client or 'Mem'}]"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="HAKIMI_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Server
+    memory_host: str = Field(default="0.0.0.0")
+    memory_port: int = Field(default=12150, ge=1, le=65535)
+    memory_data_dir: Path = Field(default=Path("./data"))
+    memory_timezone: str = Field(default="Asia/Shanghai")
+    memory_max_body_bytes: int = Field(default=4 * 1024 * 1024, ge=65536)
+    memory_docs_enabled: bool = Field(default=False)
+
+    # Outbound SOCKS5/HTTP proxy for Google Vertex & Drive (local OpenClaw ALWAYS bypasses proxy)
+    memory_proxy_url: str = Field(default="")
+
+    # Fernet key (base64 URL-safe 32-byte; compatible with hakimi-surf HAKIMI_ENCRYPTION_KEY)
+    memory_encryption_key: SecretStr = Field(default=SecretStr(""))
+    encryption_key: SecretStr = Field(default=SecretStr(""))
+
+    # Scoped Bearer tokens
+    token_antigravity_mac: SecretStr = Field(default=SecretStr(""))
+    token_antigravity_cloud: SecretStr = Field(default=SecretStr(""))
+    token_openclaw_owner: SecretStr = Field(default=SecretStr(""))
+    token_surf_owner: SecretStr = Field(default=SecretStr(""))
+    token_surf_world: SecretStr = Field(default=SecretStr(""))
+    token_surf_session: SecretStr = Field(default=SecretStr(""))
+    token_admin: SecretStr = Field(default=SecretStr(""))
+    memory_tokens_json: SecretStr = Field(default=SecretStr(""))
+
+    # Priority 1 LLM: Local DX4600 OpenClaw Gateway (OpenAI-compatible /v1/chat/completions)
+    openclaw_base_url: str = Field(default="")
+    openclaw_api_key: SecretStr = Field(default=SecretStr(""))
+    openclaw_model: str = Field(default="openclaw/main")
+    # Optional strictly tool-less, zero-owner-context OpenClaw agent for Zone 1 group compression;
+    # empty by default so Zone 1 ALWAYS bypasses Owner-privileged openclaw/main and uses Vertex!
+    openclaw_isolated_model: str = Field(default="")
+    openclaw_timeout_seconds: float = Field(default=60.0, ge=2.0, le=600.0)
+
+    # Priority 2 LLM & Embeddings: Vertex AI + Developer API fallback
+    vertex_enabled: bool = Field(default=True)
+    vertex_project: str = Field(default="")
+    vertex_location: str = Field(default="global")
+    vertex_embedding_location: str = Field(default="us-central1")
+    vertex_service_account_file: str = Field(default="")
+    vertex_api_key: SecretStr = Field(default=SecretStr(""))
+    gemini_api_key: SecretStr = Field(default=SecretStr(""))
+    llm_fallback_model: str = Field(default="gemini-4-hydrogen")
+    embedding_model: str = Field(default="gemini-embedding-001")
+    embedding_dim: int = Field(default=768, ge=64, le=3072)
+
+    # Archival & background workers
+    background_workers_enabled: bool = Field(default=True)
+    archive_threshold: int = Field(default=40, ge=4, le=500)
+    archive_batch_size: int = Field(default=20, ge=2, le=200)
+    embed_poll_seconds: float = Field(default=15.0, ge=1.0, le=3600.0)
+    archive_poll_seconds: float = Field(default=30.0, ge=2.0, le=3600.0)
+
+    # SQLite durability (production MUST stay True; tests can toggle for fast runs)
+    sqlite_durable: bool = Field(default=True)
+
+    # One-way Google Drive Exporter & Encrypted Cold Backup (NEVER touches legacy folder!)
+    gdrive_export_enabled: bool = Field(default=False)
+    gdrive_oauth_file: str = Field(default="")
+    gdrive_export_folder_name: str = Field(default="Antigravity_Memory_Export")
+    gdrive_export_folder_id: str = Field(default="")
+    gdrive_backup_folder_name: str = Field(default="Hakimi_Memory_Backup")
+    gdrive_backup_folder_id: str = Field(default="")
+    gdrive_export_interval_seconds: float = Field(default=3600.0, ge=60.0)
+    gdrive_backup_interval_seconds: float = Field(default=86400.0, ge=300.0)
+    local_export_dir: Path | None = Field(default=None)
+    local_backup_dir: Path | None = Field(default=None)
+
+    @property
+    def tz(self) -> ZoneInfo:
+        try:
+            return ZoneInfo(self.memory_timezone)
+        except ZoneInfoNotFoundError:
+            return ZoneInfo("UTC")
+
+    @property
+    def owner_db_path(self) -> Path:
+        return self.memory_data_dir / "owner.sqlite3"
+
+    @property
+    def world_db_path(self) -> Path:
+        return self.memory_data_dir / "world.sqlite3"
+
+    @property
+    def sessions_dir(self) -> Path:
+        return self.memory_data_dir / "sessions"
+
+    @property
+    def effective_encryption_key(self) -> str:
+        return (
+            self.memory_encryption_key.get_secret_value().strip()
+            or self.encryption_key.get_secret_value().strip()
+        )
+
+    @property
+    def effective_proxy_url(self) -> str | None:
+        import os
+
+        raw = (
+            self.memory_proxy_url.strip()
+            or os.environ.get("HTTPS_PROXY", "").strip()
+            or os.environ.get("https_proxy", "").strip()
+            or os.environ.get("ALL_PROXY", "").strip()
+            or os.environ.get("all_proxy", "").strip()
+        )
+        return raw or None
+
+    def configured_secrets(self) -> list[str]:
+        candidates = [
+            self.memory_encryption_key.get_secret_value(),
+            self.encryption_key.get_secret_value(),
+            self.token_antigravity_mac.get_secret_value(),
+            self.token_antigravity_cloud.get_secret_value(),
+            self.token_openclaw_owner.get_secret_value(),
+            self.token_surf_owner.get_secret_value(),
+            self.token_surf_world.get_secret_value(),
+            self.token_surf_session.get_secret_value(),
+            self.token_admin.get_secret_value(),
+            self.openclaw_api_key.get_secret_value(),
+            self.vertex_api_key.get_secret_value(),
+            self.gemini_api_key.get_secret_value(),
+        ]
+        raw_json = self.memory_tokens_json.get_secret_value().strip()
+        if raw_json:
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        if isinstance(item, dict) and isinstance(item.get("token"), str):
+                            candidates.append(item["token"])
+            except ValueError:
+                pass
+        return [s for s in dict.fromkeys(c.strip() for c in candidates if c and c.strip())]

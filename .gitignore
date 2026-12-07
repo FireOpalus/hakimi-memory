@@ -1,0 +1,28 @@
+# Environments & secrets
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+
+# Runtime data & SQLite databases
+data/
+backups/
+exports/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+.DS_Store

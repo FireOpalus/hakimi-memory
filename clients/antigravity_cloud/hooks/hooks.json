@@ -1,0 +1,19 @@
+{
+  "hakimi-cloud-auto-memory": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/cloud_session_start.py",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/cloud_turn_stop.py",
+        "timeout": 15
+      }
+    ]
+  }
+}

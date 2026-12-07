@@ -1,0 +1,28 @@
+{
+  "mode": "unified",
+  "client_name": "antigravity_mac",
+  "endpoints": {
+    "lan": "http://192.168.50.116:12150",
+    "mesh": "http://100.64.0.1:12150",
+    "https": "https://memory.boiser-tech.cloud"
+  },
+  "token_env": "HAKIMI_MEMORY_TOKEN",
+  "token_file": "~/.hakimi-memory/token",
+  "probe_timeout_ms": 150,
+  "https_probe_timeout_ms": 450,
+  "route_cache_ttl_seconds": 60,
+  "offline_cache_ttl_seconds": 15,
+  "session_start_timeout_seconds": 1.5,
+  "request_timeout_seconds": 4.0,
+  "hot_cache_sync_interval_seconds": 300,
+  "max_context_chars": 32000,
+  "max_notebook_chars": 6000,
+  "inject_recent": 20,
+  "timezone": "Asia/Shanghai",
+  "ignore_exact_user_messages": [
+    "test",
+    "测试",
+    "ping",
+    "test connection"
+  ]
+}

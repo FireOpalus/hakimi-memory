@@ -1,0 +1,691 @@
+# Hakimi Memory Service — Frozen API Contract (v1)
+
+> **Status**: FROZEN v1.0 (Milestone 1)
+> **Service**: `hakimi-memory` (FastAPI + Uvicorn, default port `12150`, TZ `Asia/Shanghai`)
+> **Protocols**: REST/JSON (`/v1/*`) + Streamable HTTP MCP (`/mcp`, JSON-RPC 2.0)
+
+---
+
+## 1. Security Zones, Physical DB Isolation & Capability Tokens
+
+Every authenticated request MUST send:
+
+```http
+Authorization: Bearer <token>
+```
+
+Tokens are **never** accepted in URL query strings or request bodies. All token comparisons use constant-time `hmac.compare_digest`.
+
+### 1.1 Physical Database Layout
+
+| Zone | Physical SQLite File(s) | Encryption at Rest | Contents |
+| :--- | :--- | :--- | :--- |
+| **Zone 2 (`owner`)** | `data/owner.sqlite3` | Vault Fernet (context-bound, wire-compatible with `hakimi-surf` `Vault`) | Layer 0 immutable `events` + `event_amendments`, Layer 1 `notebook_entries` + `notebook_revisions` + `notes_docs`, Layer 2 `episodes` + `episode_evidence` + bi-temporal `semantic_facts` + `fact_entities` + `fact_links` + `fact_evidence`, `owner_ledger` (`visibility="owner_private"`), `owner_pending_shares` (`is_owner=1`), `owner_share_engagement`, Layer 3 `:memory:` FTS5 + E1 `float16` vectors |
+| **Zone 1 (`session`)** | `data/sessions/<sha256(scope)>.sqlite3` | Vault Fernet (context-bound to `scope`) | Per-conversation isolated `session_meta`, `rolling_state`, `member_profiles`, `chronicle_events`, immutable `cold_history_slices` (`BEFORE UPDATE` SQLite trigger), `memory_slice_jobs`, `memory_covered`, `memory_control` |
+| **Zone 0 (`world`)** | `data/world.sqlite3` | Vault Fernet (context-bound) | Public `event_ledger` (`visibility="public"` ONLY), `public_interactions` + `public_session_epochs`, group `pending_shares` (`is_owner=0` ONLY), group-only `share_engagement`, `world_events` |
+
+> **Hard Physical Isolation Invariant**:
+> - `owner_private` ledger entries, `is_owner=true` pending shares, and owner `share_engagement` are physically stored in `owner.sqlite3` (Zone 2), **never** in `world.sqlite3`.
+> - `session` and `world` tokens are rejected at the Auth/Router gate (`403 zone_forbidden`) **before** any Zone 2 `owner.sqlite3` connection is opened.
+> - `world` tokens can NEVER open `owner.sqlite3` or any `sessions/*.sqlite3`.
+> - `session` tokens can NEVER open `owner.sqlite3` or `world.sqlite3`, and if pinned to `allowed_scopes` can ONLY open their exact allowed scope DB.
+> - **Zone 2 → Zone 0 Taint Firewall**: Any write to Zone 0 (`world.sqlite3`) passes through the Taint & Secret Hygiene Sanitizer (`422 secret_detected` on credential/secret patterns, role-tag neutralization, and explicit caller opt-in `visibility="public"`).
+> - **Append-Only Layer 0 Invariant**: `owner.sqlite3` enforces two SQLite triggers on `events`:
+>   1. `BEFORE DELETE`: unconditionally `RAISE(ABORT, 'immutable_layer0_event')`.
+>   2. `BEFORE UPDATE`: `RAISE(ABORT, 'immutable_layer0_event')` if ANY of `id`, `seq`, `dedupe_key`, `source_client`, `conversation_id`, `timestamp_utc`, `local_date`, `tag_digest`, `payload_blob`, `verbatim_sha256`, `created_at` change, OR if `archive_state` moves backwards (`archived` → non-`archived`, `summarized` → `active`). ONLY monotonic `archive_state` advancement, `batch_id`, `vector_blob`, and `vector_kind` may update.
+>   - `verbatim_sha256` is strictly the lowercase hex UTF-8 SHA-256 of `verbatim` (when omitted on ingest, canonical `BOISER: "<user>"\n哈基米: "<assistant>"`).
+>   - Annotations MUST use `POST /v1/events/{id}/amendments`.
+
+### 1.2 Principal & Token Scope Matrix
+
+| Token Env / Principal | `zone` | Allowed Route Groups | Physically Forbidden |
+| :--- | :--- | :--- | :--- |
+| `HAKIMI_TOKEN_ANTIGRAVITY_MAC` (`antigravity_mac`) | `owner` | Zone 2 RW, `/v1/session-context`, `/v1/sync/hot-cache`, `/v1/status`, `/mcp`, Zone 0 read + owner ledger/shares + sanitized public ledger/world events | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
+| `HAKIMI_TOKEN_ANTIGRAVITY_CLOUD` (`antigravity_cloud`) | `owner` | Same as `antigravity_mac` | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
+| `HAKIMI_TOKEN_OPENCLAW_OWNER` (`openclaw_owner`) | `owner` | Same as `antigravity_mac` | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
+| `HAKIMI_TOKEN_SURF_OWNER` (`hakimi_surf_owner`) | `owner` | Same as `antigravity_mac` + `GET /v1/world/public-interactions` | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
+| `HAKIMI_TOKEN_SURF_WORLD` (`hakimi_surf_world`) | `world` | Zone 0 ONLY (`public` ledger, `public-interactions`, `is_owner=false` pending-shares, group `share_engagement`, `world/events`), `GET /v1/status` (world-only summary) | **ALL Zone 2**, **ALL Zone 1**, `/mcp`, `owner_private` ledger, `is_owner=true` shares, owner engagement, `/v1/admin/*` |
+| `HAKIMI_TOKEN_SURF_SESSION` (`hakimi_surf_session`) | `session` | Zone 1 `/v1/sessions/{scope}/*` ONLY (optionally pinned via `allowed_scopes` in `HAKIMI_MEMORY_TOKENS_JSON`), `GET /v1/status` (minimal session-only summary) | **ALL Zone 2**, **ALL Zone 0**, `/mcp`, `/v1/admin/*` |
+| `HAKIMI_TOKEN_ADMIN` (`admin`) | `admin` | `/v1/admin/*` + read/manage across Zones 0/1/2 (still subject to Layer 0 immutability!) | Mutating/deleting Layer 0 `events.payload_blob` |
+
+### 1.3 Canonical Zone 1 `{scope}` Format & Production Hardening
+
+Zone 1 `{scope}` MUST match `hakimi-surf`'s `message.session_parts(namespace)` joined by `:`:
+
+```text
+{namespace}:{platform}:{bot_id}:{kind}:{conversation_id}
+```
+
+- Regex validation: `^[A-Za-z0-9_.-]{1,64}:[a-z][a-z0-9_]{0,47}:[A-Za-z0-9_.-]{1,64}:(group|private):[A-Za-z0-9_.-]{1,128}$`
+- Example: `home:onebot:123456789:group:987654321`
+- Disk filename: `data/sessions/<sha256(scope.encode("utf-8")).hexdigest()>.sqlite3`
+- Migration note: Legacy `hakimi-surf` stores session DBs at `sessions/{group,private}/<vault.digest("session-v2", *session_parts)>.sqlite3`. `hakimi-memory-migrate` decrypts `session_meta.identity` (`[namespace, platform, bot_id, kind, conversation_id]`) with the Vault key to reconstruct canonical `{scope}` and map to `sessions/<sha256(scope)>.sqlite3`.
+- Optional safety header `X-Hakimi-Session-Scope: <scope>`: when supplied by a caller, it MUST match `{scope}` verbatim or return `403 scope_mismatch`.
+- **Production Hardening**:
+  - Max request body size: `4 MiB` (`HAKIMI_MEMORY_MAX_BODY_BYTES=4194304`; returns `413 payload_too_large`).
+  - OpenAPI / Swagger UI (`/docs`, `/redoc`, `/openapi.json`) disabled by default (`HAKIMI_MEMORY_DOCS_ENABLED=false`).
+  - Outbound Google Vertex AI & Google Drive clients honor `HAKIMI_MEMORY_PROXY_URL` / `HTTPS_PROXY` (`socks5h://` supported via `httpx[socks]` + `pysocks`), while local DX4600 OpenClaw client ALWAYS bypasses proxy (`trust_env=False`).
+
+### 1.4 Standard Error Envelope & HTTP Status Codes
+
+Every non-2xx REST response returns:
+
+```json
+{
+  "error": {
+    "code": "zone_forbidden",
+    "message": "Token zone 'session' is not permitted on Zone 2 owner endpoints.",
+    "request_id": "req_01abc..."
+  }
+}
+```
+
+| HTTP | `error.code` | Meaning |
+| :--- | :--- | :--- |
+| `401` | `missing_auth` / `invalid_token` | Missing or invalid Bearer token |
+| `403` | `zone_forbidden` / `scope_mismatch` / `owner_private_forbidden` | Cross-zone or scope isolation violation |
+| `404` | `not_found` / `event_not_found` / `episode_not_found` / `fact_not_found` / `notebook_not_found` / `note_not_found` / `session_not_found` | Resource not found |
+| `405` | `immutable_ledger` | Attempted PUT/PATCH/DELETE on immutable Layer 0 `/v1/events/{id}` |
+| `409` | `session_changed` / `version_conflict` | Optimistic concurrency version mismatch |
+| `413` | `payload_too_large` | Body exceeds limit |
+| `422` | `validation_error` / `invalid_scope` / `secret_detected` | Schema, scope, or credential hygiene rejection |
+| `429` | `rate_limited` | Rate limit exceeded |
+| `503` | `provider_unavailable` / `store_busy` | Upstream LLM/embedding or SQLite busy |
+
+---
+
+## 2. Health & Status Endpoints
+
+### 2.1 `GET /v1/healthz` (Unauthenticated, `< 20ms`)
+
+Used by Mac 4-tier auto-routing probe (`150ms` timeout), Docker `HEALTHCHECK`, and KR Nginx. Leaks zero sensitive data or counts.
+
+**Response `200`**:
+```json
+{
+  "status": "ok",
+  "service": "hakimi-memory",
+  "version": "1.0.0",
+  "uptime_seconds": 1234.5
+}
+```
+
+### 2.2 `GET /v1/auth/whoami` (Any valid Bearer token)
+
+**Response `200`**:
+```json
+{
+  "principal": "antigravity_mac",
+  "zone": "owner",
+  "allowed_scopes": null
+}
+```
+
+### 2.3 `GET /v1/status` (Authenticated; scoped to token's zone)
+
+For `owner` / `admin` tokens, returns Zone 2 + pipeline health + per-client activity (used by CLI `status`/`doctor`, MCP `memory_status`, `hakimi-surf` `social_policy._desktop_latest_activity()` & `/admin`).
+For `world` tokens, returns ONLY minimal Zone 0 status (omitting `owner`, `client_activity`, `pipeline`):
+```json
+{
+  "status": "ok",
+  "principal": "hakimi_surf_world",
+  "zone": "world",
+  "server_time_utc": "2026-12-07T08:00:00Z",
+  "world": {
+    "public_ledger_pending": 2,
+    "public_interactions_count": 14,
+    "group_pending_shares": 1,
+    "world_events_count": 30
+  }
+}
+```
+For `session` tokens, returns ONLY `{status, principal, zone, server_time_utc}` (omitting `owner`, `world`, `client_activity`, `pipeline`).
+
+**Response `200` (for `owner` / `admin`)**:
+```json
+{
+  "status": "ok",
+  "principal": "antigravity_mac",
+  "zone": "owner",
+  "timezone": "Asia/Shanghai",
+  "server_time_utc": "2026-12-07T08:00:00Z",
+  "owner": {
+    "events_total": 1611,
+    "events_active": 71,
+    "events_summarized": 0,
+    "events_archived": 1540,
+    "episodes_count": 77,
+    "total_entries": 120,
+    "active_entries": 108,
+    "superseded_entries": 12,
+    "semantic_entries": 108,
+    "entities_count": 260,
+    "links_count": 48,
+    "notebook_entries": 18,
+    "notes_docs": 4,
+    "vector_coverage": {
+      "events": 0.98,
+      "episodes": 1.0,
+      "facts": 1.0
+    },
+    "archive_threshold": 40,
+    "archive_batch_size": 20,
+    "archive_pending_count": 1
+  },
+  "client_activity": {
+    "antigravity_mac": {
+      "latest_timestamp": 1796630400.0,
+      "latest_iso": "2026-12-07T16:00:00+08:00",
+      "latest_tag": "architecture"
+    },
+    "qq_private": {
+      "latest_timestamp": 1796629000.0,
+      "latest_iso": "2026-12-07T15:36:40+08:00",
+      "latest_tag": "chat"
+    }
+  },
+  "pipeline": {
+    "embed_queue_depth": 0,
+    "archive_queue_depth": 0,
+    "summarizer_backend": "openclaw",
+    "fallback_backend": "vertex:gemini-4-hydrogen",
+    "openclaw_healthy": true,
+    "last_export_at": "2026-12-07T07:00:00Z",
+    "last_backup_at": "2026-12-07T04:00:00Z"
+  }
+}
+```
+
+---
+
+## 3. Zone 2 — Owner Private Endpoints (`zone in {"owner", "admin"}`)
+
+### 3.1 `GET /v1/session-context`
+
+Fast single-call boot context for Mac `SessionStart`, Cloud Sandbox, OpenClaw, and `hakimi-surf` Owner DM/Voice/Screen/Planner.
+
+**Query Params**:
+- `client`: `antigravity_mac | antigravity_cloud | openclaw | qq_private | tg_private | voice | screen | planner` (default `antigravity_mac`)
+- `max_chars`: int `1024..200000` (default `32000`)
+- `max_notebook_chars`: int `256..50000` (default `6000`)
+- `recent_limit`: int `0..50` (default `20`)
+- `include_resonance`: bool (default `true`)
+- `include_world_highlights`: bool (default `true`)
+- `query`: optional string (if provided, attaches up to 4 semantic `recalled_facts`)
+
+**Source Badge Mapping**:
+- `antigravity_mac` → `[AGY]`
+- `antigravity_cloud` → `[AGY-Cloud]`
+- `qq_private` → `[QQ]`
+- `tg_private` → `[TG]`
+- `voice` → `[Voice]`
+- `openclaw` → `[OpenClaw]`
+- `hakimi_surf` / other → `[Surf]`
+
+**Response `200`**:
+```json
+{
+  "storage": "hakimi-memory",
+  "client": "antigravity_mac",
+  "cursor": 1611,
+  "server_time_utc": "2026-12-07T08:00:00Z",
+  "notebook": "# 📓 哈基米的小本本 ...\n## 🌟 常青备忘与重要契约 ...",
+  "notebook_truncated": false,
+  "recent": [
+    {
+      "id": "mem_abcdef1234567890abcdef1234567890",
+      "timestamp": "2026-12-07 15:25:00",
+      "timestamp_utc": "2026-12-07T07:25:00Z",
+      "local_date": "2026-12-07",
+      "source_client": "antigravity_mac",
+      "source_badge": "[AGY]",
+      "conversation_id": "conv-123",
+      "tag": "architecture",
+      "dialogue": {
+        "user": "...",
+        "assistant": "..."
+      },
+      "amendments": []
+    }
+  ],
+  "resonance": [
+    {
+      "id": "sh_...",
+      "source": "bilibili",
+      "title": "...",
+      "summary": "...",
+      "score": 0.78,
+      "created_at": 1796630000.0
+    }
+  ],
+  "pending_ledger": [
+    {"id": "...", "key": "...", "summary": "...", "is_due": true, "visibility": "owner_private"}
+  ],
+  "recalled_facts": [],
+  "client_activity": {},
+  "total_active": 31,
+  "omitted": 11,
+  "rendered_context": "【哈基米记忆中枢已连接】\n..."
+}
+```
+Note: `rendered_context` strictly escapes `<` → `\u003c` and `>` → `\u003e` and respects `max_chars`.
+
+### 3.2 `POST /v1/events` & `POST /v1/events/batch` (Immutable Layer 0 Ingest)
+
+Idempotent append-only ingestion. Accepts either a single event object or `{"events": [...]}` (up to 100 events per request for offline outbox replay). `POST /v1/events/batch` accepts `{"events": [...]}` with the exact same handler and response shape.
+
+**Single Event Request**:
+```json
+{
+  "id": "mem_optional_legacy_id",
+  "dedupe_key": "sha256_or_raw_source_key",
+  "source_client": "antigravity_mac",
+  "conversation_id": "conv-uuid",
+  "timestamp_utc": "2026-12-07T07:25:00Z",
+  "local_date": "2026-12-07",
+  "tag": "optional_tag",
+  "dialogue": {
+    "user": "user message",
+    "assistant": "assistant reply"
+  },
+  "verbatim": "optional exact verbatim override",
+  "metadata": {"model_name": "gemini-4-carbon"}
+}
+```
+Note: Also accepts top-level `user` + `assistant` (or `user_text` + `assistant_text`) as convenience aliases for `dialogue: {user, assistant}`, and `timestamp` / `source` aliases matching legacy `memory_manager.py`!
+If `id` is omitted, computed deterministically as `"mem_" + sha256(dedupe_key)[:32]`.
+If `dedupe_key` already exists, **returns HTTP 200** with `recorded: false, duplicate: true, id: <existing_id>` (never `409`, never mutates existing `payload_blob`).
+
+**Response `200` (single event)**:
+```json
+{
+  "recorded": true,
+  "duplicate": false,
+  "id": "mem_...",
+  "dedupe_key": "...",
+  "archive_state": "active",
+  "active_event_count": 32,
+  "cursor": 1612
+}
+```
+
+**Response `200` (batch `{"events": [...]}`)**:
+```json
+{
+  "results": [
+    {"recorded": true, "duplicate": false, "id": "mem_1", "dedupe_key": "k1", "archive_state": "active"},
+    {"recorded": false, "duplicate": true, "id": "mem_0", "dedupe_key": "k0", "archive_state": "active"}
+  ],
+  "recorded_count": 1,
+  "duplicate_count": 1,
+  "active_event_count": 32,
+  "cursor": 1612
+}
+```
+
+### 3.3 `GET /v1/events` & `GET /v1/events/{event_id}`
+
+- `GET /v1/events`: query params `archive_state` (`active|summarized|archived|all`, default `active`), `source_client`, `since` (ISO or epoch), `until`, `limit` (`1..200`, default `50`), `offset` (default `0`), `order` (`desc|asc`, default `desc`).
+  - Returns `{items: [...], total: int, cursor: int}`.
+- `GET /v1/events/{event_id}`: returns full immutable event (`id`, `dedupe_key`, `source_client`, `source_badge`, `conversation_id`, `timestamp_utc`, `timestamp`, `local_date`, `tag`, `dialogue`, `verbatim`, `verbatim_sha256`, `metadata`, `archive_state`, `batch_id`, `amendments[]`).
+- `PUT / PATCH / DELETE /v1/events/{event_id}` → ALWAYS returns `405 Method Not Allowed` (`error.code = "immutable_ledger"`).
+
+### 3.4 `POST /v1/events/{event_id}/amendments`
+
+Non-destructive annotation on an immutable Layer 0 event.
+
+**Request**:
+```json
+{
+  "kind": "note",
+  "content": "Correction or context note",
+  "author": "boiser"
+}
+```
+(`kind` in `note | correction | tag_override | retraction_note`).
+
+**Response `201`**:
+```json
+{
+  "id": "amd_...",
+  "event_id": "mem_...",
+  "kind": "note",
+  "content": "Correction or context note",
+  "author": "boiser",
+  "created_at": 1796630500.0
+}
+```
+
+### 3.5 Layer 1 — Evergreen Notebook (`/v1/notebook`) & Categorized Notes (`/v1/notes`)
+
+- `GET /v1/notebook`
+  - Query params: `section` (`pinned_contract | manual_memo | preference | legacy_index`), `tag` (optional filter).
+  - Response `200`:
+    ```json
+    {
+      "entries": [
+        {
+          "id": "nb_...",
+          "section": "pinned_contract",
+          "title": "称呼独占",
+          "content": "...",
+          "tags": ["persona", "contract"],
+          "pinned": true,
+          "sort_order": 10,
+          "created_at": 1796000000.0,
+          "updated_at": 1796000000.0
+        }
+      ],
+      "evergreen_markdown": "# 📓 哈基米的小本本 ...",
+      "full_markdown": "# 📓 哈基米的小本本 ...\n## 📑 长期记忆索引目录 ...",
+      "pinned_chars": 4820,
+      "indexed_chunks": 77
+    }
+    ```
+- `POST /v1/notebook`
+  - Request: `{section, title?, content, tags?: [], pinned?: bool, sort_order?: int, dedupe_key?, source_client?}`
+  - Idempotency: If `dedupe_key` already exists, returns HTTP `200` `{entry: <existing>, revision_id: null, created: false}` without overwriting existing entry. Otherwise returns `201` `{entry: {...}, revision_id: "nrev_...", created: true}`.
+- `PATCH /v1/notebook/{entry_id}`
+  - Request: `{title?, content?, section?, tags?, pinned?, reason?}` (saves prior snapshot into `notebook_revisions` before updating).
+  - Response `200`: `{entry: {...}, revision_id: "nrev_..."}`
+- `GET /v1/notebook/{entry_id}/revisions` → `{entry_id, revisions: [{id, content, title, created_at, reason}]}`
+- `POST /v1/notebook/{entry_id}/rollback` → `{revision_id}` restores content and records a new revision.
+- `GET /v1/notes` (query: `category`, `tag`) → `{docs: [{id, slug, title, category, tags, updated_at, chars}]}`
+- `GET /v1/notes/{slug}` → `{id, slug, title, category, tags, content, content_sha256, updated_at}`
+- `POST /v1/notes` → `{slug, title?, category?, tags?: [], content, mode?: "append"|"replace", source_client?}` → `200/201` `{doc: {...}, revision_id, created: bool}`
+  - `slug` validation: MUST match `^[A-Za-z0-9\u3400-\u9fff][A-Za-z0-9_.\u3400-\u9fff-]{0,127}$` and MUST NOT contain `..`, `/`, `\`, or NUL (preserves existing CJK note slugs like `卫戍协议_notes` while preventing path traversal in `exporter.py`).
+
+### 3.6 Layer 2 — Episodes (`/v1/episodes`) & Semantic Facts (`/v1/facts`)
+
+- `GET /v1/episodes` (query: `month` e.g. `2026-12`, `tag`, `limit=50`, `offset=0`) → `{items: [...], total}`
+- `GET /v1/episodes/{episode_id}` (query: `include_events=false`) → `{id, batch_id, period, start_ts, end_ts, tags, overview, bullets, structured_bullets, mode, model_meta, evidence_event_ids, evidence_events?}`
+- `POST /v1/episodes/archive-now` (`{force: false}`) → triggers one batch archival pass (40→20, or up to 20 oldest if `force=true`), returns `{archived: bool, episode?: {...}, active_event_count, provider_used?}`.
+- `POST /v1/facts` — **Full `OwnerMemoryStore.record()` parity**:
+  - Request:
+    ```json
+    {
+      "source": "chat:onebot",
+      "topic": "thesis_progress",
+      "text": "BOISER completed proposal defense and entered drafting phase.",
+      "category": "fact",
+      "tags": ["thesis"],
+      "entities": ["BOISER", "thesis"],
+      "links": [{"dst_id": "om_...", "relation": "related", "weight": 1.0}],
+      "evidence_event_ids": ["mem_..."],
+      "valid_from": null,
+      "valid_until": null,
+      "supersedes_topic": null,
+      "supersede_id": null,
+      "dedupe_key": null,
+      "now": null
+    }
+    ```
+  - Behavior: Dedupe upsert increments `heat` (max 100) unless superseding; superseding preserves historical rows with `superseded_by` + `valid_until` and adds `"supersedes"` link.
+  - Response `200`: `{id: "om_...", superseded_ids: [...], created: bool, heat: int, vector_kind: "semantic"|"legacy_hash"}`.
+- `GET /v1/facts` (query: `include_superseded=false`, `category`, `entity`, `limit=50`, `offset=0`) → `{items: [...], total}`
+- `GET /v1/facts/{fact_id}` → single fact with `entities`, `links`, `evidence_event_ids`.
+
+### 3.7 Layer 3 — Unified 4-Way Hybrid Recall & Reverse Resonance
+
+- `POST /v1/recall`
+  - Request:
+    ```json
+    {
+      "query": "stronghold solver",
+      "limit": 8,
+      "top_k": 8,
+      "layers": ["facts", "episodes", "events", "notebook", "notes"],
+      "source_clients": null,
+      "time_range": {"start": null, "end": null},
+      "include_superseded": false,
+      "expand_hops": 1,
+      "include_raw_evidence": false,
+      "query_vector_b64": null,
+      "now": null
+    }
+    ```
+    (`top_k` and `limit` are aliases; `limit` takes precedence if both omitted defaults to `8`, max `50`).
+  - Response `200`:
+    ```json
+    {
+      "query": "stronghold solver",
+      "used_semantic_vector": true,
+      "timing_ms": 4.2,
+      "items": [
+        {
+          "id": "om_...",
+          "layer": "facts",
+          "source": "antigravity_mac",
+          "category": "fact",
+          "topic": "stronghold-solver",
+          "text": "...",
+          "tags": ["stronghold-solver"],
+          "entities": ["stronghold-solver"],
+          "score": 0.8742,
+          "rrf_score": 0.0312,
+          "vector_score": 0.84,
+          "lexical_score": 0.78,
+          "heat": 3,
+          "created_at": 1796000000.0,
+          "updated_at": 1796100000.0,
+          "valid_from": 1796000000.0,
+          "valid_until": null,
+          "superseded_by": null,
+          "is_active": true,
+          "via_hop": 0,
+          "evidence_event_ids": ["mem_..."],
+          "evidence_events": []
+        }
+      ]
+    }
+    ```
+    Standardized strictly on `items`.
+
+- `POST /v1/resonance/probe` — Reverse semantic resonance against Zone 2 (facts + episodes + events + notebook):
+  - Request: `{query_text, query_vector_b64?, limit?: 3, min_score?: 0.35, now?}`
+  - Response `200`:
+    ```json
+    {
+      "items": [
+        {
+          "id": "om_...",
+          "layer": "facts",
+          "source": "antigravity_mac",
+          "topic": "...",
+          "text": "...",
+          "score": 0.8123,
+          "entities": ["..."]
+        }
+      ]
+    }
+    ```
+
+### 3.8 Mac Thin-Client Hot Cache Sync
+
+- `GET /v1/sync/hot-cache`
+  - Query params: `since_cursor` (int, optional), `recent_limit` (default `50`, max `100`), `episodes_days` (default `90`, max `365`).
+  - `cursor` is a **global Zone 2 monotonic counter** advancing on ANY Zone 2 mutation (events, amendments, notebook, notes, episodes, semantic facts, owner ledger/shares).
+  - Response `200`:
+    ```json
+    {
+      "cursor": 1612,
+      "generated_at": "2026-12-07T08:00:00Z",
+      "full_snapshot": true,
+      "notebook_evergreen_md": "...",
+      "notebook_entries": [],
+      "notes_docs": [],
+      "recent_events": [],
+      "recent_episodes": [],
+      "recent_facts": [],
+      "resonance_hints": [],
+      "server_stats": {
+        "events_total": 1612,
+        "events_active": 72,
+        "episodes_count": 77,
+        "facts_active": 108
+      }
+    }
+    ```
+
+---
+
+## 4. Zone 1 — Per-Session Isolated Endpoints (`zone in {"session", "admin"}`)
+
+All routes require valid canonical `{scope}` (`{namespace}:{platform}:{bot_id}:{kind}:{conversation_id}`).
+Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
+`session` tokens MUST NEVER touch `owner.sqlite3` or `world.sqlite3`.
+
+- `POST /v1/sessions/{scope}/prefetch`
+  - Request: `{query: "", user_id: str, bot_id?: "", related_user_ids?: [], recall?: bool, allow_dual_profile?: bool, query_vector_b64?: str, limit?: 3}`
+  - Response `200`: `{enabled: bool, speaker_profile: {slot: text}, mentioned_profiles?: {uid: {slot: text}}, chronicle_recall: [text, ...]}`
+- `POST /v1/sessions/{scope}/probe-resonance`
+  - Request: `{query_text: str, query_vector_b64?: str, limit?: 2, now?: float}`
+  - Response `200`: `{items: [{id, source: "dual_memory", topic, text, score, entities}]}`
+- `POST /v1/sessions/{scope}/chronicles`
+  - Request: `{topic, text, category: "event"|"slang"|"consensus"|"open_question", tags?: [], source_id?: "", created_at?: float, embedding_b64?: str}`
+  - Respects locked entries, deleted-locked similarity tombstones (`>= 0.78`), and `MAX_ENTRIES=512`.
+  - Response `200`: `{recorded: bool, id?: "e:..."}`
+- `POST /v1/sessions/{scope}/slices`
+  - Request: `{id?: str, epoch: int, first_seq: int, last_seq: int, kind: str, messages: [{seq, role, user_id?, speaker?, text, created_at?}], created_at?: float}`
+  - Immutable insert (`cold_history_slices` has SQLite `BEFORE UPDATE` abort trigger); idempotent on `id`; queues server-side extraction job.
+  - Response `200`: `{slice_id: str, status: "pending"|"covered"|"existing", duplicate: bool}`
+- `POST /v1/sessions/{scope}/compress`
+  - Request: `{force?: false, retry_failed?: false, epoch?: int, messages?: [...]}`
+  - If `messages` provided, appends slice first; if `retry_failed`, requeues `failed` (never `unconfirmed`) slices; runs extraction via `llm_router` (`zone="session"`, Vertex `gemini-4-hydrogen` direct — NEVER Owner-privileged `openclaw/main`, per §8) and commits verified `profiles` & `chronicles`.
+  - Response `200`: `{status: "compressed"|"not_due"|"queued"|"failed"|"provider_backoff", compressed_messages: int, profiles_written: int, chronicles_written: int, requeued_failed: int}`
+- `GET /v1/sessions/{scope}/view`
+  - Query: `query` (optional filter)
+  - Response `200`: `{epoch, version, ready, enabled, entries: [...], jobs: {pending, attempted, done, failed, unconfirmed}, flex_retry, mirror_enabled, mirror}`
+- `GET /v1/sessions/{scope}/stats`
+  - Response `200`: `{enabled, epoch, version, ready, dual_entries_count, dual_chars, archive_failed_slices, archive_unconfirmed_slices, flex_retry}`
+- `PUT /v1/sessions/{scope}/entries`
+  - Request: `{version: int, edits: [{id, action: "edit"|"delete"|"unlock", text?: "", expires?: 0}]}`
+  - Returns `200` `{status: "saved", version: new_version}`, or `409` `session_changed` on version mismatch.
+- `POST /v1/sessions/{scope}/enable`
+  - Request: `{enabled: bool}` → `200` `{enabled: bool}`
+- `POST /v1/sessions/{scope}/clear`
+  - Request: `{epoch?: int}` — resets session entries/slices/jobs and bumps `epoch` (`>= requested epoch`).
+  - Response `200`: `{status: "reset", epoch: int, version: int}`
+- `POST /v1/sessions/{scope}/prune`
+  - Request: `{cold_slice_days?: 60, soft_delete_days?: 30, locked_tombstone_days?: 90, now?: float}`
+  - Response `200`: `{cold_history_slices: int, member_profiles: int, chronicle_events: int}`
+
+---
+
+## 5. Zone 0 — Public World Endpoints (`/v1/world/*`)
+
+### 5.1 Event Ledger (`/v1/world/ledger`)
+
+**Strict Visibility Split**:
+- `visibility="public"` lives in Zone 0 `world.sqlite3` (accessible to `world`, `owner`, `admin`).
+- `visibility="owner_private"` lives in Zone 2 `owner.sqlite3` (accessible **ONLY** to `owner` and `admin`; `world` tokens receive `403 owner_private_forbidden`).
+
+- `POST /v1/world/ledger`
+  - Request: `{source_module, event_type, summary, payload?: {}, target_module?: "", dedupe_key?: str, due_at?: float, ttl_seconds?: 259200, visibility?: "public"|"owner_private", now?: float}`
+  - Response `200`: `LedgerEvent` object (`{id, dedupe_key, source_module, target_module, event_type, visibility, status, created_at, due_at, expires_at, updated_at, consumed_at, consumed_by, summary, payload}`).
+- `GET /v1/world/ledger`
+  - Query: `source_module`, `target_module`, `event_type`, `include_owner_private` (bool, default `false`; requires `owner|admin` if `true`), `only_due` (bool, default `false`), `include_settled` (bool, default `false`), `limit` (`1..50`, default `20`), `now` (optional float).
+  - Response `200`:
+    ```json
+    {
+      "items": [],
+      "pending_count": 3,
+      "due_count": 1,
+      "due_digest": "sha256...",
+      "next_upcoming": null
+    }
+    ```
+- `POST /v1/world/ledger/{id_or_key}/consume`
+  - Request: `{consumer?: "", allow_owner_private?: false, allowed_sources?: null, now?: float}` (if `allow_owner_private=true`, requires `owner|admin`!).
+  - Response `200`: `{consumed: bool}`
+
+### 5.2 Public Interactions (`/v1/world/public-interactions`)
+
+- `POST /v1/world/public-interactions` (`zone in {"world", "admin"}`)
+  - Request: `{reply_id, scope, expected_epoch: int, group_name, platform, bot_id, speakers: [...], bot_reply, message?: {}, created_at?: float}`
+  - Atomic epoch guard against `public_session_epochs` + 12h / 500-row retention prune.
+  - Response `200`: `{recorded: bool}`
+- `GET /v1/world/public-interactions` (`zone in {"owner", "world", "admin"}`)
+  - Query: `platform`, `bot_id`, `limit` (default `15`, max `100`), `max_age_seconds` (default `43200`).
+  - Response `200`: `{items: [{id, scope, group_name, platform, bot_id, speakers, bot_reply, message, time}]}`
+- `DELETE /v1/world/public-interactions/{scope}` (`zone in {"world", "admin"}`)
+  - Required query param: `?epoch=<int>` (optional JSON body `{"epoch": <int>}` fallback for legacy callers) — bumps tombstone epoch in `public_session_epochs` and deletes matching interactions.
+  - Response `200`: `{cleared: bool, scope, epoch}`
+
+### 5.3 Pending Shares & Engagement (`/v1/world/pending-shares`, `/v1/world/engagement`)
+
+**Strict Ownership Split**:
+- `is_owner` defaults to `false`.
+- `is_owner=true` shares live physically in Zone 2 `owner.sqlite3` (`owner_pending_shares`) and require `owner|admin` token for ALL GET/POST/PATCH operations (`world` token receives `403 owner_private_forbidden` BEFORE opening `owner.sqlite3`).
+- `is_owner=false` shares live physically in Zone 0 `world.sqlite3` (`pending_shares`) and are accessible to `world|admin` tokens (never falls back to `owner.sqlite3`).
+- `share_engagement` is likewise split: owner scope engagement lives in `owner.sqlite3` (`owner_share_engagement`, `owner|admin` only) while group scope engagement lives in `world.sqlite3` (`share_engagement`, `world|admin` only, never exposing Owner private scope/QQ IDs to `world` tokens).
+
+- `POST /v1/world/pending-shares`
+  - Request: `{id?, dedupe_key?, target_scope, is_owner?: false, source?, event_type?, source_event_id?, topic_key?, title?, summary?, score?: 0.0, novelty?: 0.5, matched_memories?: [], payload?: {}, expires_at: float, created_at?: float}`
+  - Response `200`: `{id, status: "pending", is_owner}`
+- `GET /v1/world/pending-shares`
+  - Query: `target_scope`, `is_owner` (bool, default `false`), `status` (default `pending`), `source_event_ids` (comma-separated), `limit` (default `20`), `now` (optional float).
+  - Response `200`: `{items: [...]}`
+- `PATCH /v1/world/pending-shares/{share_id}`
+  - Request: `{status: "delivered"|"dismissed"|"expired", delivered_at?: float, is_owner?: false}`
+  - Response `200`: `{updated: bool, id, status}`
+- `GET /v1/world/engagement/{target_scope}?is_owner=false` & `POST /v1/world/engagement/{target_scope}` (`is_owner=true` requires `owner|admin` → `owner.sqlite3`; `is_owner=false` → `world.sqlite3`)
+  - Updates engagement feedback loop (`action`: `shared|engaged|ignored`, `is_owner?: false`, `now`, `boost_step`).
+
+### 5.4 Public World Events (`/v1/world/events`)
+
+- `POST /v1/world/events` (`zone in {"world", "owner", "admin"}`)
+  - Request: `{source, event_type, topic, summary, tags?: [], entities?: [], metadata?: {}, dedupe_key?, ttl_seconds?: 604800, now?}`
+  - Response `200`: `{id, recorded: bool, duplicate: bool}`
+- `GET /v1/world/events` (`zone in {"world", "owner", "admin"}`)
+  - Query: `source`, `event_type`, `since`, `limit` (default `20`).
+  - Response `200`: `{items: [...]}`
+
+---
+
+## 6. Admin Endpoints (`/v1/admin/*`, `zone == "admin"`)
+
+- `GET  /v1/admin/stats` — Full cross-zone observability (Zone 2 + Zone 0 + Zone 1 aggregates, vector coverage, queue depths, LLM router failover stats, last export/backup timestamps).
+- `GET  /v1/admin/sessions` — List all Zone 1 session DB summaries (`scope`, `scope_hash`, `enabled`, `ready`, `epoch`, `version`, `dual_entries_count`, `dual_chars`, `archive_failed_slices`, `archive_unconfirmed_slices`).
+- `POST /v1/admin/backfill` — `{zone: "owner"|"sessions"|"all", limit: 50}` → `{updated: int}`.
+- `POST /v1/admin/export` — Trigger one-way Google Drive readable Markdown export to `Antigravity_Memory_Export/` (strictly never touches `Antigravity_Memory/`).
+- `POST /v1/admin/backup` — Trigger encrypted SQLite `VACUUM INTO` snapshot backup to `Hakimi_Memory_Backup/`.
+
+---
+
+## 7. Native Streamable HTTP MCP Server (`/mcp`)
+
+- Endpoint: `POST /mcp` (requires `Authorization: Bearer <token>` with `zone in {"owner", "admin"}`; `session` or `world` tokens ALWAYS receive `403 zone_forbidden`).
+- Transport: Stateless Streamable HTTP JSON-RPC 2.0 returning `Content-Type: application/json` (accepting `Accept: application/json` or `application/json, text/event-stream`).
+- Supported JSON-RPC methods:
+  - `initialize` → protocolVersion `"2025-03-26"`, capabilities `{tools: {}}`, serverInfo `{name: "hakimi-memory", version: "1.0.0"}`
+  - `notifications/initialized` → `202 Accepted` (or `200` empty ack)
+  - `ping` → `{}`
+  - `tools/list` → lists all 7 tools below
+  - `tools/call` → executes tool and returns MCP `{content: [{type: "text", text: "<json>"}], isError: false}`
+
+### Exposed MCP Tools
+
+| Tool | Required Args | Optional Args | Description |
+| :--- | :--- | :--- | :--- |
+| `memory_recall` | `query` | `top_k` (8), `time_range`, `source_clients`, `layers`, `include_evidence` (false), `expand_hops` (1) | 4-way RRF hybrid search (FTS5 + `gemini-embedding-001` + 1-hop graph + recency/heat) across Zone 2 |
+| `memory_get_evidence` | `ids` (`list[str]`) | `include_amendments` (true) | Fetch exact immutable verbatim Layer 0 events (`mem_*`) and/or Layer 2 episodes (`archive_*`/`ep_*`) |
+| `memory_add_note` | `section`, `content` | `title`, `tags`, `slug` | Add evergreen memo (`pinned_contract`/`manual_memo`/`preference`) or categorized `/notes` entry (`note_doc`) |
+| `memory_record_experience` | `summary` | `topic`, `entities`, `tags`, `source` (`openclaw`), `visibility` (`owner_private`\|`public`), `dedupe_key` | Record cross-client milestone/discovery into Zone 2 `semantic_facts` (or Zone 0 `world_events` if `public`) |
+| `memory_list_recent` | *(none)* | `limit` (20), `source_filter`, `archive_state` (`active`) | Chronological cross-client interaction timeline with `[AGY]`/`[AGY-Cloud]`/`[QQ]`/`[TG]`/`[Voice]`/`[OpenClaw]` badges |
+| `memory_status` | *(none)* | *(none)* | Unified memory health, counts, vector coverage, archive progress, per-client last active time |
+| `memory_amend_event` | `event_id`, `content` | `kind` (`note`\|`correction`\|`tag_override`\|`retraction_note`) | Attach non-destructive annotation to an immutable Layer 0 event |
+
+---
+
+## 8. Background Summarizer & Fact-Extractor Failover Policy (Zone-Isolated)
+
+All server-side summarization routes through `pipeline/llm_router.py` with **strict security-zone routing**:
+
+- **Zone 2 (`archiver.py` 40→20 episode batching & `fact_extractor.py`)**:
+  1. **Priority 1 — Local DX4600 OpenClaw Gateway** (`POST /v1/chat/completions`, `model="openclaw/main"`, `stream=false`, ephemeral `x-openclaw-session-key: memory-bg:<job_id>`, `trust_env=False` bypassing SOCKS5 proxy; rejects any `tool_calls` response; enforces strict JSON schema + `evidence_event_ids ⊆ input_batch_ids`). Skipped when unconfigured or circuit-open.
+  2. **Priority 2 — Vertex AI `gemini-4-hydrogen`** (`store=False`, zero tools, Flex with Standard fallback, routed via `HAKIMI_MEMORY_PROXY_URL` / `HTTPS_PROXY`).
+  3. Automatic transparent failover on connection error, timeout, HTTP 401/403/404/405/429/5xx, quota exhaustion, `tool_calls` injection, or invalid JSON/evidence output — never losing Layer 0 raw events.
+- **Zone 1 (`session_compressor.py`, untrusted group chats)**:
+  - **NEVER routes through Owner-privileged `openclaw/main`** (prevents prompt injection from untrusted QQ/TG group messages from invoking Zone 2 MCP tools or exfiltrating `USER.md`).
+  - Routes directly to **Vertex AI `gemini-4-hydrogen`** (`store=False`, zero tools, zero owner context) — unless an explicit separate `HAKIMI_OPENCLAW_ISOLATED_MODEL` (tool-less, zero-owner-context agent) is configured.

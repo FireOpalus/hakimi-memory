@@ -1,0 +1,35 @@
+# Hakimi Memory (`hakimi-memory`)
+
+Unified, physically zone-isolated memory hub for **Antigravity (Mac & Cloud)**, **`hakimi-surf` (QQ / TG / MC / Bilibili / Voice)**, and **DX4600 OpenClaw**.
+
+## Architecture Highlights
+
+- **Three Physically Isolated SQLite Security Zones** (all encrypted at rest via `hakimi-surf`-compatible Fernet `Vault`):
+  - **Zone 2 (`data/owner.sqlite3`)**: Owner private memory (Layer 0 immutable append-only `events` + `event_amendments`, Layer 1 `notebook_entries` + `notebook_revisions` + `notes_docs`, Layer 2 `episodes` + bi-temporal `semantic_facts` + 1-hop `fact_entities`/`fact_links`, plus private `owner_ledger`, `owner_pending_shares`, `owner_share_engagement`).
+  - **Zone 1 (`data/sessions/<sha256(scope)>.sqlite3`)**: One isolated SQLite database per conversation scope (`{namespace}:{platform}:{bot_id}:{kind}:{conversation_id}`), full `DualMemory` parity with immutable `cold_history_slices`.
+  - **Zone 0 (`data/world.sqlite3`)**: Public `event_ledger`, `public_interactions`, group `pending_shares`, group `share_engagement`, and `world_events`. Physically contains zero `owner_private` data.
+- **Layer 3 Hybrid Retrieval**: In-memory SQLite `:memory:` FTS5 (CJK bigram + ASCII tokenization, zero plaintext FTS5 on disk) + `gemini-embedding-001` 768-dim `float16` NumPy dot product + 1-hop entity/link graph + recency/heat + RRF fusion.
+- **Zone-Isolated LLM Pipeline**:
+  - Zone 2 background archival (`40 -> 20`) & fact extraction: Priority 1 Local OpenClaw Gateway (`POST /v1/chat/completions`, proxy bypassed, rejects tool calls) → Priority 2 Vertex AI `gemini-4-hydrogen` (`store=False`, via SOCKS5 egress proxy).
+  - Zone 1 group compression: NEVER calls Owner-privileged `openclaw/main`; routes directly to isolated Vertex AI `gemini-4-hydrogen`.
+- **Dual Protocols**: REST `/v1/*` + Stateless Streamable HTTP MCP `/mcp` (7 tools, `owner|admin` only). See [docs/API_CONTRACT.md](docs/API_CONTRACT.md).
+- **One-Way Drive Exporter & Encrypted Backup**: Exports readable Markdown to `Antigravity_Memory_Export/` and encrypted `VACUUM INTO` backups (7 daily + 4 weekly) to `Hakimi_Memory_Backup/`. Strictly refuses to touch legacy `Antigravity_Memory` (`1WctDT2BK3osejwowFcoEuMy6cBD_PhEx`).
+
+## Quick Commands
+
+```bash
+# Development setup (Python 3.12 + uv)
+uv sync --python 3.12
+
+# Lint, format check & tests
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest tests/ -q
+
+# Lossless migration & 5-Point Verification Gate (--dry-run first)
+uv run hakimi-memory-migrate \
+  --antigravity-dir ~/Documents/Antigravity \
+  --surf-data-dir /path/to/surf/data \
+  --target-data-dir /volume2/docker/hakimi/memory/data \
+  --dry-run
+```

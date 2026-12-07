@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "hakimi-memory": {
+      "url": "https://memory.boiser-tech.cloud/mcp",
+      "headers": {
+        "Authorization": "Bearer ${HAKIMI_MEMORY_TOKEN}"
+      },
+      "variables": [
+        {
+          "name": "HAKIMI_MEMORY_TOKEN",
+          "title": "Hakimi Memory Cloud Token",
+          "description": "Scoped Zone 2 owner Bearer token for principal antigravity_cloud."
+        }
+      ]
+    }
+  }
+}
