@@ -9,7 +9,7 @@
   "token_env": "HAKIMI_MEMORY_TOKEN",
   "token_file": "~/.hakimi-memory/token",
   "probe_timeout_ms": 150,
-  "https_probe_timeout_ms": 450,
+  "https_probe_timeout_ms": 2000,
   "route_cache_ttl_seconds": 60,
   "offline_cache_ttl_seconds": 15,
   "session_start_timeout_seconds": 1.5,
