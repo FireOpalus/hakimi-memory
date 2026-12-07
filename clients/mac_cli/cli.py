@@ -57,7 +57,7 @@ def _cmd_init_config(args: argparse.Namespace) -> dict:
         "token_env": "HAKIMI_MEMORY_TOKEN",
         "token_file": str(target.parent / "token"),
         "probe_timeout_ms": 150,
-        "https_probe_timeout_ms": 450,
+        "https_probe_timeout_ms": 2000,
         "route_cache_ttl_seconds": 60,
         "session_start_timeout_seconds": 1.5,
         "max_context_chars": 32000,

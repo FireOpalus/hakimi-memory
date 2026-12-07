@@ -232,7 +232,7 @@ class ClientConfig:
     token_file: str = ""
     cache_dir: Path = field(default_factory=default_cache_dir)
     probe_timeout_ms: int = 150
-    https_probe_timeout_ms: int = 450
+    https_probe_timeout_ms: int = 2000
     route_cache_ttl_seconds: float = 60.0
     offline_cache_ttl_seconds: float = 15.0
     session_start_timeout_seconds: float = 1.5
@@ -363,7 +363,7 @@ class ClientConfig:
             except ValueError:
                 pass
 
-        https_probe_ms = _as_int(data.get("https_probe_timeout_ms"), max(probe_ms, 450), 20, 5000)
+        https_probe_ms = _as_int(data.get("https_probe_timeout_ms"), max(probe_ms, 2000), 20, 5000)
         if active_env.get("HAKIMI_MEMORY_HTTPS_PROBE_TIMEOUT_MS"):
             try:
                 https_probe_ms = _as_int(
