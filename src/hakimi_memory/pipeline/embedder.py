@@ -1,0 +1,267 @@
+"""Vertex AI (us-central1) embedding service with SHA-256 content-hash cache & proxy."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+from collections import OrderedDict
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+from google import genai
+from google.genai import types
+from google.oauth2 import service_account
+
+from ..config import Settings
+from ..storage.owner_store import OwnerStore
+from ..vault import is_semantic_blob, pack_semantic_vector
+
+log = logging.getLogger("hakimi_memory.embedder")
+
+
+class EmbeddingService:
+    """Async gemini-embedding-001 (768-dim float16) client with hash cache and SOCKS5 proxy."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        owner_store: OwnerStore | None = None,
+        *,
+        vertex_client: Any = None,
+        developer_client: Any = None,
+        timeout: float = 20.0,
+    ) -> None:
+        self.s = settings
+        self.owner = owner_store
+        self.timeout = float(timeout)
+        self._injected_vertex = vertex_client
+        self._injected_dev = developer_client
+        self._vertex_client: Any = None
+        self._dev_client: Any = None
+        self._transports: list[httpx.AsyncClient] = []
+        self._built = False
+        self._vertex_cooldown_until = 0.0
+        self._dev_cooldown_until = 0.0
+        self._sem = asyncio.Semaphore(4)
+        # In-memory LRU cache for Zone 1 (strictly NEVER touches Zone 2 owner.sqlite3!)
+        self._mem_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._mem_cache_max = 512
+
+    def _make_transport(self) -> httpx.AsyncClient:
+        proxy = self.s.effective_proxy_url
+        client = httpx.AsyncClient(
+            timeout=self.timeout,
+            proxy=proxy,
+            trust_env=False,
+            follow_redirects=False,
+            limits=httpx.Limits(max_connections=8),
+        )
+        self._transports.append(client)
+        return client
+
+    def _ensure_clients(self) -> None:
+        if self._built:
+            return
+        self._built = True
+        if self._injected_vertex is not None:
+            self._vertex_client = self._injected_vertex
+        elif self.s.vertex_enabled:
+            self._vertex_client = self._build_vertex_client()
+        if self._injected_dev is not None:
+            self._dev_client = self._injected_dev
+        else:
+            self._dev_client = self._build_developer_client()
+
+    def _build_vertex_client(self) -> Any:
+        sa_path = self.s.vertex_service_account_file.strip()
+        vkey = self.s.vertex_api_key.get_secret_value().strip()
+        location = self.s.vertex_embedding_location.strip() or "us-central1"
+        if sa_path and Path(sa_path).is_file():
+            try:
+                sa_info = json.loads(Path(sa_path).read_text(encoding="utf-8"))
+                project = self.s.vertex_project.strip() or str(sa_info.get("project_id") or "")
+                if project:
+                    creds = service_account.Credentials.from_service_account_info(
+                        sa_info, scopes=["https://www.googleapis.com/auth/cloud-platform"]
+                    )
+                    transport = self._make_transport()
+                    return genai.Client(
+                        enterprise=True,
+                        vertexai=True,
+                        credentials=creds,
+                        project=project,
+                        location=location,
+                        http_options={
+                            "timeout": int(self.timeout * 1000),
+                            "retry_options": {"attempts": 1},
+                            "httpx_async_client": transport,
+                        },
+                    )
+            except Exception as exc:
+                log.warning("event=vertex_embed_sa_init_failed exc=%s", type(exc).__name__)
+        if vkey:
+            transport = self._make_transport()
+            project = self.s.vertex_project.strip() or None
+            return genai.Client(
+                enterprise=True,
+                vertexai=True,
+                api_key=vkey,
+                project=project,
+                location=location if project else None,
+                http_options={
+                    "timeout": int(self.timeout * 1000),
+                    "retry_options": {"attempts": 1},
+                    "httpx_async_client": transport,
+                },
+            )
+        return None
+
+    def _build_developer_client(self) -> Any:
+        api_key = self.s.gemini_api_key.get_secret_value().strip()
+        if not api_key:
+            return None
+        transport = self._make_transport()
+        return genai.Client(
+            enterprise=False,
+            vertexai=False,
+            api_key=api_key,
+            http_options={
+                "api_version": "v1beta",
+                "timeout": int(self.timeout * 1000),
+                "retry_options": {"attempts": 1},
+                "httpx_async_client": transport,
+            },
+        )
+
+    async def close(self) -> None:
+        for tr in self._transports:
+            try:
+                await tr.aclose()
+            except Exception:
+                pass
+        self._transports.clear()
+
+    @staticmethod
+    def _hash_key(text: str, task_type: str) -> str:
+        return hashlib.sha256(f"{task_type}:{text}".encode()).hexdigest()
+
+    async def _call_client(
+        self, client: Any, texts: list[str], task_type: str
+    ) -> list[bytes | None]:
+        cfg = types.EmbedContentConfig(
+            task_type=task_type,
+            output_dimensionality=self.s.embedding_dim,
+        )
+        resp = await client.aio.models.embed_content(
+            model=self.s.embedding_model,
+            contents=texts,
+            config=cfg,
+        )
+        embs = getattr(resp, "embeddings", None) or []
+        out: list[bytes | None] = []
+        for idx in range(len(texts)):
+            if idx < len(embs):
+                vals = getattr(embs[idx], "values", None)
+                if vals:
+                    out.append(pack_semantic_vector(list(vals)))
+                    continue
+            out.append(None)
+        return out
+
+    def _mem_cache_get(self, chash: str) -> bytes | None:
+        val = self._mem_cache.get(chash)
+        if val is not None:
+            self._mem_cache.move_to_end(chash)
+        return val
+
+    def _mem_cache_put(self, chash: str, blob: bytes) -> None:
+        self._mem_cache[chash] = blob
+        self._mem_cache.move_to_end(chash)
+        while len(self._mem_cache) > self._mem_cache_max:
+            self._mem_cache.popitem(last=False)
+
+    async def embed_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        task_type: str = "RETRIEVAL_DOCUMENT",
+        use_owner_cache: bool = True,
+    ) -> list[bytes | None]:
+        items = [str(t or "").strip()[:8000] for t in texts]
+        if not items:
+            return []
+        self._ensure_clients()
+        results: list[bytes | None] = [None] * len(items)
+        missing_indices: list[int] = []
+        missing_texts: list[str] = []
+        missing_hashes: list[str] = []
+
+        for idx, text in enumerate(items):
+            if not text:
+                continue
+            chash = self._hash_key(text, task_type)
+            if use_owner_cache and self.owner is not None:
+                cached = self.owner.get_cached_embedding(
+                    chash, model=self.s.embedding_model, dim=self.s.embedding_dim
+                )
+                if is_semantic_blob(cached):
+                    results[idx] = cached
+                    continue
+            elif not use_owner_cache:
+                cached_mem = self._mem_cache_get(chash)
+                if is_semantic_blob(cached_mem):
+                    results[idx] = cached_mem
+                    continue
+            missing_indices.append(idx)
+            missing_texts.append(text)
+            missing_hashes.append(chash)
+
+        if not missing_texts:
+            return results
+
+        now = time.monotonic()
+        blobs: list[bytes | None] | None = None
+        async with self._sem:
+            if self._vertex_client is not None and now >= self._vertex_cooldown_until:
+                try:
+                    blobs = await self._call_client(self._vertex_client, missing_texts, task_type)
+                except Exception as exc:
+                    log.warning("event=vertex_embed_failed exc=%s", type(exc).__name__)
+                    self._vertex_cooldown_until = time.monotonic() + 30.0
+            if blobs is None and self._dev_client is not None and now >= self._dev_cooldown_until:
+                try:
+                    blobs = await self._call_client(self._dev_client, missing_texts, task_type)
+                except Exception as exc:
+                    log.warning("event=dev_embed_failed exc=%s", type(exc).__name__)
+                    self._dev_cooldown_until = time.monotonic() + 30.0
+
+        if blobs:
+            for idx, chash, blob in zip(missing_indices, missing_hashes, blobs, strict=False):
+                if is_semantic_blob(blob):
+                    results[idx] = blob
+                    if blob is not None:
+                        if use_owner_cache and self.owner is not None:
+                            self.owner.put_cached_embedding(
+                                chash,
+                                model=self.s.embedding_model,
+                                dim=self.s.embedding_dim,
+                                raw_vec=blob,
+                            )
+                        elif not use_owner_cache:
+                            self._mem_cache_put(chash, blob)
+        return results
+
+    async def embed_one(
+        self,
+        text: str,
+        *,
+        task_type: str = "RETRIEVAL_DOCUMENT",
+        use_owner_cache: bool = True,
+    ) -> bytes | None:
+        batch = await self.embed_texts([text], task_type=task_type, use_owner_cache=use_owner_cache)
+        return batch[0] if batch else None
