@@ -204,3 +204,47 @@ async def test_exporter_hard_refuses_legacy_and_verifies_encrypted_backup(
 
     raw_bak = await asyncio.to_thread(Path(bak["backup_file"]).read_bytes)
     assert b"SQLite format 3" not in raw_bak
+
+
+@pytest.mark.asyncio
+async def test_drive_uploader_uses_resumable_chunks_for_large_backups(tmp_path: Path) -> None:
+    import httpx
+
+    from hakimi_memory.exporter import _DriveUploader
+
+    ranges: list[str] = []
+    received = bytearray()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and "drive/v3/files" in str(req.url):
+            return httpx.Response(200, json={"files": []})
+        if req.method == "POST" and "uploadType=resumable" in str(req.url):
+            return httpx.Response(
+                200, headers={"Location": "https://upload.example.test/session-1"}
+            )
+        if req.method == "PUT" and str(req.url) == "https://upload.example.test/session-1":
+            cr = req.headers.get("Content-Range", "")
+            ranges.append(cr)
+            received.extend(req.content)
+            if len(received) < 600_000:
+                return httpx.Response(308)
+            return httpx.Response(200, json={"id": "drv_big_backup_1"})
+        raise AssertionError(f"unexpected request: {req.method} {req.url}")
+
+    payload = b"X" * 600_000
+    uploader = _DriveUploader(tmp_path / "dummy.json", None)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        fid = await uploader._upload_resumable(
+            client,
+            "tok",
+            folder_id="new_backup_folder",
+            filename="hakimi_memory_daily_test.tar.gz.vault",
+            data=payload,
+            mime_type="application/octet-stream",
+            chunk_size=256 * 1024,
+        )
+    assert fid == "drv_big_backup_1"
+    assert bytes(received) == payload
+    assert len(ranges) == 3
+    assert ranges[0] == "bytes 0-262143/600000"
+    assert ranges[-1] == "bytes 524288-599999/600000"

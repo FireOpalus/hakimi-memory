@@ -152,17 +152,30 @@ class _DriveUploader:
         )
         found.raise_for_status()
         files = found.json().get("files") or []
+        existing_id = str(files[0]["id"]) if files else None
         headers = {"Authorization": f"Bearer {token}"}
-        if files:
-            file_id = str(files[0]["id"])
+
+        # Use Drive API v3 Resumable Upload for payloads > 4 MiB (multipart cap is 5 MiB)
+        if len(data) > 4 * 1024 * 1024:
+            return await self._upload_resumable(
+                client,
+                token,
+                folder_id=folder_id,
+                filename=filename,
+                data=data,
+                mime_type=mime_type,
+                existing_id=existing_id,
+            )
+
+        if existing_id:
             upd = await client.patch(
-                f"{DRIVE_UPLOAD_API}/{file_id}",
+                f"{DRIVE_UPLOAD_API}/{existing_id}",
                 headers={**headers, "Content-Type": mime_type},
                 params={"uploadType": "media"},
                 content=data,
             )
             upd.raise_for_status()
-            return file_id
+            return existing_id
         boundary = f"hakimi_mem_{uuid.uuid4().hex}"
         meta_part = json.dumps(
             {"name": filename, "parents": [folder_id]}, ensure_ascii=False
@@ -182,6 +195,67 @@ class _DriveUploader:
         )
         crt.raise_for_status()
         return str(crt.json()["id"])
+
+    async def _upload_resumable(
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        *,
+        folder_id: str,
+        filename: str,
+        data: bytes,
+        mime_type: str,
+        existing_id: str | None = None,
+        chunk_size: int = 4 * 1024 * 1024,
+    ) -> str:
+        assert_not_legacy_target(folder_id=folder_id)
+        total = len(data)
+        init_headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": mime_type,
+            "X-Upload-Content-Length": str(total),
+        }
+        if existing_id:
+            init_resp = await client.patch(
+                f"{DRIVE_UPLOAD_API}/{existing_id}",
+                headers=init_headers,
+                params={"uploadType": "resumable", "fields": "id"},
+                json={"name": filename},
+            )
+        else:
+            init_resp = await client.post(
+                DRIVE_UPLOAD_API,
+                headers=init_headers,
+                params={"uploadType": "resumable", "fields": "id"},
+                json={"name": filename, "parents": [folder_id]},
+            )
+        init_resp.raise_for_status()
+        upload_url = init_resp.headers.get("location") or init_resp.headers.get("Location")
+        if not upload_url:
+            raise RuntimeError("missing_drive_resumable_location")
+
+        # Chunk size must be a multiple of 256 KiB per Google Drive resumable upload spec
+        step = max(256 * 1024, (chunk_size // (256 * 1024)) * (256 * 1024))
+        offset = 0
+        while offset < total:
+            end = min(offset + step, total)
+            chunk = data[offset:end]
+            put_resp = await client.put(
+                upload_url,
+                headers={
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": f"bytes {offset}-{end - 1}/{total}",
+                    "Content-Type": mime_type,
+                },
+                content=chunk,
+            )
+            if put_resp.status_code in {200, 201}:
+                return str(put_resp.json()["id"])
+            if put_resp.status_code != 308:
+                put_resp.raise_for_status()
+            offset = end
+        raise RuntimeError("incomplete_drive_resumable_upload")
 
 
 class MemoryExporter:
@@ -415,7 +489,7 @@ class MemoryExporter:
         if self.s.gdrive_export_enabled and oauth_path and oauth_path.is_file():
             uploader = _DriveUploader(oauth_path, self.s.effective_proxy_url)
             async with httpx.AsyncClient(
-                timeout=60.0, proxy=self.s.effective_proxy_url, trust_env=False
+                timeout=180.0, proxy=self.s.effective_proxy_url, trust_env=False
             ) as client:
                 token = await uploader._access_token(client)
                 folder_id = self.s.gdrive_backup_folder_id.strip() or await uploader._ensure_folder(

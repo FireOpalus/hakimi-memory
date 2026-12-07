@@ -21,6 +21,11 @@ from .vault import (
 def _open_ro(path: Path) -> sqlite3.Connection:
     uri = f"{path.absolute().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    except sqlite3.OperationalError:
+        conn.close()
+        conn = sqlite3.connect(f"{uri}&immutable=1", uri=True, timeout=10.0)
     conn.row_factory = sqlite3.Row
     return conn
 
