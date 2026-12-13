@@ -10,14 +10,17 @@ Pure Python 3.9+ standard library only.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
+import socket
 import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +29,263 @@ from .config import CLIENT_VERSION, ClientConfig, atomic_write_private
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_POOL_IDLE_TTL_SECONDS = 55.0
+_POOL_MAX_PER_KEY = 4
+
+_SSL_CONTEXT_LOCK = threading.Lock()
+_SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    """Return a shared verified SSLContext to avoid repeated CA bundle loads."""
+    global _SHARED_SSL_CONTEXT
+    ctx = _SHARED_SSL_CONTEXT
+    if ctx is not None:
+        return ctx
+    with _SSL_CONTEXT_LOCK:
+        if _SHARED_SSL_CONTEXT is None:
+            _SHARED_SSL_CONTEXT = ssl.create_default_context()
+        return _SHARED_SSL_CONTEXT
+
+
+def _decompress_if_gzip(
+    raw: bytes,
+    content_encoding: str | None,
+    *,
+    max_bytes: int = _MAX_RESPONSE_BYTES,
+) -> bytes:
+    """Safely decompress gzip payloads while enforcing max_bytes."""
+    if not raw or not content_encoding:
+        return raw
+    if "gzip" not in content_encoding.lower():
+        return raw
+    limit = max(1, int(max_bytes))
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        out = decompressor.decompress(raw, limit + 1)
+        if len(out) > limit or decompressor.unconsumed_tail:
+            raise HttpError("response_too_large", status=502, code="oversized", retryable=False)
+        tail = decompressor.flush(limit + 1 - len(out))
+        out += tail
+    except zlib.error as exc:
+        raise HttpError("corrupt_gzip", status=502, code="bad_gzip", retryable=True) from exc
+    if len(out) > limit:
+        raise HttpError("response_too_large", status=502, code="oversized", retryable=False)
+    if not decompressor.eof:
+        raise HttpError("corrupt_gzip", status=502, code="bad_gzip", retryable=True)
+    return out
+
+
+def _enable_tcp_nodelay(conn: http.client.HTTPConnection) -> None:
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+def _has_explicit_proxy_for(url: str) -> bool:
+    """Return True if an explicit HTTP/HTTPS proxy applies to this URL."""
+    if is_private_or_local_url(url):
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.hostname or ""
+    if not scheme or not host:
+        return False
+    if urllib.request.proxy_bypass(host):
+        return False
+    proxies = urllib.request.getproxies()
+    return bool(proxies.get(scheme) or proxies.get("all"))
+
+
+class _KeepAliveConnectionPool:
+    """Thread-safe HTTP/HTTPS 1.1 Keep-Alive connection pool using only stdlib."""
+
+    def __init__(
+        self,
+        *,
+        idle_ttl: float = _POOL_IDLE_TTL_SECONDS,
+        max_per_key: int = _POOL_MAX_PER_KEY,
+    ) -> None:
+        self._idle_ttl = idle_ttl
+        self._max_per_key = max_per_key
+        self._lock = threading.Lock()
+        self._pool: dict[tuple[str, str, int], list[tuple[http.client.HTTPConnection, float]]] = {}
+
+    def _checkout(
+        self, scheme: str, host: str, port: int, timeout: float
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port)
+        now = time.monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        chosen: http.client.HTTPConnection | None = None
+        with self._lock:
+            bucket = self._pool.get(key)
+            while bucket:
+                conn, last_used = bucket.pop()
+                if (now - last_used) <= self._idle_ttl and conn.sock is not None:
+                    chosen = conn
+                    break
+                stale.append(conn)
+            if bucket is not None and not bucket:
+                self._pool.pop(key, None)
+        for conn in stale:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if chosen is not None:
+            chosen.timeout = timeout
+            try:
+                if chosen.sock is not None:
+                    chosen.sock.settimeout(timeout)
+            except OSError:
+                try:
+                    chosen.close()
+                except Exception:
+                    pass
+                chosen = None
+        if chosen is not None:
+            return chosen, True
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(
+                host, port, timeout=timeout, context=_get_ssl_context()
+            )
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        return conn, False
+
+    def _checkin(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        conn: http.client.HTTPConnection,
+        *,
+        will_close: bool,
+    ) -> None:
+        if will_close or getattr(conn, "sock", None) is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        key = (scheme, host, port)
+        evicted: http.client.HTTPConnection | None = None
+        with self._lock:
+            bucket = self._pool.setdefault(key, [])
+            if len(bucket) >= self._max_per_key:
+                evicted, _ = bucket.pop(0)
+            bucket.append((conn, time.monotonic()))
+        if evicted is not None:
+            try:
+                evicted.close()
+            except Exception:
+                pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            buckets = list(self._pool.values())
+            self._pool.clear()
+        for bucket in buckets:
+            for conn, _ in bucket:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        body: bytes | None,
+        headers: dict[str, str],
+        timeout: float,
+        max_bytes: int,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "http").lower()
+        host = parsed.hostname
+        if not host:
+            raise ValueError("missing_host")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        req_headers = dict(headers)
+        req_headers.setdefault("Connection", "keep-alive")
+        req_headers.setdefault("Accept-Encoding", "gzip")
+        if body is not None:
+            req_headers.setdefault("Content-Length", str(len(body)))
+
+        for attempt in range(2):
+            conn, reused = self._checkout(scheme, host, port, timeout)
+            try:
+                if not reused and conn.sock is None:
+                    conn.connect()
+                    _enable_tcp_nodelay(conn)
+                conn.request(method, target, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                raw = resp.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    raise HttpError(
+                        "response_too_large", status=502, code="oversized", retryable=False
+                    )
+                self._checkin(scheme, host, port, conn, will_close=bool(resp.will_close))
+                raw = _decompress_if_gzip(
+                    raw, resp_headers.get("content-encoding"), max_bytes=max_bytes
+                )
+                return status, raw, resp_headers
+            except HttpError:
+                raise
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                ConnectionResetError,
+                BrokenPipeError,
+            ):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+        raise OSError("keepalive_retry_exhausted")
+
+
+_SHARED_POOL = _KeepAliveConnectionPool()
+
+
+def _parse_error_payload(status: int, err_raw: bytes) -> tuple[str, str]:
+    err_code = ""
+    err_msg = f"http_{status}"
+    try:
+        err_obj = json.loads(err_raw[:16384].decode("utf-8", errors="replace"))
+        if isinstance(err_obj, dict) and isinstance(err_obj.get("error"), dict):
+            err_code = str(err_obj["error"].get("code") or "")
+            err_msg = str(err_obj["error"].get("message") or err_msg)
+    except Exception:
+        pass
+    return err_code, err_msg
 
 
 class HttpError(RuntimeError):
@@ -76,8 +336,52 @@ def build_http_opener(url: str) -> urllib.request.OpenerDirector:
     if is_private_or_local_url(url):
         handlers.append(urllib.request.ProxyHandler({}))
     if url.lower().startswith("https://"):
-        handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        handlers.append(urllib.request.HTTPSHandler(context=_get_ssl_context()))
     return urllib.request.build_opener(*handlers)
+
+
+def _perform_http_request(
+    method: str,
+    url: str,
+    *,
+    body: bytes | None,
+    headers: dict[str, str],
+    timeout: float,
+    max_bytes: int,
+    pool: _KeepAliveConnectionPool = _SHARED_POOL,
+) -> tuple[int, bytes, dict[str, str]]:
+    """Execute HTTP request with Keep-Alive pool (or urllib fallback when proxy is set)."""
+    effective_timeout = max(0.03, timeout)
+    if not _has_explicit_proxy_for(url):
+        return pool.request(
+            method,
+            url,
+            body=body,
+            headers=headers,
+            timeout=effective_timeout,
+            max_bytes=max_bytes,
+        )
+
+    req_headers = dict(headers)
+    req_headers.setdefault("Accept-Encoding", "gzip")
+    req = urllib.request.Request(url, data=body, method=method, headers=req_headers)
+    opener = build_http_opener(url)
+    try:
+        with opener.open(req, timeout=effective_timeout) as resp:
+            status = int(getattr(resp, "status", 200))
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            raw = resp.read(max_bytes + 1)
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+        resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        try:
+            raw = exc.read(min(max_bytes, 16384))
+        except Exception:
+            raw = b""
+    if len(raw) > max_bytes:
+        raise HttpError("response_too_large", status=502, code="oversized", retryable=False)
+    raw = _decompress_if_gzip(raw, resp_headers.get("content-encoding"), max_bytes=max_bytes)
+    return status, raw, resp_headers
 
 
 @dataclass(frozen=True)
@@ -113,6 +417,7 @@ class EndpointRouter:
     def __init__(self, config: ClientConfig) -> None:
         self.config = config
         self._cache_path: Path = config.cache_dir / "route_cache.json"
+        self._pool: _KeepAliveConnectionPool = _SHARED_POOL
 
     def configured_online_tiers(self) -> list[tuple[int, str, str]]:
         tiers: list[tuple[int, str, str]] = []
@@ -184,24 +489,25 @@ class EndpointRouter:
     def probe_single(
         self, tier: int, name: str, base_url: str, timeout_s: float
     ) -> RouteResult | None:
-        """Probe one tier's unauthenticated GET /v1/healthz."""
+        """Probe one tier's unauthenticated GET /v1/healthz (warms Keep-Alive pool on hit)."""
         started = time.monotonic()
         url = base_url.rstrip("/") + "/v1/healthz"
-        req = urllib.request.Request(
-            url,
-            method="GET",
-            headers={
-                "Accept": "application/json",
-                "User-Agent": f"hakimi-memory-client/{CLIENT_VERSION}",
-            },
-        )
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": f"hakimi-memory-client/{CLIENT_VERSION}",
+        }
         try:
-            opener = build_http_opener(url)
-            with opener.open(req, timeout=max(0.03, timeout_s)) as resp:
-                status = int(getattr(resp, "status", 200))
-                if status != 200:
-                    return None
-                raw = resp.read(8192)
+            status, raw, _ = _perform_http_request(
+                "GET",
+                url,
+                body=None,
+                headers=headers,
+                timeout=timeout_s,
+                max_bytes=8192,
+                pool=self._pool,
+            )
+            if status != 200:
+                return None
             data = json.loads(raw.decode("utf-8", errors="replace"))
             if not isinstance(data, dict) or data.get("status") != "ok":
                 return None
@@ -214,7 +520,14 @@ class EndpointRouter:
                 from_cache=False,
                 checked_at=time.time(),
             )
-        except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        except (
+            HttpError,
+            http.client.HTTPException,
+            urllib.error.URLError,
+            OSError,
+            ValueError,
+            TimeoutError,
+        ):
             return None
 
     def probe_all(self, *, deadline: float | None = None) -> list[dict[str, Any]]:
@@ -481,19 +794,26 @@ class EndpointRouter:
             if extra_headers:
                 headers.update(extra_headers)
 
-            req = urllib.request.Request(
-                url, data=encoded_body, method=method.upper(), headers=headers
-            )
             started = time.monotonic()
             try:
-                opener = build_http_opener(url)
-                with opener.open(req, timeout=max(0.03, effective_timeout)) as resp:
-                    status = int(getattr(resp, "status", 200))
-                    raw = resp.read(_MAX_RESPONSE_BYTES + 1)
-                if len(raw) > _MAX_RESPONSE_BYTES:
-                    raise HttpError(
-                        "response_too_large", status=502, code="oversized", retryable=False
-                    )
+                status, raw, _ = _perform_http_request(
+                    method.upper(),
+                    url,
+                    body=encoded_body,
+                    headers=headers,
+                    timeout=effective_timeout,
+                    max_bytes=_MAX_RESPONSE_BYTES,
+                    pool=self._pool,
+                )
+                if status >= 300:
+                    err_code, err_msg = _parse_error_payload(status, raw)
+                    retryable = status in (429, 500, 502, 503, 504)
+                    last_err = HttpError(err_msg, status=status, code=err_code, retryable=retryable)
+                    if not retryable:
+                        # Auth/validation/3xx/403/404/405 are authoritative; do not fail over.
+                        raise last_err from None
+                    self.invalidate_cache()
+                    continue
                 if not raw:
                     parsed: dict[str, Any] = {}
                 else:
@@ -510,28 +830,19 @@ class EndpointRouter:
                 )
                 if idx > 0 or not route.from_cache:
                     self._write_cached_route(active_route)
-                if status >= 400:
-                    raise HttpError(f"http_{status}", status=status, retryable=status >= 500)
                 return parsed, active_route
-            except urllib.error.HTTPError as exc:
-                status = int(exc.code)
-                err_code = ""
-                err_msg = f"http_{status}"
-                try:
-                    err_raw = exc.read(16384)
-                    err_obj = json.loads(err_raw.decode("utf-8", errors="replace"))
-                    if isinstance(err_obj, dict) and isinstance(err_obj.get("error"), dict):
-                        err_code = str(err_obj["error"].get("code") or "")
-                        err_msg = str(err_obj["error"].get("message") or err_msg)
-                except Exception:
-                    pass
-                retryable = status in (429, 500, 502, 503, 504)
-                last_err = HttpError(err_msg, status=status, code=err_code, retryable=retryable)
-                if not retryable:
-                    # Auth/validation/403/404/405 are authoritative; do not fail over.
-                    raise last_err from None
+            except HttpError as exc:
+                last_err = exc
+                if not exc.retryable:
+                    raise
                 self.invalidate_cache()
-            except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            except (
+                http.client.HTTPException,
+                urllib.error.URLError,
+                OSError,
+                TimeoutError,
+                ValueError,
+            ) as exc:
                 last_err = HttpError(
                     type(exc).__name__,
                     status=0,
