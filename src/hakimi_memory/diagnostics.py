@@ -19,6 +19,7 @@ from .config import (
     source_badge_for,
 )
 from .storage.owner_events import _bump_cursor
+from .storage.session_store import RECENT_SLICE_WINDOW_DAYS, RECENT_SLICE_WINDOW_SECONDS
 from .storage.sqlite_util import open_sqlite
 from .vault import is_semantic_blob, semantic_blob_to_numpy, tokenize_cjk_terms
 
@@ -56,6 +57,13 @@ def _iso_utc(ts: float | None = None) -> str:
 def _normalize_dedupe_text(topic: str, text: str) -> str:
     raw = unicodedata.normalize("NFKC", f"{topic} {text}").casefold()
     return _PUNCT_SPACE_RE.sub("", raw)
+
+
+def _is_log_or_recap_fact(fact: dict[str, Any]) -> bool:
+    """Return True for chronological event logs / raw chat recaps, not distilled facts."""
+    category = str(fact.get("category") or "").strip().casefold()
+    source = str(fact.get("source") or "").strip().casefold()
+    return category == "turn_recap" or source == "minecraft" or source.startswith("chat:")
 
 
 def _file_size(path: Path) -> int:
@@ -255,7 +263,9 @@ class MemoryDiagnostics:
     def _check_duplicate_facts(
         self, active_facts: list[tuple[dict[str, Any], bytes | None, str]]
     ) -> dict[str, Any]:
-        n = len(active_facts)
+        candidate_facts = [entry for entry in active_facts if not _is_log_or_recap_fact(entry[0])]
+        skipped_log_recap = len(active_facts) - len(candidate_facts)
+        n = len(candidate_facts)
         # Track best duplicate match per duplicate_fact_id so each dup appears at most once
         best_match: dict[str, tuple[float, str, dict[str, Any], dict[str, Any]]] = {}
 
@@ -272,7 +282,7 @@ class MemoryDiagnostics:
 
         # 1. Exact normalized duplicates (O(N))
         by_norm: dict[str, list[dict[str, Any]]] = {}
-        for fact, _, _ in active_facts:
+        for fact, _, _ in candidate_facts:
             norm = _normalize_dedupe_text(fact["topic"], fact["text"])
             if norm:
                 by_norm.setdefault(norm, []).append(fact)
@@ -285,7 +295,7 @@ class MemoryDiagnostics:
 
         # 2. Semantic vector cosine similarity (vectorized NumPy dot product)
         sem_entries: list[tuple[dict[str, Any], np.ndarray]] = []
-        for fact, vec, _ in active_facts:
+        for fact, vec, _ in candidate_facts:
             if is_semantic_blob(vec):
                 arr = semantic_blob_to_numpy(vec)
                 if arr is not None:
@@ -312,7 +322,7 @@ class MemoryDiagnostics:
         # 3. Lexical Jaccard overlap using inverted index for speed
         term_sets: list[frozenset[str]] = []
         inv_idx: dict[str, list[int]] = {}
-        for idx, (fact, _, _) in enumerate(active_facts):
+        for idx, (fact, _, _) in enumerate(candidate_facts):
             ts_set = frozenset(tokenize_cjk_terms(f"{fact['topic']} {fact['text']}"))
             term_sets.append(ts_set)
             if len(ts_set) >= 4:
@@ -341,7 +351,7 @@ class MemoryDiagnostics:
                 union_sz = len(t_i | t_j)
                 jaccard = shared / union_sz if union_sz else 0.0
                 if jaccard >= 0.78:
-                    _record_pair(active_facts[idx][0], active_facts[j][0], jaccard, "lexical")
+                    _record_pair(candidate_facts[idx][0], candidate_facts[j][0], jaccard, "lexical")
 
         items = [
             {
@@ -366,6 +376,11 @@ class MemoryDiagnostics:
         cnt = len(items)
         status = "ok" if cnt == 0 else "warn"
         penalty = min(15, cnt * 3)
+        skipped_note = (
+            f"（已跳过 {skipped_log_recap} 条日志/会话流水记录，不参与去重合并）"
+            if skipped_log_recap > 0
+            else ""
+        )
         return {
             "id": "duplicate_facts",
             "title": "重复语义事实检测",
@@ -375,14 +390,18 @@ class MemoryDiagnostics:
             "count": cnt,
             "score_penalty": penalty,
             "summary": (
-                "未发现重复活跃语义事实。"
+                f"未发现重复活跃语义事实。{skipped_note}"
                 if cnt == 0
                 else (
                     f"发现 {cnt} 条高度相似或完全重复的活跃语义事实，"
-                    "可安全执行合并标记过时（不触碰 Layer 0 原话）。"
+                    f"可安全执行合并标记过时（不触碰 Layer 0 原话）。{skipped_note}"
                 )
             ),
-            "metrics": {"active_facts_scanned": n, "duplicate_pairs": cnt},
+            "metrics": {
+                "active_facts_scanned": n,
+                "skipped_log_recap_facts": skipped_log_recap,
+                "duplicate_pairs": cnt,
+            },
             "items": items[:100],
             "can_autofix": cnt > 0,
         }
@@ -442,6 +461,7 @@ class MemoryDiagnostics:
         missing_fact_refs = 0
         missing_ep_refs = 0
         empty_ev_facts = 0
+        exempt_empty_ev_facts = 0
 
         for r in conn.execute("SELECT fact_id, event_id FROM fact_evidence").fetchall():
             fid = str(r["fact_id"])
@@ -475,6 +495,9 @@ class MemoryDiagnostics:
 
         for fact in facts_by_id.values():
             if fact["is_active"] and not fact["evidence_event_ids"]:
+                if _is_log_or_recap_fact(fact):
+                    exempt_empty_ev_facts += 1
+                    continue
                 empty_ev_facts += 1
                 items.append(
                     {
@@ -498,6 +521,11 @@ class MemoryDiagnostics:
             severity = "info"
 
         penalty = min(15, broken_total * 4 + min(6, empty_ev_facts))
+        exempt_note = (
+            f"（另有 {exempt_empty_ev_facts} 条日志/会话流水记录已豁免原话证据校验）"
+            if exempt_empty_ev_facts > 0
+            else ""
+        )
         return {
             "id": "orphan_evidence",
             "title": "证据链溯源完整性",
@@ -507,18 +535,19 @@ class MemoryDiagnostics:
             "count": cnt,
             "score_penalty": penalty,
             "summary": (
-                "所有事实与情景均具备完整的 Layer 0 证据链引用。"
+                f"所有提炼语义事实与情景均具备完整的 Layer 0 证据链引用。{exempt_note}"
                 if cnt == 0
                 else (
                     f"发现 {broken_total} 处断链事件引用"
                     f"（事实 {missing_fact_refs} / 情景 {missing_ep_refs}），"
-                    f"另有 {empty_ev_facts} 条活跃事实未绑定原话证据。"
+                    f"另有 {empty_ev_facts} 条提炼语义事实未绑定原话证据。{exempt_note}"
                 )
             ),
             "metrics": {
                 "missing_fact_evidence_refs": missing_fact_refs,
                 "missing_episode_evidence_refs": missing_ep_refs,
                 "active_facts_without_evidence": empty_ev_facts,
+                "exempt_log_recap_facts_without_evidence": exempt_empty_ev_facts,
             },
             "items": items[:100],
             "can_autofix": False,
@@ -530,6 +559,7 @@ class MemoryDiagnostics:
         items: list[dict[str, Any]] = []
         orphan_entities = 0
         inactive_entities = 0
+        historical_superseded_entities = 0
         broken_links = 0
         self_loops = 0
         stale_links = 0
@@ -549,16 +579,20 @@ class MemoryDiagnostics:
                     }
                 )
             elif not fact["is_active"]:
-                inactive_entities += 1
-                items.append(
-                    {
-                        "kind": "inactive_fact_entity",
-                        "fact_id": fid,
-                        "entity_norm": enorm[:16],
-                        "topic": fact["topic"],
-                        "detail": f"fact_entities 关联到已过时/非活跃事实 '{fid}'",
-                    }
-                )
+                sup = fact.get("superseded_by")
+                if sup is not None and sup != fid and sup in facts_by_id:
+                    historical_superseded_entities += 1
+                else:
+                    inactive_entities += 1
+                    items.append(
+                        {
+                            "kind": "inactive_fact_entity",
+                            "fact_id": fid,
+                            "entity_norm": enorm[:16],
+                            "topic": fact["topic"],
+                            "detail": f"fact_entities 关联到已过时/非活跃事实 '{fid}'",
+                        }
+                    )
 
         for r in conn.execute("SELECT src_id, dst_id, relation, weight FROM fact_links").fetchall():
             src = str(r["src_id"])
@@ -604,6 +638,12 @@ class MemoryDiagnostics:
         cnt = len(items)
         status = "ok" if cnt == 0 else "warn"
         penalty = min(10, severe * 3 + min(4, inactive_entities + stale_links))
+        hist_note = (
+            f"（另有 {historical_superseded_entities} 条已取代事实的历史实体索引，"
+            "保留用于双时态 as_of 图谱回溯）"
+            if historical_superseded_entities > 0
+            else ""
+        )
         return {
             "id": "graph_hygiene",
             "title": "1-Hop 实体与图谱健康度",
@@ -613,17 +653,18 @@ class MemoryDiagnostics:
             "count": cnt,
             "score_penalty": penalty,
             "summary": (
-                "实体索引与显式图谱边全部指向有效活跃节点。"
+                f"实体索引与显式图谱边全部健康有效。{hist_note}"
                 if cnt == 0
                 else (
                     f"发现 {severe} 处孤立/断链图谱记录"
                     f"（孤立实体 {orphan_entities}、断链边 {broken_links}、自环 {self_loops}），"
-                    f"另有 {inactive_entities + stale_links} 处关联非活跃节点。"
+                    f"另有 {inactive_entities + stale_links} 处关联非活跃节点。{hist_note}"
                 )
             ),
             "metrics": {
                 "orphan_entities": orphan_entities,
                 "inactive_fact_entities": inactive_entities,
+                "historical_superseded_fact_entities": historical_superseded_entities,
                 "broken_links": broken_links,
                 "self_loops": self_loops,
                 "stale_links": stale_links,
@@ -643,6 +684,7 @@ class MemoryDiagnostics:
         inverted_windows = 0
         missing_valid_until = 0
         conflicting_topics = 0
+        skipped_log_recap = 0
 
         reported_cycle_nodes: set[str] = set()
         active_by_topic: dict[str, list[dict[str, Any]]] = {}
@@ -715,9 +757,12 @@ class MemoryDiagnostics:
                         cur = facts_by_id[cur]["superseded_by"]
 
             if fact["is_active"]:
-                tkey = fact["topic"].strip().casefold()
-                if tkey:
-                    active_by_topic.setdefault(tkey, []).append(fact)
+                if _is_log_or_recap_fact(fact):
+                    skipped_log_recap += 1
+                else:
+                    tkey = fact["topic"].strip().casefold()
+                    if tkey:
+                        active_by_topic.setdefault(tkey, []).append(fact)
 
         for _tkey, grp in active_by_topic.items():
             if len(grp) <= 1:
@@ -757,6 +802,11 @@ class MemoryDiagnostics:
             + missing_valid_until * 2
             + conflicting_topics * 2,
         )
+        skipped_note = (
+            f"（已忽略 {skipped_log_recap} 条日志/会话流水记录的同主题冲突分组）"
+            if skipped_log_recap > 0
+            else ""
+        )
         return {
             "id": "bitemporal_hygiene",
             "title": "双时态版本链与冲突检查",
@@ -766,11 +816,12 @@ class MemoryDiagnostics:
             "count": cnt,
             "score_penalty": penalty,
             "summary": (
-                "双时态有效窗口与 superseded_by 演化链完整无冲突。"
+                f"双时态有效窗口与 superseded_by 演化链完整无冲突。{skipped_note}"
                 if cnt == 0
                 else (
                     f"发现 {cnt} 项双时态异常（环路 {cycles}、断链引用 {broken_refs}、"
                     f"窗口倒置 {inverted_windows}、同主题潜在冲突 {conflicting_topics}）。"
+                    f"{skipped_note}"
                 )
             ),
             "metrics": {
@@ -779,6 +830,7 @@ class MemoryDiagnostics:
                 "inverted_windows": inverted_windows,
                 "superseded_missing_valid_until": missing_valid_until,
                 "conflicting_active_topics": conflicting_topics,
+                "skipped_log_recap_facts": skipped_log_recap,
             },
             "items": items[:100],
             "can_autofix": False,
@@ -871,7 +923,9 @@ class MemoryDiagnostics:
 
     def _check_archive_backlog(self, ts: float) -> dict[str, Any]:
         ostats = self.owner.stats(now=ts)
-        sessions = self.sessions.list_sessions()
+        sessions = self.sessions.list_sessions(
+            now=ts, recent_window_seconds=RECENT_SLICE_WINDOW_SECONDS
+        )
         active_events = int(ostats["events_active"])
         threshold = int(self.s.archive_threshold)
         pending_batches = int(ostats["archive_pending_count"])
@@ -893,32 +947,68 @@ class MemoryDiagnostics:
 
         failed_total = 0
         unconfirmed_total = 0
+        recent_failed_total = 0
+        legacy_failed_total = 0
+        recent_unconfirmed_total = 0
+        legacy_unconfirmed_total = 0
         for sess in sessions:
             f_cnt = int(sess.get("archive_failed_slices") or 0)
             u_cnt = int(sess.get("archive_unconfirmed_slices") or 0)
+            rf_cnt = int(sess["recent_failed_slices"] if "recent_failed_slices" in sess else f_cnt)
+            lf_cnt = int(
+                sess["legacy_failed_slices"]
+                if "legacy_failed_slices" in sess
+                else max(0, f_cnt - rf_cnt)
+            )
+            ru_cnt = int(
+                sess["recent_unconfirmed_slices"] if "recent_unconfirmed_slices" in sess else u_cnt
+            )
+            lu_cnt = int(
+                sess["legacy_unconfirmed_slices"]
+                if "legacy_unconfirmed_slices" in sess
+                else max(0, u_cnt - ru_cnt)
+            )
             failed_total += f_cnt
             unconfirmed_total += u_cnt
-            if f_cnt > 0:
+            recent_failed_total += rf_cnt
+            legacy_failed_total += lf_cnt
+            recent_unconfirmed_total += ru_cnt
+            legacy_unconfirmed_total += lu_cnt
+            if rf_cnt > 0:
                 items.append(
                     {
                         "kind": "session_failed_slices",
                         "scope": sess["scope"],
-                        "count": f_cnt,
-                        "detail": f"Zone 1 会话存在 {f_cnt} 个归档失败切片 (failed)",
+                        "count": rf_cnt,
+                        "legacy_count": lf_cnt,
+                        "detail": (
+                            f"Zone 1 会话近 {RECENT_SLICE_WINDOW_DAYS} 天存在 "
+                            f"{rf_cnt} 个归档失败切片 (failed)"
+                            + (f"（另有 {lf_cnt} 个历史切片仅作留存）" if lf_cnt > 0 else "")
+                        ),
                     }
                 )
-            if u_cnt > 0:
+            if ru_cnt > 0:
                 items.append(
                     {
                         "kind": "session_unconfirmed_slices",
                         "scope": sess["scope"],
-                        "count": u_cnt,
-                        "detail": f"Zone 1 会话存在 {u_cnt} 个未确认切片 (unconfirmed)",
+                        "count": ru_cnt,
+                        "legacy_count": lu_cnt,
+                        "detail": (
+                            f"Zone 1 会话近 {RECENT_SLICE_WINDOW_DAYS} 天存在 "
+                            f"{ru_cnt} 个未确认切片 (unconfirmed)"
+                            + (f"（另有 {lu_cnt} 个历史切片仅作留存）" if lu_cnt > 0 else "")
+                        ),
                     }
                 )
 
-        issue_count = (1 if active_events >= threshold else 0) + failed_total + unconfirmed_total
-        if failed_total >= 5 or active_events >= threshold * 3:
+        issue_count = (
+            (1 if active_events >= threshold else 0)
+            + recent_failed_total
+            + recent_unconfirmed_total
+        )
+        if recent_failed_total >= 10 or active_events >= threshold * 3:
             status = "critical"
             severity = "critical"
         elif issue_count > 0:
@@ -931,8 +1021,15 @@ class MemoryDiagnostics:
         penalty = min(
             15,
             (5 if active_events >= threshold else 0)
-            + min(6, failed_total * 2)
-            + min(4, unconfirmed_total),
+            + min(6, recent_failed_total * 2)
+            + min(4, recent_unconfirmed_total),
+        )
+        legacy_total = legacy_failed_total + legacy_unconfirmed_total
+        legacy_note = (
+            f"（另有 {legacy_total} 个超过 {RECENT_SLICE_WINDOW_DAYS} 天的历史迁移/旧失败切片："
+            f"failed={legacy_failed_total} / unconfirmed={legacy_unconfirmed_total}，仅作信息留存）"
+            if legacy_total > 0
+            else ""
         )
         return {
             "id": "archive_backlog",
@@ -943,11 +1040,13 @@ class MemoryDiagnostics:
             "count": issue_count,
             "score_penalty": penalty,
             "summary": (
-                f"归档管线通畅：Zone 2 活跃事件 {active_events}/{threshold}，Zone 1 无异常切片。"
+                f"归档管线通畅：Zone 2 活跃事件 {active_events}/{threshold}，"
+                f"Zone 1 近 {RECENT_SLICE_WINDOW_DAYS} 天无异常切片。{legacy_note}"
                 if issue_count == 0
                 else (
-                    f"检测到归档积压或异常切片：Zone 2 活跃事件 {active_events}/{threshold}，"
-                    f"Zone 1 failed={failed_total} / unconfirmed={unconfirmed_total}。"
+                    f"检测到归档积压或近期异常切片：Zone 2 活跃事件 {active_events}/{threshold}，"
+                    f"Zone 1 近 {RECENT_SLICE_WINDOW_DAYS} 天 failed={recent_failed_total} / "
+                    f"unconfirmed={recent_unconfirmed_total}。{legacy_note}"
                 )
             ),
             "metrics": {
@@ -957,6 +1056,11 @@ class MemoryDiagnostics:
                 "sessions_count": len(sessions),
                 "session_failed_slices": failed_total,
                 "session_unconfirmed_slices": unconfirmed_total,
+                "recent_failed_slices": recent_failed_total,
+                "legacy_failed_slices": legacy_failed_total,
+                "recent_unconfirmed_slices": recent_unconfirmed_total,
+                "legacy_unconfirmed_slices": legacy_unconfirmed_total,
+                "recent_window_days": RECENT_SLICE_WINDOW_DAYS,
             },
             "items": items[:100],
             "can_autofix": False,
@@ -2356,7 +2460,9 @@ class MemoryDiagnostics:
             _bridge_by_tags(docid, list(doc.get("tags") or ()))
 
         # 6. Zone 1 Isolated Sessions (outer-orbit isolated nodes)
-        for sess in self.sessions.list_sessions()[:sess_limit]:
+        for sess in self.sessions.list_sessions(
+            now=ts, recent_window_seconds=RECENT_SLICE_WINDOW_SECONDS
+        )[:sess_limit]:
             scope = str(sess["scope"])
             shash = str(sess.get("scope_hash") or scope)
             sid = f"session:{shash[:16]}"
@@ -2365,22 +2471,31 @@ class MemoryDiagnostics:
             s_issues: list[dict[str, Any]] = []
             f_cnt = int(sess.get("archive_failed_slices") or 0)
             u_cnt = int(sess.get("archive_unconfirmed_slices") or 0)
-            if f_cnt > 0:
+            rf_cnt = int(sess["recent_failed_slices"] if "recent_failed_slices" in sess else f_cnt)
+            ru_cnt = int(
+                sess["recent_unconfirmed_slices"] if "recent_unconfirmed_slices" in sess else u_cnt
+            )
+            if rf_cnt > 0:
                 s_issues.append(
                     {
                         "check": "archive_backlog",
                         "severity": "warn",
-                        "label": f"失败切片 {f_cnt}",
-                        "detail": f"Zone 1 会话存在 {f_cnt} 个归档失败切片",
+                        "label": f"近期失败切片 {rf_cnt}",
+                        "detail": (
+                            f"Zone 1 会话近 {RECENT_SLICE_WINDOW_DAYS} 天存在 "
+                            f"{rf_cnt} 个归档失败切片"
+                        ),
                     }
                 )
-            if u_cnt > 0:
+            if ru_cnt > 0:
                 s_issues.append(
                     {
                         "check": "archive_backlog",
                         "severity": "warn",
-                        "label": f"待确认切片 {u_cnt}",
-                        "detail": f"Zone 1 会话存在 {u_cnt} 个未确认切片",
+                        "label": f"近期待确认切片 {ru_cnt}",
+                        "detail": (
+                            f"Zone 1 会话近 {RECENT_SLICE_WINDOW_DAYS} 天存在 {ru_cnt} 个未确认切片"
+                        ),
                     }
                 )
             nodes_map[sid] = {
