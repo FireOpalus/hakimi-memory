@@ -1,0 +1,1688 @@
+/**
+ * Hakimi Memory Inspector — Graph-First Floating Glass HUD Controller
+ * Manages: Node Inspector slide-in panel, Hover Tooltip, Spotlight Search tray,
+ * Left Layer Filter rail, Bottom Bi-Temporal Time-Travel scrubber, and Camera dock.
+ * Security: 100% XSS-safe DOM builders (safe DOM API only).
+ */
+
+import { renderScoreBreakdownBar } from "./charts.js";
+import {
+  badge,
+  clear,
+  createLatestRequest,
+  el,
+  evidenceChip,
+  factTemporalStatus,
+  formatMs,
+  formatScore,
+  formatTimestamp,
+  isAbortError,
+  makeIconSvg,
+  showToast,
+  statusToBadgeClass,
+  temporalBadgeMeta,
+  truncateText,
+} from "./utils.js";
+
+export const KIND_META = {
+  fact: { label: "语义事实", color: "var(--kind-fact)", desc: "Layer 2 双时态知识" },
+  entity: { label: "实体枢纽", color: "var(--kind-entity)", desc: "1-Hop 共享实体" },
+  episode: { label: "情景归档", color: "var(--kind-episode)", desc: "Layer 2 阶段摘要" },
+  event: { label: "原话证据", color: "var(--kind-event)", desc: "Layer 0 不可变原话" },
+  notebook: { label: "小本本", color: "var(--kind-notebook)", desc: "Layer 1 常青契约" },
+  note: { label: "笔记文档", color: "var(--kind-note)", desc: "Layer 1 Markdown" },
+  session: { label: "群聊会话", color: "var(--kind-session)", desc: "Zone 1 物理隔离" },
+};
+
+const ALL_KINDS = Object.keys(KIND_META);
+const HUD_PREFS_STORAGE_KEY = "hakimi.inspector.hud.v1";
+const VALID_LENSES = ["all", "kg", "issues"];
+const DEFAULT_GRAPH_SCALE = {
+  max_facts: 220,
+  max_events: 80,
+  max_episodes: 40,
+  max_notebook: 30,
+  max_notes: 30,
+  include_superseded: true,
+};
+const GRAPH_SCALE_LIMITS = {
+  max_facts: { min: 10, max: 400, fallback: DEFAULT_GRAPH_SCALE.max_facts },
+  max_events: { min: 10, max: 200, fallback: DEFAULT_GRAPH_SCALE.max_events },
+  max_episodes: { min: 5, max: 100, fallback: DEFAULT_GRAPH_SCALE.max_episodes },
+  max_notebook: { min: 5, max: 100, fallback: DEFAULT_GRAPH_SCALE.max_notebook },
+  max_notes: { min: 5, max: 100, fallback: DEFAULT_GRAPH_SCALE.max_notes },
+};
+
+function clampScaleInt(val, min, max, fallback) {
+  const n = Number.parseInt(val, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function sanitizeGraphScale(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  return {
+    max_facts: clampScaleInt(src.max_facts, 10, 400, DEFAULT_GRAPH_SCALE.max_facts),
+    max_events: clampScaleInt(src.max_events, 10, 200, DEFAULT_GRAPH_SCALE.max_events),
+    max_episodes: clampScaleInt(src.max_episodes, 5, 100, DEFAULT_GRAPH_SCALE.max_episodes),
+    max_notebook: clampScaleInt(src.max_notebook, 5, 100, DEFAULT_GRAPH_SCALE.max_notebook),
+    max_notes: clampScaleInt(src.max_notes, 5, 100, DEFAULT_GRAPH_SCALE.max_notes),
+    include_superseded:
+      src.include_superseded === undefined
+        ? DEFAULT_GRAPH_SCALE.include_superseded
+        : Boolean(src.include_superseded),
+  };
+}
+
+export function createGraphHudController({
+  api,
+  graph,
+  onOpenEvidence,
+  onOpenSupersede,
+  onOpenOverlay,
+  onHealthUpdate,
+  onSendQueryToDebugger,
+  onNodeSelectionChange,
+  onFactNotInGraph,
+}) {
+  // DOM references
+  const tooltipEl = document.getElementById("graph-tooltip");
+  const graphStateCard = document.getElementById("graph-state-card");
+  const inspectorEl = document.getElementById("node-inspector");
+  const inspectorBody = document.getElementById("node-inspector-body");
+  const inspectorTitle = document.getElementById("node-inspector-title");
+  const inspectorBadges = document.getElementById("node-inspector-badges");
+  const inspectorCloseBtn = document.getElementById("node-inspector-close");
+  const inspectorPinBtn = document.getElementById("node-inspector-pin");
+
+  const hudTopbar = document.querySelector(".hud-topbar");
+  const hudTimeline = document.querySelector(".hud-timeline");
+  const hudCameraDock = document.querySelector(".hud-camera-dock");
+
+  const filterListEl = document.getElementById("hud-layer-filters");
+  const lensBtns = Array.from(document.querySelectorAll(".hud-lens-btn"));
+  const leftRail = document.getElementById("hud-left-rail");
+  const leftRailToggle = document.getElementById("hud-left-rail-toggle");
+  const graphStatPill = document.getElementById("hud-graph-stats");
+
+  const scaleToggle = document.getElementById("hud-scale-toggle");
+  const scalePanel = document.getElementById("hud-scale-panel");
+  const scaleCaret = document.getElementById("hud-scale-caret");
+  const scaleIndicator = document.getElementById("hud-scale-indicator");
+  const scaleIncludeSupersededCb = document.getElementById("scale-include-superseded");
+  const scaleResetBtn = document.getElementById("hud-scale-reset");
+  const scaleControls = [
+    {
+      key: "max_facts",
+      input: document.getElementById("scale-max-facts"),
+      output: document.getElementById("scale-max-facts-val"),
+    },
+    {
+      key: "max_events",
+      input: document.getElementById("scale-max-events"),
+      output: document.getElementById("scale-max-events-val"),
+    },
+    {
+      key: "max_episodes",
+      input: document.getElementById("scale-max-episodes"),
+      output: document.getElementById("scale-max-episodes-val"),
+    },
+    {
+      key: "max_notebook",
+      input: document.getElementById("scale-max-notebook"),
+      output: document.getElementById("scale-max-notebook-val"),
+    },
+    {
+      key: "max_notes",
+      input: document.getElementById("scale-max-notes"),
+      output: document.getElementById("scale-max-notes-val"),
+    },
+  ];
+
+  const xrayBtn = document.getElementById("btn-xray-toggle");
+  const xrayScoreText = document.getElementById("xray-score-text");
+  const xrayBanner = document.getElementById("hud-xray-banner");
+  const xrayBannerText = document.getElementById("hud-xray-banner-text");
+  const xrayOpenCheckupBtn = document.getElementById("hud-xray-open-checkup");
+
+  const spotlightForm = document.getElementById("spotlight-form");
+  const spotlightInput = document.getElementById("spotlight-input");
+  const spotlightSubmitBtn = spotlightForm ? spotlightForm.querySelector(".spotlight-go") : null;
+  const spotlightClearBtn = document.getElementById("spotlight-clear-btn");
+  const spotlightTray = document.getElementById("spotlight-tray");
+  const spotlightTrayBody = document.getElementById("spotlight-tray-body");
+  const spotlightTrayClose = document.getElementById("spotlight-tray-close");
+  const spotlightOpenLabBtn = document.getElementById("spotlight-open-lab");
+
+  const timelineSlider = document.getElementById("timeline-slider");
+  const timelineLiveBtn = document.getElementById("timeline-live-btn");
+  const timelineReadout = document.getElementById("timeline-readout");
+  const timelineCount = document.getElementById("timeline-count");
+
+  const camZoomIn = document.getElementById("cam-zoom-in");
+  const camZoomOut = document.getElementById("cam-zoom-out");
+  const camFit = document.getElementById("cam-fit");
+  const camRelayout = document.getElementById("cam-relayout");
+  const camPause = document.getElementById("cam-pause");
+  const camRefresh = document.getElementById("cam-refresh");
+
+  let constellationData = null;
+  let visibleKinds = new Set(ALL_KINDS);
+  let activeLens = "all"; // "all" | "kg" | "issues"
+  let xrayActive = false;
+  let graphScale = { ...DEFAULT_GRAPH_SCALE };
+  let scaleReloadTimer = null;
+  const constellationReq = createLatestRequest();
+  let lastSearchQuery = "";
+  let lastSearchResponse = null;
+  let searchSeq = 0;
+  let currentNode = null;
+  let asOfTs = null;
+  let hudTopBottom = 64;
+
+  /* ---------- HUD Preferences Persistence (Privacy-Safe Enumerated Only) ---------- */
+
+  function isScaleModified() {
+    return (
+      graphScale.max_facts !== DEFAULT_GRAPH_SCALE.max_facts ||
+      graphScale.max_events !== DEFAULT_GRAPH_SCALE.max_events ||
+      graphScale.max_episodes !== DEFAULT_GRAPH_SCALE.max_episodes ||
+      graphScale.max_notebook !== DEFAULT_GRAPH_SCALE.max_notebook ||
+      graphScale.max_notes !== DEFAULT_GRAPH_SCALE.max_notes ||
+      graphScale.include_superseded !== DEFAULT_GRAPH_SCALE.include_superseded
+    );
+  }
+
+  function syncScaleControls() {
+    for (const { key, input, output } of scaleControls) {
+      const val = String(graphScale[key]);
+      if (input) input.value = val;
+      if (output) output.textContent = val;
+    }
+    if (scaleIncludeSupersededCb) {
+      scaleIncludeSupersededCb.checked = Boolean(graphScale.include_superseded);
+    }
+    if (scaleIndicator) {
+      scaleIndicator.hidden = !isScaleModified();
+    }
+  }
+
+  function scheduleScaleReload() {
+    if (scaleReloadTimer !== null) {
+      window.clearTimeout(scaleReloadTimer);
+    }
+    scaleReloadTimer = window.setTimeout(() => {
+      scaleReloadTimer = null;
+      load({ preservePositions: true, silent: true });
+    }, 400);
+  }
+
+  function readHudPrefs() {
+    try {
+      const raw = window.localStorage.getItem(HUD_PREFS_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+
+      let kinds = [...ALL_KINDS];
+      if (Array.isArray(parsed.visibleKinds)) {
+        const filtered = [];
+        const seen = new Set();
+        for (const item of parsed.visibleKinds) {
+          if (typeof item === "string" && ALL_KINDS.includes(item) && !seen.has(item)) {
+            seen.add(item);
+            filtered.push(item);
+          }
+        }
+        if (filtered.length > 0) {
+          kinds = filtered;
+        }
+      }
+
+      const lens =
+        typeof parsed.lens === "string" && VALID_LENSES.includes(parsed.lens)
+          ? parsed.lens
+          : "all";
+      const railCollapsed = Boolean(parsed.railCollapsed);
+      const xray = Boolean(parsed.xray);
+      const scale = sanitizeGraphScale(parsed.scale);
+
+      return { visibleKinds: kinds, lens, railCollapsed, xray, scale };
+    } catch {
+      return null;
+    }
+  }
+
+  function saveHudPrefs() {
+    try {
+      const existing = readHudPrefs();
+      const storedLens = VALID_LENSES.includes(activeLens) ? activeLens : "all";
+      const payload = {
+        visibleKinds: ALL_KINDS.filter((k) => visibleKinds.has(k)),
+        lens: storedLens,
+        railCollapsed: Boolean(leftRail && leftRail.classList.contains("collapsed")),
+        xray: Boolean(xrayActive),
+        scale: sanitizeGraphScale(graphScale || existing?.scale),
+      };
+      window.localStorage.setItem(HUD_PREFS_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota or private-mode errors
+    }
+  }
+
+  function restorePreferences() {
+    const prefs = readHudPrefs();
+    if (!prefs) {
+      visibleKinds = new Set(ALL_KINDS);
+      activeLens = "all";
+      xrayActive = false;
+      graphScale = { ...DEFAULT_GRAPH_SCALE };
+      if (leftRail) leftRail.classList.remove("collapsed");
+    } else {
+      visibleKinds = new Set(prefs.visibleKinds);
+      if (prefs.lens === "issues") {
+        activeLens = "issues";
+        xrayActive = true;
+      } else if (prefs.lens === "kg") {
+        const isKgSet =
+          visibleKinds.size === 2 && visibleKinds.has("fact") && visibleKinds.has("entity");
+        activeLens = isKgSet ? "kg" : "custom";
+        xrayActive = prefs.xray;
+      } else {
+        activeLens = visibleKinds.size === ALL_KINDS.length ? "all" : "custom";
+        xrayActive = prefs.xray;
+      }
+      graphScale = sanitizeGraphScale(prefs.scale);
+      if (leftRail) {
+        leftRail.classList.toggle("collapsed", prefs.railCollapsed);
+      }
+    }
+
+    syncScaleControls();
+    syncLensButtons();
+    graph.setOnlyIssues(activeLens === "issues");
+    graph.setVisibleKinds(visibleKinds);
+    syncXrayUI();
+    if (constellationData) {
+      renderLayerFilters();
+      updateGraphStats();
+    }
+    syncViewportInsets();
+  }
+
+  /* ---------- On-Canvas Empty / Error Glass State Card ---------- */
+
+  function hideGraphStateCard() {
+    if (!graphStateCard) return;
+    graphStateCard.hidden = true;
+    graphStateCard.classList.remove("is-error", "is-empty");
+    clear(graphStateCard);
+  }
+
+  function showGraphErrorCard(errorMessage) {
+    if (!graphStateCard) return;
+    clear(graphStateCard);
+    graphStateCard.setAttribute("role", "alert");
+    graphStateCard.classList.add("is-error");
+    graphStateCard.classList.remove("is-empty");
+
+    const retryBtn = el("button", {
+      type: "button",
+      className: "btn btn-primary btn-sm",
+      text: "重试",
+      onClick: async () => {
+        retryBtn.disabled = true;
+        try {
+          await load({ preservePositions: false });
+        } finally {
+          retryBtn.disabled = false;
+        }
+      },
+    });
+
+    graphStateCard.appendChild(
+      el(
+        "div",
+        { className: "graph-state-icon", "aria-hidden": "true" },
+        makeIconSvg(["M12 9v4", "M12 17h.01", "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"], 18)
+      )
+    );
+    graphStateCard.appendChild(el("h3", { className: "graph-state-title", text: "记忆星图加载失败" }));
+    graphStateCard.appendChild(
+      el("p", {
+        className: "graph-state-desc",
+        text: errorMessage || "无法从记忆中枢获取星图数据，请检查服务连接后重试。",
+      })
+    );
+    graphStateCard.appendChild(el("div", { className: "graph-state-actions" }, retryBtn));
+    graphStateCard.hidden = false;
+  }
+
+  function showGraphEmptyCard() {
+    if (!graphStateCard) return;
+    clear(graphStateCard);
+    graphStateCard.setAttribute("role", "status");
+    graphStateCard.classList.add("is-empty");
+    graphStateCard.classList.remove("is-error");
+
+    const refreshBtn = el("button", {
+      type: "button",
+      className: "btn btn-sm",
+      text: "刷新星图",
+      onClick: async () => {
+        refreshBtn.disabled = true;
+        try {
+          await load({ preservePositions: false });
+        } finally {
+          refreshBtn.disabled = false;
+        }
+      },
+    });
+
+    graphStateCard.appendChild(
+      el(
+        "div",
+        { className: "graph-state-icon", "aria-hidden": "true" },
+        makeIconSvg(["M12 3v3", "M12 18v3", "M3 12h3", "M18 12h3", "M5.64 5.64l2.12 2.12", "M16.24 16.24l2.12 2.12", "M5.64 18.36l2.12-2.12", "M16.24 7.76l2.12-2.12"], 18)
+      )
+    );
+    graphStateCard.appendChild(el("h3", { className: "graph-state-title", text: "星图暂无记忆节点" }));
+    graphStateCard.appendChild(
+      el("p", {
+        className: "graph-state-desc",
+        text: "记忆库当前还没有可绘制的语义事实、情景摘要或原话节点。写入新记忆后可点击刷新。",
+      })
+    );
+    graphStateCard.appendChild(el("div", { className: "graph-state-actions" }, refreshBtn));
+    graphStateCard.hidden = false;
+  }
+
+  /* ---------- Dynamic HUD Metrics & Safe Viewport Insets ---------- */
+
+  function updateTopbarHeight() {
+    if (!hudTopbar) return hudTopBottom;
+    const rect = hudTopbar.getBoundingClientRect();
+    if (rect.bottom > 0) {
+      const bottomPx = Math.ceil(rect.bottom);
+      hudTopBottom = bottomPx;
+      document.documentElement.style.setProperty("--hud-top-h", `${bottomPx}px`);
+    }
+    return hudTopBottom;
+  }
+
+  function syncViewportInsets() {
+    const top = updateTopbarHeight();
+    let left = 16;
+    if (
+      leftRail &&
+      !leftRail.hidden &&
+      !leftRail.classList.contains("collapsed") &&
+      window.innerWidth > 760
+    ) {
+      const rr = leftRail.getBoundingClientRect();
+      if (rr.width > 0 && rr.height > 0 && rr.right > 0) {
+        left = Math.ceil(rr.right + 12);
+      }
+    }
+
+    const vh = window.innerHeight || graph.height || 0;
+    let minBottomTop = Infinity;
+    for (const elRef of [hudTimeline, hudCameraDock]) {
+      if (!elRef || elRef.hidden) continue;
+      const r = elRef.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && r.top > 0) {
+        minBottomTop = Math.min(minBottomTop, r.top);
+      }
+    }
+    const bottom =
+      Number.isFinite(minBottomTop) && vh > 0
+        ? Math.max(16, Math.ceil(vh - minBottomTop + 12))
+        : 16;
+
+    const right = 16;
+    graph.setViewportInsets({ top, right, bottom, left });
+    return { top, right, bottom, left };
+  }
+
+  function syncLayout() {
+    updateTopbarHeight();
+    return syncViewportInsets();
+  }
+
+  if (typeof ResizeObserver !== "undefined") {
+    const hudResizeObserver = new ResizeObserver(() => {
+      syncViewportInsets();
+    });
+    if (hudTopbar) hudResizeObserver.observe(hudTopbar);
+    if (leftRail) hudResizeObserver.observe(leftRail);
+  }
+  window.addEventListener("resize", () => {
+    syncViewportInsets();
+  });
+  syncLayout();
+
+  /* ---------- Graph Callbacks ---------- */
+
+  graph.callbacks.onHover = (node, edge, sx, sy, clientX, clientY) => {
+    renderTooltip(node, edge, sx, sy, clientX, clientY);
+  };
+
+  graph.callbacks.onNodeSelect = (node) => {
+    openNodeInspector(node);
+  };
+
+  graph.callbacks.onNodePinToggle = (node) => {
+    showToast(
+      node.pinnedPos ? `已固定节点「${truncateText(node.label, 18)}」位置` : `已释放节点「${truncateText(node.label, 18)}」`,
+      "info",
+      2000
+    );
+    if (currentNode && currentNode.id === node.id) {
+      updatePinButton(node);
+    }
+  };
+
+  graph.callbacks.onCanvasClick = () => {
+    closeNodeInspector();
+  };
+
+  graph.callbacks.onEdgeClick = (edge) => {
+    if (edge.kind === "duplicate" && edge.meta?.duplicate_fact_id && edge.meta?.canonical_fact_id) {
+      if (typeof onOpenSupersede === "function") {
+        onOpenSupersede(edge.meta.duplicate_fact_id, edge.meta.canonical_fact_id);
+      }
+    }
+  };
+
+  /* ---------- Loading Constellation Data ---------- */
+
+  async function load({ preservePositions = true, silent = false } = {}) {
+    const req = constellationReq.begin();
+    const scaleParams = sanitizeGraphScale(graphScale);
+    try {
+      const data = await api.get(
+        "/api/graph/constellation",
+        {
+          include_superseded: scaleParams.include_superseded ? "true" : "false",
+          max_facts: scaleParams.max_facts,
+          max_events: scaleParams.max_events,
+          max_episodes: scaleParams.max_episodes,
+          max_notebook: scaleParams.max_notebook,
+          max_notes: scaleParams.max_notes,
+        },
+        { signal: req.signal }
+      );
+      if (req.isStale()) return null;
+      constellationData = data;
+      syncViewportInsets();
+      graph.setData(data, { preservePositions });
+      const totalNodes = Array.isArray(data?.nodes) ? data.nodes.length : 0;
+      if (totalNodes === 0) {
+        showGraphEmptyCard();
+      } else {
+        hideGraphStateCard();
+      }
+      renderLayerFilters();
+      syncTimelineBounds();
+      updateGraphStats();
+
+      if (typeof onHealthUpdate === "function") {
+        onHealthUpdate({
+          health_score: data.health_score,
+          status: data.health_status,
+        });
+      }
+      if (xrayScoreText) {
+        xrayScoreText.textContent = `${data.health_score}分`;
+      }
+      updateXrayBanner();
+
+      // If a node is currently selected, refresh its inspector card with fresh data
+      if (currentNode) {
+        const refreshed = graph.nodeById.get(currentNode.id);
+        if (refreshed) {
+          openNodeInspector(refreshed);
+        } else {
+          closeNodeInspector();
+        }
+      }
+      if (!silent && !preservePositions) {
+        syncViewportInsets();
+        graph.fitToView(false);
+      }
+      return data;
+    } catch (err) {
+      if (req.isStale() || isAbortError(err)) return null;
+      showToast(`星图加载失败：${err.message}`, "error");
+      showGraphErrorCard(err?.message);
+      return null;
+    }
+  }
+
+  function updateGraphStats() {
+    if (!constellationData) return;
+    const vis = graph.getVisibleCounts();
+    if (graphStatPill) {
+      const totalE = constellationData.counts?.edges ?? 0;
+      graphStatPill.textContent = `${vis.nodes} 节点 · ${totalE} 连线`;
+    }
+    if (timelineCount) {
+      if (asOfTs === null) {
+        timelineCount.textContent = `${vis.nodes} 可见`;
+      } else {
+        const extra = vis.historical > 0 ? ` · 重现历史 ${vis.historical}` : "";
+        timelineCount.textContent = `${vis.nodes} 节点${extra}`;
+      }
+    }
+  }
+
+  /* ---------- Hover Tooltip ---------- */
+
+  function hideTooltip() {
+    if (tooltipEl) tooltipEl.hidden = true;
+  }
+
+  function formatTooltipSubtitle(metaLabel, subtitle) {
+    const label = String(metaLabel || "").trim();
+    const sub = String(subtitle || "").trim();
+    if (!sub || sub === label) return label;
+    if (label && (sub.startsWith(`${label} ·`) || sub.startsWith(`${label}·`))) {
+      return sub;
+    }
+    return label ? `${label} · ${sub}` : sub;
+  }
+
+  function dedupeIssues(issues) {
+    if (!Array.isArray(issues) || issues.length === 0) return [];
+    const seen = new Set();
+    const out = [];
+    for (const iss of issues) {
+      if (!iss) continue;
+      const key = [
+        iss.check || "",
+        iss.label || "",
+        iss.detail || "",
+        iss.duplicate_fact_id || "",
+        iss.canonical_fact_id || "",
+      ].join("|");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(iss);
+    }
+    return out;
+  }
+
+  function renderTooltip(node, edge, sx, sy, clientX = null, clientY = null) {
+    if (!tooltipEl) return;
+    if (!node && !edge) {
+      tooltipEl.hidden = true;
+      return;
+    }
+    if (spotlightTray && !spotlightTray.hidden) {
+      tooltipEl.hidden = true;
+      return;
+    }
+    if (typeof document.elementFromPoint === "function") {
+      const canvasRect = graph.canvas?.getBoundingClientRect();
+      const cx = clientX !== null && clientX !== undefined ? clientX : canvasRect ? canvasRect.left + sx : sx;
+      const cy = clientY !== null && clientY !== undefined ? clientY : canvasRect ? canvasRect.top + sy : sy;
+      const underPointer = document.elementFromPoint(cx, cy);
+      const overHudIsland =
+        underPointer && typeof underPointer.closest === "function" && Boolean(underPointer.closest(".hud-island"));
+      if (underPointer !== graph.canvas || overHudIsland) {
+        tooltipEl.hidden = true;
+        return;
+      }
+    }
+
+    clear(tooltipEl);
+    if (edge && edge.kind === "duplicate") {
+      tooltipEl.appendChild(
+        el(
+          "div",
+          { className: "tooltip-header" },
+          el("span", { className: "kind-dot", style: { background: "var(--edge-duplicate)" } }),
+          el("strong", { text: `重复事实告警 · ${edge.relation}` })
+        )
+      );
+      tooltipEl.appendChild(
+        el("div", {
+          className: "tooltip-body",
+          text: `点击这条连线即可预览安全的双时态合并（不删除 Layer 0 原话）`,
+        })
+      );
+    } else if (node) {
+      const meta = KIND_META[node.kind] || KIND_META.fact;
+      const hit = graph.searchHits.get(node.id);
+      const temporal = graph.getNodeTemporalState(node);
+      tooltipEl.appendChild(
+        el(
+          "div",
+          { className: "tooltip-header" },
+          el("span", { className: "kind-dot", style: { background: meta.color } }),
+          el("strong", { text: truncateText(node.label, 30) }),
+          hit ? badge(`#${hit.rank}`, "badge-accent") : null,
+          temporal.historicalActive ? badge("历史有效", "badge-ok") : null,
+          temporal.supersededGhost ? badge("已过时", "badge-error") : null
+        )
+      );
+      tooltipEl.appendChild(
+        el("div", { className: "tooltip-sub", text: formatTooltipSubtitle(meta.label, node.subtitle) })
+      );
+      if (node.preview) {
+        tooltipEl.appendChild(
+          el("div", { className: "tooltip-body", text: truncateText(node.preview, 96) })
+        );
+      }
+      const uniqueIssues = dedupeIssues(node.issues);
+      if (uniqueIssues.length > 0) {
+        const seenLabels = new Set();
+        const tooltipBadges = [];
+        for (const iss of uniqueIssues) {
+          const lbl = String(iss.label || "").trim();
+          if (!lbl || seenLabels.has(lbl)) continue;
+          seenLabels.add(lbl);
+          tooltipBadges.push(badge(`! ${lbl}`, "badge-warn"));
+          if (tooltipBadges.length >= 2) break;
+        }
+        if (tooltipBadges.length > 0) {
+          tooltipEl.appendChild(el("div", { className: "tooltip-issues" }, ...tooltipBadges));
+        }
+      }
+    }
+
+    tooltipEl.hidden = false;
+    const pad = 16;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const minTop = Math.max(pad, updateTopbarHeight() + 8);
+    const rect = tooltipEl.getBoundingClientRect();
+    let left = sx + 18;
+    let top = sy + 16;
+    if (left + rect.width + pad > vw) left = sx - rect.width - 18;
+    left = Math.max(pad, Math.min(left, Math.max(pad, vw - rect.width - pad)));
+    if (top + rect.height + pad > vh) top = sy - rect.height - 16;
+    top = Math.max(minTop, Math.min(top, Math.max(minTop, vh - rect.height - pad)));
+    tooltipEl.style.left = `${left}px`;
+    tooltipEl.style.top = `${top}px`;
+  }
+
+  /* ---------- Left Layer Filter Rail & Lens Presets ---------- */
+
+  function renderLayerFilters() {
+    if (!filterListEl || !constellationData) return;
+    clear(filterListEl);
+    const byKind = constellationData.counts?.by_kind || {};
+
+    for (const kind of ALL_KINDS) {
+      const meta = KIND_META[kind];
+      const count = byKind[kind] || 0;
+      const isOn = visibleKinds.has(kind);
+      const chip = el(
+        "button",
+        {
+          type: "button",
+          className: `layer-chip${isOn ? " active" : ""}`,
+          title: `${meta.label} (${meta.desc})`,
+          onClick: () => {
+            if (visibleKinds.has(kind)) {
+              if (visibleKinds.size === 1) {
+                showToast("至少保留一个可见层级", "info", 1800);
+                return;
+              }
+              visibleKinds.delete(kind);
+            } else {
+              visibleKinds.add(kind);
+            }
+            activeLens = "custom";
+            syncLensButtons();
+            graph.setOnlyIssues(false);
+            graph.setVisibleKinds(visibleKinds);
+            saveHudPrefs();
+            renderLayerFilters();
+            updateGraphStats();
+          },
+        },
+        el("span", { className: "kind-dot", style: { background: meta.color } }),
+        el("span", { className: "layer-chip-name", text: meta.label }),
+        el("span", { className: "layer-chip-count mono", text: String(count) })
+      );
+      filterListEl.appendChild(chip);
+    }
+  }
+
+  function syncLensButtons() {
+    for (const btn of lensBtns) {
+      const isActive = btn.dataset.lens === activeLens;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
+    }
+  }
+
+  function applyLens(lens) {
+    activeLens = lens;
+    syncLensButtons();
+    if (lens === "all") {
+      visibleKinds = new Set(ALL_KINDS);
+      graph.setOnlyIssues(false);
+      graph.setVisibleKinds(visibleKinds);
+    } else if (lens === "kg") {
+      visibleKinds = new Set(["fact", "entity"]);
+      graph.setOnlyIssues(false);
+      graph.setVisibleKinds(visibleKinds);
+    } else if (lens === "issues") {
+      visibleKinds = new Set(ALL_KINDS);
+      xrayActive = true;
+      syncXrayUI();
+      graph.setVisibleKinds(visibleKinds);
+      graph.setOnlyIssues(true);
+    }
+    saveHudPrefs();
+    renderLayerFilters();
+    updateGraphStats();
+    window.setTimeout(() => {
+      syncViewportInsets();
+      graph.fitToView(true);
+    }, 120);
+  }
+
+  for (const btn of lensBtns) {
+    btn.addEventListener("click", () => applyLens(btn.dataset.lens));
+  }
+
+  if (leftRailToggle && leftRail) {
+    leftRailToggle.addEventListener("click", () => {
+      if (window.innerWidth <= 760 && leftRail.classList.contains("mobile-open")) {
+        leftRail.classList.remove("mobile-open");
+        const camLayers = document.getElementById("cam-layers");
+        if (camLayers) {
+          camLayers.setAttribute("aria-expanded", "false");
+          camLayers.classList.remove("active");
+        }
+        syncViewportInsets();
+        return;
+      }
+      leftRail.classList.toggle("collapsed");
+      saveHudPrefs();
+      syncViewportInsets();
+    });
+  }
+
+  /* ---------- Collapsible Graph Scale Controls ---------- */
+
+  if (scaleToggle && scalePanel) {
+    scaleToggle.addEventListener("click", () => {
+      const opening = scalePanel.hidden;
+      scalePanel.hidden = !opening;
+      scaleToggle.setAttribute("aria-expanded", opening ? "true" : "false");
+      if (scaleCaret) scaleCaret.textContent = opening ? "▲" : "▼";
+      syncViewportInsets();
+    });
+  }
+
+  for (const { key, input, output } of scaleControls) {
+    if (!input) continue;
+    const limits = GRAPH_SCALE_LIMITS[key];
+    const handleSlider = (isChangeEvent) => {
+      const nextVal = clampScaleInt(input.value, limits.min, limits.max, limits.fallback);
+      const changed = graphScale[key] !== nextVal;
+      graphScale[key] = nextVal;
+      input.value = String(nextVal);
+      if (output) output.textContent = String(nextVal);
+      if (scaleIndicator) scaleIndicator.hidden = !isScaleModified();
+      if (changed || !isChangeEvent) {
+        saveHudPrefs();
+        scheduleScaleReload();
+      } else if (scaleReloadTimer === null) {
+        saveHudPrefs();
+      }
+    };
+    input.addEventListener("input", () => handleSlider(false));
+    input.addEventListener("change", () => handleSlider(true));
+  }
+
+  if (scaleIncludeSupersededCb) {
+    scaleIncludeSupersededCb.addEventListener("change", () => {
+      graphScale.include_superseded = Boolean(scaleIncludeSupersededCb.checked);
+      if (scaleIndicator) scaleIndicator.hidden = !isScaleModified();
+      saveHudPrefs();
+      scheduleScaleReload();
+    });
+  }
+
+  if (scaleResetBtn) {
+    scaleResetBtn.addEventListener("click", () => {
+      if (scaleReloadTimer !== null) {
+        window.clearTimeout(scaleReloadTimer);
+        scaleReloadTimer = null;
+      }
+      graphScale = { ...DEFAULT_GRAPH_SCALE };
+      syncScaleControls();
+      saveHudPrefs();
+      load({ preservePositions: true, silent: true });
+    });
+  }
+
+  /* ---------- Checkup X-Ray Mode ---------- */
+
+  function syncXrayUI() {
+    if (xrayBtn) xrayBtn.classList.toggle("active", xrayActive);
+    graph.setXrayMode(xrayActive);
+    updateXrayBanner();
+  }
+
+  function updateXrayBanner() {
+    if (!xrayBanner || !xrayBannerText) return;
+    if (!xrayActive || !constellationData) {
+      xrayBanner.hidden = true;
+      return;
+    }
+    const issNodes = constellationData.counts?.issue_nodes ?? 0;
+    const dupPairs = constellationData.counts?.duplicate_pairs ?? 0;
+    xrayBannerText.textContent =
+      `体检透视已开启：健康分 ${constellationData.health_score} · ` +
+      `异常节点 ${issNodes} 个 · 重复事实连线 ${dupPairs} 组（点击橙色「重复」连线可直接 Dry-Run 合并）`;
+    xrayBanner.hidden = false;
+  }
+
+  if (xrayBtn) {
+    xrayBtn.addEventListener("click", () => {
+      xrayActive = !xrayActive;
+      if (!xrayActive && activeLens === "issues") {
+        applyLens("all");
+      }
+      syncXrayUI();
+      saveHudPrefs();
+    });
+  }
+
+  if (xrayOpenCheckupBtn) {
+    xrayOpenCheckupBtn.addEventListener("click", () => {
+      if (typeof onOpenOverlay === "function") onOpenOverlay("checkup");
+    });
+  }
+
+  /* ---------- Spotlight Semantic Search on the Live Starfield ---------- */
+
+  async function runSpotlightSearch(query) {
+    const q = String(query || "").trim();
+    lastSearchQuery = q;
+    if (!q) {
+      clearSpotlight();
+      return;
+    }
+    if (spotlightClearBtn) spotlightClearBtn.hidden = false;
+
+    const mySeq = ++searchSeq;
+    if (spotlightSubmitBtn) spotlightSubmitBtn.disabled = true;
+
+    try {
+      const payload = {
+        query: q,
+        top_k: 10,
+        layers: ["facts", "episodes", "events", "notebook", "notes"],
+        include_superseded: false,
+        enable_fts: true,
+        enable_vector: true,
+        enable_graph: true,
+        enable_recency: true,
+        expand_hops: 1,
+      };
+      if (asOfTs !== null) {
+        payload.as_of = asOfTs;
+      }
+      const res = await api.post("/api/debug/search", payload);
+      if (mySeq !== searchSeq) return;
+      lastSearchResponse = res;
+      // Ensure matched layers are visible on the graph
+      const layerToKind = {
+        facts: "fact",
+        episodes: "episode",
+        events: "event",
+        notebook: "notebook",
+        notes: "note",
+      };
+      let changedKinds = false;
+      for (const r of res.results || []) {
+        const k = layerToKind[r.layer];
+        if (k && !visibleKinds.has(k)) {
+          visibleKinds.add(k);
+          changedKinds = true;
+        }
+      }
+      if (changedKinds) {
+        graph.setVisibleKinds(visibleKinds);
+        renderLayerFilters();
+      }
+
+      graph.setSearchOverlay(res);
+      renderSpotlightTray(res);
+      if (currentNode) {
+        openNodeInspector(currentNode);
+      }
+    } catch (err) {
+      if (mySeq !== searchSeq) return;
+      showToast(`星图检索失败：${err.message}`, "error");
+    } finally {
+      if (mySeq === searchSeq && spotlightSubmitBtn) {
+        spotlightSubmitBtn.disabled = false;
+      }
+    }
+  }
+
+  function clearSpotlight() {
+    searchSeq += 1;
+    lastSearchQuery = "";
+    lastSearchResponse = null;
+    if (spotlightSubmitBtn) spotlightSubmitBtn.disabled = false;
+    if (spotlightInput) spotlightInput.value = "";
+    if (spotlightClearBtn) spotlightClearBtn.hidden = true;
+    if (spotlightTray) spotlightTray.hidden = true;
+    graph.clearSearchOverlay();
+    if (currentNode) openNodeInspector(currentNode);
+  }
+
+  function renderSpotlightTray(res) {
+    if (!spotlightTray || !spotlightTrayBody) return;
+    clear(spotlightTrayBody);
+    const qa = res.query_analysis || {};
+    const timing = qa.timing_ms || {};
+    const results = res.results || [];
+
+    spotlightTrayBody.appendChild(
+      el(
+        "div",
+        { className: "spotlight-meta" },
+        badge(`命中 ${results.length} 条`, results.length ? "badge-ok" : "badge-warn"),
+        badge(`向量: ${qa.vector_mode || "--"}`, qa.vector_mode === "semantic" ? "badge-ok" : "badge-warn"),
+        badge(`总耗时 ${formatMs(timing.total)}`, "badge-mono"),
+        asOfTs !== null ? badge(`历史回溯 @ ${formatTimestamp(asOfTs).slice(0, 10)}`, "badge-accent") : null
+      )
+    );
+
+    if (!results.length) {
+      spotlightTrayBody.appendChild(
+        el("div", { className: "empty-state", style: { padding: "14px" }, text: "当前条件未命中任何记忆节点。" })
+      );
+    } else {
+      const layerToPrefix = {
+        facts: "fact",
+        episodes: "episode",
+        events: "event",
+        notebook: "notebook",
+        notes: "note",
+      };
+      const list = el("div", { className: "spotlight-hit-list" });
+      for (const r of results.slice(0, 8)) {
+        const nid = `${layerToPrefix[r.layer] || r.layer}:${r.id}`;
+        const node = graph.nodeById.get(nid);
+        const meta = KIND_META[layerToPrefix[r.layer] || "fact"] || KIND_META.fact;
+        const row = el(
+          "button",
+          {
+            type: "button",
+            className: "spotlight-hit-item",
+            onClick: () => {
+              if (node) {
+                if (spotlightTray) spotlightTray.hidden = true;
+                graph.selectNode(nid, { fly: true });
+                openNodeInspector(node);
+              } else {
+                showToast("该命中项不在当前星图截断窗口内，可在检索实验室查看完整细节", "info");
+              }
+            },
+          },
+          el("span", { className: "spotlight-rank mono", text: `#${r.rank}` }),
+          el("span", { className: "kind-dot", style: { background: meta.color } }),
+          el(
+            "div",
+            { className: "spotlight-hit-main" },
+            el(
+              "div",
+              { className: "spotlight-hit-title" },
+              el("span", { text: truncateText(r.topic || r.text || r.id, 32) }),
+              r.via_hop > 0 ? badge("1-Hop 扩展", "badge-info") : null
+            ),
+            el("div", { className: "spotlight-hit-sub", text: truncateText(r.text || "", 58) })
+          ),
+          el("span", { className: "spotlight-hit-score mono", text: formatScore(r.score, 3) })
+        );
+        list.appendChild(row);
+      }
+      spotlightTrayBody.appendChild(list);
+    }
+    spotlightTray.hidden = false;
+    hideTooltip();
+  }
+
+  if (spotlightForm) {
+    spotlightForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      runSpotlightSearch(spotlightInput?.value || "");
+    });
+  }
+  if (spotlightInput) {
+    spotlightInput.addEventListener("focus", () => {
+      if (lastSearchResponse && spotlightTray) {
+        spotlightTray.hidden = false;
+        hideTooltip();
+      }
+    });
+    spotlightInput.addEventListener("input", () => {
+      if (spotlightClearBtn) {
+        spotlightClearBtn.hidden = !spotlightInput.value.trim();
+      }
+      if (!spotlightInput.value.trim() && lastSearchResponse) {
+        clearSpotlight();
+      }
+    });
+  }
+  if (spotlightClearBtn) {
+    spotlightClearBtn.addEventListener("click", () => clearSpotlight());
+  }
+  if (spotlightTrayClose) {
+    spotlightTrayClose.addEventListener("click", () => {
+      if (spotlightTray) spotlightTray.hidden = true;
+    });
+  }
+  if (spotlightOpenLabBtn) {
+    spotlightOpenLabBtn.addEventListener("click", () => {
+      if (typeof onSendQueryToDebugger === "function") {
+        onSendQueryToDebugger(lastSearchQuery || spotlightInput?.value || "");
+      } else if (typeof onOpenOverlay === "function") {
+        onOpenOverlay("debugger");
+      }
+    });
+  }
+
+  /* ---------- Bottom Dual-Temporal Time-Travel Scrubber ---------- */
+
+  function syncTimelineBounds() {
+    if (!timelineSlider || !constellationData) return;
+    if (asOfTs === null) {
+      timelineSlider.value = "1000";
+      if (timelineLiveBtn) timelineLiveBtn.classList.add("active");
+      if (timelineReadout) timelineReadout.textContent = "实时状态 · LIVE";
+    }
+    updateGraphStats();
+  }
+
+  function applySliderValue(val) {
+    const tr = constellationData?.time_range;
+    if (!tr) return;
+    const v = Number(val);
+    if (v >= 995) {
+      asOfTs = null;
+      graph.setAsOfTimestamp(null);
+      if (timelineLiveBtn) timelineLiveBtn.classList.add("active");
+      if (timelineReadout) timelineReadout.textContent = "实时状态 · LIVE";
+    } else {
+      const minTs = Number(tr.min_ts || 0);
+      const maxTs = Number(tr.now_ts || tr.max_ts || Date.now() / 1000);
+      const ratio = Math.max(0, Math.min(1, v / 1000));
+      asOfTs = minTs + (maxTs - minTs) * ratio;
+      graph.setAsOfTimestamp(asOfTs);
+      if (timelineLiveBtn) timelineLiveBtn.classList.remove("active");
+      if (timelineReadout) {
+        timelineReadout.textContent = `双时态回溯 · ${formatTimestamp(asOfTs).slice(0, 16)}`;
+      }
+    }
+    updateGraphStats();
+    if (currentNode) {
+      openNodeInspector(currentNode);
+    }
+  }
+
+  if (timelineSlider) {
+    timelineSlider.addEventListener("input", (e) => {
+      applySliderValue(e.target.value);
+    });
+    timelineSlider.addEventListener("change", () => {
+      if (lastSearchQuery) {
+        runSpotlightSearch(lastSearchQuery);
+      }
+    });
+  }
+
+  if (timelineLiveBtn) {
+    timelineLiveBtn.addEventListener("click", () => {
+      if (timelineSlider) timelineSlider.value = "1000";
+      applySliderValue(1000);
+      if (lastSearchQuery) runSpotlightSearch(lastSearchQuery);
+    });
+  }
+
+  /* ---------- Bottom-Right Camera & Physics Dock ---------- */
+
+  if (camZoomIn) camZoomIn.addEventListener("click", () => graph.zoomBy(1.24));
+  if (camZoomOut) camZoomOut.addEventListener("click", () => graph.zoomBy(0.8));
+  if (camFit) {
+    camFit.addEventListener("click", () => {
+      syncViewportInsets();
+      graph.fitToView(true);
+    });
+  }
+  if (camRelayout) {
+    camRelayout.addEventListener("click", () => {
+      syncViewportInsets();
+      graph.relayout();
+      showToast("已重新排布记忆星图力学布局", "info", 1800);
+    });
+  }
+  if (camPause) {
+    camPause.addEventListener("click", () => {
+      const nextPaused = !graph.physicsPaused;
+      graph.setPhysicsPaused(nextPaused);
+      camPause.classList.toggle("active", nextPaused);
+      const label = nextPaused ? "恢复物理模拟" : "暂停物理模拟";
+      camPause.title = label;
+      camPause.setAttribute("aria-label", label);
+      showToast(nextPaused ? "已暂停物理模拟" : "已恢复物理模拟", "info", 1600);
+    });
+  }
+  if (camRefresh) {
+    camRefresh.addEventListener("click", async () => {
+      await load({ preservePositions: true });
+      showToast("星图数据已刷新", "ok", 1800);
+    });
+  }
+
+  /* ---------- Right Floating Glass Node Inspector ---------- */
+
+  function updatePinButton(node) {
+    if (!inspectorPinBtn) return;
+    inspectorPinBtn.classList.toggle("active", Boolean(node?.pinnedPos));
+    const label = node?.pinnedPos ? "释放固定位置" : "固定节点位置";
+    inspectorPinBtn.title = label;
+    inspectorPinBtn.setAttribute("aria-label", label);
+  }
+
+  function closeNodeInspector() {
+    currentNode = null;
+    if (inspectorEl) inspectorEl.hidden = true;
+    if (typeof onNodeSelectionChange === "function") {
+      onNodeSelectionChange(null);
+    }
+  }
+
+  if (inspectorCloseBtn) {
+    inspectorCloseBtn.addEventListener("click", () => {
+      graph.clearSelection();
+      closeNodeInspector();
+    });
+  }
+
+  if (inspectorPinBtn) {
+    inspectorPinBtn.addEventListener("click", () => {
+      if (!currentNode) return;
+      currentNode.pinnedPos = !currentNode.pinnedPos;
+      currentNode.fx = currentNode.pinnedPos ? currentNode.x : null;
+      currentNode.fy = currentNode.pinnedPos ? currentNode.y : null;
+      updatePinButton(currentNode);
+    });
+  }
+
+  function openNodeInspector(node) {
+    if (!inspectorEl || !inspectorBody || !node) return;
+    if (window.innerWidth <= 760 && leftRail && leftRail.classList.contains("mobile-open")) {
+      leftRail.classList.remove("mobile-open");
+      const camLayers = document.getElementById("cam-layers");
+      if (camLayers) {
+        camLayers.setAttribute("aria-expanded", "false");
+        camLayers.classList.remove("active");
+      }
+    }
+    currentNode = node;
+    const meta = KIND_META[node.kind] || KIND_META.fact;
+    const temporal = graph.getNodeTemporalState(node);
+    const searchHit = graph.searchHits.get(node.id);
+
+    if (inspectorTitle) inspectorTitle.textContent = node.label || node.raw_id;
+    updatePinButton(node);
+
+    if (inspectorBadges) {
+      clear(inspectorBadges);
+      inspectorBadges.appendChild(
+        el(
+          "span",
+          { className: "badge" },
+          el("span", { className: "kind-dot", style: { background: meta.color } }),
+          meta.label
+        )
+      );
+      inspectorBadges.appendChild(badge(`Zone ${node.zone ?? 2}`, node.zone === 1 ? "badge-info" : "badge-accent"));
+      if (node.kind === "fact") {
+        if (asOfTs !== null && temporal.historicalActive) {
+          inspectorBadges.appendChild(badge("ACTIVE @ as_of", "badge-ok"));
+        } else {
+          const refNow =
+            graph.timeRange?.now_ts > 0 ? graph.timeRange.now_ts : Date.now() / 1000;
+          const st = factTemporalStatus(node, refNow);
+          const tMeta = temporalBadgeMeta(st);
+          inspectorBadges.appendChild(badge(tMeta.label, tMeta.cls, tMeta.title));
+        }
+      }
+      if (node.pinned) inspectorBadges.appendChild(badge("PINNED", "badge-ok"));
+      if (node.vector_kind && node.vector_kind !== "none") {
+        inspectorBadges.appendChild(badge(node.vector_kind, statusToBadgeClass(node.vector_kind)));
+      }
+      if (node.heat) inspectorBadges.appendChild(badge(`heat:${node.heat}`, "badge-mono"));
+    }
+
+    clear(inspectorBody);
+
+    // 1. Active Spotlight Search Score Breakdown (if matched!)
+    if (searchHit && searchHit.result) {
+      const r = searchHit.result;
+      const b = r.score_breakdown || {};
+      const sec = el("div", { className: "ni-section ni-search-box" });
+      sec.appendChild(
+        el(
+          "div",
+          { className: "flex items-center justify-between mb-2" },
+          el(
+            "div",
+            { className: "flex items-center gap-2" },
+            badge(`检索命中 #${r.rank}`, "badge-accent"),
+            r.via_hop > 0 ? badge("1-Hop 扩展", "badge-info") : null
+          ),
+          el("span", { className: "mono text-sm font-bold", text: `score ${formatScore(r.score, 4)}` })
+        )
+      );
+      sec.appendChild(renderScoreBreakdownBar(b));
+      const paths = b.graph_paths || [];
+      if (paths.length) {
+        const pathWrap = el("div", { className: "flex flex-wrap gap-1 mt-2" });
+        for (const p of paths) {
+          pathWrap.appendChild(
+            badge(
+              `${p.seed_fact_id} → ${p.via_entity ? `@${p.via_entity}` : p.relation} (+${formatScore(p.hop_score, 3)})`,
+              "badge-accent badge-mono"
+            )
+          );
+        }
+        sec.appendChild(pathWrap);
+      }
+      inspectorBody.appendChild(sec);
+    }
+
+    // 2. Checkup Issues on this node (with one-click safe supersede!)
+    const uniqueIssues = dedupeIssues(node.issues);
+    if (uniqueIssues.length > 0) {
+      const issSec = el("div", { className: "ni-section ni-issue-box" });
+      issSec.appendChild(el("div", { className: "ni-label", text: `体检告警 (${uniqueIssues.length})` }));
+      for (const iss of uniqueIssues) {
+        const row = el(
+          "div",
+          { className: "ni-issue-row" },
+          el(
+            "div",
+            { className: "flex items-center gap-2" },
+            badge(iss.label, statusToBadgeClass(iss.severity)),
+            el("span", { className: "text-xs muted", text: iss.detail || "" })
+          )
+        );
+        if (iss.check === "duplicate_facts" && iss.duplicate_fact_id && iss.canonical_fact_id) {
+          row.appendChild(
+            el(
+              "div",
+              { className: "flex gap-2 mt-2" },
+              el("button", {
+                type: "button",
+                className: "btn btn-primary btn-sm",
+                text: "预览安全合并 (Dry-Run)",
+                onClick: () => {
+                  if (typeof onOpenSupersede === "function") {
+                    onOpenSupersede(iss.duplicate_fact_id, iss.canonical_fact_id);
+                  }
+                },
+              }),
+              iss.partner_id
+                ? el("button", {
+                    type: "button",
+                    className: "btn btn-sm",
+                    text: "跳转主事实 →",
+                    onClick: () => jumpToNode(iss.partner_id),
+                  })
+                : null
+            )
+          );
+        }
+        issSec.appendChild(row);
+      }
+      inspectorBody.appendChild(issSec);
+    }
+
+    // 3. Kind-Specific Rich Content
+    if (node.kind === "event") {
+      renderEventInspectorSection(node, inspectorBody);
+    } else if (node.kind === "entity") {
+      renderEntityInspectorSection(node, inspectorBody);
+    } else if (node.kind === "episode") {
+      renderEpisodeInspectorSection(node, inspectorBody);
+    } else if (node.kind === "notebook") {
+      renderNotebookInspectorSection(node, inspectorBody);
+    } else if (node.kind === "note") {
+      inspectorBody.appendChild(
+        el(
+          "div",
+          { className: "ni-section" },
+          el("div", { className: "ni-label", text: `Markdown 笔记 · ${node.category}` }),
+          el("pre", { className: "ni-code-content", text: node.text || node.preview || "" })
+        )
+      );
+    } else if (node.kind === "session") {
+      renderSessionInspectorSection(node, inspectorBody);
+    } else {
+      // Fact
+      inspectorBody.appendChild(
+        el(
+          "div",
+          { className: "ni-section" },
+          el("div", { className: "ni-label", text: "语义事实内容" }),
+          el("div", { className: "ni-content-text", text: node.text || node.preview || "" })
+        )
+      );
+      const tGrid = el(
+        "div",
+        { className: "ni-meta-grid" },
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "valid_from" }), el("strong", { className: "mono", text: formatTimestamp(node.valid_from).slice(0, 16) })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "valid_until" }), el("strong", { className: "mono", text: node.valid_until ? formatTimestamp(node.valid_until).slice(0, 16) : "∞ 现行" })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "来源" }), el("strong", { className: "mono", text: `${node.source_badge} ${node.source}` })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "fact_id" }), el("strong", { className: "mono", text: node.raw_id }))
+      );
+      inspectorBody.appendChild(tGrid);
+      if (node.superseded_by) {
+        inspectorBody.appendChild(
+          el(
+            "div",
+            { className: "ni-section" },
+            el("button", {
+              type: "button",
+              className: "btn btn-sm w-full",
+              text: `已被取代 → 跳转至 ${node.superseded_by}`,
+              onClick: () => jumpToNode(`fact:${node.superseded_by}`),
+            })
+          )
+        );
+      }
+    }
+
+    // 4. Tags & Entities
+    if ((node.tags && node.tags.length) || (node.entities && node.entities.length && node.kind !== "entity")) {
+      const chipWrap = el("div", { className: "flex flex-wrap gap-1 mb-3" });
+      for (const t of node.tags || []) chipWrap.appendChild(badge(`#${t}`));
+      for (const ent of node.entities || []) {
+        chipWrap.appendChild(
+          el("button", {
+            type: "button",
+            className: "badge badge-warn ni-click-badge",
+            text: `@${ent}`,
+            onClick: () => {
+              const target = graph.nodes.find(
+                (x) => x.kind === "entity" && x.label.toLowerCase() === `@${String(ent).toLowerCase()}`
+              );
+              if (target) jumpToNode(target.id);
+            },
+          })
+        );
+      }
+      inspectorBody.appendChild(chipWrap);
+    }
+
+    // 5. Layer 0 Evidence Chips
+    if (node.evidence_event_ids && node.evidence_event_ids.length && node.kind !== "event") {
+      const evSec = el("div", { className: "ni-section" });
+      evSec.appendChild(el("div", { className: "ni-label", text: `Layer 0 原话证据 (${node.evidence_event_ids.length})` }));
+      const row = el("div", { className: "flex flex-wrap gap-2" });
+      for (const evId of node.evidence_event_ids) {
+        row.appendChild(evidenceChip(evId, (id) => onOpenEvidence?.(id)));
+      }
+      evSec.appendChild(row);
+      inspectorBody.appendChild(evSec);
+    }
+
+    // 6. Connected 1-Hop Neighbors (click to fly across the starfield!)
+    const neighbors = collectNeighbors(node.id);
+    if (neighbors.length > 0) {
+      const nbSec = el("div", { className: "ni-section" });
+      nbSec.appendChild(el("div", { className: "ni-label", text: `星图关联节点 (${neighbors.length})` }));
+      const list = el("div", { className: "ni-neighbor-list" });
+      for (const item of neighbors.slice(0, 14)) {
+        const km = KIND_META[item.node.kind] || KIND_META.fact;
+        list.appendChild(
+          el(
+            "button",
+            {
+              type: "button",
+              className: "ni-neighbor-btn",
+              onClick: () => jumpToNode(item.node.id),
+            },
+            el("span", { className: "kind-dot", style: { background: km.color } }),
+            el("span", { className: "ni-neighbor-title", text: truncateText(item.node.label, 24) }),
+            el("span", { className: "ni-neighbor-rel mono", text: item.relation })
+          )
+        );
+      }
+      nbSec.appendChild(list);
+      inspectorBody.appendChild(nbSec);
+    }
+
+    inspectorEl.hidden = false;
+    if (typeof onNodeSelectionChange === "function") {
+      onNodeSelectionChange(node.id);
+    }
+  }
+
+  function renderEventInspectorSection(node, container) {
+    const dlg = node.meta?.dialogue || {};
+    const wrap = el("div", { className: "ni-section" });
+    wrap.appendChild(
+      el(
+        "div",
+        { className: "flex items-center justify-between mb-2" },
+        el("span", { className: "ni-label", text: `不可变原话 · #${node.meta?.seq ?? "?"}` }),
+        el("button", {
+          type: "button",
+          className: "btn btn-sm btn-primary",
+          text: "完整证据与修订抽屉 →",
+          onClick: () => onOpenEvidence?.(node.raw_id),
+        })
+      )
+    );
+    wrap.appendChild(
+      el(
+        "div",
+        { className: "ni-chat-bubble user" },
+        el("div", { className: "ni-chat-role", text: "BOISER" }),
+        el("div", { className: "ni-chat-text", text: dlg.user || node.text || "" })
+      )
+    );
+    if (dlg.assistant) {
+      wrap.appendChild(
+        el(
+          "div",
+          { className: "ni-chat-bubble assistant" },
+          el("div", { className: "ni-chat-role", text: "哈基米" }),
+          el("div", { className: "ni-chat-text", text: dlg.assistant })
+        )
+      );
+    }
+    if (node.meta?.amendments_count > 0) {
+      wrap.appendChild(
+        el("div", {
+          className: "text-xs muted mt-2",
+          text: `含 ${node.meta.amendments_count} 条 append-only 修订记录，点击上方按钮查看完整时间线。`,
+        })
+      );
+    }
+    container.appendChild(wrap);
+  }
+
+  function renderEntityInspectorSection(node, container) {
+    const fids = node.meta?.fact_ids || [];
+    container.appendChild(
+      el(
+        "div",
+        { className: "ni-section" },
+        el("div", { className: "ni-label", text: `1-Hop 实体枢纽 · 关联 ${fids.length} 条语义事实` }),
+        el("div", {
+          className: "text-xs muted",
+          text: "检索命中任一关联事实时，1-Hop 图谱会通过此实体枢纽自动扩散加权给其他同实体事实。",
+        })
+      )
+    );
+  }
+
+  function renderEpisodeInspectorSection(node, container) {
+    const bullets = node.meta?.bullets || [];
+    const sec = el(
+      "div",
+      { className: "ni-section" },
+      el("div", { className: "ni-label", text: `情景周期 · ${node.meta?.period || node.label}` }),
+      el("div", { className: "ni-content-text mb-2", text: node.text || node.preview || "" })
+    );
+    if (bullets.length) {
+      const ul = el("ul", { className: "ni-bullets" });
+      for (const b of bullets) ul.appendChild(el("li", { text: String(b) }));
+      sec.appendChild(ul);
+    }
+    container.appendChild(sec);
+  }
+
+  function renderNotebookInspectorSection(node, container) {
+    const revs = node.meta?.revisions || [];
+    const sec = el(
+      "div",
+      { className: "ni-section" },
+      el("div", { className: "ni-label", text: `常青小本本 · ${node.meta?.section || ""}` }),
+      el("pre", { className: "ni-code-content", text: node.text || node.preview || "" })
+    );
+    if (revs.length) {
+      sec.appendChild(
+        el("div", { className: "text-xs muted mt-2", text: `修订历史：共 ${revs.length} 个版本` })
+      );
+    }
+    container.appendChild(sec);
+  }
+
+  function renderSessionInspectorSection(node, container) {
+    const m = node.meta || {};
+    const sec = el(
+      "div",
+      { className: "ni-section" },
+      el("div", { className: "ni-label", text: "Zone 1 物理隔离会话库" }),
+      el("div", { className: "mono text-xs mb-2", style: { wordBreak: "break-all" }, text: m.scope || node.raw_id }),
+      el(
+        "div",
+        { className: "ni-meta-grid" },
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "DualMemory" }), el("strong", { className: "mono", text: `${m.dual_entries_count ?? 0} 条 / ${m.dual_chars ?? 0} 字符` })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "Epoch / Ver" }), el("strong", { className: "mono", text: `E${m.epoch ?? 0} / V${m.version ?? 0}` })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "失败切片" }), el("strong", { className: "mono", text: String(m.archive_failed_slices ?? 0) })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "待确认切片" }), el("strong", { className: "mono", text: String(m.archive_unconfirmed_slices ?? 0) }))
+      ),
+      el("button", {
+        type: "button",
+        className: "btn btn-sm w-full mt-3",
+        text: "在列表中检视全部会话与公共世界 →",
+        onClick: () => onOpenOverlay?.("explorer", "sessions_world"),
+      })
+    );
+    container.appendChild(sec);
+  }
+
+  function collectNeighbors(nodeId) {
+    const out = [];
+    const seen = new Set();
+    for (const e of graph.edges) {
+      if (e.xray_only && !xrayActive) continue;
+      let peerId = null;
+      if (e.source === nodeId) peerId = e.target;
+      else if (e.target === nodeId) peerId = e.source;
+      if (!peerId || seen.has(peerId)) continue;
+      const peer = graph.nodeById.get(peerId);
+      if (!peer) continue;
+      seen.add(peerId);
+      out.push({ node: peer, relation: e.relation || e.kind });
+    }
+    return out;
+  }
+
+  function jumpToNode(nodeId) {
+    const node = graph.nodeById.get(nodeId);
+    if (!node) {
+      showToast("未在当前星图中找到该节点", "info", 2000);
+      return;
+    }
+    if (!visibleKinds.has(node.kind)) {
+      visibleKinds.add(node.kind);
+      graph.setVisibleKinds(visibleKinds);
+      renderLayerFilters();
+    }
+    graph.selectNode(nodeId, { fly: true });
+    openNodeInspector(node);
+  }
+
+  function focusFactById(factId) {
+    const nodeId = `fact:${factId}`;
+    if (!graph.nodeById.has(nodeId)) {
+      if (typeof onFactNotInGraph === "function") {
+        onFactNotInGraph(factId);
+        return;
+      }
+      showToast("未在当前星图中找到该节点", "info", 2000);
+      return;
+    }
+    jumpToNode(nodeId);
+  }
+
+  function focusSpotlightInput() {
+    if (spotlightInput) {
+      spotlightInput.focus();
+      spotlightInput.select();
+    }
+  }
+
+  function getSelectedNodeId() {
+    return currentNode ? currentNode.id : null;
+  }
+
+  function fitToView(animate = true) {
+    syncViewportInsets();
+    graph.fitToView(animate);
+  }
+
+  // Restore persisted HUD preferences before first graph load
+  restorePreferences();
+
+  return {
+    load,
+    jumpToNode,
+    focusFactById,
+    closeNodeInspector,
+    clearSpotlight,
+    focusSpotlightInput,
+    runSpotlightSearch,
+    hideTooltip,
+    syncLayout,
+    getSelectedNodeId,
+    fitToView,
+    restorePreferences,
+    reset() {
+      if (scaleReloadTimer !== null) {
+        window.clearTimeout(scaleReloadTimer);
+        scaleReloadTimer = null;
+      }
+      constellationReq.cancel();
+      hideTooltip();
+      hideGraphStateCard();
+      clearSpotlight();
+      closeNodeInspector();
+      xrayActive = false;
+      asOfTs = null;
+      syncXrayUI();
+      if (timelineSlider) timelineSlider.value = "1000";
+      syncTimelineBounds();
+    },
+  };
+}

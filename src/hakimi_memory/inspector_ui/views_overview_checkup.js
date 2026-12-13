@@ -1,0 +1,1227 @@
+/**
+ * Hakimi Memory Inspector — Overview & Checkup Views + Safe Supersede Modal
+ */
+
+import {
+  el,
+  clear,
+  badge,
+  createFocusTrap,
+  createLatestRequest,
+  evidenceChip,
+  formatBytes,
+  formatInt,
+  formatPct,
+  formatRelativeTime,
+  formatScore,
+  formatTimestamp,
+  formatUptime,
+  isAbortError,
+  showToast,
+  statusToBadgeClass,
+  truncateText,
+} from "./utils.js";
+import { renderCoverageBar, renderHealthGauge } from "./charts.js";
+
+const CANONICAL_CLIENTS = [
+  { key: "antigravity_mac", badge: "[AGY]" },
+  { key: "surf_tg", badge: "[TG]" },
+  { key: "surf_qq", badge: "[QQ]" },
+  { key: "surf_voice", badge: "[Voice]" },
+  { key: "openclaw", badge: "[OpenClaw]" },
+  { key: "antigravity_cloud", badge: "[AGY-Cloud]" },
+];
+
+const OVERVIEW_PREFS_KEY = "hakimi.inspector.overview.v1";
+const ALLOWED_BACKFILL_LIMITS = [32, 64, 128, 200];
+
+function sanitizeBackfillLimit(val, fallback = 32) {
+  const n = Number.parseInt(val, 10);
+  return ALLOWED_BACKFILL_LIMITS.includes(n) ? n : fallback;
+}
+
+function loadOverviewPrefs() {
+  const defaults = { backfillLimit: 32 };
+  try {
+    const rawText = window.localStorage.getItem(OVERVIEW_PREFS_KEY);
+    if (!rawText) return defaults;
+    const raw = JSON.parse(rawText);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return defaults;
+    return {
+      backfillLimit: sanitizeBackfillLimit(raw.backfillLimit, defaults.backfillLimit),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function updateOverviewPrefs(patch) {
+  const prev = loadOverviewPrefs();
+  const merged = {
+    ...prev,
+    ...(patch && typeof patch === "object" ? patch : {}),
+  };
+  const payload = {
+    backfillLimit: sanitizeBackfillLimit(merged.backfillLimit, 32),
+  };
+  try {
+    window.localStorage.setItem(OVERVIEW_PREFS_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+  return payload;
+}
+
+let latestEncryptionAudit = null;
+const encryptionAuditListeners = new Set();
+
+function extractEncryptionAudit(report) {
+  if (!report || typeof report !== "object") return null;
+  const checks = Array.isArray(report.checks) ? report.checks : [];
+  const sec = checks.find((c) => c && c.id === "storage_security");
+  if (!sec || !sec.metrics || typeof sec.metrics !== "object") return null;
+  const m = sec.metrics;
+  const verified = Number(m.fernet_blobs_verified);
+  const nonFernet = Number(m.non_fernet_blobs);
+  if (!Number.isFinite(verified) && !Number.isFinite(nonFernet)) return null;
+  const sessChecked = Number(m.session_dbs_checked);
+  const sessFailed = Number(m.session_dbs_failed);
+  return {
+    generated_at: report.generated_at || null,
+    status: sec.status || null,
+    fernet_blobs_verified: Number.isFinite(verified) ? verified : null,
+    non_fernet_blobs: Number.isFinite(nonFernet) ? nonFernet : null,
+    session_dbs_checked: Number.isFinite(sessChecked) ? sessChecked : null,
+    session_dbs_failed: Number.isFinite(sessFailed) ? sessFailed : null,
+  };
+}
+
+function publishEncryptionAudit(report) {
+  const next = extractEncryptionAudit(report);
+  if (!next) return;
+  latestEncryptionAudit = next;
+  for (const fn of encryptionAuditListeners) {
+    try {
+      fn(next);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+/* ==========================================================================
+   Overview Tab
+   ========================================================================== */
+
+export function createOverviewController({ api, onMetadataUpdate, onDataMutated = null }) {
+  const container = document.getElementById("overview-content");
+  const refreshBtn = document.getElementById("overview-refresh-btn");
+  const loadReq = createLatestRequest();
+  let pendingConfirmAction = null;
+  let lastData = null;
+  let backfillLimit = loadOverviewPrefs().backfillLimit;
+  let auditSummarySlot = null;
+
+  encryptionAuditListeners.add(() => {
+    if (auditSummarySlot && auditSummarySlot.isConnected) {
+      renderEncryptionAuditStrip(auditSummarySlot, latestEncryptionAudit);
+    }
+  });
+
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => load(true));
+  }
+
+  async function load(manual = false) {
+    if (!container) return;
+    const req = loadReq.begin();
+    if (refreshBtn) refreshBtn.disabled = true;
+    if (!lastData) {
+      clear(container);
+      container.appendChild(
+        el("div", { className: "loading-box" }, el("span", { className: "spinner" }), "加载总览指标...")
+      );
+    }
+    try {
+      const data = await api.get("/api/overview", null, { signal: req.signal });
+      if (req.isStale()) return;
+      lastData = data;
+      if (typeof onMetadataUpdate === "function") onMetadataUpdate(data);
+      render(data);
+      if (manual) showToast("总览数据已刷新", "ok", 2200);
+    } catch (err) {
+      if (req.isStale() || isAbortError(err)) return;
+      lastData = null;
+      clear(container);
+      container.appendChild(
+        el(
+          "div",
+          { className: "alert alert-error items-center justify-between flex-wrap" },
+          el("span", { text: `加载总览失败：${err.message}` }),
+          el("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "重试",
+            onClick: () => load(manual),
+          })
+        )
+      );
+    } finally {
+      if (!req.isStale() && refreshBtn) refreshBtn.disabled = false;
+    }
+  }
+
+  function render(data) {
+    clear(container);
+    const owner = data.owner || {};
+    const sessions = data.sessions || {};
+    const world = data.world || {};
+    const snapshot = data.snapshot || {};
+    const storage = data.storage || {};
+    const pipeline = data.pipeline || {};
+    const router = pipeline.llm_router || {};
+
+    // 1. KPI Summary Grid (Zone 2 / Zone 1 / Zone 0)
+    const kpiGrid = el(
+      "div",
+      { className: "grid-4 mb-4" },
+      kpiCard({
+        zoneClass: "zone-2",
+        label: "Zone 2 · Layer 0 原话 Events",
+        tag: "不可变",
+        value: formatInt(owner.events_total),
+        meta: [
+          `Active ${formatInt(owner.events_active)}`,
+          `Summarized ${formatInt(owner.events_summarized)}`,
+          `Archived ${formatInt(owner.events_archived)}`,
+        ],
+      }),
+      kpiCard({
+        zoneClass: "zone-2",
+        label: "Zone 2 · Layer 2 语义事实 Facts",
+        tag: "双时态",
+        value: formatInt(owner.total_entries),
+        meta: [
+          `Active ${formatInt(owner.active_entries)}`,
+          `Superseded ${formatInt(owner.superseded_entries)}`,
+          `实体 ${formatInt(owner.entities_count)} / 边 ${formatInt(owner.links_count)}`,
+        ],
+      }),
+      kpiCard({
+        zoneClass: "zone-2",
+        label: "Zone 2 · 情景 / 小本本 / 笔记",
+        tag: "L1 & L2",
+        value: formatInt(
+          (Number(owner.episodes_count) || 0) +
+            (Number(owner.notebook_entries) || 0) +
+            (Number(owner.notes_docs) || 0)
+        ),
+        meta: [
+          `Episodes ${formatInt(owner.episodes_count)}`,
+          `Notebook ${formatInt(owner.notebook_entries)}`,
+          `Notes ${formatInt(owner.notes_docs)}`,
+        ],
+      }),
+      kpiCard({
+        zoneClass: "zone-1",
+        label: "Zone 1 · 独立会话 Sessions",
+        tag: `${formatInt(sessions.count)} 库`,
+        value: formatInt(sessions.total_dual_entries),
+        meta: [
+          `总字符 ${formatInt(sessions.total_dual_chars)}`,
+          `失败切片 ${formatInt(sessions.total_failed_slices)}`,
+          `待确认 ${formatInt(sessions.total_unconfirmed_slices)}`,
+        ],
+        warnMeta:
+          (Number(sessions.total_failed_slices) || 0) > 0 ||
+          (Number(sessions.total_unconfirmed_slices) || 0) > 0,
+      })
+    );
+
+    // Zone 0 compact strip
+    const worldStrip = el(
+      "div",
+      { className: "card card-compact mb-4 flex items-center justify-between flex-wrap gap-3" },
+      el(
+        "div",
+        { className: "flex items-center gap-2 flex-wrap" },
+        badge("Zone 0 · 公共世界 World", "badge-ok"),
+        el("span", { className: "text-sm secondary", text: "严格物理零 owner_private 隔离" })
+      ),
+      el(
+        "div",
+        { className: "flex items-center gap-2 flex-wrap" },
+        badge(`公共账本 Pending: ${formatInt(world.public_ledger_pending)}`, "badge-mono"),
+        badge(`公共交互: ${formatInt(world.public_interactions_count)}`, "badge-mono"),
+        badge(`群组待分享: ${formatInt(world.group_pending_shares)}`, "badge-mono"),
+        badge(`世界事件: ${formatInt(world.world_events_count)}`, "badge-mono")
+      )
+    );
+
+    // 2. Client Activity Pill Grid
+    const activityMap = data.client_activity || {};
+    const mergedClients = [];
+    const seenKeys = new Set();
+
+    for (const c of CANONICAL_CLIENTS) {
+      let matchedKey = null;
+      let matchedVal = null;
+      for (const [k, v] of Object.entries(activityMap)) {
+        if (k === c.key || (v && v.badge === c.badge)) {
+          matchedKey = k;
+          matchedVal = v;
+          break;
+        }
+      }
+      if (matchedKey) seenKeys.add(matchedKey);
+      mergedClients.push({
+        badge: matchedVal?.badge || c.badge,
+        key: matchedKey || c.key,
+        count: matchedVal?.count ?? 0,
+        active_count: matchedVal?.active_count ?? 0,
+        latest_iso: matchedVal?.latest_iso || matchedVal?.latest_timestamp || null,
+        latest_tag: matchedVal?.latest_tag || "",
+      });
+    }
+    for (const [k, v] of Object.entries(activityMap)) {
+      if (seenKeys.has(k)) continue;
+      mergedClients.push({
+        badge: v?.badge || `[${k}]`,
+        key: k,
+        count: v?.count ?? 0,
+        active_count: v?.active_count ?? 0,
+        latest_iso: v?.latest_iso || v?.latest_timestamp || null,
+        latest_tag: v?.latest_tag || "",
+      });
+    }
+
+    const clientCard = el(
+      "div",
+      { className: "card mb-4" },
+      el(
+        "div",
+        { className: "section-header" },
+        el("h4", { className: "section-title" }, "多端接入活跃度", el("span", { className: "section-subtitle", text: "Client Activity" })),
+        el("span", { className: "text-xs muted mono", text: `Cursor #${owner.cursor ?? 0}` })
+      ),
+      el(
+        "div",
+        { className: "client-pill-grid" },
+        ...mergedClients.map((item) =>
+          el(
+            "div",
+            { className: "client-pill" },
+            el(
+              "div",
+              { className: "client-pill-top" },
+              el("span", { className: "client-pill-name", text: item.badge }),
+              el("span", { className: "client-pill-count", text: formatInt(item.count) })
+            ),
+            el(
+              "div",
+              { className: "client-pill-seen", title: formatTimestamp(item.latest_iso) },
+              item.latest_iso
+                ? `最近写入: ${formatRelativeTime(item.latest_iso)}`
+                : "暂无写入记录"
+            ),
+            el(
+              "div",
+              { className: "text-xs muted flex items-center justify-between" },
+              el("span", { text: `Active: ${formatInt(item.active_count)}` }),
+              item.latest_tag ? el("span", { className: "mono", text: `#${item.latest_tag}` }) : null
+            )
+          )
+        )
+      )
+    );
+
+    // 3. Retrieval Snapshot + Storage Encryption (2 columns)
+    const totalDocs = Number(snapshot.total_docs) || 0;
+    const semVec = Number(snapshot.semantic_vectors) || 0;
+    const legVec = Number(snapshot.legacy_vectors) || 0;
+    const missVec = Math.max(0, totalDocs - semVec - legVec);
+    const vecCov = owner.vector_coverage || {};
+
+    const snapshotCard = el(
+      "div",
+      { className: "card" },
+      el(
+        "div",
+        { className: "section-header" },
+        el("h4", { className: "section-title" }, "检索快照 & 向量覆盖率", el("span", { className: "section-subtitle", text: "In-Memory FTS5 + 768d Vectors" })),
+        badge(`Cursor #${snapshot.cursor ?? 0}`, "badge-accent badge-mono")
+      ),
+      renderCoverageBar(semVec, legVec, missVec),
+      el(
+        "div",
+        { className: "flex flex-wrap gap-2 mt-3" },
+        badge(`索引总文档: ${formatInt(totalDocs)}`, "badge-mono"),
+        badge(`实体: ${formatInt(snapshot.graph_entities)}`, "badge-mono"),
+        badge(`图谱边: ${formatInt(snapshot.graph_links)}`, "badge-mono"),
+        badge(`向量维度: ${snapshot.vector_dim ?? pipeline.embedding_dim ?? 768}d`, "badge-mono")
+      ),
+      el(
+        "div",
+        { className: "flex flex-wrap gap-2 mt-3 text-xs" },
+        el("span", { className: "muted", text: "分表 Semantic 覆盖率:" }),
+        badge(`Facts ${formatPct(vecCov.facts)}`, (vecCov.facts ?? 1) >= 0.9 ? "badge-ok" : "badge-warn"),
+        badge(`Episodes ${formatPct(vecCov.episodes)}`, (vecCov.episodes ?? 1) >= 0.9 ? "badge-ok" : "badge-warn"),
+        badge(`Events ${formatPct(vecCov.events)}`, (vecCov.events ?? 1) >= 0.9 ? "badge-ok" : "badge-warn")
+      )
+    );
+
+    const ownerDb = storage.owner || {};
+    const worldDb = storage.world || {};
+    const sessDb = storage.sessions || {};
+
+    auditSummarySlot = el("div", { className: "storage-audit-strip mt-3" });
+    renderEncryptionAuditStrip(auditSummarySlot, latestEncryptionAudit);
+
+    const storageCard = el(
+      "div",
+      { className: "card" },
+      el(
+        "div",
+        { className: "section-header" },
+        el("h4", { className: "section-title" }, "SQLite 物理存储 & 加密状态", el("span", { className: "section-subtitle", text: "Storage & Encryption Audit" })),
+        badge(`总计 ${formatBytes(storage.total_bytes)}`, "badge-mono")
+      ),
+      el(
+        "div",
+        { className: "table-wrap" },
+        el(
+          "table",
+          { className: "data-table" },
+          el(
+            "thead",
+            null,
+            el(
+              "tr",
+              null,
+              el("th", { text: "安全区 / 数据库" }),
+              el("th", { text: "DB 体积" }),
+              el("th", { text: "WAL / SHM" }),
+              el("th", { text: "加密状态" })
+            )
+          ),
+          el(
+            "tbody",
+            null,
+            storageRow("Zone 2 · owner.sqlite3", ownerDb),
+            storageRow("Zone 0 · world.sqlite3", worldDb),
+            el(
+              "tr",
+              null,
+              el("td", null, el("span", { className: "mono", text: `Zone 1 · sessions (${formatInt(sessDb.count)} 库)` })),
+              el("td", { className: "mono", text: formatBytes(sessDb.db_bytes) }),
+              el("td", { className: "mono text-xs muted", text: `${formatBytes(sessDb.wal_bytes)} / ${formatBytes(sessDb.shm_bytes)}` }),
+              el("td", null, sessionsEncryptionBadge(sessDb))
+            )
+          )
+        )
+      ),
+      auditSummarySlot,
+      el("div", { className: "text-xs muted mono mt-2 truncate", title: storage.data_dir || "", text: `Data Dir: ${storage.data_dir || "--"}` })
+    );
+
+    // 4. Pipeline & LLM Router + Safe Admin Actions Toolbar
+    const pipelineCard = el(
+      "div",
+      { className: "card mt-4" },
+      el(
+        "div",
+        { className: "section-header" },
+        el("h4", { className: "section-title" }, "后台管道 & LLM 路由实时状态", el("span", { className: "section-subtitle", text: "Workers, OpenClaw & Vertex AI" })),
+        badge(
+          pipeline.background_workers_enabled ? "Background Workers 运行中" : "Workers 未启用 (Standalone)",
+          pipeline.background_workers_enabled ? "badge-ok" : "badge-info"
+        )
+      ),
+      el(
+        "div",
+        { className: "grid-4 mb-3" },
+        miniStat("Embed 队列深度", formatInt(pipeline.embed_queue_depth), pipeline.embedding_model || "gemini-embedding-001"),
+        miniStat("Archive 队列深度", formatInt(pipeline.archive_queue_depth), `待归档批次: ${formatInt(owner.archive_pending_count)}`),
+        miniStat(
+          "OpenClaw 主路由",
+          router.openclaw_configured ? (router.openclaw_healthy ? "Healthy" : "Degraded") : "未配置",
+          `Primary ${formatInt(router.primary_calls)} / Failover ${formatInt(router.failover_count)}`
+        ),
+        miniStat(
+          "Vertex 回退路由",
+          router.fallback_backend || "vertex",
+          `Fallback ${formatInt(router.fallback_calls)} · Z1隔离=${router.zone1_isolated_openclaw ? "ON" : "OFF"}`
+        )
+      ),
+      el(
+        "div",
+        { className: "flex flex-wrap items-center gap-3 text-xs secondary mb-3" },
+        el("span", { text: `最近导出 Markdown: ${formatTimestamp(pipeline.last_export_at)}` }),
+        el("span", { text: `最近加密冷备: ${formatTimestamp(pipeline.last_backup_at)}` }),
+        el("span", { text: `运行时长: ${formatUptime(data.uptime_seconds)}` }),
+        router.last_primary_error
+          ? badge(`主路由告警: ${truncateText(router.last_primary_error, 48)}`, "badge-warn")
+          : null
+      ),
+      buildActionsToolbar()
+    );
+
+    container.appendChild(kpiGrid);
+    container.appendChild(worldStrip);
+    container.appendChild(clientCard);
+    container.appendChild(el("div", { className: "grid-2" }, snapshotCard, storageCard));
+    container.appendChild(pipelineCard);
+  }
+
+  function buildActionsToolbar() {
+    backfillLimit = loadOverviewPrefs().backfillLimit;
+    const makeBackfillAction = () => ({
+      id: "backfill",
+      label: "触发向量 Backfill",
+      desc: `批量补全最多 ${backfillLimit} 条未完成 768d 语义向量的事实、情景或原话（只补向量，不修改文本）。`,
+      endpoint: "/api/actions/backfill",
+      payload: { limit: backfillLimit },
+    });
+
+    const otherActions = [
+      {
+        id: "export",
+        label: "导出可读 Markdown",
+        desc: "单向导出当前记忆库到 Antigravity_Memory_Export（绝不触碰旧版 Antigravity_Memory 目录）。",
+        endpoint: "/api/actions/export",
+        payload: undefined,
+      },
+      {
+        id: "backup",
+        label: "执行加密冷备",
+        desc: "使用 SQLite VACUUM INTO 创建加密一致性冷备快照到 Hakimi_Memory_Backup。",
+        endpoint: "/api/actions/backup",
+        payload: undefined,
+      },
+      {
+        id: "invalidate-index",
+        label: "刷新检索快照索引",
+        desc: "清空内存 FTS5 与向量缓存并在下次检索时立即重建最新快照（只读内存操作）。",
+        endpoint: "/api/actions/invalidate-index",
+        payload: undefined,
+      },
+    ];
+
+    const wrap = el("div", { style: { borderTop: "1px solid var(--border-subtle)", paddingTop: "14px" } });
+    const confirmSlot = el("div");
+
+    const renderConfirmBar = () => {
+      clear(confirmSlot);
+      if (!pendingConfirmAction) return;
+      const act = pendingConfirmAction;
+      const execBtn = el("button", {
+        type: "button",
+        className: "btn btn-primary btn-sm",
+        text: `确认执行：${act.label}`,
+        onClick: async () => {
+          execBtn.disabled = true;
+          execBtn.textContent = "执行中...";
+          try {
+            const reqPayload = act.id === "backfill" ? { limit: backfillLimit } : act.payload;
+            const res = await api.post(act.endpoint, reqPayload);
+            const detail = summarizeActionResult(act.id, res);
+            showToast(`${act.label}完成：${detail}`, "ok", 5000);
+            pendingConfirmAction = null;
+            renderConfirmBar();
+            await load(false);
+            if (typeof onDataMutated === "function") onDataMutated();
+          } catch (err) {
+            showToast(`${act.label}失败：${err.message}`, "error", 5500);
+            execBtn.disabled = false;
+            execBtn.textContent = `确认执行：${act.label}`;
+          }
+        },
+      });
+      const cancelBtn = el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: "取消",
+        onClick: () => {
+          pendingConfirmAction = null;
+          renderConfirmBar();
+        },
+      });
+
+      confirmSlot.appendChild(
+        el(
+          "div",
+          { className: "confirm-bar" },
+          el("div", { className: "text-sm" }, el("strong", { text: `待确认操作：${act.label} — ` }), act.desc),
+          el("div", { className: "flex items-center gap-2" }, cancelBtn, execBtn)
+        )
+      );
+    };
+
+    const limitSelect = el(
+      "select",
+      {
+        id: "overview-backfill-limit",
+        className: "select select-xs mono",
+        "aria-label": "向量 Backfill 批处理条数上限",
+        onChange: () => {
+          backfillLimit = sanitizeBackfillLimit(limitSelect.value, 32);
+          limitSelect.value = String(backfillLimit);
+          updateOverviewPrefs({ backfillLimit });
+          if (pendingConfirmAction && pendingConfirmAction.id === "backfill") {
+            pendingConfirmAction = makeBackfillAction();
+            renderConfirmBar();
+          }
+        },
+      },
+      ...ALLOWED_BACKFILL_LIMITS.map((n) =>
+        el("option", { value: String(n), selected: n === backfillLimit, text: `${n} 条` })
+      )
+    );
+    limitSelect.value = String(backfillLimit);
+
+    const backfillGroup = el(
+      "div",
+      { className: "action-backfill-group" },
+      el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: "触发向量 Backfill",
+        onClick: () => {
+          pendingConfirmAction = makeBackfillAction();
+          renderConfirmBar();
+        },
+      }),
+      el("label", { for: "overview-backfill-limit", className: "text-xs muted", text: "上限" }),
+      limitSelect
+    );
+
+    const toolbar = el(
+      "div",
+      { className: "action-toolbar" },
+      el("span", { className: "text-xs muted", style: { fontWeight: "600", marginRight: "4px" }, text: "安全运维动作:" }),
+      backfillGroup,
+      ...otherActions.map((act) =>
+        el("button", {
+          type: "button",
+          className: "btn btn-sm",
+          text: act.label,
+          onClick: () => {
+            pendingConfirmAction = act;
+            renderConfirmBar();
+          },
+        })
+      )
+    );
+
+    wrap.appendChild(toolbar);
+    wrap.appendChild(confirmSlot);
+    renderConfirmBar();
+    return wrap;
+  }
+
+  return { load };
+}
+
+function summarizeActionResult(actionId, res) {
+  if (!res) return "OK";
+  if (actionId === "backfill") {
+    return `已补全 ${res.updated ?? 0} 条，剩余 ${res.remaining ?? 0} 条`;
+  }
+  if (actionId === "invalidate-index") {
+    const docs = res.snapshot_stats?.total_docs;
+    return docs !== undefined ? `快照已刷新（${docs} 文档）` : "索引已失效并重建";
+  }
+  if (res.result && typeof res.result === "object") {
+    const keys = Object.entries(res.result)
+      .filter(([, v]) => typeof v !== "object" || v === null)
+      .slice(0, 3)
+      .map(([k, v]) => `${k}=${v}`);
+    if (keys.length) return keys.join(", ");
+  }
+  return "执行成功";
+}
+
+function kpiCard({ zoneClass, label, tag, value, meta = [], warnMeta = false }) {
+  return el(
+    "div",
+    { className: `kpi-card ${zoneClass || ""}` },
+    el(
+      "div",
+      { className: "kpi-label" },
+      el("span", { text: label }),
+      tag ? badge(tag, warnMeta ? "badge-warn" : "") : null
+    ),
+    el("div", { className: "kpi-value", text: value }),
+    el(
+      "div",
+      { className: "kpi-meta" },
+      ...meta.map((m) =>
+        el("span", {
+          className: warnMeta && (m.includes("失败") || m.includes("待确认")) ? "badge badge-warn" : "",
+          text: m,
+        })
+      )
+    )
+  );
+}
+
+function miniStat(label, value, sub) {
+  return el(
+    "div",
+    { className: "client-pill" },
+    el("div", { className: "text-xs muted", text: label }),
+    el("div", { style: { fontWeight: "700", fontSize: "15px" }, text: value }),
+    el("div", { className: "text-xs muted mono truncate", title: sub || "", text: sub || "" })
+  );
+}
+
+function sessionsEncryptionBadge(sessDb) {
+  if (sessDb?.encrypted === true) {
+    return badge("Fernet 已验证", "badge-ok");
+  }
+  if (sessDb?.encrypted === false) {
+    return badge("未加密", "badge-warn");
+  }
+  return badge(
+    "以体检加密审计为准",
+    "",
+    "存储汇总未直接提供 Zone 1 加密标记，请参考健康体检加密审计汇总"
+  );
+}
+
+function renderEncryptionAuditStrip(slot, audit) {
+  if (!slot) return;
+  clear(slot);
+  if (!audit) {
+    slot.appendChild(
+      el("span", {
+        className: "text-xs muted",
+        text: "体检加密审计：打开「健康体检」后自动汇总 fernet_blobs_verified / non_fernet_blobs。",
+      })
+    );
+    return;
+  }
+  slot.appendChild(el("span", { className: "text-xs muted", text: "体检加密审计:" }));
+  if (audit.fernet_blobs_verified !== null) {
+    const okVerified = audit.non_fernet_blobs === 0 && audit.fernet_blobs_verified > 0;
+    slot.appendChild(
+      badge(
+        `fernet_blobs_verified: ${formatInt(audit.fernet_blobs_verified)}`,
+        okVerified ? "badge-ok badge-mono" : "badge-mono"
+      )
+    );
+  }
+  if (audit.non_fernet_blobs !== null) {
+    slot.appendChild(
+      badge(
+        `non_fernet_blobs: ${formatInt(audit.non_fernet_blobs)}`,
+        audit.non_fernet_blobs > 0 ? "badge-error badge-mono" : "badge-ok badge-mono"
+      )
+    );
+  }
+  if (audit.session_dbs_checked !== null) {
+    const failed = audit.session_dbs_failed ?? 0;
+    slot.appendChild(
+      badge(
+        `会话库完整性: ${formatInt(audit.session_dbs_checked)} 库 (${failed > 0 ? `${formatInt(failed)} 异常` : "正常"})`,
+        failed > 0 ? "badge-error badge-mono" : "badge-mono"
+      )
+    );
+  }
+}
+
+function storageRow(name, info) {
+  const encrypted = info?.encrypted;
+  return el(
+    "tr",
+    null,
+    el("td", null, el("span", { className: "mono", text: name })),
+    el("td", { className: "mono", text: info?.exists === false ? "未创建" : formatBytes(info?.db_bytes) }),
+    el("td", { className: "mono text-xs muted", text: `${formatBytes(info?.wal_bytes)} / ${formatBytes(info?.shm_bytes)}` }),
+    el(
+      "td",
+      null,
+      encrypted === true
+        ? badge("Fernet 已验证", "badge-ok")
+        : encrypted === false
+        ? badge("未加密 / 空库", "badge-warn")
+        : badge("以体检加密审计为准", "")
+    )
+  );
+}
+
+/* ==========================================================================
+   Checkup Tab + Safe Supersede Duplicate Fact Modal (Dry-Run -> Confirm)
+   ========================================================================== */
+
+export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, onDataMutated = null }) {
+  const container = document.getElementById("checkup-content");
+  const rerunBtn = document.getElementById("checkup-rerun-btn");
+  const modal = document.getElementById("supersede-modal");
+  const modalCard = modal ? modal.querySelector(".modal-card") : null;
+  const modalBody = document.getElementById("supersede-modal-body");
+  const modalFooter = document.getElementById("supersede-modal-footer");
+  const modalCloseBtn = document.getElementById("supersede-modal-close");
+
+  const loadReq = createLatestRequest();
+  const dryRunReq = createLatestRequest();
+  const modalTrap = modalCard
+    ? createFocusTrap(modalCard, {
+        initialFocus: modalCloseBtn || "#supersede-modal-close",
+        returnFocus: true,
+      })
+    : null;
+  let expandedChecks = new Set(["duplicate_facts"]);
+
+  if (rerunBtn) {
+    rerunBtn.addEventListener("click", () => load(true));
+  }
+  if (modalCloseBtn) {
+    modalCloseBtn.addEventListener("click", closeSupersedeModal);
+  }
+  if (modal) {
+    modal.addEventListener("click", (ev) => {
+      if (ev.target === modal) closeSupersedeModal();
+    });
+  }
+
+  function closeSupersedeModal() {
+    dryRunReq.cancel();
+    if (modal) modal.hidden = true;
+    if (modalTrap) modalTrap.deactivate();
+  }
+
+  async function load(manual = false) {
+    if (!container) return;
+    const req = loadReq.begin();
+    if (rerunBtn) rerunBtn.disabled = true;
+    clear(container);
+    container.appendChild(
+      el("div", { className: "loading-box" }, el("span", { className: "spinner" }), "正在扫描三区 SQLite、双时态事实与图谱完整性...")
+    );
+    try {
+      const report = await api.get("/api/checkup", null, { signal: req.signal });
+      if (req.isStale()) return;
+      publishEncryptionAudit(report);
+      if (typeof onHealthUpdate === "function") onHealthUpdate(report);
+      render(report);
+      if (manual) showToast(`健康体检完成：${report.health_score} 分 (${report.status})`, "ok", 2800);
+    } catch (err) {
+      if (req.isStale() || isAbortError(err)) return;
+      clear(container);
+      container.appendChild(
+        el(
+          "div",
+          { className: "alert alert-error items-center justify-between flex-wrap" },
+          el("span", { text: `健康体检失败：${err.message}` }),
+          el("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "重试",
+            onClick: () => load(manual),
+          })
+        )
+      );
+    } finally {
+      if (!req.isStale() && rerunBtn) rerunBtn.disabled = false;
+    }
+  }
+
+  function render(report) {
+    clear(container);
+    const counts = report.summary_counts || {};
+    const checks = Array.isArray(report.checks) ? report.checks : [];
+
+    // Hero Card with Circular SVG Gauge
+    const heroCard = el(
+      "div",
+      { className: "card mb-4 checkup-hero" },
+      renderHealthGauge(report.health_score, report.status),
+      el(
+        "div",
+        { className: "flex-col gap-2", style: { flex: "1", minWidth: "240px" } },
+        el(
+          "div",
+          { className: "flex items-center gap-2 flex-wrap" },
+          el("h3", { style: { margin: "0", fontSize: "19px" }, text: "三区记忆健康评分" }),
+          badge(String(report.status || "unknown").toUpperCase(), statusToBadgeClass(report.status)),
+          el("span", { className: "text-xs muted mono", text: `生成于 ${formatTimestamp(report.generated_at)}` })
+        ),
+        el(
+          "div",
+          { className: "flex flex-wrap gap-2 mt-2" },
+          badge(`总检查项: ${formatInt(counts.total_checks ?? checks.length)}`, "badge-mono"),
+          badge(`通过 OK: ${formatInt(counts.ok)}`, "badge-ok"),
+          badge(`告警 Warn: ${formatInt(counts.warn)}`, (counts.warn || 0) > 0 ? "badge-warn" : ""),
+          badge(`严重 Critical: ${formatInt(counts.critical)}`, (counts.critical || 0) > 0 ? "badge-error" : ""),
+          badge(`发现问题数: ${formatInt(counts.total_issues)}`, "badge-accent")
+        ),
+        el(
+          "p",
+          { className: "text-xs secondary", style: { margin: "4px 0 0" } },
+          "体检默认全程只读；针对重复语义事实提供安全的双时态 Dry-Run 预览与标记过时 (Supersede)，严格保证 Layer 0 原话永不删除。"
+        )
+      )
+    );
+
+    const listWrap = el("div", { className: "flex-col gap-3" });
+    checks.forEach((chk, idx) => {
+      listWrap.appendChild(renderCheckCard(chk, idx));
+    });
+
+    container.appendChild(heroCard);
+    container.appendChild(listWrap);
+  }
+
+  function renderCheckCard(chk, idx = 0) {
+    const isExpanded = expandedChecks.has(chk.id) || chk.status !== "ok";
+    const safeId = String(chk.id || `check_${idx}`).replace(/[^a-zA-Z0-9_-]/g, "_");
+    const bodyId = `check-card-body-${idx}-${safeId}`;
+    const body = el("div", { id: bodyId, className: "check-card-body", hidden: !isExpanded });
+    const caret = el("span", { className: "mono text-xs muted", text: isExpanded ? "收起 ▲" : "展开 ▼" });
+
+    let header;
+    const toggle = () => {
+      const next = body.hidden;
+      body.hidden = !next;
+      header.setAttribute("aria-expanded", next ? "true" : "false");
+      caret.textContent = next ? "收起 ▲" : "展开 ▼";
+      if (next) expandedChecks.add(chk.id);
+      else expandedChecks.delete(chk.id);
+    };
+
+    header = el(
+      "button",
+      {
+        type: "button",
+        role: "button",
+        tabindex: "0",
+        "aria-expanded": isExpanded ? "true" : "false",
+        "aria-controls": bodyId,
+        className: "check-card-header",
+        onClick: toggle,
+        onKeydown: (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            toggle();
+          }
+        },
+      },
+      el(
+        "div",
+        { className: "flex items-center gap-2 flex-wrap" },
+        badge(String(chk.status || "ok").toUpperCase(), statusToBadgeClass(chk.status)),
+        el("strong", { text: chk.title || chk.id }),
+        badge(chk.id, "badge-mono"),
+        chk.can_autofix ? badge("支持安全合并", "badge-accent") : null
+      ),
+      el(
+        "div",
+        { className: "flex items-center gap-2" },
+        badge(`问题数: ${formatInt(chk.count)}`, (chk.count || 0) > 0 ? statusToBadgeClass(chk.severity) : ""),
+        (Number(chk.score_penalty) || 0) > 0
+          ? badge(`-${chk.score_penalty} 分`, "badge-error badge-mono")
+          : badge("0 扣分", "badge-ok badge-mono"),
+        caret
+      )
+    );
+
+    body.appendChild(
+      el("p", { className: "text-sm secondary mt-3 mb-3", text: chk.summary || "无补充说明。" })
+    );
+
+    // Metrics strip if present
+    if (chk.metrics && typeof chk.metrics === "object" && Object.keys(chk.metrics).length > 0) {
+      const mRow = el("div", { className: "flex flex-wrap gap-2 mb-3" });
+      for (const [k, v] of Object.entries(chk.metrics)) {
+        const displayVal =
+          typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
+        mRow.appendChild(badge(`${k}: ${displayVal}`, "badge-mono"));
+      }
+      body.appendChild(mRow);
+    }
+
+    // Detail table
+    const items = Array.isArray(chk.items) ? chk.items : [];
+    if (items.length === 0) {
+      body.appendChild(
+        el("div", { className: "alert alert-ok text-sm" }, "未发现异常条目，该维度状态健康。")
+      );
+    } else if (chk.id === "duplicate_facts") {
+      body.appendChild(renderDuplicateFactsTable(items));
+    } else {
+      body.appendChild(renderGenericCheckItemsTable(items));
+    }
+
+    return el("div", { className: "check-card" }, header, body);
+  }
+
+  function renderDuplicateFactsTable(items) {
+    const tbody = el("tbody");
+    for (const item of items) {
+      const dupId = item.duplicate_fact_id;
+      const canId = item.canonical_fact_id;
+      const sim = item.similarity !== undefined ? formatPct(item.similarity, 1) : "--";
+
+      const actionBtn = el("button", {
+        type: "button",
+        className: "btn btn-primary btn-sm",
+        text: "预览合并 (Dry-Run)",
+        onClick: () => openSupersedeDryRun(dupId, canId),
+      });
+
+      tbody.appendChild(
+        el(
+          "tr",
+          null,
+          el(
+            "td",
+            null,
+            el("div", { className: "flex items-center gap-1 mb-1" }, badge(item.match_type || "dup", "badge-warn"), badge(`相似度 ${sim}`, "badge-mono")),
+            el("div", { className: "mono text-xs muted", text: `待过时: ${dupId}` }),
+            el("div", { className: "text-sm", style: { fontWeight: "600" }, text: item.duplicate_topic || "(无主题)" }),
+            el("div", { className: "text-xs secondary", text: truncateText(item.duplicate_text, 120) }),
+            el("div", { className: "text-xs muted mt-1", text: `heat=${item.duplicate_heat ?? 0} · 证据=${item.duplicate_evidence_count ?? 0}` })
+          ),
+          el(
+            "td",
+            null,
+            el("div", { className: "mono text-xs muted", text: `保留主事实: ${canId}` }),
+            el("div", { className: "text-sm", style: { fontWeight: "600" }, text: item.canonical_topic || "(无主题)" }),
+            el("div", { className: "text-xs secondary", text: truncateText(item.canonical_text, 120) }),
+            el("div", { className: "text-xs muted mt-1", text: `heat=${item.canonical_heat ?? 0} · 证据=${item.canonical_evidence_count ?? 0}` })
+          ),
+          el("td", { className: "text-right" }, actionBtn)
+        )
+      );
+    }
+
+    return el(
+      "div",
+      { className: "table-wrap" },
+      el(
+        "table",
+        { className: "data-table" },
+        el(
+          "thead",
+          null,
+          el(
+            "tr",
+            null,
+            el("th", { text: "重复事实 (将被标记 Superseded)" }),
+            el("th", { text: "主事实 (Canonical 保留)" }),
+            el("th", { className: "text-right", text: "安全操作" })
+          )
+        ),
+        tbody
+      )
+    );
+  }
+
+  function renderGenericCheckItemsTable(items) {
+    const sampleKeys = [];
+    for (const row of items.slice(0, 10)) {
+      if (row && typeof row === "object") {
+        for (const k of Object.keys(row)) {
+          if (!sampleKeys.includes(k)) sampleKeys.push(k);
+        }
+      }
+    }
+    const cols = sampleKeys.slice(0, 7);
+
+    const tbody = el("tbody");
+    for (const row of items) {
+      if (!row || typeof row !== "object") {
+        tbody.appendChild(el("tr", null, el("td", { text: String(row) })));
+        continue;
+      }
+      const tr = el("tr");
+      for (const col of cols) {
+        const val = row[col];
+        const td = el("td", { className: "text-xs" });
+        if ((col === "event_id" || col === "missing_event_id") && typeof val === "string" && val) {
+          td.appendChild(evidenceChip(val, onOpenEvidence));
+        } else if (col === "evidence_event_ids" && Array.isArray(val)) {
+          const wrap = el("div", { className: "flex flex-wrap gap-1" });
+          val.slice(0, 5).forEach((evId) => wrap.appendChild(evidenceChip(evId, onOpenEvidence)));
+          td.appendChild(wrap);
+        } else if (typeof val === "object" && val !== null) {
+          td.appendChild(el("code", { className: "mono", text: truncateText(JSON.stringify(val), 120) }));
+        } else {
+          td.textContent = truncateText(val ?? "--", 120);
+        }
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+
+    return el(
+      "div",
+      { className: "table-wrap" },
+      el(
+        "table",
+        { className: "data-table" },
+        el(
+          "thead",
+          null,
+          el("tr", null, ...cols.map((c) => el("th", { className: "mono", text: c })))
+        ),
+        tbody
+      )
+    );
+  }
+
+  async function openSupersedeDryRun(duplicateFactId, canonicalFactId) {
+    if (!modal || !modalBody || !modalFooter) return;
+    const wasOpen = !modal.hidden;
+    const req = dryRunReq.begin();
+    modal.hidden = false;
+    if (modalTrap) modalTrap.activate();
+    clear(modalBody);
+    clear(modalFooter);
+    if (wasOpen && modalCloseBtn && modalCard && !modalCard.contains(document.activeElement)) {
+      modalCloseBtn.focus({ preventScroll: true });
+    }
+    modalBody.appendChild(
+      el("div", { className: "loading-box" }, el("span", { className: "spinner" }), "正在执行 Dry-Run 预览合并...")
+    );
+
+    try {
+      const preview = await api.post(
+        "/api/checkup/supersede-fact",
+        {
+          duplicate_fact_id: duplicateFactId,
+          canonical_fact_id: canonicalFactId,
+          dry_run: true,
+        },
+        { signal: req.signal }
+      );
+      if (req.isStale()) return;
+      renderSupersedePreview(preview, duplicateFactId, canonicalFactId);
+    } catch (err) {
+      if (req.isStale() || isAbortError(err)) return;
+      clear(modalBody);
+      modalBody.appendChild(
+        el(
+          "div",
+          { className: "alert alert-error items-center justify-between flex-wrap" },
+          el("span", { text: `Dry-Run 预览失败：${err.message}` }),
+          el("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "重试",
+            onClick: () => openSupersedeDryRun(duplicateFactId, canonicalFactId),
+          })
+        )
+      );
+      modalFooter.appendChild(
+        el("button", { type: "button", className: "btn", text: "关闭", onClick: closeSupersedeModal })
+      );
+    }
+  }
+
+  function renderSupersedePreview(preview, duplicateFactId, canonicalFactId) {
+    clear(modalBody);
+    clear(modalFooter);
+
+    const dup = preview.duplicate_fact || {};
+    const can = preview.canonical_fact || {};
+    const mergedEv = Array.isArray(preview.merged_evidence_ids) ? preview.merged_evidence_ids : [];
+    const actions = Array.isArray(preview.actions) ? preview.actions : [];
+
+    modalBody.appendChild(
+      el(
+        "div",
+        { className: "alert alert-ok" },
+        el("div", null,
+          el("strong", { text: "Layer 0 不可变原话保护声明：" }),
+          "此操作绝对不会删除或修改任何 Layer 0 原话对话（layer0_untouched = true）。仅将重复的 Layer 2 语义事实标记为 superseded_by 主事实，并保留历史可回溯性。"
+        )
+      )
+    );
+
+    modalBody.appendChild(
+      el(
+        "div",
+        { className: "grid-2" },
+        el(
+          "div",
+          { className: "card card-compact" },
+          el("div", { className: "flex items-center justify-between mb-2" }, badge("将被标记过时 (Duplicate)", "badge-warn"), el("span", { className: "mono text-xs muted", text: duplicateFactId })),
+          el("div", { style: { fontWeight: "600" }, text: dup.topic || "(无主题)" }),
+          el("p", { className: "text-xs secondary mt-2", style: { whiteSpace: "pre-wrap" }, text: dup.text || "--" })
+        ),
+        el(
+          "div",
+          { className: "card card-compact" },
+          el("div", { className: "flex items-center justify-between mb-2" }, badge("保留主事实 (Canonical)", "badge-ok"), el("span", { className: "mono text-xs muted", text: canonicalFactId })),
+          el("div", { style: { fontWeight: "600" }, text: can.topic || "(无主题)" }),
+          el("p", { className: "text-xs secondary mt-2", style: { whiteSpace: "pre-wrap" }, text: can.text || "--" })
+        )
+      )
+    );
+
+    if (mergedEv.length > 0) {
+      const evRow = el("div", { className: "flex flex-wrap gap-2 items-center" });
+      evRow.appendChild(el("span", { className: "text-xs muted", text: "合并保留的 Layer 0 原话证据:" }));
+      mergedEv.forEach((eid) => evRow.appendChild(evidenceChip(eid, onOpenEvidence)));
+      modalBody.appendChild(evRow);
+    }
+
+    if (actions.length > 0) {
+      modalBody.appendChild(
+        el(
+          "div",
+          { className: "card card-compact" },
+          el("div", { className: "text-xs muted mb-2", text: "将执行的双时态变更清单 (Dry-Run Preview):" }),
+          el(
+            "ul",
+            { style: { margin: "0", paddingLeft: "18px" }, className: "text-xs mono flex-col gap-1" },
+            ...actions.map((a) => el("li", { text: String(a) }))
+          )
+        )
+      );
+    }
+
+    const cancelBtn = el("button", {
+      type: "button",
+      className: "btn",
+      text: "取消",
+      onClick: closeSupersedeModal,
+    });
+
+    const confirmBtn = el("button", {
+      type: "button",
+      className: "btn btn-primary",
+      text: "确认标记过时 (Supersede Duplicate)",
+      onClick: async () => {
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = "正在提交...";
+        try {
+          const applied = await api.post("/api/checkup/supersede-fact", {
+            duplicate_fact_id: duplicateFactId,
+            canonical_fact_id: canonicalFactId,
+            dry_run: false,
+          });
+          showToast(
+            `已将 ${duplicateFactId} 标记为由 ${canonicalFactId} 替代 (Layer 0 未改动: ${applied.layer0_untouched !== false})`,
+            "ok",
+            5000
+          );
+          closeSupersedeModal();
+          await load(false);
+          if (typeof onDataMutated === "function") onDataMutated();
+        } catch (err) {
+          showToast(`合并提交失败：${err.message}`, "error", 5500);
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = "确认标记过时 (Supersede Duplicate)";
+        }
+      },
+    });
+
+    modalFooter.appendChild(cancelBtn);
+    modalFooter.appendChild(confirmBtn);
+  }
+
+  return { load, closeSupersedeModal, openSupersedeDryRun };
+}

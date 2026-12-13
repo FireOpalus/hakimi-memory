@@ -1,0 +1,786 @@
+"""Standalone FastAPI application for the Hakimi Memory Inspector & Diagnostics Hub (port 12151).
+
+Security & isolation guarantees:
+- Runs on its own dedicated port (default 127.0.0.1:12151), never merged into client port 12150.
+- Fail-closed authentication: requires HAKIMI_INSPECTOR_TOKEN (fallback HAKIMI_TOKEN_ADMIN).
+  If neither is configured, all protected endpoints and login return HTTP 503.
+- Supports Authorization: Bearer <token> OR HMAC-SHA256 signed HttpOnly, SameSite=Strict cookie
+  (never stores the raw token in cookies; constant-time digest checks everywhere).
+- Strict security headers (CSP without external CDNs, nosniff, X-Frame-Options: DENY, no-referrer).
+- Strictly read-only on Layer 0 events; the only hygiene write is bi-temporal supersede-fact.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import inspect
+import mimetypes
+import secrets
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import Depends, FastAPI, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from . import __version__
+from .app import MemoryService
+from .auth import ApiError, new_request_id
+from .config import Settings
+from .diagnostics import MemoryDiagnostics
+
+SESSION_COOKIE_NAME = "hakimi_inspector_session"
+SESSION_TTL_SECONDS = 12 * 3600
+INSPECTOR_UI_DIR = Path(__file__).resolve().parent / "inspector_ui"
+
+CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+_FALLBACK_SHELL_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hakimi Memory Inspector</title>
+</head>
+<body>
+  <main id="app">
+    <h1>Hakimi Memory Inspector</h1>
+    <p>Inspector UI assets not found in inspector_ui/.</p>
+  </main>
+</body>
+</html>
+"""
+
+_MIME_OVERRIDES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+}
+
+
+# ---------------------------------------------------------------------------
+# Request Schemas
+# ---------------------------------------------------------------------------
+
+
+class LoginRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+
+
+class SupersedeFactRequest(BaseModel):
+    duplicate_fact_id: str = Field(min_length=1, max_length=128)
+    canonical_fact_id: str = Field(min_length=1, max_length=128)
+    dry_run: bool = Field(default=True)
+
+
+class DebugSearchRequest(BaseModel):
+    query: str = Field(default="", max_length=2000)
+    layers: list[str] | None = Field(default=None)
+    top_k: int = Field(default=10, ge=1, le=50)
+    as_of: float | int | str | None = Field(default=None)
+    source_filter: str | list[str] | None = Field(default=None)
+    tag_filter: str | list[str] | None = Field(default=None)
+    include_superseded: bool = Field(default=False)
+    enable_fts: bool = Field(default=True)
+    enable_vector: bool = Field(default=True)
+    enable_graph: bool = Field(default=True)
+    enable_recency: bool = Field(default=True)
+    expand_hops: int = Field(default=1, ge=0, le=2)
+    include_raw_evidence: bool = Field(default=False)
+
+
+class BenchmarkRunRequest(BaseModel):
+    top_k: int = Field(default=5, ge=1, le=20)
+
+
+class InspectorBackfillRequest(BaseModel):
+    limit: int = Field(default=32, ge=1, le=200)
+
+
+# ---------------------------------------------------------------------------
+# Fail-Closed Auth & HMAC-SHA256 Cookie Signing
+# ---------------------------------------------------------------------------
+
+
+def _iso_utc(ts: float | None = None) -> str:
+    val = time.time() if ts is None else float(ts)
+    return datetime.fromtimestamp(val, UTC).isoformat().replace("+00:00", "Z")
+
+
+def _resolve_inspector_token(
+    settings: Settings,
+) -> tuple[str, Literal["inspector_token", "admin_token", "unconfigured"]]:
+    insp = settings.inspector_token.get_secret_value().strip()
+    if insp:
+        return insp, "inspector_token"
+    admin = settings.token_admin.get_secret_value().strip()
+    if admin:
+        return admin, "admin_token"
+    return "", "unconfigured"
+
+
+def _cookie_signing_key(expected_token: str) -> bytes:
+    return hmac.digest(
+        expected_token.encode("utf-8"),
+        b"hakimi-inspector-session-v1",
+        "sha256",
+    )
+
+
+def mint_session_cookie(
+    expected_token: str, *, ttl_seconds: int = SESSION_TTL_SECONDS, now: float | None = None
+) -> str:
+    """Create an HMAC-SHA256 signed session token (never embeds the raw admin/inspector token)."""
+    exp = int((time.time() if now is None else now) + ttl_seconds)
+    nonce = secrets.token_hex(16)
+    payload = f"{exp}.{nonce}"
+    sig = hmac.new(
+        _cookie_signing_key(expected_token), payload.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def verify_session_cookie(
+    cookie_value: str | None, expected_token: str, *, now: float | None = None
+) -> bool:
+    if not cookie_value or not expected_token:
+        return False
+    parts = cookie_value.strip().split(".")
+    if len(parts) != 3:
+        return False
+    exp_str, nonce, sig = parts
+    if not exp_str.isdigit() or len(nonce) != 32 or len(sig) != 64:
+        return False
+    ts = time.time() if now is None else now
+    if int(exp_str) <= ts:
+        return False
+    payload = f"{exp_str}.{nonce}"
+    expected_sig = hmac.new(
+        _cookie_signing_key(expected_token), payload.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(sig, expected_sig)
+
+
+def _inspect_request_auth(
+    request: Request,
+) -> tuple[bool, Literal["cookie", "bearer"] | None, str, str]:
+    """Return (authenticated, method, auth_mode, error_code)."""
+    cfg: Settings = request.app.state.settings
+    expected_token, mode = _resolve_inspector_token(cfg)
+    if not expected_token:
+        return False, None, mode, "inspector_unconfigured"
+
+    # Never accept tokens in URL query parameters
+    if "token" in request.query_params or "access_token" in request.query_params:
+        return False, None, mode, "invalid_token"
+
+    auth_header = request.headers.get("authorization", "")
+    if auth_header:
+        parts = auth_header.split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+            if hmac.compare_digest(parts[1].strip(), expected_token):
+                return True, "bearer", mode, ""
+        return False, None, mode, "invalid_token"
+
+    cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+    if verify_session_cookie(cookie_val, expected_token):
+        return True, "cookie", mode, ""
+
+    return False, None, mode, "unauthorized"
+
+
+def require_inspector_auth(request: Request) -> str:
+    ok, method, _mode, err = _inspect_request_auth(request)
+    if ok and method is not None:
+        return method
+    if err == "inspector_unconfigured":
+        raise ApiError(
+            503,
+            "inspector_unconfigured",
+            "Inspector authentication token is not configured "
+            "(set HAKIMI_INSPECTOR_TOKEN or HAKIMI_TOKEN_ADMIN).",
+        )
+    if err == "invalid_token":
+        raise ApiError(401, "invalid_token", "Invalid inspector authentication credentials.")
+    raise ApiError(401, "unauthorized", "Inspector authentication required.")
+
+
+def _apply_security_headers(response: Response, *, is_api: bool, req_id: str) -> Response:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = CSP_HEADER
+    response.headers["X-Request-Id"] = req_id
+    if is_api:
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# ---------------------------------------------------------------------------
+# FastAPI Application Factory
+# ---------------------------------------------------------------------------
+
+
+def create_inspector_app(
+    settings: Settings | None = None,
+    *,
+    service: MemoryService | None = None,
+    manage_service_lifecycle: bool | None = None,
+    standalone: bool = True,
+    ui_dir: Path | None = None,
+) -> FastAPI:
+    cfg = settings if settings is not None else Settings()
+    svc = service if service is not None else MemoryService(cfg)
+    owns_lifecycle = (
+        (service is None) if manage_service_lifecycle is None else bool(manage_service_lifecycle)
+    )
+    diag = MemoryDiagnostics(svc)
+    static_root = (Path(ui_dir) if ui_dir is not None else INSPECTOR_UI_DIR).resolve()
+
+    @asynccontextmanager
+    async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.started_at = time.time()
+        svc.initialize()
+        try:
+            yield
+        finally:
+            if owns_lifecycle:
+                await svc.close()
+
+    app = FastAPI(
+        title="Hakimi Memory Inspector",
+        version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=_lifespan,
+    )
+    app.state.settings = cfg
+    app.state.service = svc
+    app.state.diagnostics = diag
+    app.state.started_at = time.time()
+    app.state.standalone = bool(standalone)
+
+    @app.middleware("http")
+    async def _security_and_body_limit(request: Request, call_next):
+        req_id = new_request_id()
+        request.state.request_id = req_id
+        is_api = request.url.path.startswith("/api/")
+
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > cfg.memory_max_body_bytes:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={
+                            "error": {
+                                "code": "payload_too_large",
+                                "message": (
+                                    f"Request body exceeds {cfg.memory_max_body_bytes} bytes."
+                                ),
+                                "request_id": req_id,
+                            }
+                        },
+                    )
+                    return _apply_security_headers(resp, is_api=is_api, req_id=req_id)
+            except ValueError:
+                pass
+        body = await request.body()
+        if len(body) > cfg.memory_max_body_bytes:
+            resp = JSONResponse(
+                status_code=413,
+                content={
+                    "error": {
+                        "code": "payload_too_large",
+                        "message": f"Request body exceeds {cfg.memory_max_body_bytes} bytes.",
+                        "request_id": req_id,
+                    }
+                },
+            )
+            return _apply_security_headers(resp, is_api=is_api, req_id=req_id)
+
+        response = await call_next(request)
+        return _apply_security_headers(response, is_api=is_api, req_id=req_id)
+
+    @app.exception_handler(ApiError)
+    async def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
+        req_id = getattr(request.state, "request_id", new_request_id())
+        resp = JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": {
+                    "code": exc.code,
+                    "message": exc.error_message,
+                    "request_id": req_id,
+                }
+            },
+        )
+        return _apply_security_headers(
+            resp, is_api=request.url.path.startswith("/api/"), req_id=req_id
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(
+        request: Request, _exc: RequestValidationError
+    ) -> JSONResponse:
+        req_id = getattr(request.state, "request_id", new_request_id())
+        resp = JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "code": "validation_error",
+                    "message": "Request validation failed.",
+                    "request_id": req_id,
+                }
+            },
+        )
+        return _apply_security_headers(
+            resp, is_api=request.url.path.startswith("/api/"), req_id=req_id
+        )
+
+    # ------------------------------------------------------------------
+    # Unauthenticated Static Shell & Health / Auth Endpoints
+    # ------------------------------------------------------------------
+
+    @app.get("/", include_in_schema=False)
+    async def index_shell() -> Response:
+        index_path = static_root / "index.html"
+        if index_path.is_file() and not index_path.is_symlink():
+            return FileResponse(index_path, media_type="text/html; charset=utf-8")
+        return HTMLResponse(content=_FALLBACK_SHELL_HTML, status_code=200)
+
+    @app.get("/static/{file_path:path}", include_in_schema=False)
+    async def static_asset(file_path: str) -> Response:
+        if (
+            not file_path
+            or "\x00" in file_path
+            or "\\" in file_path
+            or file_path.startswith("/")
+            or ".." in Path(file_path).parts
+        ):
+            raise ApiError(404, "not_found", "Static asset not found.")
+        candidate = static_root / file_path
+        if candidate.is_symlink():
+            raise ApiError(404, "not_found", "Static asset not found.")
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise ApiError(404, "not_found", "Static asset not found.") from exc
+        if not resolved.is_relative_to(static_root) or not resolved.is_file():
+            raise ApiError(404, "not_found", "Static asset not found.")
+        # Refuse symlinks on intermediate directories inside static_root
+        cur = candidate
+        while cur != static_root and cur != cur.parent:
+            if cur.is_symlink():
+                raise ApiError(404, "not_found", "Static asset not found.")
+            cur = cur.parent
+        media = _MIME_OVERRIDES.get(resolved.suffix.lower())
+        if media is None:
+            guessed, _ = mimetypes.guess_type(str(resolved))
+            media = guessed or "application/octet-stream"
+        return FileResponse(resolved, media_type=media)
+
+    @app.get("/api/healthz")
+    async def api_healthz(request: Request) -> dict[str, Any]:
+        started = float(getattr(request.app.state, "started_at", time.time()))
+        return {
+            "status": "ok",
+            "service": "hakimi-memory-inspector",
+            "version": __version__,
+            "uptime_seconds": round(max(0.0, time.time() - started), 2),
+            "inspector_port": cfg.inspector_port,
+            "memory_port": cfg.memory_port,
+        }
+
+    @app.get("/api/auth/status")
+    async def api_auth_status(request: Request) -> dict[str, Any]:
+        ok, method, mode, _err = _inspect_request_auth(request)
+        return {
+            "authenticated": ok,
+            "configured": mode != "unconfigured",
+            "auth_mode": mode,
+            "method": method,
+        }
+
+    @app.post("/api/auth/login")
+    async def api_auth_login(request: Request, body: LoginRequest) -> JSONResponse:
+        expected_token, _mode = _resolve_inspector_token(cfg)
+        if not expected_token:
+            raise ApiError(
+                503,
+                "inspector_unconfigured",
+                "Inspector authentication token is not configured "
+                "(set HAKIMI_INSPECTOR_TOKEN or HAKIMI_TOKEN_ADMIN).",
+            )
+        provided = body.token.strip()
+        if not provided or not hmac.compare_digest(provided, expected_token):
+            raise ApiError(401, "invalid_token", "Invalid inspector token.")
+        cookie_val = mint_session_cookie(expected_token, ttl_seconds=SESSION_TTL_SECONDS)
+        resp = JSONResponse(
+            status_code=200,
+            content={"authenticated": True, "expires_in": SESSION_TTL_SECONDS},
+        )
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=cookie_val,
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            samesite="strict",
+            secure=(request.url.scheme == "https"),
+            path="/",
+        )
+        return resp
+
+    @app.post("/api/auth/logout")
+    async def api_auth_logout() -> JSONResponse:
+        resp = JSONResponse(status_code=200, content={"authenticated": False})
+        resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/", httponly=True, samesite="strict")
+        return resp
+
+    # ------------------------------------------------------------------
+    # Protected Overview, Checkup & Retrieval Debugger
+    # ------------------------------------------------------------------
+
+    @app.get("/api/overview")
+    async def api_overview(
+        request: Request,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        now = time.time()
+        started = float(getattr(request.app.state, "started_at", now))
+        sessions = svc.sessions.list_sessions()
+        wstat = svc.workers.status()
+        llm_stat = svc.llm_router.status()
+        return {
+            "service": "hakimi-memory",
+            "version": __version__,
+            "server_time_utc": _iso_utc(now),
+            "uptime_seconds": round(max(0.0, now - started), 2),
+            "timezone": cfg.memory_timezone,
+            "ports": {
+                "memory_host": cfg.memory_host,
+                "memory_port": cfg.memory_port,
+                "inspector_host": cfg.inspector_host,
+                "inspector_port": cfg.inspector_port,
+                "standalone": bool(request.app.state.standalone),
+            },
+            "owner": svc.owner.stats(now=now),
+            "client_activity": diag.client_activity_detailed(),
+            "sessions": {
+                "count": len(sessions),
+                "total_dual_entries": sum(int(s["dual_entries_count"]) for s in sessions),
+                "total_dual_chars": sum(int(s["dual_chars"]) for s in sessions),
+                "total_failed_slices": sum(int(s["archive_failed_slices"]) for s in sessions),
+                "total_unconfirmed_slices": sum(
+                    int(s["archive_unconfirmed_slices"]) for s in sessions
+                ),
+            },
+            "world": svc.world.stats(now=now),
+            "snapshot": svc.retriever.snapshot_stats(now=now),
+            "storage": diag.storage_summary(),
+            "pipeline": {
+                "background_workers_enabled": cfg.background_workers_enabled,
+                "embed_queue_depth": wstat["embed_queue_depth"],
+                "archive_queue_depth": wstat["archive_queue_depth"],
+                "last_export_at": _iso_utc(wstat["last_export_at"])
+                if wstat["last_export_at"]
+                else None,
+                "last_backup_at": _iso_utc(wstat["last_backup_at"])
+                if wstat["last_backup_at"]
+                else None,
+                "llm_router": llm_stat,
+                "embedding_model": cfg.embedding_model,
+                "embedding_dim": cfg.embedding_dim,
+            },
+        }
+
+    @app.get("/api/checkup")
+    async def api_checkup(
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(diag.run_checkup)
+
+    @app.get("/api/graph/constellation")
+    async def api_graph_constellation(
+        _auth: str = Depends(require_inspector_auth),
+        include_superseded: bool = Query(default=True),
+        max_facts: int = Query(default=200, ge=10, le=400),
+        max_events: int = Query(default=80, ge=10, le=200),
+        max_episodes: int = Query(default=40, ge=5, le=100),
+        max_notebook: int = Query(default=30, ge=5, le=100),
+        max_notes: int = Query(default=30, ge=5, le=100),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            diag.build_constellation_graph,
+            include_superseded=include_superseded,
+            max_facts=max_facts,
+            max_events=max_events,
+            max_episodes=max_episodes,
+            max_notebook=max_notebook,
+            max_notes=max_notes,
+        )
+
+    @app.post("/api/checkup/supersede-fact")
+    async def api_supersede_fact(
+        body: SupersedeFactRequest,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        return diag.supersede_fact(
+            duplicate_fact_id=body.duplicate_fact_id,
+            canonical_fact_id=body.canonical_fact_id,
+            dry_run=body.dry_run,
+        )
+
+    @app.post("/api/debug/search")
+    async def api_debug_search(
+        body: DebugSearchRequest,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        try:
+            return await svc.retriever.debug_search(
+                body.query,
+                top_k=body.top_k,
+                layers=body.layers,
+                as_of=body.as_of,
+                source_filter=body.source_filter,
+                tag_filter=body.tag_filter,
+                include_superseded=body.include_superseded,
+                enable_fts=body.enable_fts,
+                enable_vector=body.enable_vector,
+                enable_graph=body.enable_graph,
+                enable_recency=body.enable_recency,
+                expand_hops=body.expand_hops,
+                include_raw_evidence=body.include_raw_evidence,
+            )
+        except ValueError as exc:
+            raise ApiError(422, "validation_error", f"Invalid search parameter: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # Protected Read-Only Explorer Routes
+    # ------------------------------------------------------------------
+
+    @app.get("/api/explore/events")
+    async def api_explore_events(
+        _auth: str = Depends(require_inspector_auth),
+        source: str | None = Query(default=None),
+        archive_state: str = Query(default="all"),
+        tag: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        limit: int = Query(default=30, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        order: str = Query(default="desc"),
+    ) -> dict[str, Any]:
+        return diag.explore_events(
+            source=source,
+            archive_state=archive_state,
+            tag=tag,
+            q=q,
+            limit=limit,
+            offset=offset,
+            order=order,
+        )
+
+    @app.get("/api/explore/events/{event_id}")
+    async def api_explore_event_detail(
+        event_id: str,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        ev = diag.get_event_with_reverse_links(event_id)
+        if ev is None:
+            raise ApiError(404, "event_not_found", f"Event '{event_id}' not found.")
+        return ev
+
+    @app.put("/api/explore/events/{event_id}")
+    @app.patch("/api/explore/events/{event_id}")
+    @app.delete("/api/explore/events/{event_id}")
+    async def api_explore_event_immutable(
+        event_id: str,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> JSONResponse:
+        raise ApiError(
+            405,
+            "immutable_ledger",
+            f"Layer 0 event '{event_id}' is strictly immutable and cannot be modified or deleted.",
+        )
+
+    @app.get("/api/explore/facts")
+    async def api_explore_facts(
+        _auth: str = Depends(require_inspector_auth),
+        status: str = Query(default="active"),
+        category: str | None = Query(default=None),
+        tag: str | None = Query(default=None),
+        entity: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        limit: int = Query(default=30, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        return diag.explore_facts(
+            status=status,
+            category=category,
+            tag=tag,
+            entity=entity,
+            q=q,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/api/explore/facts/{fact_id}/graph")
+    async def api_explore_fact_graph(
+        fact_id: str,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        graph = diag.get_fact_ego_graph(fact_id)
+        if graph is None:
+            raise ApiError(404, "fact_not_found", f"Fact '{fact_id}' not found.")
+        return graph
+
+    @app.get("/api/explore/episodes")
+    async def api_explore_episodes(
+        _auth: str = Depends(require_inspector_auth),
+        month: str | None = Query(default=None),
+        tag: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        limit: int = Query(default=30, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        return diag.explore_episodes(
+            month=month,
+            tag=tag,
+            q=q,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/api/explore/notebook")
+    async def api_explore_notebook(
+        _auth: str = Depends(require_inspector_auth),
+        section: str | None = Query(default=None),
+        tag: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        include_revisions: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        return diag.explore_notebook(
+            section=section,
+            tag=tag,
+            q=q,
+            include_revisions=include_revisions,
+        )
+
+    @app.get("/api/explore/notes")
+    async def api_explore_notes(
+        _auth: str = Depends(require_inspector_auth),
+        category: str | None = Query(default=None),
+        tag: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return diag.explore_notes(category=category, tag=tag, q=q)
+
+    @app.get("/api/explore/sessions")
+    async def api_explore_sessions(
+        _auth: str = Depends(require_inspector_auth),
+        q: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return diag.explore_sessions(q=q)
+
+    @app.get("/api/explore/sessions/detail")
+    async def api_explore_session_detail(
+        _auth: str = Depends(require_inspector_auth),
+        scope: str = Query(..., min_length=5, max_length=256),
+        q: str = Query(default="", max_length=200),
+    ) -> dict[str, Any]:
+        view = svc.sessions.view(scope, query=q)
+        return {"scope": scope, **view}
+
+    @app.get("/api/explore/world")
+    async def api_explore_world(
+        _auth: str = Depends(require_inspector_auth),
+        include_settled: bool = Query(default=True),
+        limit: int = Query(default=50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return diag.explore_world(include_settled=include_settled, limit=limit)
+
+    # ------------------------------------------------------------------
+    # Benchmark & Safe Admin Operations
+    # ------------------------------------------------------------------
+
+    @app.post("/api/benchmark/run")
+    async def api_benchmark_run(
+        body: BenchmarkRunRequest | None = None,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        try:
+            from .eval_benchmark import run_builtin_benchmark
+        except ImportError as exc:
+            raise ApiError(
+                503,
+                "benchmark_unavailable",
+                "eval_benchmark module is not available yet.",
+            ) from exc
+
+        top_k = body.top_k if body is not None else 5
+        sig = inspect.signature(run_builtin_benchmark)
+        kwargs: dict[str, Any] = {"top_k": top_k} if "top_k" in sig.parameters else {}
+        if inspect.iscoroutinefunction(run_builtin_benchmark):
+            return await run_builtin_benchmark(**kwargs)
+        return await asyncio.to_thread(run_builtin_benchmark, **kwargs)
+
+    @app.post("/api/actions/backfill")
+    async def api_action_backfill(
+        body: InspectorBackfillRequest | None = None,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        limit = body.limit if body is not None else 32
+        updated = await svc.workers.run_backfill_pass(limit=limit)
+        if updated > 0:
+            svc.retriever.invalidate()
+        remaining = len(svc.owner.select_backfill_candidates(limit=100))
+        return {"action": "backfill", "updated": updated, "remaining": remaining}
+
+    @app.post("/api/actions/export")
+    async def api_action_export(
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        res = await svc.exporter.run_markdown_export()
+        svc.workers.last_export_at = time.time()
+        return {"action": "export", "result": res}
+
+    @app.post("/api/actions/backup")
+    async def api_action_backup(
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        res = await svc.exporter.run_encrypted_backup()
+        svc.workers.last_backup_at = time.time()
+        return {"action": "backup", "result": res}
+
+    @app.post("/api/actions/invalidate-index")
+    async def api_action_invalidate_index(
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        svc.retriever.invalidate()
+        stats = svc.retriever.snapshot_stats()
+        return {"action": "invalidate-index", "snapshot_stats": stats}
+
+    return app

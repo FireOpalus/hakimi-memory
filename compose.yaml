@@ -25,11 +25,19 @@ services:
       - HAKIMI_MEMORY_PORT=12150
       - HAKIMI_MEMORY_DATA_DIR=/app/data
       - HAKIMI_MEMORY_DOCS_ENABLED=false
+      # Standalone Memory Inspector Hub (dedicated port 12151; LAN/Tailscale-only;
+      # fail-closed auth via HAKIMI_INSPECTOR_TOKEN or fallback HAKIMI_TOKEN_ADMIN)
+      - HAKIMI_INSPECTOR_ENABLED=true
+      - HAKIMI_INSPECTOR_HOST=0.0.0.0
+      - HAKIMI_INSPECTOR_PORT=12151
       - NO_PROXY=localhost,127.0.0.1,openclaw-gateway,hakimi-memory,172.27.0.0/24,172.28.0.0/24
       - no_proxy=localhost,127.0.0.1,openclaw-gateway,hakimi-memory,172.27.0.0/24,172.28.0.0/24
     ports:
       # IPv4-only LAN bind — NEVER [::] (DX4600 has public IPv6!)
       - "0.0.0.0:12150:12150"
+      # Standalone Memory Inspector IPv4-only LAN/Tailscale bind (NEVER bare "12151:12151" / [::]!)
+      # Protected by fail-closed HAKIMI_INSPECTOR_TOKEN / HAKIMI_TOKEN_ADMIN auth; NOT exposed via KR tunnel.
+      - "0.0.0.0:12151:12151"
     volumes:
       - /volume2/docker/hakimi/memory/data:/app/data:rw
       - /volume2/docker/hakimi/memory/secrets/runtime:/run/secrets:ro

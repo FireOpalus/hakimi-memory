@@ -62,6 +62,12 @@ class Settings(BaseSettings):
     memory_max_body_bytes: int = Field(default=4 * 1024 * 1024, ge=65536)
     memory_docs_enabled: bool = Field(default=False)
 
+    # Standalone Memory Inspector & Diagnostics Hub (dedicated port, NEVER merged into client port)
+    inspector_enabled: bool = Field(default=False)
+    inspector_host: str = Field(default="127.0.0.1")
+    inspector_port: int = Field(default=12151, ge=1, le=65535)
+    inspector_token: SecretStr = Field(default=SecretStr(""))
+
     # Outbound SOCKS5/HTTP proxy for Google Vertex & Drive (local OpenClaw ALWAYS bypasses proxy)
     memory_proxy_url: str = Field(default="")
 
@@ -149,6 +155,13 @@ class Settings(BaseSettings):
         )
 
     @property
+    def effective_inspector_token(self) -> str:
+        return (
+            self.inspector_token.get_secret_value().strip()
+            or self.token_admin.get_secret_value().strip()
+        )
+
+    @property
     def effective_proxy_url(self) -> str | None:
         import os
 
@@ -172,6 +185,7 @@ class Settings(BaseSettings):
             self.token_surf_world.get_secret_value(),
             self.token_surf_session.get_secret_value(),
             self.token_admin.get_secret_value(),
+            self.inspector_token.get_secret_value(),
             self.openclaw_api_key.get_secret_value(),
             self.vertex_api_key.get_secret_value(),
             self.gemini_api_key.get_secret_value(),
