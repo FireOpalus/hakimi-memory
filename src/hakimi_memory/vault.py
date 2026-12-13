@@ -31,6 +31,78 @@ DEFAULT_DECAY_SECONDS = 2_592_000.0
 _WORD_RE = re.compile(r"[a-z0-9_]{2,}|[\u3400-\u9fff]")
 _HAN_RE = re.compile(r"[\u3400-\u9fff]{2,}")
 
+# Strictly grammatical CJK particles/pronouns/fillers & glue bigrams dampened in lexical scoring
+# so long conversational events do not get free lex_norm=1.0 from ubiquitous function words.
+_CJK_STOP_UNIGRAMS: frozenset[str] = frozenset(
+    "的了是在我有和就不人都一个上也很到说要去你会着没看这那吧吗呢啊哦嗯呀嘛喵"
+    "把被给让从对为与及或但而并且之以于么什怎能可做想得地还再又太更最只才已经"
+    "他她它其此些每各该某"
+)
+_CJK_GLUE_BIGRAMS: frozenset[str] = frozenset(
+    {
+        "的是",
+        "可以",
+        "已经",
+        "一个",
+        "这个",
+        "那个",
+        "什么",
+        "怎么",
+        "没有",
+        "不是",
+        "就是",
+        "还是",
+        "但是",
+        "因为",
+        "所以",
+        "如果",
+        "时候",
+        "一下",
+        "现在",
+        "然后",
+        "其实",
+        "目前",
+        "最近",
+        "今天",
+        "明天",
+        "昨天",
+        "我们",
+        "你们",
+        "他们",
+        "自己",
+        "知道",
+        "觉得",
+        "需要",
+        "应该",
+        "可能",
+        "或者",
+        "以及",
+        "关于",
+        "进行",
+        "使用",
+        "这样",
+        "那样",
+        "这么",
+        "那么",
+        "一些",
+        "这里",
+        "那里",
+        "好的",
+        "收到",
+        "明白",
+        "哈哈",
+        "谢谢",
+        "请问",
+        "帮我",
+        "看看",
+    }
+)
+
+SCORE_SATURATION_KNEE = 0.85
+SCORE_SATURATION_CEILING = 0.998
+LEXICAL_LENGTH_REF_TERMS = 120.0
+LEXICAL_LENGTH_DAMP_ALPHA = 0.30
+
 
 class VaultError(Exception):
     """Raised on decryption failure or context mismatch."""
@@ -252,10 +324,92 @@ def decode_b64_vector(raw_b64: str | None) -> bytes | None:
     return decoded if is_semantic_blob(decoded) else None
 
 
-def lexical_overlap_norm(overlap: int, query_term_count: int, *, cap: int = 6) -> float:
+def _lexical_term_weight(term: str) -> float:
+    """Assign discriminative weight to an extracted token (ASCII > CJK bigram > unigram)."""
+    if not term:
+        return 0.0
+    if term.isascii():
+        return 1.8 if len(term) >= 3 else 1.2
+    if len(term) >= 2:
+        if term in _CJK_GLUE_BIGRAMS or all(ch in _CJK_STOP_UNIGRAMS for ch in term):
+            return 0.25
+        if any(ch in _CJK_STOP_UNIGRAMS for ch in term):
+            return 0.60
+        return 1.6
+    if term in _CJK_STOP_UNIGRAMS:
+        return 0.12
+    return 0.45
+
+
+def _length_dampen(score: float, doc_term_count: int | None) -> float:
+    """Apply smooth BM25-inspired length normalization to prevent long docs from inflating."""
+    if doc_term_count is None or doc_term_count <= LEXICAL_LENGTH_REF_TERMS:
+        return score
+    excess_ratio = (float(doc_term_count) - LEXICAL_LENGTH_REF_TERMS) / LEXICAL_LENGTH_REF_TERMS
+    return score / (1.0 + LEXICAL_LENGTH_DAMP_ALPHA * math.log1p(excess_ratio))
+
+
+def lexical_overlap_norm(
+    overlap: int,
+    query_term_count: int,
+    *,
+    cap: int = 12,
+    doc_term_count: int | None = None,
+) -> float:
+    """Smooth, length-aware lexical overlap normalization without early cap=6 saturation."""
     if query_term_count <= 0 or overlap <= 0:
         return 0.0
-    return min(1.0, overlap / max(1, min(query_term_count, cap)))
+    eff_cap = max(1, int(cap))
+    eff_denom = min(query_term_count, eff_cap) + 0.5 * max(0, query_term_count - eff_cap)
+    score = min(1.0, overlap / max(1.0, eff_denom))
+    score = _length_dampen(score, doc_term_count)
+    return max(0.0, min(1.0, score))
+
+
+def weighted_lexical_overlap_norm(
+    query_terms: set[str] | frozenset[str],
+    doc_terms: set[str] | frozenset[str],
+    *,
+    doc_term_count: int | None = None,
+    cap_weight: float = 18.0,
+) -> float:
+    """Stopword/glue-dampened, length-normalized query coverage in ``[0.0, 1.0]``."""
+    if not query_terms or not doc_terms:
+        return 0.0
+    matched = query_terms & doc_terms
+    if not matched:
+        return 0.0
+    q_total = sum(_lexical_term_weight(t) for t in query_terms)
+    if q_total <= 0.0:
+        return 0.0
+    m_weight = sum(_lexical_term_weight(t) for t in matched)
+    eff_cap = max(1.0, float(cap_weight))
+    eff_denom = min(q_total, eff_cap) + 0.5 * max(0.0, q_total - eff_cap)
+    score = min(1.0, m_weight / max(1e-6, eff_denom))
+    dl = len(doc_terms) if doc_term_count is None else int(doc_term_count)
+    score = _length_dampen(score, dl)
+    return max(0.0, min(1.0, score))
+
+
+def calibrate_score(
+    raw: float,
+    *,
+    knee: float = SCORE_SATURATION_KNEE,
+    ceiling: float = SCORE_SATURATION_CEILING,
+) -> float:
+    """Map raw scores into ``[0, ceiling)``: linear up to ``knee``, C1 smooth saturation above.
+
+    Preserves strict monotonic ranking across high-scoring Top-K hits instead of pinning them
+    to ``1.0000``.
+    """
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    if val <= knee:
+        return val
+    headroom = max(1e-6, ceiling - knee)
+    excess = val - knee
+    return knee + headroom * (1.0 - math.exp(-excess / headroom))
 
 
 def resolve_vector_similarity(
@@ -288,6 +442,7 @@ def hybrid_score(
     heat: int = 0,
     heat_step: float = 0.005,
     heat_cap: int = 10,
+    soft_cap: bool = True,
 ) -> float:
     sim = max(0.0, float(vec_sim)) if math.isfinite(vec_sim) else 0.0
     lex = max(0.0, min(1.0, float(lex_norm))) if math.isfinite(lex_norm) else 0.0
@@ -302,4 +457,5 @@ def hybrid_score(
         age = max(0.0, float(age_seconds)) if math.isfinite(age_seconds) else 0.0
         recency_bonus = recency_weight * math.exp(-age / decay_seconds)
     heat_bonus = min(int(heat), int(heat_cap)) * heat_step if heat > 0 and heat_step > 0 else 0.0
-    return min(1.0, max(0.0, base + recency_bonus + heat_bonus))
+    raw = max(0.0, base + recency_bonus + heat_bonus)
+    return calibrate_score(raw) if soft_cap else min(1.0, raw)

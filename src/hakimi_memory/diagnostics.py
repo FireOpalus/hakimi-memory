@@ -846,6 +846,11 @@ class MemoryDiagnostics:
             ),
             ("episodes", "SELECT vector_kind, COUNT(*) AS c FROM episodes GROUP BY vector_kind"),
             ("events", "SELECT vector_kind, COUNT(*) AS c FROM events GROUP BY vector_kind"),
+            (
+                "notebook",
+                "SELECT vector_kind, COUNT(*) AS c FROM notebook_entries GROUP BY vector_kind",
+            ),
+            ("notes", "SELECT vector_kind, COUNT(*) AS c FROM notes_docs GROUP BY vector_kind"),
         )
         total_all = 0
         sem_all = 0
