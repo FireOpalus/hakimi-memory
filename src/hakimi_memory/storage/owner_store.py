@@ -16,10 +16,35 @@ from ..config import Settings
 from ..vault import Vault, is_semantic_blob, seal_vector_blob, try_open_vector_blob
 from .owner_events import OwnerEventsMixin, _bump_cursor
 from .owner_knowledge import OwnerKnowledgeMixin
-from .owner_schema import OWNER_SCHEMA_STATEMENTS
+from .owner_schema import OWNER_POST_MIGRATION_STATEMENTS, OWNER_SCHEMA_STATEMENTS
 from .sqlite_util import ensure_private_db_file, open_sqlite
 
 MAX_PENDING_OWNER_LEDGER = 100
+
+
+def sample_head_tail_text(
+    text: str,
+    *,
+    max_chars: int = 1500,
+    head_chars: int = 1000,
+    tail_chars: int = 500,
+) -> str:
+    """Preserve opening context and closing conclusions when sampling long text."""
+    raw = "" if text is None else str(text)
+    limit = max(0, int(max_chars))
+    if limit == 0:
+        return ""
+    if len(raw) <= limit:
+        return raw
+    h = max(0, int(head_chars))
+    t = max(0, int(tail_chars))
+    if h == 0 and t == 0:
+        return raw[:limit]
+    if t == 0:
+        return raw[:h]
+    if h == 0:
+        return raw[-t:]
+    return f"{raw[:h]}\n...\n{raw[-t:]}"
 
 
 class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
@@ -63,6 +88,18 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
             root=self.s.memory_data_dir,
         )
 
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        """Idempotently add missing columns on pre-existing owner.sqlite3 databases."""
+        for table in ("notebook_entries", "notes_docs"):
+            cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "vector_blob" not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN vector_blob BLOB")
+            if "vector_kind" not in cols:
+                conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN vector_kind TEXT NOT NULL DEFAULT 'none'"
+                )
+
     def _ensure_initialized(self) -> None:
         if self._initialized and self.db_path.exists():
             return
@@ -74,6 +111,9 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 for stmt in OWNER_SCHEMA_STATEMENTS:
+                    conn.execute(stmt)
+                self._migrate_schema(conn)
+                for stmt in OWNER_POST_MIGRATION_STATEMENTS:
                     conn.execute(stmt)
                 conn.execute("COMMIT")
             except BaseException:
@@ -697,8 +737,18 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
             ).fetchone()
             ent_cnt = int(conn.execute("SELECT COUNT(*) FROM fact_entities").fetchone()[0])
             link_cnt = int(conn.execute("SELECT COUNT(*) FROM fact_links").fetchone()[0])
-            nb_cnt = int(conn.execute("SELECT COUNT(*) FROM notebook_entries").fetchone()[0])
-            notes_cnt = int(conn.execute("SELECT COUNT(*) FROM notes_docs").fetchone()[0])
+            nb_row = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "COALESCE(SUM(CASE WHEN vector_kind='semantic' THEN 1 ELSE 0 END), 0) AS sem "
+                "FROM notebook_entries"
+            ).fetchone()
+            notes_row = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "COALESCE(SUM(CASE WHEN vector_kind='semantic' THEN 1 ELSE 0 END), 0) AS sem "
+                "FROM notes_docs"
+            ).fetchone()
+            nb_cnt = int(nb_row["total"] or 0)
+            notes_cnt = int(notes_row["total"] or 0)
             cursor = int(
                 conn.execute("SELECT value FROM meta_state WHERE key='cursor'").fetchone()["value"]
             )
@@ -728,6 +778,8 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                 "events": round(int(ev_row["sem"] or 0) / ev_total, 4) if ev_total else 1.0,
                 "episodes": round(int(ep_row["sem"] or 0) / ep_total, 4) if ep_total else 1.0,
                 "facts": round(int(fact_row["sem"] or 0) / fact_total, 4) if fact_total else 1.0,
+                "notebook": round(int(nb_row["sem"] or 0) / nb_cnt, 4) if nb_cnt else 1.0,
+                "notes": round(int(notes_row["sem"] or 0) / notes_cnt, 4) if notes_cnt else 1.0,
             },
             "archive_threshold": self.s.archive_threshold,
             "archive_batch_size": self.s.archive_batch_size,
@@ -743,14 +795,59 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
     def select_backfill_candidates(self, *, limit: int = 32) -> list[tuple[str, str, str]]:
         """Return [(layer, item_id, text_to_embed)] needing E1 semantic vectors."""
         self._ensure_initialized()
+        if limit <= 0:
+            return []
         out: list[tuple[str, str, str]] = []
         conn = self._connect(readonly=True)
         try:
             for r in conn.execute(
+                "SELECT id, payload_blob FROM notebook_entries WHERE vector_kind!='semantic' "
+                "ORDER BY pinned DESC, sort_order ASC, updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall():
+                data = self.vault.open(f"owner:notebook:{r['id']}", r["payload_blob"])
+                txt = " ".join(
+                    p
+                    for p in (
+                        str(data.get("title") or "").strip(),
+                        " ".join(str(t) for t in (data.get("tags") or ())).strip(),
+                        str(data.get("content") or "").strip(),
+                    )
+                    if p
+                )[:6000]
+                if txt:
+                    out.append(("notebook", str(r["id"]), txt))
+                if len(out) >= limit:
+                    return out
+
+            rem = limit - len(out)
+            for r in conn.execute(
+                "SELECT id, slug, category, payload_blob FROM notes_docs "
+                "WHERE vector_kind!='semantic' ORDER BY updated_at DESC LIMIT ?",
+                (rem,),
+            ).fetchall():
+                data = self.vault.open(f"owner:note:{r['id']}", r["payload_blob"])
+                txt = " ".join(
+                    p
+                    for p in (
+                        str(data.get("title") or r["slug"] or "").strip(),
+                        str(r["category"] or "").strip(),
+                        " ".join(str(t) for t in (data.get("tags") or ())).strip(),
+                        str(data.get("content") or "").strip(),
+                    )
+                    if p
+                )[:6000]
+                if txt:
+                    out.append(("notes", str(r["id"]), txt))
+                if len(out) >= limit:
+                    return out
+
+            rem = limit - len(out)
+            for r in conn.execute(
                 "SELECT id, payload_blob FROM semantic_facts "
                 "WHERE superseded_by IS NULL AND vector_kind!='semantic' "
                 "ORDER BY updated_at DESC LIMIT ?",
-                (limit,),
+                (rem,),
             ).fetchall():
                 data = self.vault.open(f"owner-memory:e:{r['id']}", r["payload_blob"])
                 txt = " ".join(
@@ -796,8 +893,8 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
             ).fetchall():
                 data = self.vault.open(f"owner:event:{r['id']}", r["payload_blob"])
                 dlg = data.get("dialogue") or {}
-                u_part = str(dlg.get("user", ""))[:1500]
-                a_part = str(dlg.get("assistant", ""))[:1500]
+                u_part = sample_head_tail_text(str(dlg.get("user", "")))
+                a_part = sample_head_tail_text(str(dlg.get("assistant", "")))
                 txt = f"{data.get('tag', '')} {u_part} {a_part}".strip()
                 if txt:
                     out.append(("events", str(r["id"]), txt))

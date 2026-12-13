@@ -88,6 +88,8 @@ OWNER_SCHEMA_STATEMENTS: tuple[str, ...] = (
         sort_order INTEGER NOT NULL DEFAULT 1000,
         payload_blob BLOB NOT NULL,
         content_sha256 TEXT NOT NULL,
+        vector_blob BLOB,
+        vector_kind TEXT NOT NULL DEFAULT 'none',
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL
     )
@@ -111,6 +113,8 @@ OWNER_SCHEMA_STATEMENTS: tuple[str, ...] = (
         category TEXT NOT NULL DEFAULT 'general',
         payload_blob BLOB NOT NULL,
         content_sha256 TEXT NOT NULL,
+        vector_blob BLOB,
+        vector_kind TEXT NOT NULL DEFAULT 'none',
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL
     )
@@ -263,4 +267,11 @@ OWNER_SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at REAL NOT NULL
     )
     """,
+)
+
+# Indexes on columns added by idempotent ALTER TABLE migrations for pre-existing DBs.
+OWNER_POST_MIGRATION_STATEMENTS: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_notebook_vkind "
+    "ON notebook_entries(vector_kind, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_notes_vkind ON notes_docs(vector_kind, updated_at DESC)",
 )

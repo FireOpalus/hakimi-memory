@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,9 @@ class EmbeddingService:
         vertex_client: Any = None,
         developer_client: Any = None,
         timeout: float = 20.0,
+        query_cache_ttl: float = 600.0,
+        query_cache_max: int = 256,
+        monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         self.s = settings
         self.owner = owner_store
@@ -48,9 +51,15 @@ class EmbeddingService:
         self._vertex_cooldown_until = 0.0
         self._dev_cooldown_until = 0.0
         self._sem = asyncio.Semaphore(4)
-        # In-memory LRU cache for Zone 1 (strictly NEVER touches Zone 2 owner.sqlite3!)
+        # In-memory LRU cache for Zone 1 documents (strictly NEVER touches Zone 2 owner.sqlite3!)
         self._mem_cache: OrderedDict[str, bytes] = OrderedDict()
         self._mem_cache_max = 512
+        # Dedicated in-memory TTL LRU cache for RETRIEVAL_QUERY (NEVER written to owner.sqlite3
+        # or mixed with document caches; safe across zones).
+        self._query_cache: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
+        self._query_cache_ttl = max(0.0, float(query_cache_ttl))
+        self._query_cache_max = max(1, int(query_cache_max))
+        self._monotonic_clock = monotonic_clock
 
     def _make_transport(self) -> httpx.AsyncClient:
         proxy = self.s.effective_proxy_url
@@ -173,6 +182,46 @@ class EmbeddingService:
             out.append(None)
         return out
 
+    def _now_monotonic(self) -> float:
+        return (
+            float(self._monotonic_clock())
+            if self._monotonic_clock is not None
+            else time.monotonic()
+        )
+
+    def _query_cache_key(self, text: str, task_type: str) -> str:
+        raw = f"{self.s.embedding_model}:{self.s.embedding_dim}:{task_type}:{text}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _query_cache_get(self, qkey: str) -> bytes | None:
+        if self._query_cache_ttl <= 0.0:
+            self._query_cache.clear()
+            return None
+        entry = self._query_cache.get(qkey)
+        if entry is None:
+            return None
+        expires_at, blob = entry
+        if self._now_monotonic() >= expires_at:
+            self._query_cache.pop(qkey, None)
+            return None
+        self._query_cache.move_to_end(qkey)
+        return blob
+
+    def _query_cache_put(self, qkey: str, blob: bytes) -> None:
+        if self._query_cache_ttl <= 0.0 or not is_semantic_blob(blob):
+            return
+        now = self._now_monotonic()
+        while self._query_cache:
+            oldest_key, (oldest_exp, _) = next(iter(self._query_cache.items()))
+            if now >= oldest_exp:
+                self._query_cache.pop(oldest_key, None)
+            else:
+                break
+        self._query_cache[qkey] = (now + self._query_cache_ttl, blob)
+        self._query_cache.move_to_end(qkey)
+        while len(self._query_cache) > self._query_cache_max:
+            self._query_cache.popitem(last=False)
+
     def _mem_cache_get(self, chash: str) -> bytes | None:
         val = self._mem_cache.get(chash)
         if val is not None:
@@ -196,6 +245,7 @@ class EmbeddingService:
         if not items:
             return []
         self._ensure_clients()
+        is_query = str(task_type or "").strip().upper() == "RETRIEVAL_QUERY"
         results: list[bytes | None] = [None] * len(items)
         missing_indices: list[int] = []
         missing_texts: list[str] = []
@@ -204,19 +254,26 @@ class EmbeddingService:
         for idx, text in enumerate(items):
             if not text:
                 continue
-            chash = self._hash_key(text, task_type)
-            if use_owner_cache and self.owner is not None:
-                cached = self.owner.get_cached_embedding(
-                    chash, model=self.s.embedding_model, dim=self.s.embedding_dim
-                )
-                if is_semantic_blob(cached):
-                    results[idx] = cached
+            if is_query:
+                chash = self._query_cache_key(text, task_type)
+                cached_q = self._query_cache_get(chash)
+                if is_semantic_blob(cached_q):
+                    results[idx] = cached_q
                     continue
-            elif not use_owner_cache:
-                cached_mem = self._mem_cache_get(chash)
-                if is_semantic_blob(cached_mem):
-                    results[idx] = cached_mem
-                    continue
+            else:
+                chash = self._hash_key(text, task_type)
+                if use_owner_cache and self.owner is not None:
+                    cached = self.owner.get_cached_embedding(
+                        chash, model=self.s.embedding_model, dim=self.s.embedding_dim
+                    )
+                    if is_semantic_blob(cached):
+                        results[idx] = cached
+                        continue
+                elif not use_owner_cache:
+                    cached_mem = self._mem_cache_get(chash)
+                    if is_semantic_blob(cached_mem):
+                        results[idx] = cached_mem
+                        continue
             missing_indices.append(idx)
             missing_texts.append(text)
             missing_hashes.append(chash)
@@ -224,7 +281,7 @@ class EmbeddingService:
         if not missing_texts:
             return results
 
-        now = time.monotonic()
+        now = self._now_monotonic()
         blobs: list[bytes | None] | None = None
         async with self._sem:
             if self._vertex_client is not None and now >= self._vertex_cooldown_until:
@@ -232,20 +289,22 @@ class EmbeddingService:
                     blobs = await self._call_client(self._vertex_client, missing_texts, task_type)
                 except Exception as exc:
                     log.warning("event=vertex_embed_failed exc=%s", type(exc).__name__)
-                    self._vertex_cooldown_until = time.monotonic() + 30.0
+                    self._vertex_cooldown_until = self._now_monotonic() + 30.0
             if blobs is None and self._dev_client is not None and now >= self._dev_cooldown_until:
                 try:
                     blobs = await self._call_client(self._dev_client, missing_texts, task_type)
                 except Exception as exc:
                     log.warning("event=dev_embed_failed exc=%s", type(exc).__name__)
-                    self._dev_cooldown_until = time.monotonic() + 30.0
+                    self._dev_cooldown_until = self._now_monotonic() + 30.0
 
         if blobs:
             for idx, chash, blob in zip(missing_indices, missing_hashes, blobs, strict=False):
                 if is_semantic_blob(blob):
                     results[idx] = blob
                     if blob is not None:
-                        if use_owner_cache and self.owner is not None:
+                        if is_query:
+                            self._query_cache_put(chash, blob)
+                        elif use_owner_cache and self.owner is not None:
                             self.owner.put_cached_embedding(
                                 chash,
                                 model=self.s.embedding_model,

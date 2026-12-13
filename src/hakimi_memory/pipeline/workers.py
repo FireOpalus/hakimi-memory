@@ -83,6 +83,10 @@ class BackgroundSupervisor:
                 ok = self.owner.update_episode_vector(item_id, blob)
             elif layer == "events":
                 ok = self.owner.update_event_vector(item_id, blob)
+            elif layer == "notebook":
+                ok = self.owner.update_notebook_vector(item_id, blob)
+            elif layer == "notes":
+                ok = self.owner.update_note_vector(item_id, blob)
             if ok:
                 updated += 1
         return updated

@@ -38,6 +38,11 @@ class OwnerKnowledgeMixin:
     def _decode_notebook_row(self, row: sqlite3.Row) -> dict[str, Any]:
         nid = str(row["id"])
         data = self.vault.open(f"owner:notebook:{nid}", row["payload_blob"])
+        vkind = (
+            str(row["vector_kind"])
+            if "vector_kind" in row.keys() and row["vector_kind"]
+            else "none"
+        )
         return {
             "id": nid,
             "dedupe_key": row["dedupe_key"],
@@ -50,6 +55,7 @@ class OwnerKnowledgeMixin:
             "source_client": str(data.get("source_client") or ""),
             "original_heading": str(data.get("original_heading") or ""),
             "content_sha256": str(row["content_sha256"]),
+            "vector_kind": vkind,
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),
         }
@@ -66,6 +72,7 @@ class OwnerKnowledgeMixin:
         dedupe_key: str | None = None,
         source_client: str = "",
         original_heading: str = "",
+        embedding: bytes | None = None,
         created_at: float | None = None,
     ) -> dict[str, Any]:
         self._ensure_initialized()
@@ -106,12 +113,35 @@ class OwnerKnowledgeMixin:
                     f"owner:notebook_rev:{rev_id}",
                     {**payload, "section": section, "reason": "created"},
                 )
+                if is_semantic_blob(embedding):
+                    vblob: bytes | None = seal_vector_blob(
+                        self.vault,
+                        f"owner:notebook_vec:{nid}",
+                        bytes(embedding),  # type: ignore[arg-type]
+                    )
+                    vkind = "semantic"
+                else:
+                    vblob = None
+                    vkind = "none"
                 conn.execute(
                     "INSERT INTO notebook_entries("
                     "id, dedupe_key, section, pinned, sort_order, "
-                    "payload_blob, content_sha256, created_at, updated_at"
-                    ") VALUES (?,?,?,?,?,?,?,?,?)",
-                    (nid, dk, section, int(bool(pinned)), int(sort_order), blob, sha, now, now),
+                    "payload_blob, content_sha256, vector_blob, vector_kind, "
+                    "created_at, updated_at"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        nid,
+                        dk,
+                        section,
+                        int(bool(pinned)),
+                        int(sort_order),
+                        blob,
+                        sha,
+                        vblob,
+                        vkind,
+                        now,
+                        now,
+                    ),
                 )
                 conn.execute(
                     "INSERT INTO notebook_revisions(id, entry_id, payload_blob, created_at) "
@@ -140,6 +170,7 @@ class OwnerKnowledgeMixin:
         tags: Sequence[str] | None = None,
         pinned: bool | None = None,
         reason: str = "updated",
+        embedding: bytes | None = None,
     ) -> dict[str, Any]:
         self._ensure_initialized()
         if section is not None and section not in VALID_NOTEBOOK_SECTIONS:
@@ -169,6 +200,11 @@ class OwnerKnowledgeMixin:
                     )
                 )
                 sha = hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+                text_changed = (
+                    sha != str(row["content_sha256"])
+                    or new_title != cur["title"]
+                    or new_tags != cur["tags"]
+                )
                 payload = {
                     "title": new_title,
                     "content": new_content,
@@ -193,12 +229,32 @@ class OwnerKnowledgeMixin:
                     (rev_id, entry_id, rev_blob, now),
                 )
                 blob = self.vault.seal(f"owner:notebook:{entry_id}", payload)
-                conn.execute(
-                    "UPDATE notebook_entries SET section=?, pinned=?, "
-                    "payload_blob=?, content_sha256=?, updated_at=? "
-                    "WHERE id=?",
-                    (new_section, int(new_pinned), blob, sha, now, entry_id),
-                )
+                if is_semantic_blob(embedding):
+                    vblob = seal_vector_blob(
+                        self.vault,
+                        f"owner:notebook_vec:{entry_id}",
+                        bytes(embedding),  # type: ignore[arg-type]
+                    )
+                    conn.execute(
+                        "UPDATE notebook_entries SET section=?, pinned=?, "
+                        "payload_blob=?, content_sha256=?, vector_blob=?, "
+                        "vector_kind='semantic', updated_at=? WHERE id=?",
+                        (new_section, int(new_pinned), blob, sha, vblob, now, entry_id),
+                    )
+                elif text_changed:
+                    conn.execute(
+                        "UPDATE notebook_entries SET section=?, pinned=?, "
+                        "payload_blob=?, content_sha256=?, vector_blob=NULL, "
+                        "vector_kind='none', updated_at=? WHERE id=?",
+                        (new_section, int(new_pinned), blob, sha, now, entry_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE notebook_entries SET section=?, pinned=?, "
+                        "payload_blob=?, content_sha256=?, updated_at=? "
+                        "WHERE id=?",
+                        (new_section, int(new_pinned), blob, sha, now, entry_id),
+                    )
                 _bump_cursor(conn)
                 updated_row = conn.execute(
                     "SELECT * FROM notebook_entries WHERE id=?", (entry_id,)
@@ -284,6 +340,53 @@ class OwnerKnowledgeMixin:
             items = [e for e in items if any(needle == t.casefold() for t in e["tags"])]
         return items
 
+    def load_all_notebook_vectors(self) -> list[tuple[dict[str, Any], bytes | None]]:
+        self._ensure_initialized()
+        conn = self._connect(readonly=True)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM notebook_entries ORDER BY sort_order ASC, created_at ASC"
+            ).fetchall()
+            out: list[tuple[dict[str, Any], bytes | None]] = []
+            for r in rows:
+                entry = self._decode_notebook_row(r)
+                vec = try_open_vector_blob(
+                    self.vault, f"owner:notebook_vec:{entry['id']}", r["vector_blob"]
+                )
+                out.append((entry, vec))
+            return out
+        finally:
+            conn.close()
+
+    def update_notebook_vector(self, entry_id: str, raw_vec: bytes) -> bool:
+        if not is_semantic_blob(raw_vec):
+            return False
+        eid = str(entry_id or "").strip()
+        if not eid:
+            return False
+        self._ensure_initialized()
+        with self._lock:  # type: ignore[attr-defined]
+            conn = self._connect(readonly=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                vblob = seal_vector_blob(self.vault, f"owner:notebook_vec:{eid}", raw_vec)
+                cur = conn.execute(
+                    "UPDATE notebook_entries SET vector_blob=?, vector_kind='semantic' WHERE id=?",
+                    (vblob, eid),
+                )
+                ok = int(cur.rowcount or 0) > 0
+                if ok:
+                    _bump_cursor(conn)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        if ok:
+            self._on_mutation("notebook", eid)
+        return ok
+
     def render_notebook_markdown(self, *, include_index: bool = False) -> str:
         entries = self.list_notebook_entries()
         lines = [
@@ -361,6 +464,11 @@ class OwnerKnowledgeMixin:
     def _decode_note_row(self, row: sqlite3.Row) -> dict[str, Any]:
         did = str(row["id"])
         data = self.vault.open(f"owner:note:{did}", row["payload_blob"])
+        vkind = (
+            str(row["vector_kind"])
+            if "vector_kind" in row.keys() and row["vector_kind"]
+            else "none"
+        )
         return {
             "id": did,
             "slug": str(row["slug"]),
@@ -370,6 +478,7 @@ class OwnerKnowledgeMixin:
             "tags": list(data.get("tags") or []),
             "source_client": str(data.get("source_client") or ""),
             "content_sha256": str(row["content_sha256"]),
+            "vector_kind": vkind,
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),
         }
@@ -384,6 +493,7 @@ class OwnerKnowledgeMixin:
         tags: Sequence[str] = (),
         mode: str = "append",
         source_client: str = "",
+        embedding: bytes | None = None,
         created_at: float | None = None,
     ) -> dict[str, Any]:
         self._ensure_initialized()
@@ -412,8 +522,15 @@ class OwnerKnowledgeMixin:
                         else (cur["content"].rstrip() + "\n\n" + content.lstrip())
                     )
                     new_title = title.strip() or cur["title"]
+                    new_category = category or cur["category"]
                     merged_tags = list(dict.fromkeys([*cur["tags"], *clean_tags]))
                     sha = hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+                    text_changed = (
+                        sha != str(existing["content_sha256"])
+                        or new_title != cur["title"]
+                        or new_category != cur["category"]
+                        or merged_tags != cur["tags"]
+                    )
                     rev_blob = self.vault.seal(
                         f"owner:note_rev:{rev_id}",
                         {"title": cur["title"], "content": cur["content"], "tags": cur["tags"]},
@@ -430,11 +547,31 @@ class OwnerKnowledgeMixin:
                         "source_client": source_client or cur["source_client"],
                     }
                     blob = self.vault.seal(f"owner:note:{did}", payload)
-                    conn.execute(
-                        "UPDATE notes_docs SET category=?, payload_blob=?, "
-                        "content_sha256=?, updated_at=? WHERE id=?",
-                        (category or cur["category"], blob, sha, now, did),
-                    )
+                    if is_semantic_blob(embedding):
+                        vblob = seal_vector_blob(
+                            self.vault,
+                            f"owner:note_vec:{did}",
+                            bytes(embedding),  # type: ignore[arg-type]
+                        )
+                        conn.execute(
+                            "UPDATE notes_docs SET category=?, payload_blob=?, "
+                            "content_sha256=?, vector_blob=?, vector_kind='semantic', "
+                            "updated_at=? WHERE id=?",
+                            (new_category, blob, sha, vblob, now, did),
+                        )
+                    elif text_changed:
+                        conn.execute(
+                            "UPDATE notes_docs SET category=?, payload_blob=?, "
+                            "content_sha256=?, vector_blob=NULL, vector_kind='none', "
+                            "updated_at=? WHERE id=?",
+                            (new_category, blob, sha, now, did),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE notes_docs SET category=?, payload_blob=?, "
+                            "content_sha256=?, updated_at=? WHERE id=?",
+                            (new_category, blob, sha, now, did),
+                        )
                     created = False
                 else:
                     did = f"doc_{uuid.uuid4().hex[:20]}"
@@ -447,11 +584,31 @@ class OwnerKnowledgeMixin:
                     }
                     blob = self.vault.seal(f"owner:note:{did}", payload)
                     rev_blob = self.vault.seal(f"owner:note_rev:{rev_id}", payload)
+                    if is_semantic_blob(embedding):
+                        vblob_ins: bytes | None = seal_vector_blob(
+                            self.vault,
+                            f"owner:note_vec:{did}",
+                            bytes(embedding),  # type: ignore[arg-type]
+                        )
+                        vkind_ins = "semantic"
+                    else:
+                        vblob_ins = None
+                        vkind_ins = "none"
                     conn.execute(
                         "INSERT INTO notes_docs(id, slug, category, payload_blob, "
-                        "content_sha256, created_at, updated_at) "
-                        "VALUES (?,?,?,?,?,?,?)",
-                        (did, clean_slug, category or "general", blob, sha, now, now),
+                        "content_sha256, vector_blob, vector_kind, created_at, updated_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)",
+                        (
+                            did,
+                            clean_slug,
+                            category or "general",
+                            blob,
+                            sha,
+                            vblob_ins,
+                            vkind_ins,
+                            now,
+                            now,
+                        ),
                     )
                     conn.execute(
                         "INSERT INTO notes_revisions(id, doc_id, payload_blob, created_at) "
@@ -500,6 +657,60 @@ class OwnerKnowledgeMixin:
             return self._decode_note_row(row) if row is not None else None
         finally:
             conn.close()
+
+    def load_all_notes_vectors(self) -> list[tuple[dict[str, Any], bytes | None]]:
+        self._ensure_initialized()
+        conn = self._connect(readonly=True)
+        try:
+            rows = conn.execute("SELECT * FROM notes_docs ORDER BY updated_at DESC").fetchall()
+            out: list[tuple[dict[str, Any], bytes | None]] = []
+            for r in rows:
+                doc = self._decode_note_row(r)
+                vec = try_open_vector_blob(
+                    self.vault, f"owner:note_vec:{doc['id']}", r["vector_blob"]
+                )
+                out.append((doc, vec))
+            return out
+        finally:
+            conn.close()
+
+    def update_note_vector(self, doc_id_or_slug: str, raw_vec: bytes) -> bool:
+        if not is_semantic_blob(raw_vec):
+            return False
+        target = str(doc_id_or_slug or "").strip()
+        if not target:
+            return False
+        self._ensure_initialized()
+        resolved_id: str | None = None
+        with self._lock:  # type: ignore[attr-defined]
+            conn = self._connect(readonly=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT id FROM notes_docs WHERE id=? OR slug=?",
+                    (target, target),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return False
+                resolved_id = str(row["id"])
+                vblob = seal_vector_blob(self.vault, f"owner:note_vec:{resolved_id}", raw_vec)
+                cur = conn.execute(
+                    "UPDATE notes_docs SET vector_blob=?, vector_kind='semantic' WHERE id=?",
+                    (vblob, resolved_id),
+                )
+                ok = int(cur.rowcount or 0) > 0
+                if ok:
+                    _bump_cursor(conn)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        if ok and resolved_id is not None:
+            self._on_mutation("notes", resolved_id)
+        return ok
 
     # ------------------------------------------------------------------
     # Layer 2: Bi-temporal Semantic Facts + 1-Hop Entity Graph
