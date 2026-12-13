@@ -11,8 +11,10 @@ Security invariant (audit #10):
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import random
 import time
 import uuid
 from dataclasses import dataclass
@@ -21,12 +23,71 @@ from typing import Any, Literal, Protocol
 
 import httpx
 from google import genai
+from google.auth import exceptions as auth_exceptions
+from google.genai import errors as genai_errors
 from google.genai import types
 from google.oauth2 import service_account
 
 from ..config import Settings
 
 log = logging.getLogger("hakimi_memory.llm_router")
+
+VERTEX_RETRY_MAX_ATTEMPTS = 3
+VERTEX_RETRY_INITIAL_DELAY_SECONDS = 1.0
+VERTEX_RETRY_BACKOFF_MULTIPLIER = 2.0
+VERTEX_RETRY_MAX_DELAY_SECONDS = 8.0
+VERTEX_RETRY_JITTER_MAX_SECONDS = 0.5
+VERTEX_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+VERTEX_RETRYABLE_STATUS_NAMES: frozenset[str] = frozenset(
+    {"UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED", "INTERNAL"}
+)
+
+
+def _extract_http_status(exc: BaseException) -> int | None:
+    """Best-effort numeric HTTP status extraction from genai/httpx errors."""
+    if isinstance(exc, genai_errors.APIError):
+        code = getattr(exc, "code", None)
+        if isinstance(code, int) and code > 0:
+            return code
+        resp = getattr(exc, "response", None)
+        resp_code = getattr(resp, "status_code", None)
+        if isinstance(resp_code, int) and resp_code > 0:
+            return resp_code
+        return None
+    if isinstance(exc, httpx.HTTPStatusError):
+        resp_code = getattr(exc.response, "status_code", None)
+        if isinstance(resp_code, int) and resp_code > 0:
+            return resp_code
+    return None
+
+
+def _is_retryable_vertex_error(exc: BaseException) -> bool:
+    """Return True only for transient network/timeout/rate-limit/5xx Vertex failures."""
+    if isinstance(exc, httpx.UnsupportedProtocol):
+        return False
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            ConnectionError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+            auth_exceptions.TransportError,
+        ),
+    ):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        status_code = _extract_http_status(exc)
+        return status_code in VERTEX_RETRYABLE_STATUS_CODES
+    if isinstance(exc, genai_errors.APIError):
+        status_code = _extract_http_status(exc)
+        if status_code is not None:
+            return status_code in VERTEX_RETRYABLE_STATUS_CODES
+        if isinstance(exc, genai_errors.ServerError):
+            return True
+        status_name = str(getattr(exc, "status", "") or "").strip().upper()
+        return status_name in VERTEX_RETRYABLE_STATUS_NAMES
+    return False
 
 
 class LLMProviderError(Exception):
@@ -175,13 +236,32 @@ class VertexGeminiProvider:
         *,
         client: Any = None,
         timeout_seconds: float = 90.0,
+        max_attempts: int = VERTEX_RETRY_MAX_ATTEMPTS,
+        retry_initial_delay: float = VERTEX_RETRY_INITIAL_DELAY_SECONDS,
+        retry_backoff_multiplier: float = VERTEX_RETRY_BACKOFF_MULTIPLIER,
+        retry_max_delay: float = VERTEX_RETRY_MAX_DELAY_SECONDS,
+        retry_jitter_max: float = VERTEX_RETRY_JITTER_MAX_SECONDS,
     ) -> None:
         self.s = settings
         self.timeout_seconds = float(timeout_seconds)
+        self.max_attempts = max(1, int(max_attempts))
+        self.retry_initial_delay = max(0.0, float(retry_initial_delay))
+        self.retry_backoff_multiplier = max(1.0, float(retry_backoff_multiplier))
+        self.retry_max_delay = max(0.0, float(retry_max_delay))
+        self.retry_jitter_max = max(0.0, float(retry_jitter_max))
         self._injected_client = client
         self._client: Any = None
         self._transport: httpx.AsyncClient | None = None
         self._built = False
+
+    def _compute_retry_delay(self, attempt: int) -> float:
+        """Bounded exponential backoff + small additive jitter for 1-indexed attempt."""
+        base = min(
+            self.retry_max_delay,
+            self.retry_initial_delay * (self.retry_backoff_multiplier ** max(0, attempt - 1)),
+        )
+        jitter = random.uniform(0.0, self.retry_jitter_max) if self.retry_jitter_max > 0.0 else 0.0
+        return base + jitter
 
     def _build_client(self) -> Any:
         if self._injected_client is not None:
@@ -214,6 +294,7 @@ class VertexGeminiProvider:
                         location=location,
                         http_options={
                             "timeout": int(self.timeout_seconds * 1000),
+                            # Keep SDK retries disabled; generate_json() owns bounded async retries.
                             "retry_options": {"attempts": 1},
                             "httpx_async_client": self._transport,
                         },
@@ -233,6 +314,7 @@ class VertexGeminiProvider:
                 location=location if project else None,
                 http_options={
                     "timeout": int(self.timeout_seconds * 1000),
+                    # Keep SDK retries disabled; generate_json() owns bounded async retries.
                     "retry_options": {"attempts": 1},
                     "httpx_async_client": self._transport,
                 },
@@ -248,6 +330,7 @@ class VertexGeminiProvider:
                 http_options={
                     "api_version": "v1beta",
                     "timeout": int(self.timeout_seconds * 1000),
+                    # Keep SDK retries disabled; generate_json() owns bounded async retries.
                     "retry_options": {"attempts": 1},
                     "httpx_async_client": self._transport,
                 },
@@ -295,14 +378,48 @@ class VertexGeminiProvider:
         if json_schema is not None:
             cfg_kwargs["response_json_schema"] = json_schema
         cfg = types.GenerateContentConfig(**cfg_kwargs)
-        try:
-            resp = await client.aio.models.generate_content(
-                model=model,
-                contents=user_prompt,
-                config=cfg,
-            )
-        except Exception as exc:
-            raise LLMProviderError("vertex_call_failed", type(exc).__name__) from exc
+        resp: Any = None
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                resp = await client.aio.models.generate_content(
+                    model=model,
+                    contents=user_prompt,
+                    config=cfg,
+                )
+                break
+            except Exception as exc:
+                status_code = _extract_http_status(exc)
+                retryable = _is_retryable_vertex_error(exc)
+                if retryable and attempt < self.max_attempts:
+                    delay = self._compute_retry_delay(attempt)
+                    log.warning(
+                        "event=vertex_call_retry model=%s attempt=%d max_attempts=%d "
+                        "exc=%s status=%s delay_s=%.2f",
+                        model,
+                        attempt,
+                        self.max_attempts,
+                        type(exc).__name__,
+                        status_code if status_code is not None else "none",
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                log.warning(
+                    "event=vertex_call_failed model=%s attempt=%d max_attempts=%d "
+                    "retryable=%s exc=%s status=%s",
+                    model,
+                    attempt,
+                    self.max_attempts,
+                    retryable,
+                    type(exc).__name__,
+                    status_code if status_code is not None else "none",
+                )
+                detail = (
+                    f"{type(exc).__name__}({status_code})"
+                    if status_code is not None
+                    else type(exc).__name__
+                )
+                raise LLMProviderError("vertex_call_failed", detail) from exc
         text = str(getattr(resp, "text", "") or "").strip()
         if not text:
             raise LLMProviderError("vertex_empty_response")

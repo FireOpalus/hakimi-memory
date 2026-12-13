@@ -39,6 +39,8 @@ MAX_ENTRIES = 512
 VALID_SLOTS = frozenset({"alias", "preferences", "boundaries", "state"})
 VALID_CATEGORIES = frozenset({"event", "slang", "consensus", "open_question"})
 FLEX_CAPACITY_DELAYS = (60, 120)
+RECENT_SLICE_WINDOW_DAYS = 7
+RECENT_SLICE_WINDOW_SECONDS = RECENT_SLICE_WINDOW_DAYS * 86400.0
 _PROCESS_STARTED_AT = time.time()
 
 SESSION_SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -1003,7 +1005,13 @@ class SessionStoreManager:
             "mirror": {k: mstate.get(k) for k in ("last_success", "last_error", "digest")},
         }
 
-    def stats(self, scope: str) -> dict[str, Any]:
+    def stats(
+        self,
+        scope: str,
+        *,
+        now: float | None = None,
+        recent_window_seconds: float = RECENT_SLICE_WINDOW_SECONDS,
+    ) -> dict[str, Any]:
         opened = self._open_or_init(scope, create=False, readonly=True)
         if opened is None:
             return {
@@ -1015,10 +1023,15 @@ class SessionStoreManager:
                 "dual_chars": 0,
                 "archive_failed_slices": 0,
                 "archive_unconfirmed_slices": 0,
+                "recent_failed_slices": 0,
+                "legacy_failed_slices": 0,
+                "recent_unconfirmed_slices": 0,
+                "legacy_unconfirmed_slices": 0,
                 "flex_retry": None,
             }
         conn, _clean, shash = opened
-        now = self._now()
+        ts = float(self._now() if now is None else now)
+        recent_cutoff = ts - max(0.0, float(recent_window_seconds))
         try:
             meta = conn.execute("SELECT enabled FROM session_meta WHERE singleton=1").fetchone()
             rrow = conn.execute(
@@ -1027,17 +1040,39 @@ class SessionStoreManager:
             crow = conn.execute("SELECT ready FROM memory_control WHERE singleton=1").fetchone()
             entries = self._read_entries(conn, shash)
             active = [
-                e for e in entries if not e["deleted"] and (e["expires"] == 0 or e["expires"] > now)
+                e for e in entries if not e["deleted"] and (e["expires"] == 0 or e["expires"] > ts)
             ]
-            jobs = dict(
-                conn.execute(
-                    "SELECT CASE WHEN status='attempted' "
-                    "AND (attempted_at IS NULL OR attempted_at<?) "
-                    "THEN 'unconfirmed' ELSE status END, COUNT(*) "
-                    "FROM memory_slice_jobs GROUP BY 1",
-                    (_PROCESS_STARTED_AT,),
-                ).fetchall()
-            )
+            recent_failed = 0
+            legacy_failed = 0
+            recent_unconfirmed = 0
+            legacy_unconfirmed = 0
+            for r in conn.execute(
+                "SELECT "
+                "CASE WHEN j.status='attempted' "
+                "AND (j.attempted_at IS NULL OR j.attempted_at<?) "
+                "THEN 'unconfirmed' ELSE j.status END AS eff_status, "
+                "CASE WHEN COALESCE(NULLIF(j.attempted_at, 0), c.created) IS NULL "
+                "OR COALESCE(NULLIF(j.attempted_at, 0), c.created)>=? "
+                "THEN 1 ELSE 0 END AS is_recent, "
+                "COUNT(*) AS cnt "
+                "FROM memory_slice_jobs j "
+                "LEFT JOIN cold_history_slices c ON c.id = j.id "
+                "GROUP BY eff_status, is_recent",
+                (_PROCESS_STARTED_AT, recent_cutoff),
+            ).fetchall():
+                st_name = str(r["eff_status"])
+                cnt = int(r["cnt"] or 0)
+                is_recent = bool(r["is_recent"])
+                if st_name == "failed":
+                    if is_recent:
+                        recent_failed += cnt
+                    else:
+                        legacy_failed += cnt
+                elif st_name == "unconfirmed":
+                    if is_recent:
+                        recent_unconfirmed += cnt
+                    else:
+                        legacy_unconfirmed += cnt
         finally:
             conn.close()
         return {
@@ -1047,8 +1082,12 @@ class SessionStoreManager:
             "ready": bool(crow["ready"]) if crow else False,
             "dual_entries_count": len(active),
             "dual_chars": sum(len(str(e.get("text", ""))) for e in active),
-            "archive_failed_slices": int(jobs.get("failed", 0)),
-            "archive_unconfirmed_slices": int(jobs.get("unconfirmed", 0)),
+            "archive_failed_slices": recent_failed + legacy_failed,
+            "archive_unconfirmed_slices": recent_unconfirmed + legacy_unconfirmed,
+            "recent_failed_slices": recent_failed,
+            "legacy_failed_slices": legacy_failed,
+            "recent_unconfirmed_slices": recent_unconfirmed,
+            "legacy_unconfirmed_slices": legacy_unconfirmed,
             "flex_retry": None,
         }
 
@@ -1264,7 +1303,12 @@ class SessionStoreManager:
             finally:
                 conn.close()
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def list_sessions(
+        self,
+        *,
+        now: float | None = None,
+        recent_window_seconds: float = RECENT_SLICE_WINDOW_SECONDS,
+    ) -> list[dict[str, Any]]:
         if not self.sessions_dir.exists():
             return []
         out: list[dict[str, Any]] = []
@@ -1285,7 +1329,7 @@ class SessionStoreManager:
                     scope = str(self.vault.open(f"session:{shash}", row["identity"]))
                 finally:
                     conn.close()
-                st = self.stats(scope)
+                st = self.stats(scope, now=now, recent_window_seconds=recent_window_seconds)
                 out.append({"scope": scope, "scope_hash": shash, **st})
             except Exception:
                 continue
