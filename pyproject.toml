@@ -22,6 +22,7 @@ dependencies = [
 
 [project.scripts]
 hakimi-memory = "hakimi_memory.main:main"
+hakimi-memory-inspector = "hakimi_memory.inspector_main:main"
 hakimi-memory-migrate = "hakimi_memory.migrate:main"
 
 [dependency-groups]
@@ -33,6 +34,7 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/hakimi_memory"]
+artifacts = ["src/hakimi_memory/inspector_ui/**"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

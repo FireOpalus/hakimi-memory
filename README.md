@@ -33,3 +33,25 @@ uv run hakimi-memory-migrate \
   --target-data-dir /volume2/docker/hakimi/memory/data \
   --dry-run
 ```
+
+## Standalone Memory Inspector & Diagnostics Hub (`12151`)
+
+The Memory Inspector runs on its own dedicated port (default `127.0.0.1:12151`, isolated from the client API on `12150`) with zero external CDNs, fail-closed authentication (`HAKIMI_INSPECTOR_TOKEN`, falling back to `HAKIMI_TOKEN_ADMIN`; HTTP `503` if neither is set), HMAC-SHA256 signed `HttpOnly` / `SameSite=Strict` session cookies, strict CSP headers, and Layer 0 immutability enforcement.
+
+- **Features**: 3-Zone Overview & SQLite/WAL/Fernet storage status, 8-category Memory Health Checkup (`duplicate_facts` safe dry-run/confirm bi-temporal supersede, fragmented facts, orphan evidence, graph/bi-temporal hygiene, embedding coverage, archive backlog, SQLite `quick_check` & encryption audit), Interactive Retrieval Debugger (4-way RRF breakdown, channel ablations, 1-hop graph paths, bi-temporal `as_of` time-travel), Memory Explorer (Layer 0–2 + Zone 1/0 + SVG 1-hop ego-graph + Evidence Drawer), and built-in Retrieval Recall Benchmark.
+
+```bash
+# Run standalone Inspector locally against an encrypted data directory (defaults to 127.0.0.1:12151)
+HAKIMI_MEMORY_ENCRYPTION_KEY=... HAKIMI_INSPECTOR_TOKEN=... \
+  uv run hakimi-memory-inspector --data-dir ./data --host 127.0.0.1 --port 12151
+
+# Or enable dual-port mode inside the main service (shares one live MemoryService instance)
+HAKIMI_INSPECTOR_ENABLED=true HAKIMI_INSPECTOR_HOST=127.0.0.1 HAKIMI_INSPECTOR_PORT=12151 \
+  uv run hakimi-memory
+
+# Run the deterministic 4-way ablation Retrieval Recall Benchmark via CLI
+uv run python -m hakimi_memory.eval_benchmark
+uv run python -m hakimi_memory.eval_benchmark --json
+```
+
+> **DX4600 Deployment Note**: In `compose.yaml`, port `12151` is bound IPv4-only (`0.0.0.0:12151:12151`, never `[::]`) for LAN/Tailscale access only and is not forwarded through public tunnels.

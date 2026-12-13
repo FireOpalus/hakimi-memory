@@ -1,0 +1,824 @@
+/**
+ * Hakimi Memory Constellation — Graph-First Standalone SPA Entrypoint
+ * Zero external CDNs · Zero build step · Strict HttpOnly cookie auth · XSS-safe DOM rendering.
+ * Primary stage: Full-viewport 60FPS interactive force-directed memory starfield with floating
+ * frosted-glass HUD, Spotlight Search path ignition, Checkup X-Ray, and Bi-Temporal Time-Travel.
+ */
+
+import { AmbientStarfield, ConstellationGraph } from "./constellation.js";
+import { createGraphHudController } from "./graph_hud.js";
+import { createRouter } from "./router.js";
+import {
+  ApiClient,
+  createFocusTrap,
+  formatUptime,
+  initTheme,
+  showToast,
+  toggleTheme,
+} from "./utils.js";
+import {
+  createCheckupController,
+  createOverviewController,
+} from "./views_overview_checkup.js";
+import {
+  createBenchmarkController,
+  createDebuggerController,
+} from "./views_debugger_benchmark.js";
+import {
+  createEvidenceDrawer,
+  createExplorerController,
+} from "./views_explorer.js";
+
+const OVERLAY_META = {
+  overview: {
+    title: "三区全景总览",
+    subtitle: "Zone 2/1/0 存储指标、多端活跃度、向量覆盖率与安全运维",
+  },
+  debugger: {
+    title: "混合检索实验室",
+    subtitle: "4-Way RRF + 1-Hop 实体图谱 + 双时态回溯与通道消融拆解",
+  },
+  checkup: {
+    title: "8 维记忆健康体检",
+    subtitle: "重复事实、碎片、证据链、图谱卫生、向量与加密隔离审计",
+  },
+  explorer: {
+    title: "三区结构化记忆列表",
+    subtitle: "Layer 0/1/2 原话/事实/情景/小本本/笔记 · Zone 1 会话 · Zone 0 公共世界",
+  },
+  benchmark: {
+    title: "离线召回基准评测",
+    subtitle: "4 模式消融对比与逐用例 Recall@K / MRR / NDCG@5 诊断",
+  },
+};
+
+const bootScreen = document.getElementById("boot-screen");
+const loginGate = document.getElementById("login-gate");
+const loginAmbientCanvas = document.getElementById("login-ambient-canvas");
+const loginForm = document.getElementById("login-form");
+const loginTokenInput = document.getElementById("login-token-input");
+const loginSubmitBtn = document.getElementById("login-submit-btn");
+const loginAlert = document.getElementById("login-alert");
+const toggleTokenBtn = document.getElementById("toggle-token-visibility");
+const loginThemeToggle = document.getElementById("login-theme-toggle");
+
+const appShell = document.getElementById("app-shell");
+const constellationCanvas = document.getElementById("constellation-canvas");
+
+const badgeVersion = document.getElementById("badge-version");
+const badgePort = document.getElementById("badge-port");
+const hudUptime = document.getElementById("hud-uptime");
+const healthDot = document.getElementById("health-dot");
+const xrayScoreText = document.getElementById("xray-score-text");
+const themeToggleBtn = document.getElementById("theme-toggle-btn");
+const logoutBtn = document.getElementById("logout-btn");
+const hudMoreBtn = document.getElementById("hud-more-btn");
+const hudMoreMenu = document.getElementById("hud-more-menu");
+const hudMoreTheme = document.getElementById("hud-more-theme");
+const hudMoreLogout = document.getElementById("hud-more-logout");
+const camLayersBtn = document.getElementById("cam-layers");
+const hudLeftRail = document.getElementById("hud-left-rail");
+
+const studioOverlay = document.getElementById("studio-overlay");
+const overlaySheet = studioOverlay ? studioOverlay.querySelector(".studio-overlay-sheet") : null;
+const overlayTitle = document.getElementById("overlay-title");
+const overlaySubtitle = document.getElementById("overlay-subtitle");
+const overlayCloseBtn = document.getElementById("studio-overlay-close");
+const overlayTriggers = Array.from(document.querySelectorAll(".overlay-trigger"));
+const overlayTabBtns = Array.from(document.querySelectorAll(".overlay-tab-btn"));
+const viewPanels = Array.from(document.querySelectorAll("#studio-overlay .view-panel"));
+
+const overlayFocusTrap = overlaySheet
+  ? createFocusTrap(overlaySheet, {
+      initialFocus: () => overlaySheet.querySelector(".overlay-tab-btn.active"),
+      returnFocus: true,
+    })
+  : null;
+
+let activeOverlay = null;
+let activeExplorerSubtab = "events";
+let activeExplorerFactId = null;
+let activeEvidenceId = null;
+let isAuthenticated = false;
+let authSessionSeq = 0;
+let routeApplySeq = 0;
+let suppressRouteSync = 0;
+let initialGraphLoadPromise = null;
+const loadedOverlays = new Set();
+
+const ambientStarfield = new AmbientStarfield(loginAmbientCanvas);
+const graph = new ConstellationGraph(constellationCanvas);
+
+function setGraphSuspended(flag) {
+  if (typeof graph.setSuspended === "function") {
+    graph.setSuspended(Boolean(flag));
+  }
+}
+
+function withRouteSyncSuppressed(fn) {
+  suppressRouteSync += 1;
+  try {
+    return fn();
+  } finally {
+    suppressRouteSync -= 1;
+  }
+}
+
+const api = new ApiClient({
+  onUnauthorized: (_code, msg) => {
+    showLoginGate(msg || "会话已过期或未授权，请重新验证访问令牌。");
+  },
+});
+
+const evidenceDrawer = createEvidenceDrawer({
+  api,
+  onJumpToFact: (factId) => {
+    evidenceDrawer.close();
+    closeOverlay();
+    graphHud.focusFactById(factId);
+  },
+  onOpenChange: (eventId) => {
+    activeEvidenceId = eventId || null;
+    syncRoute("replace");
+  },
+});
+
+const overviewCtrl = createOverviewController({
+  api,
+  onMetadataUpdate: (data) => {
+    if (data.version && badgeVersion) badgeVersion.textContent = `v${data.version}`;
+    const port = data.ports?.inspector_port;
+    if (port && badgePort) {
+      const modeLabel = data.ports?.standalone === false ? "Dual-Port" : "Standalone";
+      badgePort.textContent = `${modeLabel} :${port}`;
+    }
+    if (hudUptime && data.uptime_seconds !== undefined) {
+      hudUptime.textContent = `UP ${formatUptime(data.uptime_seconds)}`;
+    }
+  },
+  onDataMutated: () => {
+    graphHud.load({ preservePositions: true, silent: true });
+  },
+});
+
+const checkupCtrl = createCheckupController({
+  api,
+  onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
+  onHealthUpdate: (report) => {
+    updateHealthIndicator(report.status, report.health_score);
+  },
+  onDataMutated: () => {
+    loadedOverlays.delete("overview");
+    loadedOverlays.delete("explorer");
+    graphHud.load({ preservePositions: true, silent: true });
+  },
+});
+
+const explorerCtrl = createExplorerController({
+  api,
+  onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
+  onSubtabChange: (subtab) => {
+    activeExplorerSubtab = subtab || "events";
+    if (activeExplorerSubtab !== "facts") {
+      activeExplorerFactId = null;
+    }
+    if (activeOverlay === "explorer") {
+      syncRoute("replace");
+    }
+  },
+  onFactSelect: (factId) => {
+    activeExplorerFactId = factId || null;
+    if (activeOverlay === "explorer") {
+      syncRoute("replace");
+    }
+  },
+});
+
+const debuggerCtrl = createDebuggerController({
+  api,
+  onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
+  onJumpToFact: (factId) => {
+    closeOverlay();
+    graphHud.focusFactById(factId);
+  },
+});
+
+const benchmarkCtrl = createBenchmarkController({ api });
+
+const graphHud = createGraphHudController({
+  api,
+  graph,
+  onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
+  onOpenSupersede: (dupId, canonId) => checkupCtrl.openSupersedeDryRun(dupId, canonId),
+  onOpenOverlay: (name, subtab = null) => openOverlay(name, { subtab }),
+  onHealthUpdate: (report) => updateHealthIndicator(report.status, report.health_score),
+  onNodeSelectionChange: () => {
+    if (!activeOverlay) {
+      syncRoute("replace");
+    }
+  },
+  onFactNotInGraph: (factId) => {
+    openOverlay("explorer", { subtab: "facts", factId });
+  },
+  onSendQueryToDebugger: (query) => {
+    openOverlay("debugger");
+    const dbgInput = document.getElementById("debug-query-input");
+    if (dbgInput && query) {
+      dbgInput.value = query;
+      debuggerCtrl.runSearch();
+    }
+  },
+});
+
+const router = createRouter({
+  onRoute: (route, meta) => {
+    applyRoute(route, meta);
+  },
+});
+
+/* ---------- Router Synchronization Helpers ---------- */
+
+function getActiveExplorerSubtab() {
+  if (typeof explorerCtrl.getActiveSubtab === "function") {
+    return explorerCtrl.getActiveSubtab() || activeExplorerSubtab || "events";
+  }
+  return activeExplorerSubtab || "events";
+}
+
+function buildCurrentRoute() {
+  const ev = activeEvidenceId || null;
+  if (activeOverlay) {
+    if (activeOverlay === "explorer") {
+      const subtab = getActiveExplorerSubtab();
+      const route = { view: "explorer", subtab };
+      if (subtab === "facts" && activeExplorerFactId) {
+        route.factId = activeExplorerFactId;
+      }
+      if (ev) route.ev = ev;
+      return route;
+    }
+    const route = { view: activeOverlay };
+    if (ev) route.ev = ev;
+    return route;
+  }
+  const selectedNodeId =
+    typeof graphHud.getSelectedNodeId === "function" ? graphHud.getSelectedNodeId() : null;
+  const route = { view: "graph" };
+  if (selectedNodeId) route.nodeId = selectedNodeId;
+  if (ev) route.ev = ev;
+  return route;
+}
+
+function syncRoute(mode = "replace") {
+  if (!isAuthenticated || suppressRouteSync > 0) return;
+  const route = buildCurrentRoute();
+  if (mode === "push") {
+    router.push(route);
+  } else {
+    router.replace(route);
+  }
+}
+
+async function applyRoute(route, _meta = {}) {
+  if (!isAuthenticated || !route) return;
+  const mySeq = ++routeApplySeq;
+  const mySession = authSessionSeq;
+
+  withRouteSyncSuppressed(() => {
+    const desiredEv = route.ev || null;
+    if (!desiredEv && evidenceDrawer.isOpen()) {
+      activeEvidenceId = null;
+      evidenceDrawer.close();
+    } else if (!desiredEv) {
+      activeEvidenceId = null;
+    }
+
+    if (route.view === "graph") {
+      closeOverlay({ updateHistory: false });
+    } else {
+      openOverlay(route.view, {
+        subtab: route.subtab || null,
+        factId: route.factId || null,
+        updateHistory: false,
+      });
+    }
+
+    if (desiredEv) {
+      if (!evidenceDrawer.isOpen() || activeEvidenceId !== desiredEv) {
+        activeEvidenceId = desiredEv;
+        evidenceDrawer.open(desiredEv);
+      }
+    }
+  });
+
+  if (route.view === "graph") {
+    if (route.nodeId) {
+      if (!graph.nodeById.has(route.nodeId) && initialGraphLoadPromise) {
+        await initialGraphLoadPromise;
+        if (!isAuthenticated || mySession !== authSessionSeq || mySeq !== routeApplySeq) {
+          return;
+        }
+      }
+      withRouteSyncSuppressed(() => {
+        if (graph.nodeById.has(route.nodeId)) {
+          graphHud.jumpToNode(route.nodeId);
+        } else if (
+          (typeof graphHud.getSelectedNodeId === "function" && graphHud.getSelectedNodeId()) ||
+          graph.selectedId
+        ) {
+          graph.clearSelection();
+          graphHud.closeNodeInspector();
+        }
+      });
+    } else {
+      withRouteSyncSuppressed(() => {
+        if (
+          (typeof graphHud.getSelectedNodeId === "function" && graphHud.getSelectedNodeId()) ||
+          graph.selectedId
+        ) {
+          graph.clearSelection();
+          graphHud.closeNodeInspector();
+        }
+      });
+    }
+  }
+}
+
+/* ---------- Chrome & Overlay Helpers ---------- */
+
+function isMoreMenuOpen() {
+  return Boolean(hudMoreMenu && !hudMoreMenu.hidden);
+}
+
+function setMoreMenuOpen(open) {
+  if (!hudMoreMenu || !hudMoreBtn) return;
+  const next = Boolean(open);
+  hudMoreMenu.hidden = !next;
+  hudMoreBtn.setAttribute("aria-expanded", String(next));
+  hudMoreBtn.classList.toggle("active", next);
+  if (next) graphHud.hideTooltip();
+}
+
+function closeMoreMenu() {
+  setMoreMenuOpen(false);
+}
+
+function isMobileLeftRailOpen() {
+  return Boolean(hudLeftRail && hudLeftRail.classList.contains("mobile-open"));
+}
+
+function setMobileLeftRailOpen(open) {
+  if (!hudLeftRail) return;
+  const next = Boolean(open);
+  hudLeftRail.classList.toggle("mobile-open", next);
+  if (next) {
+    hudLeftRail.classList.remove("collapsed");
+    graphHud.hideTooltip();
+    if (window.innerWidth <= 760) {
+      graph.clearSelection();
+      graphHud.closeNodeInspector();
+    }
+  }
+  if (camLayersBtn) {
+    camLayersBtn.setAttribute("aria-expanded", String(next));
+    camLayersBtn.classList.toggle("active", next);
+  }
+}
+
+function closeMobileLeftRail() {
+  setMobileLeftRailOpen(false);
+}
+
+function updateHealthIndicator(status, score = null) {
+  if (healthDot) {
+    const s = String(status || "").toLowerCase();
+    healthDot.className = "status-dot";
+    if (s === "ok" || s === "healthy") healthDot.classList.add("ok");
+    else if (s === "warn" || s === "degraded") healthDot.classList.add("warn");
+    else if (s === "critical" || s === "error") healthDot.classList.add("error");
+  }
+  if (xrayScoreText && score !== null && score !== undefined) {
+    xrayScoreText.textContent = `${score}分`;
+  }
+}
+
+function showLoginError(message) {
+  if (!loginAlert) return;
+  if (!message) {
+    loginAlert.hidden = true;
+    loginAlert.textContent = "";
+    return;
+  }
+  loginAlert.textContent = String(message);
+  loginAlert.hidden = false;
+}
+
+function showLoginGate(errorMessage = "") {
+  isAuthenticated = false;
+  authSessionSeq += 1;
+  initialGraphLoadPromise = null;
+  router.stop();
+  if (bootScreen) bootScreen.hidden = true;
+  if (appShell) appShell.hidden = true;
+  if (loginGate) loginGate.hidden = false;
+  closeMoreMenu();
+  closeMobileLeftRail();
+  withRouteSyncSuppressed(() => {
+    checkupCtrl.closeSupersedeModal();
+    evidenceDrawer.close();
+    closeOverlay({ updateHistory: false });
+    graphHud.reset();
+  });
+  activeEvidenceId = null;
+  activeExplorerFactId = null;
+  graph.stop();
+  loadedOverlays.clear();
+  ambientStarfield.start();
+  showLoginError(errorMessage);
+  if (loginTokenInput) {
+    loginTokenInput.value = "";
+    loginTokenInput.focus();
+  }
+}
+
+function enterAppShell() {
+  isAuthenticated = true;
+  authSessionSeq += 1;
+  ambientStarfield.stop();
+  if (bootScreen) bootScreen.hidden = true;
+  if (loginGate) loginGate.hidden = true;
+  if (appShell) appShell.hidden = false;
+  closeMoreMenu();
+  closeMobileLeftRail();
+  showLoginError("");
+  if (typeof graphHud.restorePreferences === "function") {
+    graphHud.restorePreferences();
+  }
+  graph.resize();
+  graphHud.syncLayout();
+  window.requestAnimationFrame(() => graphHud.syncLayout());
+  graph.start();
+  setGraphSuspended(false);
+  // Load full constellation immediately + refresh overview metadata silently
+  initialGraphLoadPromise = graphHud.load({ preservePositions: false });
+  overviewCtrl.load(false).catch(() => {});
+  loadedOverlays.add("overview");
+  // Start router and apply deep-link route only after entering the authenticated shell
+  router.start();
+}
+
+function openOverlay(
+  name,
+  { forceLoad = false, subtab = null, factId = null, updateHistory = true } = {}
+) {
+  if (!OVERLAY_META[name] || !studioOverlay) return;
+  const wasOverlayOpen = Boolean(activeOverlay);
+  closeMoreMenu();
+  closeMobileLeftRail();
+  graphHud.hideTooltip();
+  activeOverlay = name;
+  studioOverlay.hidden = false;
+  setGraphSuspended(true);
+
+  const meta = OVERLAY_META[name];
+  if (overlayTitle) overlayTitle.textContent = meta.title;
+  if (overlaySubtitle) overlaySubtitle.textContent = meta.subtitle;
+
+  for (const btn of overlayTriggers) {
+    btn.classList.toggle("active", btn.dataset.overlay === name);
+  }
+  for (const btn of overlayTabBtns) {
+    const isActive = btn.dataset.overlayTab === name;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-selected", String(isActive));
+  }
+  for (const panel of viewPanels) {
+    panel.classList.toggle("active", panel.id === `view-${name}`);
+  }
+
+  overlayFocusTrap?.activate();
+
+  withRouteSyncSuppressed(() => {
+    const shouldLoad = forceLoad || !loadedOverlays.has(name);
+    if (name === "overview" && shouldLoad) {
+      loadedOverlays.add("overview");
+      overviewCtrl.load(false);
+    } else if (name === "checkup" && shouldLoad) {
+      loadedOverlays.add("checkup");
+      checkupCtrl.load(false);
+    } else if (name === "explorer") {
+      const targetSubtab = subtab || getActiveExplorerSubtab();
+      const alreadyLoaded = loadedOverlays.has("explorer");
+      loadedOverlays.add("explorer");
+      if (factId) {
+        const sameFact =
+          alreadyLoaded &&
+          getActiveExplorerSubtab() === "facts" &&
+          activeExplorerFactId === factId;
+        activeExplorerSubtab = "facts";
+        activeExplorerFactId = factId;
+        if (!sameFact || forceLoad) {
+          explorerCtrl.jumpToFact(factId);
+        }
+      } else if (
+        subtab &&
+        (!alreadyLoaded || getActiveExplorerSubtab() !== subtab || activeExplorerFactId !== null)
+      ) {
+        activeExplorerSubtab = subtab;
+        activeExplorerFactId = null;
+        explorerCtrl.switchSubtab(subtab);
+      } else if (!alreadyLoaded || forceLoad) {
+        activeExplorerSubtab = targetSubtab;
+        explorerCtrl.loadCurrent();
+      }
+    }
+  });
+
+  if (updateHistory) {
+    syncRoute(wasOverlayOpen ? "replace" : "push");
+  }
+}
+
+function closeOverlay({ updateHistory = true } = {}) {
+  const wasOpen = Boolean(activeOverlay);
+  activeOverlay = null;
+  if (studioOverlay) studioOverlay.hidden = true;
+  for (const btn of overlayTriggers) btn.classList.remove("active");
+  for (const btn of overlayTabBtns) {
+    btn.classList.remove("active");
+    btn.setAttribute("aria-selected", "false");
+  }
+  overlayFocusTrap?.deactivate();
+  if (isAuthenticated) {
+    setGraphSuspended(false);
+  }
+  if (wasOpen && updateHistory) {
+    syncRoute("replace");
+  }
+}
+
+/* ---------- Event Listeners ---------- */
+
+initTheme();
+
+if (themeToggleBtn) {
+  themeToggleBtn.addEventListener("click", () => toggleTheme());
+}
+if (loginThemeToggle) {
+  loginThemeToggle.addEventListener("click", () => toggleTheme());
+}
+
+for (const btn of overlayTriggers) {
+  btn.addEventListener("click", () => {
+    const target = btn.dataset.overlay;
+    if (activeOverlay === target) closeOverlay();
+    else openOverlay(target);
+  });
+}
+
+for (const btn of overlayTabBtns) {
+  btn.addEventListener("click", () => {
+    openOverlay(btn.dataset.overlayTab);
+  });
+}
+
+if (overlayCloseBtn) {
+  overlayCloseBtn.addEventListener("click", () => closeOverlay());
+}
+
+if (studioOverlay) {
+  studioOverlay.addEventListener("click", (ev) => {
+    if (ev.target === studioOverlay) closeOverlay();
+  });
+}
+
+if (toggleTokenBtn && loginTokenInput) {
+  toggleTokenBtn.addEventListener("click", () => {
+    loginTokenInput.type = loginTokenInput.type === "password" ? "text" : "password";
+  });
+}
+
+if (loginForm) {
+  loginForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const token = (loginTokenInput?.value || "").trim();
+    if (!token) {
+      showLoginError("请输入 Inspector 或 Admin 访问令牌。");
+      return;
+    }
+
+    showLoginError("");
+    if (loginSubmitBtn) loginSubmitBtn.disabled = true;
+
+    try {
+      await api.post("/api/auth/login", { token }, { skipAuthHandler: true });
+      if (loginTokenInput) loginTokenInput.value = "";
+      showToast("身份验证通过，欢迎进入记忆星图", "ok", 2600);
+      enterAppShell();
+    } catch (err) {
+      if (err.status === 503 || err.code === "inspector_unconfigured") {
+        showLoginError(
+          "服务端未配置 HAKIMI_INSPECTOR_TOKEN 或 HAKIMI_TOKEN_ADMIN（Fail-Closed 503）。请先在服务端环境变量中配置访问令牌后重试。"
+        );
+      } else if (err.status === 401 || err.code === "invalid_token") {
+        showLoginError("访问令牌无效，请检查后重新输入。");
+      } else {
+        showLoginError(err.message || "登录失败，请稍后重试。");
+      }
+      if (loginTokenInput) {
+        loginTokenInput.select();
+        loginTokenInput.focus();
+      }
+    } finally {
+      if (loginSubmitBtn) loginSubmitBtn.disabled = false;
+    }
+  });
+}
+
+async function handleLogout() {
+  closeMoreMenu();
+  closeMobileLeftRail();
+  try {
+    await api.post("/api/auth/logout", undefined, { skipAuthHandler: true });
+  } catch {
+    // Proceed to login gate even if logout fails
+  }
+  isAuthenticated = false;
+  router.stop();
+  router.replace({ view: "graph" });
+  showToast("已安全退出 Inspector 会话", "info", 2200);
+  showLoginGate("");
+}
+
+if (logoutBtn) {
+  logoutBtn.addEventListener("click", handleLogout);
+}
+
+if (hudMoreBtn && hudMoreMenu) {
+  hudMoreBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    setMoreMenuOpen(!isMoreMenuOpen());
+  });
+}
+
+if (hudMoreTheme) {
+  hudMoreTheme.addEventListener("click", () => {
+    toggleTheme();
+    closeMoreMenu();
+  });
+}
+
+if (hudMoreLogout) {
+  hudMoreLogout.addEventListener("click", handleLogout);
+}
+
+document.addEventListener("click", (ev) => {
+  if (!isMoreMenuOpen()) return;
+  const target = ev.target;
+  if (
+    hudMoreMenu.contains(target) ||
+    (hudMoreBtn && hudMoreBtn.contains(target))
+  ) {
+    return;
+  }
+  closeMoreMenu();
+});
+
+if (camLayersBtn && hudLeftRail) {
+  camLayersBtn.addEventListener("click", () => {
+    const next = !isMobileLeftRailOpen();
+    if (next) closeMoreMenu();
+    setMobileLeftRailOpen(next);
+  });
+}
+
+window.addEventListener("resize", () => {
+  if (window.innerWidth > 760) {
+    if (isMobileLeftRailOpen()) closeMobileLeftRail();
+    if (isMoreMenuOpen()) closeMoreMenu();
+  }
+});
+
+function isEditableTarget(target) {
+  if (!target || !(target instanceof Element)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  if (typeof target.closest === "function" && target.closest("[contenteditable]")) return true;
+  return false;
+}
+
+function isGraphShortcutContext() {
+  if (!isAuthenticated || !appShell || appShell.hidden) return false;
+  if (loginGate && !loginGate.hidden) return false;
+  if (activeOverlay || (studioOverlay && !studioOverlay.hidden)) return false;
+  const evDrawer = document.getElementById("evidence-drawer");
+  if (evDrawer && !evDrawer.hidden) return false;
+  const supModal = document.getElementById("supersede-modal");
+  if (supModal && !supModal.hidden) return false;
+  return true;
+}
+
+document.addEventListener("keydown", (ev) => {
+  // Cmd+K / Ctrl+K focuses Spotlight search on the starfield
+  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+    if (appShell && !appShell.hidden) {
+      ev.preventDefault();
+      closeMoreMenu();
+      closeMobileLeftRail();
+      closeOverlay();
+      graphHud.focusSpotlightInput();
+    }
+    return;
+  }
+  if (ev.key === "Escape") {
+    const evDrawer = document.getElementById("evidence-drawer");
+    const supModal = document.getElementById("supersede-modal");
+    if (supModal && !supModal.hidden) {
+      checkupCtrl.closeSupersedeModal();
+    } else if (evDrawer && !evDrawer.hidden) {
+      evidenceDrawer.close();
+    } else if (activeOverlay) {
+      closeOverlay();
+    } else if (isMoreMenuOpen()) {
+      closeMoreMenu();
+      hudMoreBtn?.focus();
+    } else if (isMobileLeftRailOpen()) {
+      closeMobileLeftRail();
+      camLayersBtn?.focus();
+    } else {
+      graph.clearSelection();
+      graphHud.closeNodeInspector();
+    }
+    return;
+  }
+
+  // Graph-only single-key shortcuts (ignored in form inputs or while overlays/modals are open)
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (isEditableTarget(ev.target) || isEditableTarget(document.activeElement)) return;
+  if (!isGraphShortcutContext()) return;
+
+  if (ev.key === "/") {
+    ev.preventDefault();
+    closeMoreMenu();
+    closeMobileLeftRail();
+    graphHud.focusSpotlightInput();
+  } else if (ev.key === "+" || ev.key === "=") {
+    ev.preventDefault();
+    graph.zoomBy(1.24);
+  } else if (ev.key === "-") {
+    ev.preventDefault();
+    graph.zoomBy(0.8);
+  } else if (ev.key === "f" || ev.key === "F") {
+    ev.preventDefault();
+    if (typeof graphHud.fitToView === "function") {
+      graphHud.fitToView(true);
+    } else {
+      graphHud.syncLayout();
+      graph.fitToView(true);
+    }
+  }
+});
+
+/* ---------- Boot Sequence ---------- */
+
+async function boot() {
+  const healthPromise = api
+    .get("/api/healthz", null, { skipAuthHandler: true })
+    .then((h) => {
+      if (h?.version && badgeVersion) badgeVersion.textContent = `v${h.version}`;
+      if (h?.inspector_port && badgePort) {
+        badgePort.textContent = `Standalone :${h.inspector_port}`;
+      }
+      if (hudUptime && h?.uptime_seconds !== undefined) {
+        hudUptime.textContent = `UP ${formatUptime(h.uptime_seconds)}`;
+      }
+      updateHealthIndicator(h?.status || "ok");
+    })
+    .catch(() => {
+      updateHealthIndicator("error");
+    });
+
+  const authPromise = api
+    .get("/api/auth/status", null, { skipAuthHandler: true })
+    .then((status) => {
+      if (status?.authenticated) {
+        enterAppShell();
+      } else if (status && status.configured === false) {
+        showLoginGate(
+          "服务端当前未配置 HAKIMI_INSPECTOR_TOKEN 或 HAKIMI_TOKEN_ADMIN（Fail-Closed 503），所有受保护接口已锁定。"
+        );
+      } else {
+        showLoginGate("");
+      }
+    })
+    .catch((err) => {
+      showLoginGate(`无法检查鉴权状态：${err.message}`);
+    });
+
+  await Promise.allSettled([healthPromise, authPromise]);
+}
+
+void benchmarkCtrl;
+
+boot();
