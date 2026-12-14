@@ -155,6 +155,7 @@ export function createGraphHudController({
   const spotlightOpenLabBtn = document.getElementById("spotlight-open-lab");
 
   const timelineSlider = document.getElementById("timeline-slider");
+  const timelineBars = document.getElementById("timeline-bars");
   const timelineLiveBtn = document.getElementById("timeline-live-btn");
   const timelineReadout = document.getElementById("timeline-readout");
   const timelineCount = document.getElementById("timeline-count");
@@ -277,7 +278,6 @@ export function createGraphHudController({
       activeLens = "all";
       xrayActive = false;
       graphScale = { ...DEFAULT_GRAPH_SCALE };
-      if (leftRail) leftRail.classList.remove("collapsed");
     } else {
       visibleKinds = new Set(prefs.visibleKinds);
       if (prefs.lens === "issues") {
@@ -293,11 +293,9 @@ export function createGraphHudController({
         xrayActive = prefs.xray;
       }
       graphScale = sanitizeGraphScale(prefs.scale);
-      if (leftRail) {
-        leftRail.classList.toggle("collapsed", prefs.railCollapsed);
-      }
     }
 
+    setRailCollapsed(prefs?.railCollapsed ?? true);
     syncScaleControls();
     syncLensButtons();
     graph.setOnlyIssues(activeLens === "issues");
@@ -434,12 +432,20 @@ export function createGraphHudController({
         minBottomTop = Math.min(minBottomTop, r.top);
       }
     }
-    const bottom =
+    let bottom =
       Number.isFinite(minBottomTop) && vh > 0
         ? Math.max(16, Math.ceil(vh - minBottomTop + 12))
         : 16;
 
-    const right = 16;
+    let right = 16;
+    if (inspectorEl && !inspectorEl.hidden) {
+      const rect = inspectorEl.getBoundingClientRect();
+      if (window.innerWidth <= 760) {
+        bottom = Math.max(bottom, Math.ceil(vh - rect.top + 10));
+      } else {
+        right = Math.ceil(window.innerWidth - rect.left + 10);
+      }
+    }
     graph.setViewportInsets({ top, right, bottom, left });
     return { top, right, bottom, left };
   }
@@ -563,8 +569,7 @@ export function createGraphHudController({
     if (!constellationData) return;
     const vis = graph.getVisibleCounts();
     if (graphStatPill) {
-      const totalE = constellationData.counts?.edges ?? 0;
-      graphStatPill.textContent = `${vis.nodes} 节点 · ${totalE} 连线`;
+      graphStatPill.textContent = `${vis.nodes} 节点 · ${vis.edges} 连线`;
     }
     if (timelineCount) {
       if (asOfTs === null) {
@@ -711,6 +716,7 @@ export function createGraphHudController({
 
   function renderLayerFilters() {
     if (!filterListEl || !constellationData) return;
+    renderTimelineDensity();
     clear(filterListEl);
     const byKind = constellationData.counts?.by_kind || {};
 
@@ -723,6 +729,7 @@ export function createGraphHudController({
         {
           type: "button",
           className: `layer-chip${isOn ? " active" : ""}`,
+          "aria-pressed": String(isOn),
           title: `${meta.label} (${meta.desc})`,
           onClick: () => {
             if (visibleKinds.has(kind)) {
@@ -790,6 +797,11 @@ export function createGraphHudController({
     btn.addEventListener("click", () => applyLens(btn.dataset.lens));
   }
 
+  function setRailCollapsed(collapsed) {
+    leftRail?.classList.toggle("collapsed", collapsed);
+    leftRailToggle?.setAttribute("aria-expanded", String(!collapsed));
+  }
+
   if (leftRailToggle && leftRail) {
     leftRailToggle.addEventListener("click", () => {
       if (window.innerWidth <= 760 && leftRail.classList.contains("mobile-open")) {
@@ -802,7 +814,7 @@ export function createGraphHudController({
         syncViewportInsets();
         return;
       }
-      leftRail.classList.toggle("collapsed");
+      setRailCollapsed(!leftRail.classList.contains("collapsed"));
       saveHudPrefs();
       syncViewportInsets();
     });
@@ -869,6 +881,7 @@ export function createGraphHudController({
     if (xrayBtn) xrayBtn.classList.toggle("active", xrayActive);
     graph.setXrayMode(xrayActive);
     updateXrayBanner();
+    updateGraphStats();
   }
 
   function updateXrayBanner() {
@@ -953,6 +966,7 @@ export function createGraphHudController({
       if (changedKinds) {
         graph.setVisibleKinds(visibleKinds);
         renderLayerFilters();
+        updateGraphStats();
       }
 
       graph.setSearchOverlay(res);
@@ -1026,7 +1040,6 @@ export function createGraphHudController({
               if (node) {
                 if (spotlightTray) spotlightTray.hidden = true;
                 graph.selectNode(nid, { fly: true });
-                openNodeInspector(node);
               } else {
                 showToast("该命中项不在当前星图截断窗口内，可在检索实验室查看完整细节", "info");
               }
@@ -1097,12 +1110,33 @@ export function createGraphHudController({
 
   /* ---------- Bottom Dual-Temporal Time-Travel Scrubber ---------- */
 
+  function renderTimelineDensity() {
+    if (!timelineBars) return;
+    const tr = constellationData.time_range;
+    const start = Number(tr?.min_ts);
+    const duration = Number(tr?.now_ts || tr?.max_ts) - start;
+    const bins = new Array(64).fill(0);
+    // Keep the full histogram in view while scrubbing. Use the same birth
+    // timestamp as getNodeTemporalState, including historical fact revisions.
+    for (const node of graph.nodes) {
+      if (!graph.isNodeInLayer(node)) continue;
+      const birth = Number(node.valid_from || node.created_at);
+      if (!Number.isFinite(birth) || !(duration > 0)) continue;
+      const fraction = (birth - start) / duration;
+      if (fraction >= 0 && fraction <= 1) bins[Math.min(63, Math.floor(fraction * 64))]++;
+    }
+    const peak = Math.max(1, ...bins);
+    const bars = bins.map((count, i) => count ? `M${4 * i + 2} 24v-${22 * count / peak}` : "");
+    timelineBars.setAttribute("d", bars.join(""));
+  }
+
   function syncTimelineBounds() {
     if (!timelineSlider || !constellationData) return;
     if (asOfTs === null) {
       timelineSlider.value = "1000";
       if (timelineLiveBtn) timelineLiveBtn.classList.add("active");
-      if (timelineReadout) timelineReadout.textContent = "实时状态 · LIVE";
+      if (timelineReadout) timelineReadout.textContent = "";
+      timelineSlider.setAttribute("aria-valuetext", "实时");
     }
     updateGraphStats();
   }
@@ -1115,7 +1149,8 @@ export function createGraphHudController({
       asOfTs = null;
       graph.setAsOfTimestamp(null);
       if (timelineLiveBtn) timelineLiveBtn.classList.add("active");
-      if (timelineReadout) timelineReadout.textContent = "实时状态 · LIVE";
+      if (timelineReadout) timelineReadout.textContent = "";
+      timelineSlider.setAttribute("aria-valuetext", "实时");
     } else {
       const minTs = Number(tr.min_ts || 0);
       const maxTs = Number(tr.now_ts || tr.max_ts || Date.now() / 1000);
@@ -1123,9 +1158,9 @@ export function createGraphHudController({
       asOfTs = minTs + (maxTs - minTs) * ratio;
       graph.setAsOfTimestamp(asOfTs);
       if (timelineLiveBtn) timelineLiveBtn.classList.remove("active");
-      if (timelineReadout) {
-        timelineReadout.textContent = `双时态回溯 · ${formatTimestamp(asOfTs).slice(0, 16)}`;
-      }
+      const date = formatTimestamp(asOfTs).slice(0, 16);
+      if (timelineReadout) timelineReadout.textContent = date;
+      timelineSlider.setAttribute("aria-valuetext", date);
     }
     updateGraphStats();
     if (currentNode) {
@@ -1200,6 +1235,7 @@ export function createGraphHudController({
   function closeNodeInspector() {
     currentNode = null;
     if (inspectorEl) inspectorEl.hidden = true;
+    syncViewportInsets();
     if (typeof onNodeSelectionChange === "function") {
       onNodeSelectionChange(null);
     }
@@ -1469,6 +1505,7 @@ export function createGraphHudController({
     }
 
     inspectorEl.hidden = false;
+    syncViewportInsets();
     if (typeof onNodeSelectionChange === "function") {
       onNodeSelectionChange(node.id);
     }
@@ -1618,9 +1655,9 @@ export function createGraphHudController({
       visibleKinds.add(node.kind);
       graph.setVisibleKinds(visibleKinds);
       renderLayerFilters();
+      updateGraphStats();
     }
     graph.selectNode(nodeId, { fly: true });
-    openNodeInspector(node);
   }
 
   function focusFactById(factId) {
