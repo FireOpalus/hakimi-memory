@@ -34,9 +34,10 @@ class EventIngestItem(BaseModel):
 
     def resolved_dialogue(self) -> tuple[str, str]:
         if self.dialogue is not None:
-            return self.dialogue.user, self.dialogue.assistant
-        u = self.user if self.user is not None else self.user_text
-        a = self.assistant if self.assistant is not None else self.assistant_text
+            u, a = self.dialogue.user, self.dialogue.assistant
+        else:
+            u = self.user if self.user is not None else self.user_text
+            a = self.assistant if self.assistant is not None else self.assistant_text
         if not u or not u.strip() or not a or not a.strip():
             raise ValueError("Both user and assistant dialogue texts are required.")
         return u, a
@@ -242,7 +243,10 @@ class LedgerPostRequest(BaseModel):
     dedupe_key: str | None = Field(default=None, max_length=128)
     due_at: float | None = None
     ttl_seconds: float = Field(default=3 * 86400.0)
-    visibility: Literal["public", "owner_private"] = "public"
+    visibility: Literal["public", "owner_private"] = Field(
+        default_factory=lambda: "public",
+        description="Required for owner and admin. World-only callers default to public.",
+    )
     now: float | None = None
 
 

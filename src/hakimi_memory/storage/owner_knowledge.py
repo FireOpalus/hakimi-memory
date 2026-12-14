@@ -358,35 +358,6 @@ class OwnerKnowledgeMixin:
         finally:
             conn.close()
 
-    def update_notebook_vector(self, entry_id: str, raw_vec: bytes) -> bool:
-        if not is_semantic_blob(raw_vec):
-            return False
-        eid = str(entry_id or "").strip()
-        if not eid:
-            return False
-        self._ensure_initialized()
-        with self._lock:  # type: ignore[attr-defined]
-            conn = self._connect(readonly=False)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                vblob = seal_vector_blob(self.vault, f"owner:notebook_vec:{eid}", raw_vec)
-                cur = conn.execute(
-                    "UPDATE notebook_entries SET vector_blob=?, vector_kind='semantic' WHERE id=?",
-                    (vblob, eid),
-                )
-                ok = int(cur.rowcount or 0) > 0
-                if ok:
-                    _bump_cursor(conn)
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-        if ok:
-            self._on_mutation("notebook", eid)
-        return ok
-
     def render_notebook_markdown(self, *, include_index: bool = False) -> str:
         entries = self.list_notebook_entries()
         lines = [
@@ -673,44 +644,6 @@ class OwnerKnowledgeMixin:
             return out
         finally:
             conn.close()
-
-    def update_note_vector(self, doc_id_or_slug: str, raw_vec: bytes) -> bool:
-        if not is_semantic_blob(raw_vec):
-            return False
-        target = str(doc_id_or_slug or "").strip()
-        if not target:
-            return False
-        self._ensure_initialized()
-        resolved_id: str | None = None
-        with self._lock:  # type: ignore[attr-defined]
-            conn = self._connect(readonly=False)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT id FROM notes_docs WHERE id=? OR slug=?",
-                    (target, target),
-                ).fetchone()
-                if row is None:
-                    conn.execute("COMMIT")
-                    return False
-                resolved_id = str(row["id"])
-                vblob = seal_vector_blob(self.vault, f"owner:note_vec:{resolved_id}", raw_vec)
-                cur = conn.execute(
-                    "UPDATE notes_docs SET vector_blob=?, vector_kind='semantic' WHERE id=?",
-                    (vblob, resolved_id),
-                )
-                ok = int(cur.rowcount or 0) > 0
-                if ok:
-                    _bump_cursor(conn)
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-        if ok and resolved_id is not None:
-            self._on_mutation("notes", resolved_id)
-        return ok
 
     # ------------------------------------------------------------------
     # Layer 2: Bi-temporal Semantic Facts + 1-Hop Entity Graph
@@ -1055,30 +988,6 @@ class OwnerKnowledgeMixin:
         bounded = max(1, min(int(limit), 200))
         off = max(0, int(offset))
         return {"items": items[off : off + bounded], "total": total}
-
-    def update_fact_vector(self, fact_id: str, raw_vec: bytes) -> bool:
-        if not is_semantic_blob(raw_vec):
-            return False
-        self._ensure_initialized()
-        with self._lock:  # type: ignore[attr-defined]
-            conn = self._connect(readonly=False)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                vblob = seal_vector_blob(self.vault, f"owner-memory:v:{fact_id}", raw_vec)
-                cur = conn.execute(
-                    "UPDATE semantic_facts SET vector_blob=?, vector_kind='semantic' WHERE id=?",
-                    (vblob, fact_id),
-                )
-                conn.execute("COMMIT")
-                ok = int(cur.rowcount or 0) > 0
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-        if ok:
-            self._on_mutation("facts", fact_id)
-        return ok
 
     def load_fact_graph_snapshot(
         self, *, ts: float | None = None

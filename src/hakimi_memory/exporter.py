@@ -11,6 +11,7 @@ HARD SAFETY REDLINE:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -382,7 +383,7 @@ class MemoryExporter:
         assert_not_legacy_target(local_dir=backup_dir)
         backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         now = datetime.now(self.s.tz)
-        stamp = now.strftime("%Y%m%d_%H%M%S")
+        stamp = now.strftime("%Y%m%d_%H%M%S_%f")
         is_weekly = now.weekday() == 6  # Sunday weekly retention bucket
 
         with tempfile.TemporaryDirectory(prefix="hakimi-vacuum-") as tmp:
@@ -448,7 +449,10 @@ class MemoryExporter:
     @staticmethod
     def verify_encrypted_backup(backup_file: Path, vault: Vault) -> dict[str, Any]:
         """Decrypt and run PRAGMA integrity_check on every SQLite file inside a backup archive."""
-        raw_tar = vault.decrypt_bytes(backup_file.read_bytes())
+        ciphertext = backup_file.read_bytes()
+        digest = hashlib.sha256(ciphertext).hexdigest()
+        raw_tar = vault.decrypt_bytes(ciphertext)
+        del ciphertext
         checked: list[str] = []
         with tempfile.TemporaryDirectory(prefix="hakimi-verify-") as tmp:
             tmp_path = Path(tmp)
@@ -472,7 +476,14 @@ class MemoryExporter:
                         finally:
                             conn.close()
                         checked.append(member.name)
-        return {"verified": True, "databases": checked, "bytes": backup_file.stat().st_size}
+        if not checked:
+            raise RuntimeError("empty_backup")
+        return {
+            "verified": True,
+            "databases": checked,
+            "bytes": backup_file.stat().st_size,
+            "sha256": digest,
+        }
 
     async def run_encrypted_backup(self, *, local_dir: Path | None = None) -> dict[str, Any]:
         assert_not_legacy_target(
@@ -484,9 +495,30 @@ class MemoryExporter:
         backup_file, db_count = await asyncio.to_thread(self._vacuum_snapshot_and_encrypt, bdir)
         verify = await asyncio.to_thread(self.verify_encrypted_backup, backup_file, self.vault)
 
-        drive_file_id: str | None = None
-        oauth_path = Path(self.s.gdrive_oauth_file) if self.s.gdrive_oauth_file.strip() else None
-        if self.s.gdrive_export_enabled and oauth_path and oauth_path.is_file():
+        if not verify["verified"] or len(verify["databases"]) != db_count:
+            raise RuntimeError("backup_verification_failed")
+        return {
+            "backup_file": str(backup_file),
+            "databases_backed_up": db_count,
+            "verified": True,
+            "bytes": verify["bytes"],
+            "sha256": verify["sha256"],
+            **await self.upload_backup(backup_file, verify["sha256"]),
+        }
+
+    async def upload_backup(self, backup_file: Path, digest: str) -> dict[str, Any]:
+        """Report Drive delivery separately from verification of the local snapshot."""
+        if not self.s.gdrive_export_enabled:
+            return {"drive_status": "disabled", "drive_file_id": None}
+        oauth_path = Path(self.s.gdrive_oauth_file)
+        if not await asyncio.to_thread(oauth_path.is_file):
+            return {"drive_status": "missing_oauth", "drive_file_id": None}
+        assert_not_legacy_target(
+            folder_id=self.s.gdrive_backup_folder_id,
+            folder_name=self.s.gdrive_backup_folder_name,
+            local_dir=backup_file.parent,
+        )
+        try:
             uploader = _DriveUploader(oauth_path, self.s.effective_proxy_url)
             async with httpx.AsyncClient(
                 timeout=180.0, proxy=self.s.effective_proxy_url, trust_env=False
@@ -495,18 +527,23 @@ class MemoryExporter:
                 folder_id = self.s.gdrive_backup_folder_id.strip() or await uploader._ensure_folder(
                     client, token, name=self.s.gdrive_backup_folder_name
                 )
+                data = await asyncio.to_thread(backup_file.read_bytes)
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError("backup_changed_after_verification")
                 drive_file_id = await uploader.upload_bytes(
                     client,
                     token,
                     folder_id=folder_id,
                     filename=backup_file.name,
-                    data=backup_file.read_bytes(),
+                    data=data,
                 )
-
-        return {
-            "backup_file": str(backup_file),
-            "databases_backed_up": db_count,
-            "verified": verify["verified"],
-            "bytes": verify["bytes"],
-            "drive_file_id": drive_file_id,
-        }
+                if not drive_file_id:
+                    raise RuntimeError("empty_drive_file_id")
+            return {"drive_status": "uploaded", "drive_file_id": drive_file_id}
+        except Exception as exc:
+            log.warning("event=backup_upload_error exc=%s", type(exc).__name__)
+            return {
+                "drive_status": "failed",
+                "drive_file_id": None,
+                "drive_error": type(exc).__name__,
+            }

@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from ..config import Settings
@@ -41,6 +44,14 @@ class BackgroundSupervisor:
         self._archive_wakeup = asyncio.Event()
         self.last_export_at: float | None = None
         self.last_backup_at: float | None = None
+        self.last_export_error: str | None = None
+        self.last_backup_error: str | None = None
+        self.last_backup_upload_at: float | None = None
+        self.backup_drive_status: str | None = None
+        self.backup_drive_error: str | None = None
+        self.backup_retry_at: float | None = None
+        self._pending_backup: tuple[Path, str] | None = None
+        self._backup_lock = asyncio.Lock()
 
     def notify_event_ingested(self) -> None:
         self._embed_wakeup.set()
@@ -67,29 +78,13 @@ class BackgroundSupervisor:
         self._tasks.clear()
 
     async def run_backfill_pass(self, *, limit: int = 32) -> int:
-        candidates = self.owner.select_backfill_candidates(limit=limit)
-        if not candidates:
+        jobs = self.owner.select_backfill_jobs(limit=limit)
+        if not jobs:
             return 0
-        texts = [c[2] for c in candidates]
-        blobs = await self.embedder.embed_texts(texts, task_type="RETRIEVAL_DOCUMENT")
-        updated = 0
-        for (layer, item_id, _txt), blob in zip(candidates, blobs, strict=False):
-            if blob is None:
-                continue
-            ok = False
-            if layer == "facts":
-                ok = self.owner.update_fact_vector(item_id, blob)
-            elif layer == "episodes":
-                ok = self.owner.update_episode_vector(item_id, blob)
-            elif layer == "events":
-                ok = self.owner.update_event_vector(item_id, blob)
-            elif layer == "notebook":
-                ok = self.owner.update_notebook_vector(item_id, blob)
-            elif layer == "notes":
-                ok = self.owner.update_note_vector(item_id, blob)
-            if ok:
-                updated += 1
-        return updated
+        blobs = await self.embedder.embed_texts(
+            [job.text for job in jobs], task_type="RETRIEVAL_DOCUMENT"
+        )
+        return self.owner.apply_backfill(jobs, blobs)
 
     async def _embed_loop(self) -> None:
         while not self._stop.is_set():
@@ -124,35 +119,107 @@ class BackgroundSupervisor:
                 pass
 
     async def _export_backup_loop(self) -> None:
-        while not self._stop.is_set():
-            now = time.time()
-            try:
-                if self.s.gdrive_export_enabled:
-                    if (
-                        self.last_export_at is None
-                        or now - self.last_export_at >= self.s.gdrive_export_interval_seconds
-                    ):
-                        await self.exporter.run_markdown_export()
-                        self.last_export_at = time.time()
-                    if (
-                        self.last_backup_at is None
-                        or now - self.last_backup_at >= self.s.gdrive_backup_interval_seconds
-                    ):
-                        await self.exporter.run_encrypted_backup()
-                        self.last_backup_at = time.time()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.warning("event=export_backup_loop_error exc=%s", type(exc).__name__)
+        # Each task owns its schedule, so even a slow Drive export cannot delay a backup.
+        if self._stop.is_set():
+            return
+        await asyncio.gather(
+            self._periodic("markdown_export", self._export_if_due),
+            self._periodic("encrypted_backup", self._backup_if_due),
+        )
+
+    async def _periodic(self, name: str, run: Callable[[], Awaitable[None]]) -> None:
+        while True:
+            if self.s.gdrive_export_enabled:
+                try:
+                    await run()
+                except Exception as exc:
+                    log.warning("event=%s_error exc=%s", name, type(exc).__name__)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=60.0)
+                return
             except TimeoutError:
-                pass
+                if self._stop.is_set():
+                    return
 
-    def status(self) -> dict[str, Any]:
+    async def run_export(self) -> dict[str, Any]:
+        try:
+            result = await self.exporter.run_markdown_export()
+        except Exception as exc:
+            self.last_export_error = type(exc).__name__
+            raise
+        self.last_export_at = time.time()
+        self.last_export_error = None
+        return result
+
+    async def _export_if_due(self) -> None:
+        if (
+            self.last_export_at is None
+            or time.time() - self.last_export_at >= self.s.gdrive_export_interval_seconds
+        ):
+            await self.run_export()
+
+    def _record_upload(self, result: dict[str, Any]) -> None:
+        self.backup_drive_status = result.get("drive_status")
+        self.backup_drive_error = result.get("drive_error")
+        if self.backup_drive_status == "uploaded":
+            self.last_backup_upload_at = time.time()
+        if self.s.background_workers_enabled and self.backup_drive_status in {
+            "failed",
+            "missing_oauth",
+        }:
+            self.backup_retry_at = time.time() + 60
+        else:
+            self._pending_backup = None
+            self.backup_retry_at = None
+
+    async def run_backup(self) -> dict[str, Any]:
+        async with self._backup_lock:
+            try:
+                result = await self.exporter.run_encrypted_backup()
+                if not result.get("verified"):
+                    raise RuntimeError("backup_verification_failed")
+            except Exception as exc:
+                self.last_backup_error = type(exc).__name__
+                raise
+            self.last_backup_at = time.time()
+            self.last_backup_error = None
+            if result.get("drive_status") in {"failed", "missing_oauth"}:
+                self._pending_backup = (Path(result["backup_file"]), result["sha256"])
+            self._record_upload(result)
+            return result
+
+    async def _backup_if_due(self) -> None:
+        if (
+            self.last_backup_at is None
+            or time.time() - self.last_backup_at >= self.s.gdrive_backup_interval_seconds
+        ):
+            await self.run_backup()
+            return
+        # Retry only the newest verified file, without creating another local snapshot.
+        async with self._backup_lock:
+            if (
+                self._pending_backup is not None
+                and self.backup_retry_at is not None
+                and time.time() >= self.backup_retry_at
+            ):
+                result = await self.exporter.upload_backup(*self._pending_backup)
+                self._record_upload(result)
+
+    def status(self, *, iso_dates: bool = False) -> dict[str, Any]:
+        def stamp(ts: float | None) -> str | float | None:
+            if iso_dates and ts is not None:
+                return datetime.fromtimestamp(ts, UTC).isoformat().replace("+00:00", "Z")
+            return ts
+
         return {
             "embed_queue_depth": len(self.owner.select_backfill_candidates(limit=100)),
             "archive_queue_depth": self.owner.stats()["archive_pending_count"],
-            "last_export_at": self.last_export_at,
-            "last_backup_at": self.last_backup_at,
+            "last_export_at": stamp(self.last_export_at),
+            "last_backup_at": stamp(self.last_backup_at),
+            "last_export_error": self.last_export_error,
+            "last_backup_error": self.last_backup_error,
+            "last_backup_upload_at": stamp(self.last_backup_upload_at),
+            "backup_drive_status": self.backup_drive_status,
+            "backup_drive_error": self.backup_drive_error,
+            "backup_retry_at": stamp(self.backup_retry_at),
         }

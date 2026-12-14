@@ -34,6 +34,8 @@ uv run hakimi-memory-migrate \
   --dry-run
 ```
 
+Before switching services, check that the full migration exits with code 0 and reports `verification_gate.all_passed=true`. Skipped sessions and unreadable public interactions or pending shares block verification. The gate checks source record IDs in each session and compares decrypted E1 vector bytes under the target key. Legacy records without semantic vectors can still pass verification. A dry run checks sources only.
+
 ## Standalone Memory Inspector & Diagnostics Hub (`12151`)
 
 The Memory Inspector runs on its own dedicated port (default `127.0.0.1:12151`, isolated from the client API on `12150`) with zero external CDNs, fail-closed authentication (`HAKIMI_INSPECTOR_TOKEN`, falling back to `HAKIMI_TOKEN_ADMIN`; HTTP `503` if neither is set), HMAC-SHA256 signed `HttpOnly` / `SameSite=Strict` session cookies, strict CSP headers, and Layer 0 immutability enforcement.

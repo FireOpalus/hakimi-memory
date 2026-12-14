@@ -472,7 +472,7 @@ def create_inspector_app(
         now = time.time()
         started = float(getattr(request.app.state, "started_at", now))
         sessions = svc.sessions.list_sessions()
-        wstat = svc.workers.status()
+        wstat = svc.workers.status(iso_dates=True)
         llm_stat = svc.llm_router.status()
         return {
             "service": "hakimi-memory",
@@ -503,14 +503,7 @@ def create_inspector_app(
             "storage": diag.storage_summary(),
             "pipeline": {
                 "background_workers_enabled": cfg.background_workers_enabled,
-                "embed_queue_depth": wstat["embed_queue_depth"],
-                "archive_queue_depth": wstat["archive_queue_depth"],
-                "last_export_at": _iso_utc(wstat["last_export_at"])
-                if wstat["last_export_at"]
-                else None,
-                "last_backup_at": _iso_utc(wstat["last_backup_at"])
-                if wstat["last_backup_at"]
-                else None,
+                **wstat,
                 "llm_router": llm_stat,
                 "embedding_model": cfg.embedding_model,
                 "embedding_dim": cfg.embedding_dim,
@@ -754,8 +747,6 @@ def create_inspector_app(
     ) -> dict[str, Any]:
         limit = body.limit if body is not None else 32
         updated = await svc.workers.run_backfill_pass(limit=limit)
-        if updated > 0:
-            svc.retriever.invalidate()
         remaining = len(svc.owner.select_backfill_candidates(limit=100))
         return {"action": "backfill", "updated": updated, "remaining": remaining}
 
@@ -763,16 +754,14 @@ def create_inspector_app(
     async def api_action_export(
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
-        res = await svc.exporter.run_markdown_export()
-        svc.workers.last_export_at = time.time()
+        res = await svc.workers.run_export()
         return {"action": "export", "result": res}
 
     @app.post("/api/actions/backup")
     async def api_action_backup(
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
-        res = await svc.exporter.run_encrypted_backup()
-        svc.workers.last_backup_at = time.time()
+        res = await svc.workers.run_backup()
         return {"action": "backup", "result": res}
 
     @app.post("/api/actions/invalidate-index")

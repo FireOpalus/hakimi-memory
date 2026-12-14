@@ -7,7 +7,8 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,23 @@ from .owner_schema import OWNER_POST_MIGRATION_STATEMENTS, OWNER_SCHEMA_STATEMEN
 from .sqlite_util import ensure_private_db_file, open_sqlite
 
 MAX_PENDING_OWNER_LEDGER = 100
+
+# Trusted SQL identifiers and the corresponding Vault context prefixes.
+_VECTOR_TARGETS = {
+    "events": ("events", "owner:event_vec"),
+    "episodes": ("episodes", "owner:episode_vec"),
+    "facts": ("semantic_facts", "owner-memory:v"),
+    "notebook": ("notebook_entries", "owner:notebook_vec"),
+    "notes": ("notes_docs", "owner:note_vec"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class BackfillJob:
+    layer: str
+    item_id: str
+    text: str
+    payload_blob: bytes
 
 
 def sample_head_tail_text(
@@ -793,11 +811,15 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
         }
 
     def select_backfill_candidates(self, *, limit: int = 32) -> list[tuple[str, str, str]]:
-        """Return [(layer, item_id, text_to_embed)] needing E1 semantic vectors."""
+        """Return the compact projection used by status and diagnostic callers."""
+        return [(j.layer, j.item_id, j.text) for j in self.select_backfill_jobs(limit=limit)]
+
+    def select_backfill_jobs(self, *, limit: int = 32) -> list[BackfillJob]:
+        """Select the text and its encrypted revision in the same SQLite row."""
         self._ensure_initialized()
         if limit <= 0:
             return []
-        out: list[tuple[str, str, str]] = []
+        out: list[BackfillJob] = []
         conn = self._connect(readonly=True)
         try:
             for r in conn.execute(
@@ -816,7 +838,7 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                     if p
                 )[:6000]
                 if txt:
-                    out.append(("notebook", str(r["id"]), txt))
+                    out.append(BackfillJob("notebook", str(r["id"]), txt, r["payload_blob"]))
                 if len(out) >= limit:
                     return out
 
@@ -838,7 +860,7 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                     if p
                 )[:6000]
                 if txt:
-                    out.append(("notes", str(r["id"]), txt))
+                    out.append(BackfillJob("notes", str(r["id"]), txt, r["payload_blob"]))
                 if len(out) >= limit:
                     return out
 
@@ -861,7 +883,7 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                     if p
                 ).strip()
                 if txt:
-                    out.append(("facts", str(r["id"]), txt))
+                    out.append(BackfillJob("facts", str(r["id"]), txt, r["payload_blob"]))
                 if len(out) >= limit:
                     return out
 
@@ -881,7 +903,7 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                     ]
                 ).strip()
                 if txt:
-                    out.append(("episodes", str(r["id"]), txt[:6000]))
+                    out.append(BackfillJob("episodes", str(r["id"]), txt[:6000], r["payload_blob"]))
                 if len(out) >= limit:
                     return out
 
@@ -897,12 +919,79 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                 a_part = sample_head_tail_text(str(dlg.get("assistant", "")))
                 txt = f"{data.get('tag', '')} {u_part} {a_part}".strip()
                 if txt:
-                    out.append(("events", str(r["id"]), txt))
+                    out.append(BackfillJob("events", str(r["id"]), txt, r["payload_blob"]))
                 if len(out) >= limit:
                     return out
         finally:
             conn.close()
         return out
+
+    def apply_backfill(self, jobs: Sequence[BackfillJob], vectors: Sequence[bytes | None]) -> int:
+        return self._write_vectors(
+            (job.layer, job.item_id, vec, job.payload_blob)
+            for job, vec in zip(jobs, vectors, strict=True)
+            if vec is not None
+        )
+
+    def _write_vectors(self, updates: Iterable[tuple[str, str, bytes, bytes | None]]) -> int:
+        """Commit a batch together. Background writes must still match their source row."""
+        self._ensure_initialized()
+        changed: list[tuple[str, str]] = []
+        with self._lock:
+            conn = self._connect(readonly=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for layer, item_id, raw_vec, expected in updates:
+                    if not is_semantic_blob(raw_vec) or not item_id:
+                        continue
+                    table, prefix = _VECTOR_TARGETS[layer]
+                    if layer == "notes" and expected is None:
+                        row = conn.execute(
+                            "SELECT id FROM notes_docs WHERE id=? OR slug=? "
+                            "ORDER BY (id=?) DESC LIMIT 1",
+                            (item_id, item_id, item_id),
+                        ).fetchone()
+                        if row is None:
+                            continue
+                        item_id = str(row["id"])
+                    sealed = seal_vector_blob(self.vault, f"{prefix}:{item_id}", raw_vec)
+                    sql = f"UPDATE {table} SET vector_blob=?, vector_kind='semantic' WHERE id=?"
+                    params: list[Any] = [sealed, item_id]
+                    if expected is not None:
+                        # Every content or metadata edit re-seals the payload, even when the
+                        # timestamp and body hash stay the same. A stale job remains eligible
+                        # for the next pass unless another worker already filled the vector.
+                        sql += " AND payload_blob=? AND vector_kind!='semantic'"
+                        params.append(expected)
+                        if layer == "facts":
+                            sql += " AND superseded_by IS NULL"
+                    if conn.execute(sql, params).rowcount > 0:
+                        _bump_cursor(conn)
+                        changed.append((layer, item_id))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        for layer, item_id in changed:
+            self._on_mutation(layer, item_id)
+        return len(changed)
+
+    def update_notebook_vector(self, entry_id: str, raw_vec: bytes) -> bool:
+        return bool(self._write_vectors([("notebook", (entry_id or "").strip(), raw_vec, None)]))
+
+    def update_note_vector(self, doc_id_or_slug: str, raw_vec: bytes) -> bool:
+        return bool(self._write_vectors([("notes", (doc_id_or_slug or "").strip(), raw_vec, None)]))
+
+    def update_fact_vector(self, fact_id: str, raw_vec: bytes) -> bool:
+        return bool(self._write_vectors([("facts", fact_id, raw_vec, None)]))
+
+    def update_event_vector(self, event_id: str, raw_vec: bytes) -> bool:
+        return bool(self._write_vectors([("events", event_id, raw_vec, None)]))
+
+    def update_episode_vector(self, episode_id: str, raw_vec: bytes) -> bool:
+        return bool(self._write_vectors([("episodes", episode_id, raw_vec, None)]))
 
     def content_hash(self, text: str) -> str:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()

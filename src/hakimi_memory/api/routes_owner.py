@@ -7,7 +7,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from ..auth import ApiError, Principal, require_owner_zone
 from ..vault import decode_b64_vector
@@ -56,12 +58,12 @@ async def session_context(
     )
 
 
-def _ingest_one(svc: Any, item: EventIngestItem) -> dict[str, Any]:
+def _event_fields(item: EventIngestItem) -> dict[str, Any]:
     try:
         user_text, assistant_text = item.resolved_dialogue()
     except ValueError as exc:
         raise ApiError(422, "validation_error", str(exc)) from exc
-    return svc.owner.ingest_event(
+    return dict(
         user_text=user_text,
         assistant_text=assistant_text,
         source_client=item.source_client,
@@ -83,32 +85,17 @@ async def post_events(
     _p: Principal = Depends(require_owner_zone),
 ) -> dict[str, Any]:
     svc = _svc(request)
-    if "events" in payload:
-        batch = EventBatchRequest.model_validate(payload)
-        results = [_ingest_one(svc, item) for item in batch.events]
-        recorded = sum(1 for r in results if r["recorded"])
-        duplicates = sum(1 for r in results if r["duplicate"])
-        if recorded > 0:
-            svc.workers.notify_event_ingested()
-        last = results[-1]
-        return {
-            "results": [
-                {
-                    "recorded": r["recorded"],
-                    "duplicate": r["duplicate"],
-                    "id": r["id"],
-                    "dedupe_key": r["dedupe_key"],
-                    "archive_state": r["archive_state"],
-                }
-                for r in results
-            ],
-            "recorded_count": recorded,
-            "duplicate_count": duplicates,
-            "active_event_count": last["active_event_count"],
-            "cursor": last["cursor"],
-        }
-    item = EventIngestItem.model_validate(payload)
-    res = _ingest_one(svc, item)
+    try:
+        body = (
+            EventBatchRequest.model_validate(payload)
+            if "events" in payload
+            else EventIngestItem.model_validate(payload)
+        )
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from exc
+    if isinstance(body, EventBatchRequest):
+        return _ingest_batch(svc, body)
+    res = svc.owner.ingest_event(**_event_fields(body))
     if res["recorded"]:
         svc.workers.notify_event_ingested()
     return res
@@ -120,8 +107,11 @@ async def post_events_batch(
     batch: EventBatchRequest,
     _p: Principal = Depends(require_owner_zone),
 ) -> dict[str, Any]:
-    svc = _svc(request)
-    results = [_ingest_one(svc, item) for item in batch.events]
+    return _ingest_batch(_svc(request), batch)
+
+
+def _ingest_batch(svc: Any, batch: EventBatchRequest) -> dict[str, Any]:
+    results = svc.owner.ingest_events([_event_fields(item) for item in batch.events])
     recorded = sum(1 for r in results if r["recorded"])
     duplicates = sum(1 for r in results if r["duplicate"])
     if recorded > 0:
@@ -511,7 +501,7 @@ async def sync_hot_cache(
     now = time.time()
     stats = svc.owner.stats(now=now)
     cur = stats["cursor"]
-    unchanged = since_cursor is not None and int(since_cursor) >= cur
+    unchanged = since_cursor is not None and int(since_cursor) == cur
     if unchanged:
         return {
             "cursor": cur,

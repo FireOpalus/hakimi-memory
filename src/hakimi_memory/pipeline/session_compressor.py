@@ -105,8 +105,6 @@ class SessionCompressor:
         messages: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         requeued = 0
-        if retry_failed:
-            requeued = self.sessions.requeue_failed(scope)
         if messages:
             seqs = [int(m.get("seq", idx + 1)) for idx, m in enumerate(messages)]
             self.sessions.append_slice(
@@ -118,6 +116,8 @@ class SessionCompressor:
                 messages=messages,
             )
 
+        if retry_failed:
+            requeued = self.sessions.requeue_failed(scope)
         snapshot = self.sessions.claim_pending_slices(scope)
         if snapshot is None:
             return {

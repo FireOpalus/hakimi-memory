@@ -132,6 +132,13 @@ class OwnerEventsMixin:
         }
 
     def ingest_event(
+        self, *, user_text: str, assistant_text: str, **options: Any
+    ) -> dict[str, Any]:
+        return self.ingest_events(
+            [{"user_text": user_text, "assistant_text": assistant_text, **options}]
+        )[0]
+
+    def _prepare_event(
         self,
         *,
         user_text: str,
@@ -150,11 +157,12 @@ class OwnerEventsMixin:
         batch_id: str | None = None,
         embedding: bytes | None = None,
     ) -> dict[str, Any]:
-        """Strictly append-only idempotent insert into Layer 0 events."""
-        self._ensure_initialized()
         now = self._now()
-        ts_epoch = _parse_ts(timestamp_utc, now)
-        dt_local = datetime.fromtimestamp(ts_epoch, self._tz())
+        try:
+            ts_epoch = _parse_ts(timestamp_utc, now)
+            dt_local = datetime.fromtimestamp(ts_epoch, self._tz())
+        except (ValueError, OverflowError, OSError) as exc:
+            raise ApiError(422, "validation_error", "Invalid event timestamp.") from exc
         eff_date = (local_date or dt_local.strftime("%Y-%m-%d")).strip()
         eff_ts_str = (local_timestamp_str or dt_local.strftime("%Y-%m-%d %H:%M:%S")).strip()
         eff_tag = (tag or "").strip() or infer_tag(user_text, assistant_text)
@@ -187,85 +195,77 @@ class OwnerEventsMixin:
             "metadata": dict(metadata or {}),
         }
 
+        return {
+            "id": eff_id,
+            "dedupe_key": raw_dk,
+            "source_client": source_client,
+            "conversation_id": conversation_id,
+            "timestamp_utc": ts_epoch,
+            "local_date": eff_date,
+            "tag_digest": self.vault.digest("owner:event_tag", eff_tag.lower()),
+            "payload_blob": self.vault.seal(f"owner:event:{eff_id}", payload),
+            "verbatim_sha256": verbatim_sha,
+            "archive_state": archive_state,
+            "batch_id": batch_id,
+            "vector_blob": seal_vector_blob(self.vault, f"owner:event_vec:{eff_id}", raw_vec),
+            "vector_kind": vkind,
+            "created_at": now,
+        }
+
+    def ingest_events(self, events: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Validate the whole batch, then append and advance the cursor atomically."""
+        self._ensure_initialized()
+        rows = [self._prepare_event(**event) for event in events]
+        results = []
         with self._lock:  # type: ignore[attr-defined]
             conn = self._connect(readonly=False)
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                existing = conn.execute(
-                    "SELECT id, archive_state FROM events WHERE dedupe_key=? OR id=?",
-                    (raw_dk, eff_id),
-                ).fetchone()
-                if existing is not None:
-                    active_count = int(
+                for row in rows:
+                    existing = conn.execute(
+                        "SELECT id, archive_state FROM events WHERE dedupe_key=? OR id=?",
+                        (row["dedupe_key"], row["id"]),
+                    ).fetchone()
+                    if existing is None:
+                        row["seq"] = _bump_cursor(conn)
                         conn.execute(
-                            "SELECT COUNT(*) FROM events WHERE archive_state='active'"
-                        ).fetchone()[0]
+                            "INSERT INTO events("
+                            "id, seq, dedupe_key, source_client, conversation_id, timestamp_utc, "
+                            "local_date, tag_digest, payload_blob, verbatim_sha256, archive_state, "
+                            "batch_id, vector_blob, vector_kind, created_at"
+                            ") VALUES (:id, :seq, :dedupe_key, :source_client, :conversation_id, "
+                            ":timestamp_utc, :local_date, :tag_digest, :payload_blob, "
+                            ":verbatim_sha256, :archive_state, :batch_id, :vector_blob, "
+                            ":vector_kind, :created_at)",
+                            row,
+                        )
+                    stored = row if existing is None else existing
+                    results.append(
+                        {
+                            "recorded": existing is None,
+                            "duplicate": existing is not None,
+                            "id": stored["id"],
+                            "dedupe_key": row["dedupe_key"],
+                            "archive_state": stored["archive_state"],
+                        }
                     )
-                    cursor = int(
-                        conn.execute("SELECT value FROM meta_state WHERE key='cursor'").fetchone()[
-                            "value"
-                        ]
-                    )
-                    conn.execute("COMMIT")
-                    return {
-                        "recorded": False,
-                        "duplicate": True,
-                        "id": str(existing["id"]),
-                        "dedupe_key": raw_dk,
-                        "archive_state": str(existing["archive_state"]),
-                        "active_event_count": active_count,
-                        "cursor": cursor,
-                    }
-
-                cursor = _bump_cursor(conn)
-                payload_blob = self.vault.seal(f"owner:event:{eff_id}", payload)
-                vec_blob = seal_vector_blob(self.vault, f"owner:event_vec:{eff_id}", raw_vec)
-                tag_digest = self.vault.digest("owner:event_tag", eff_tag.lower())
-                conn.execute(
-                    "INSERT INTO events("
-                    "id, seq, dedupe_key, source_client, conversation_id, timestamp_utc, "
-                    "local_date, tag_digest, payload_blob, verbatim_sha256, archive_state, "
-                    "batch_id, vector_blob, vector_kind, created_at"
-                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        eff_id,
-                        cursor,
-                        raw_dk,
-                        source_client,
-                        conversation_id,
-                        ts_epoch,
-                        eff_date,
-                        tag_digest,
-                        payload_blob,
-                        verbatim_sha,
-                        archive_state,
-                        batch_id,
-                        vec_blob,
-                        vkind,
-                        now,
-                    ),
-                )
-                active_count = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM events WHERE archive_state='active'"
-                    ).fetchone()[0]
+                active_count = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE archive_state='active'"
+                ).fetchone()[0]
+                cursor = int(
+                    conn.execute("SELECT value FROM meta_state WHERE key='cursor'").fetchone()[0]
                 )
                 conn.execute("COMMIT")
             except BaseException:
-                conn.execute("ROLLBACK")
+                conn.rollback()
                 raise
             finally:
                 conn.close()
-        self._on_mutation("events", eff_id)
-        return {
-            "recorded": True,
-            "duplicate": False,
-            "id": eff_id,
-            "dedupe_key": raw_dk,
-            "archive_state": archive_state,
-            "active_event_count": active_count,
-            "cursor": cursor,
-        }
+        for result in results:
+            result.update(active_event_count=active_count, cursor=cursor)
+            if result["recorded"]:
+                self._on_mutation("events", result["id"])
+        return results
 
     def get_event(self, event_id: str) -> dict[str, Any] | None:
         self._ensure_initialized()
@@ -606,54 +606,6 @@ class OwnerEventsMixin:
         bounded = max(1, min(int(limit), 200))
         off = max(0, int(offset))
         return {"items": decoded[off : off + bounded], "total": total}
-
-    def update_event_vector(self, event_id: str, raw_vec: bytes) -> bool:
-        if not is_semantic_blob(raw_vec):
-            return False
-        self._ensure_initialized()
-        with self._lock:  # type: ignore[attr-defined]
-            conn = self._connect(readonly=False)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                vblob = seal_vector_blob(self.vault, f"owner:event_vec:{event_id}", raw_vec)
-                cur = conn.execute(
-                    "UPDATE events SET vector_blob=?, vector_kind='semantic' WHERE id=?",
-                    (vblob, event_id),
-                )
-                conn.execute("COMMIT")
-                ok = int(cur.rowcount or 0) > 0
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-        if ok:
-            self._on_mutation("events", event_id)
-        return ok
-
-    def update_episode_vector(self, episode_id: str, raw_vec: bytes) -> bool:
-        if not is_semantic_blob(raw_vec):
-            return False
-        self._ensure_initialized()
-        with self._lock:  # type: ignore[attr-defined]
-            conn = self._connect(readonly=False)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                vblob = seal_vector_blob(self.vault, f"owner:episode_vec:{episode_id}", raw_vec)
-                cur = conn.execute(
-                    "UPDATE episodes SET vector_blob=?, vector_kind='semantic' WHERE id=?",
-                    (vblob, episode_id),
-                )
-                conn.execute("COMMIT")
-                ok = int(cur.rowcount or 0) > 0
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-        if ok:
-            self._on_mutation("episodes", episode_id)
-        return ok
 
     def load_all_event_vectors(self) -> list[tuple[dict[str, Any], bytes | None]]:
         self._ensure_initialized()
