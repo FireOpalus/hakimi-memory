@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from datetime import UTC, datetime
@@ -773,6 +774,39 @@ def test_inspector_fail_closed_when_unconfigured(tmp_path: Path, vault_key: str)
             assert r.status_code == 503, f"Expected 503 on {method} {path}, got {r.status_code}"
 
 
+def test_inspector_invalidates_cached_imports_after_release(tmp_path: Path, vault_key: str) -> None:
+    settings = _make_settings(tmp_path, vault_key)
+    ui = tmp_path / "ui"
+    ui.mkdir()
+    (ui / "index.html").write_text(
+        '<link href="/static/styles.css"><script type="module" src="/static/app.js"></script>'
+    )
+    (ui / "styles.css").write_text("body { color: white }")
+    (ui / "app.js").write_text('import "./constellation.js";')
+
+    def load_release(module: str) -> str:
+        (ui / "constellation.js").write_text(module)
+        with TestClient(create_inspector_app(settings, ui_dir=ui)) as client:
+            root = client.get("/")
+            assert root.headers["cache-control"] == "no-cache"
+            match = re.search(r'src="(/static/[a-f0-9]{16}/)app\.js"', root.text)
+            assert match
+            prefix = match.group(1)
+            assert f'href="{prefix}styles.css"' in root.text
+            for name in ("app.js", "constellation.js", "styles.css"):
+                response = client.get(prefix + name)
+                assert response.content == (ui / name).read_bytes()
+                assert "immutable" in response.headers["cache-control"]
+                assert client.get("/static/" + name).headers["cache-control"] == "no-cache"
+            return prefix
+
+    first = load_release("export const version = 1;")
+    assert load_release("export const version = 1;") == first
+    assert load_release("export const version = 2;") != first
+    (ui / "styles.css").write_text("body { color: silver }")
+    assert load_release("export const version = 1;") != first
+
+
 def test_inspector_auth_cookie_bearer_security_headers_and_static_shell(
     tmp_path: Path, vault_key: str
 ) -> None:
@@ -802,6 +836,8 @@ def test_inspector_auth_cookie_bearer_security_headers_and_static_shell(
 
         # Static asset serving + zero external CDNs + path traversal refusal
         assert "https://" not in root.text
+        assert re.search(r'src="/static/[a-f0-9]{16}/app\.js"', root.text)
+        assert re.search(r'href="/static/[a-f0-9]{16}/styles\.css"', root.text)
         css = client.get("/static/styles.css")
         assert css.status_code == 200
         assert "text/css" in css.headers["content-type"]

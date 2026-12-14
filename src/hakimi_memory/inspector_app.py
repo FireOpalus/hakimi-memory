@@ -68,6 +68,8 @@ _FALLBACK_SHELL_HTML = """<!doctype html>
 </html>
 """
 
+_VERSIONED_ASSET_SUFFIXES = {".js", ".mjs", ".css"}
+
 _MIME_OVERRIDES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -235,7 +237,21 @@ def _apply_security_headers(response: Response, *, is_api: bool, req_id: str) ->
     response.headers["X-Request-Id"] = req_id
     if is_api:
         response.headers["Cache-Control"] = "no-store"
+    else:
+        response.headers.setdefault("Cache-Control", "no-cache")
     return response
+
+
+def _ui_asset_version(root: Path) -> str:
+    """Keep the stylesheet and the entire ES module graph on one release."""
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if path.suffix not in _VERSIONED_ASSET_SUFFIXES or path.is_symlink() or not path.is_file():
+            continue
+        digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
+        with path.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()[:16]
 
 
 # ---------------------------------------------------------------------------
@@ -258,6 +274,7 @@ def create_inspector_app(
     )
     diag = MemoryDiagnostics(svc)
     static_root = (Path(ui_dir) if ui_dir is not None else INSPECTOR_UI_DIR).resolve()
+    asset_prefix = f"{_ui_asset_version(static_root)}/"
 
     @asynccontextmanager
     async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -369,11 +386,15 @@ def create_inspector_app(
     async def index_shell() -> Response:
         index_path = static_root / "index.html"
         if index_path.is_file() and not index_path.is_symlink():
-            return FileResponse(index_path, media_type="text/html; charset=utf-8")
+            # Relative imports inherit the entry module's directory, not its query string.
+            html = await asyncio.to_thread(index_path.read_text, encoding="utf-8")
+            return HTMLResponse(html.replace("/static/", f"/static/{asset_prefix}"))
         return HTMLResponse(content=_FALLBACK_SHELL_HTML, status_code=200)
 
     @app.get("/static/{file_path:path}", include_in_schema=False)
     async def static_asset(file_path: str) -> Response:
+        versioned = file_path.startswith(asset_prefix)
+        file_path = file_path.removeprefix(asset_prefix)
         if (
             not file_path
             or "\x00" in file_path
@@ -401,7 +422,10 @@ def create_inspector_app(
         if media is None:
             guessed, _ = mimetypes.guess_type(str(resolved))
             media = guessed or "application/octet-stream"
-        return FileResponse(resolved, media_type=media)
+        response = FileResponse(resolved, media_type=media)
+        if versioned and resolved.suffix in _VERSIONED_ASSET_SUFFIXES:
+            response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+        return response
 
     @app.get("/api/healthz")
     async def api_healthz(request: Request) -> dict[str, Any]:
