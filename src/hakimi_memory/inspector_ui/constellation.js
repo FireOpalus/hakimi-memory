@@ -18,8 +18,8 @@ const FONT_MONO = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Conso
 
 const PALETTES = {
   dark: {
-    bgCore: "#0a1326",
-    bgMid: "#050b18",
+    bgCore: "#101e36",
+    bgMid: "#050a15",
     bgEdge: "#02050c",
     bgCenter: "#070e1e",
     paperKnockout: "#050b18",
@@ -28,11 +28,9 @@ const PALETTES = {
     graticuleMinor: "rgba(120, 152, 200, 0.062)",
     graticuleLabel: "rgba(154, 182, 224, 0.42)",
     labelText: "#c9d3e6",
-    labelEntityText: "#ffd9a0",
     labelPriorityText: "#f2f6ff",
-    labelPriorityEntityText: "#ffebc7",
     labelMuted: "#94a3b8",
-    labelHalo: "rgba(4, 8, 18, 0.90)",
+    labelHalo: "rgba(4, 8, 18, 0.56)",
     edgeBase: "rgba(138, 166, 208, 0.30)",
     edgeEntity: "rgba(138, 166, 208, 0.27)",
     edgeFactLink: "rgba(148, 178, 222, 0.46)",
@@ -53,19 +51,19 @@ const PALETTES = {
     xrayWarn: "#f59e0b",
     xrayCrit: "#fb7185",
     selectReticle: "#dce9ff",
-    selectEntityReticle: "#ffe1ad",
+    selectEntityReticle: "#daeaff",
     hoverReticle: "rgba(205, 224, 250, 0.56)",
     historicalRing: "#34d399",
     ghostFill: "rgba(251, 113, 133, 0.12)",
     starColors: ["#bfd8ff", "#dce9ff", "#f3f4f6", "#fff0d2", "#ffd8a6", "#ffbaa0"],
     kinds: {
       fact: { fill: "#d4e2ff", core: "#ffffff", rim: "#6888c8", glow: "rgba(182, 206, 255, 0.44)", ring: "#e6efff" },
-      entity: { fill: "#ffb84d", core: "#fff7e6", rim: "#b86b14", glow: "rgba(255, 184, 77, 0.52)", ring: "#ffd694" },
-      episode: { fill: "#66b2ff", core: "#eef6ff", rim: "#2666b8", glow: "rgba(102, 178, 255, 0.48)", ring: "#99ccff" },
+      entity: { fill: "#ffdab1", core: "#fffbf2", rim: "#b88758", glow: "rgba(255, 218, 177, 0.44)", ring: "#ffe2bf" },
+      episode: { fill: "#82bdff", core: "#eef6ff", rim: "#2666b8", glow: "rgba(102, 178, 255, 0.48)", ring: "#99ccff" },
       event: { fill: "#d8d4c8", core: "#f5f3ec", rim: "#7c776b", glow: "rgba(216, 212, 200, 0.28)", ring: "#e8e4da" },
-      notebook: { fill: "#f4ec8a", core: "#fffde8", rim: "#9e9028", glow: "rgba(244, 236, 138, 0.44)", ring: "#faf4b8" },
-      note: { fill: "#ff7e66", core: "#fff0ec", rim: "#a83824", glow: "rgba(255, 126, 102, 0.46)", ring: "#ffab99" },
-      session: { fill: "#a796ff", core: "#f4f1ff", rim: "#5644b5", glow: "rgba(167, 150, 255, 0.44)", ring: "#c7bcff" },
+      notebook: { fill: "#d1e5cc", core: "#fffde8", rim: "#9e9028", glow: "rgba(244, 236, 138, 0.44)", ring: "#faf4b8" },
+      note: { fill: "#efa69f", core: "#fff0ec", rim: "#a83824", glow: "rgba(255, 126, 102, 0.46)", ring: "#ffab99" },
+      session: { fill: "#b3aaf2", core: "#f4f1ff", rim: "#5644b5", glow: "rgba(167, 150, 255, 0.44)", ring: "#c7bcff" },
     },
   },
   light: {
@@ -79,9 +77,7 @@ const PALETTES = {
     graticuleMinor: "rgba(44, 64, 98, 0.085)",
     graticuleLabel: "rgba(36, 56, 88, 0.54)",
     labelText: "#1c2738",
-    labelEntityText: "#6b3609",
     labelPriorityText: "#0a1220",
-    labelPriorityEntityText: "#4f2504",
     labelMuted: "#4b596e",
     labelHalo: "rgba(244, 239, 225, 0.94)",
     edgeBase: "rgba(74, 96, 126, 0.34)",
@@ -320,16 +316,17 @@ function computeStarProfile(node) {
 
   switch (kind) {
     case "entity": {
-      const magBucket = deg >= 2 ? 0 : 1;
-      const visualRadius = clamp(5.8 + Math.sqrt(Math.max(1, deg)) * 1.15, 5.8, 8.6);
+      // Reserve the longest diffraction spikes for genuinely shared entities.
+      const magBucket = deg >= 7 ? 0 : deg >= 4 ? 1 : 2;
+      const visualRadius = clamp(3.8 + Math.log2(1 + deg) * 1.32, 4.6, 10.4);
       return { magBucket, visualRadius, isHub: true };
     }
     case "fact": {
       const heatScore = clamp((heat - 1) / 8, 0, 1);
       const degScore = clamp(deg / 6, 0, 1);
       const score = heatScore * 0.58 + degScore * 0.42;
-      const magBucket = score >= 0.64 ? 1 : score >= 0.28 ? 2 : 3;
-      const visualRadius = clamp(3.4 + score * 2.8, 3.4, 6.2);
+      const magBucket = score >= 0.76 ? 1 : score >= 0.38 ? 2 : 3;
+      const visualRadius = 3.2 + score * 2.8;
       return { magBucket, visualRadius, isHub: false };
     }
     case "episode": {
@@ -358,6 +355,58 @@ function computeStarProfile(node) {
     default:
       return { magBucket: 3, visualRadius: 3.8, isHub: false };
   }
+}
+
+/* ---------- Circular star chart ---------- */
+
+// Give each layer an annulus proportional to its population. Facts start near a
+// connected entity, and springs can then refine the angle without stretching
+// the circle to the aspect ratio of the screen.
+function seedStarChart(nodes, previous, adjacency, nodeById) {
+  const radiusAt = count => 44 * Math.sqrt(count);
+  const order = ["entity", "fact", "event", "notebook", "note", "episode", "session"];
+  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+  const layers = new Map(order.map(kind => [kind, []]));
+  for (const n of nodes) {
+    if (!layers.has(n.kind)) layers.set(n.kind, []);
+    layers.get(n.kind).push(n);
+  }
+  let offset = 0;
+  for (const [kind, layer] of layers) {
+    layer.sort((a, b) => (b.degree || 0) - (a.degree || 0) || a.idSeed - b.idSeed);
+    const inner = radiusAt(offset);
+    const outer = radiusAt(offset + layer.length);
+    const rim = (kind === "episode" || kind === "session") && outer - inner < 60 && inner > 0;
+    layer.forEach((n, i) => {
+      let angle = i * goldenAngle + (n.idSeed - 0.5) * 0.35;
+      n.orbit = radiusAt(offset + i) * (n.isHub ? 0.87 : 1);
+      if (rim) {
+        angle = (i + (n.idSeed - 0.5) * 0.16) * Math.PI * 2 / layer.length + (kind === "session" ? 0.55 : 0);
+        n.orbit = (inner + outer) / 2;
+      } else if (kind === "fact") {
+        let hub;
+        for (const id of adjacency.get(n.id) || []) {
+          const peer = nodeById.get(id);
+          if (peer.kind === "entity" && (!hub || peer.degree < hub.degree)) hub = peer;
+        }
+        // Prefer the most specific entity. A very common one has no natural
+        // direction, so distribute its facts around the whole circle.
+        if (hub && hub.degree <= Math.sqrt(layer.length)) {
+          angle = Math.atan2(hub.y, hub.x) + (n.idSeed - 0.5) * 0.9;
+        }
+      }
+      n.radialStrength = rim ? 0.14 : n.isHub ? 0.105 : 0.045;
+      n.anchorStrength = rim ? 0.18 : n.isHub ? 0.066 : 0;
+      if (n.isHub && n.orbit === 0) n.anchorStrength = 0.68;
+      n.homeX = n.orbit * Math.cos(angle);
+      n.homeY = n.orbit * Math.sin(angle);
+      if (previous.has(n.id)) return;
+      n.x = n.homeX;
+      n.y = n.homeY;
+    });
+    offset += layer.length;
+  }
+  return radiusAt(nodes.length);
 }
 
 /* ---------- Cached Paper Grain, Milky Way & Sky Backdrop ---------- */
@@ -469,8 +518,8 @@ function strokeIsoContours(ctx, grid, gw, gh, level, w, h, strokeStyle, lineWidt
 
 function drawMilkyWayBackdrop(ctx, theme, w, h) {
   const isLight = theme === "light";
-  const gw = 220;
-  const gh = Math.max(90, Math.round((gw * h) / Math.max(1, w)));
+  const gw = isLight ? 220 : clamp(Math.round(w / 3), 170, 480);
+  const gh = clamp(Math.round((gw * h) / Math.max(1, w)), 90, 420);
   const mwCanvas = document.createElement("canvas");
   mwCanvas.width = gw;
   mwCanvas.height = gh;
@@ -517,16 +566,18 @@ function drawMilkyWayBackdrop(ctx, theme, w, h) {
         data[idx + 2] = 174;
         data[idx + 3] = Math.round(alpha * 255);
       } else {
-        // Stellarium night sky: cool starlight blue-grey with faint warm core scatter
-        const warmMix = bulge > 0.96 ? clamp((bulge - 0.96) * 2.2, 0, 0.45) : 0;
-        const r = Math.round(122 + 58 * d + 28 * warmMix);
-        const g = Math.round(148 + 48 * d + 16 * warmMix);
-        const b = Math.round(192 + 38 * d - 8 * warmMix);
-        const alpha = clamp(d * 0.215, 0, 0.23);
-        data[idx] = clamp(r, 0, 255);
-        data[idx + 1] = clamp(g, 0, 255);
-        data[idx + 2] = clamp(b, 0, 255);
-        data[idx + 3] = Math.round(alpha * 255);
+        // A narrow, turbulent inner band inside a diffuse blue envelope.
+        // This texture is baked once per viewport, independent of graph motion.
+        const lane = perp + 0.11 * (nCloud - 0.5) + 0.06 * (nFine - 0.5);
+        const dust = fbm2D(along * 29, lane * 53, 0x4103, 4);
+        const spine = Math.exp(-90 * lane * lane);
+        const knots = smoothstep(0.24, 0.78, 0.48 * dust + 0.32 * nFine + 0.2 * nCloud);
+        const light = d * (0.46 + spine * (0.1 + knots));
+        const amber = smoothstep(0.97, 1.2, bulge) * knots;
+        data[idx] = 72 + 42 * knots + 84 * amber;
+        data[idx + 1] = 128 + 38 * knots + 16 * amber;
+        data[idx + 2] = 203 + 32 * knots - 35 * amber;
+        data[idx + 3] = Math.round(255 * Math.min(0.24, light * 0.127));
       }
     }
   }
@@ -583,7 +634,7 @@ function drawMilkyWayBackdrop(ctx, theme, w, h) {
 function drawBakedMicroStars(ctx, theme, w, h) {
   const isLight = theme === "light";
   const area = w * h;
-  const count = clamp(Math.round(area / (isLight ? 1200 : 720)), 320, isLight ? 1150 : 1950);
+  const count = clamp(Math.round(area / (isLight ? 1200 : 225)), 320, isLight ? 1150 : 7200);
   const rng = mulberry32(0x4d494c4b);
   const pal = PALETTES[theme] || PALETTES.dark;
   const colors = pal.starColors;
@@ -620,7 +671,7 @@ function drawBakedMicroStars(ctx, theme, w, h) {
 
     // Power-law faint magnitude distribution
     const mag = rng() ** 3.0;
-    const r = isLight ? 0.32 + mag * 0.55 : 0.30 + mag * 0.68;
+    const r = isLight ? 0.32 + mag * 0.55 : 0.22 + mag * 0.49;
     const alpha = isLight
       ? 0.09 + mag * 0.24
       : (inBand ? 0.09 : 0.07) + mag * (inBand ? 0.34 : 0.24);
@@ -658,7 +709,7 @@ function buildBackgroundCanvas(theme, width, height, dpr) {
   ctx.scale(scale, scale);
 
   const maxDim = Math.max(w, h, 2);
-  const minDim = Math.min(w, h, 2);
+  const minDim = Math.max(2, Math.min(w, h));
   const diagHalf = Math.max(2, Math.hypot(w, h) * 0.56);
 
   // 1. Sky / Archival Cream Paper base gradient
@@ -668,7 +719,7 @@ function buildBackgroundCanvas(theme, width, height, dpr) {
     Math.max(1, minDim * 0.05),
     w * 0.5,
     h * 0.5,
-    maxDim * 0.85
+    maxDim * 0.76
   );
   baseGrad.addColorStop(0, pal.bgCore);
   baseGrad.addColorStop(0.55, pal.bgMid);
@@ -1498,10 +1549,12 @@ export class ConstellationGraph {
     // World camera (world -> screen: sx = wx * scale + tx)
     this.cam = { x: 0, y: 0, scale: 1 };
     this.camAnim = null;
+    this.autoFit = true;
+    this.returnView = null;
     this.viewportInsets = { top: 0, right: 0, bottom: 0, left: 0 };
 
-    // World-locked celestial graticule origin (centroid anchored on setData)
-    this._graticuleOrigin = { x: 0, y: 0 };
+    this.chartRadius = 0;
+    this.fitScale = 1;
 
     // Graph data
     this.nodes = [];
@@ -1525,11 +1578,12 @@ export class ConstellationGraph {
     this.searchHits = new Map(); // nodeId -> { rank, score, viaHop, result }
     this.searchPathEdges = new Set(); // edge.id highlighted by 1-hop graph paths
     this.clickableEdgePills = []; // populated during render for X-Ray duplicate clicks
+    this.atlasLabels = [];
 
     // Pointer interaction
     this.pointer = {
       down: false,
-      mode: null, // "pan" | "drag" | "edge_pill"
+      mode: null, // "pan" | "drag" | "label" | "edge_pill"
       dragNode: null,
       clickedEdge: null,
       startX: 0,
@@ -1797,7 +1851,11 @@ export class ConstellationGraph {
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
-    if (prevW <= 1 && prevH <= 1) {
+    if (this.autoFit && this.nodes.length && this.width > 1 && this.height > 1) {
+      this.fitToView(false);
+    } else if (this.returnView && this.selectedId) {
+      this.flyToNode(this.selectedId);
+    } else if (prevW <= 1 && prevH <= 1) {
       this.cam.x = this.width / 2;
       this.cam.y = this.height / 2;
     } else {
@@ -1874,67 +1932,41 @@ export class ConstellationGraph {
     const rawNodes = Array.isArray(payload.nodes) ? payload.nodes : [];
     const rawEdges = Array.isArray(payload.edges) ? payload.edges : [];
 
-    // Group by kind for clean initial concentric galactic rings
-    const byKind = new Map();
-    for (const rn of rawNodes) {
-      const k = rn.kind || "fact";
-      if (!byKind.has(k)) byKind.set(k, []);
-      byKind.get(k).push(rn);
-    }
-
-    const ringRadius = {
-      entity: 115,
-      fact: 225,
-      episode: 315,
-      notebook: 340,
-      note: 365,
-      event: 390,
-      session: 465,
-    };
-
     const willBloom = (!preservePositions || prevPos.size === 0) && rawNodes.length > 0 && !this.reducedMotion;
 
     this.nodes = [];
     this.nodeById.clear();
 
-    for (const [kind, list] of byKind.entries()) {
-      const baseR = ringRadius[kind] || 240;
-      const count = Math.max(1, list.length);
-      list.forEach((rn, idx) => {
-        const old = prevPos.get(rn.id);
-        const seed = hashString(rn.id);
-        const twSeed = hashString(`${rn.id}:tw`);
-        const angle = (idx / count) * Math.PI * 2 + (seed - 0.5) * 0.45 + KIND_ORDER.indexOf(kind) * 0.55;
-        const rad = baseR * (0.86 + seed * 0.28);
-        const x = old ? old.x : Math.cos(angle) * rad;
-        const y = old ? old.y : Math.sin(angle) * rad;
-        const radius = this._computeRadius(rn);
-        const star = computeStarProfile(rn);
-        const node = {
-          ...rn,
-          x,
-          y,
-          vx: 0,
-          vy: 0,
-          fx: old?.pinnedPos ? old.fx : null,
-          fy: old?.pinnedPos ? old.fy : null,
-          pinnedPos: Boolean(old?.pinnedPos),
-          radius,
-          visualRadius: star.visualRadius,
-          magBucket: star.magBucket,
-          isHub: star.isHub,
-          renderAlpha: old ? old.renderAlpha ?? 1 : 1,
-          renderScale: old ? old.renderScale ?? 1 : 1,
-          labelAlpha: old ? old.labelAlpha ?? 0 : willBloom ? 0 : 0,
-          idSeed: seed,
-          twinklePhase: seed * Math.PI * 2,
-          twinkleSpeed: 1.1 + twSeed * 1.0,
-          bloomDelay: 0,
-          bloomAlpha: 1,
-        };
-        this.nodes.push(node);
-        this.nodeById.set(node.id, node);
-      });
+    for (const rn of rawNodes) {
+      const old = prevPos.get(rn.id);
+      const seed = hashString(rn.id);
+      const twSeed = hashString(`${rn.id}:tw`);
+      const radius = this._computeRadius(rn);
+      const star = computeStarProfile(rn);
+      const node = {
+        ...rn,
+        x: old?.x ?? 0,
+        y: old?.y ?? 0,
+        vx: 0,
+        vy: 0,
+        fx: old?.pinnedPos ? old.fx : null,
+        fy: old?.pinnedPos ? old.fy : null,
+        pinnedPos: Boolean(old?.pinnedPos),
+        radius,
+        visualRadius: star.visualRadius,
+        magBucket: star.magBucket,
+        isHub: star.isHub,
+        renderAlpha: old?.renderAlpha ?? 1,
+        renderScale: old?.renderScale ?? 1,
+        labelAlpha: old?.labelAlpha ?? 0,
+        idSeed: seed,
+        twinklePhase: seed * Math.PI * 2,
+        twinkleSpeed: 1.1 + twSeed * 1.0,
+        bloomDelay: 0,
+        bloomAlpha: 1,
+      };
+      this.nodes.push(node);
+      this.nodeById.set(node.id, node);
     }
 
     this.edges = [];
@@ -1960,9 +1992,11 @@ export class ConstellationGraph {
       }
     }
 
+    this.chartRadius = seedStarChart(this.nodes, prevPos, this.adjacency, this.nodeById);
+
     // Re-sync selected node reference
     if (this.selectedId && !this.nodeById.has(this.selectedId)) {
-      this.selectedId = null;
+      this.clearSelection();
     }
 
     // Pre-warm physics synchronously so initial frame is calm and harmoniously spaced
@@ -1977,29 +2011,11 @@ export class ConstellationGraph {
       this._settlePhysicsSync();
     }
 
-    // Anchor world-locked graticule pole to graph centroid
-    let sumX = 0;
-    let sumY = 0;
-    if (this.nodes.length > 0) {
-      for (const n of this.nodes) {
-        sumX += n.x;
-        sumY += n.y;
-      }
-      this._graticuleOrigin = {
-        x: sumX / this.nodes.length,
-        y: sumY / this.nodes.length,
-      };
-    } else {
-      this._graticuleOrigin = { x: 0, y: 0 };
-    }
-
-    // Configure staggered radial entrance bloom from graph centroid
+    // Stagger the entrance bloom out from the celestial pole.
     if (willBloom) {
-      const cx = this._graticuleOrigin.x;
-      const cy = this._graticuleOrigin.y;
       let maxDist = 1;
       for (const n of this.nodes) {
-        const d = Math.hypot(n.x - cx, n.y - cy);
+        const d = Math.hypot(n.x, n.y);
         n._bloomDist = d;
         if (d > maxDist) maxDist = d;
       }
@@ -2017,7 +2033,7 @@ export class ConstellationGraph {
       }
     }
 
-    if (!preservePositions || prevPos.size === 0) {
+    if (!preservePositions || prevPos.size === 0 || this.autoFit) {
       this.fitToView(false);
     }
     this._requestRender();
@@ -2077,9 +2093,11 @@ export class ConstellationGraph {
   }
 
   isNodeVisible(node) {
+    return this.isNodeInLayer(node) && this.getNodeTemporalState(node).visible;
+  }
+
+  isNodeInLayer(node) {
     if (!this.visibleKinds.has(node.kind)) return false;
-    const temporal = this.getNodeTemporalState(node);
-    if (!temporal.visible) return false;
     if (this.onlyIssues) {
       if (node.issues && node.issues.length > 0) return true;
       // Keep direct partner/canonical facts of duplicate issues visible too
@@ -2157,20 +2175,30 @@ export class ConstellationGraph {
   }
 
   selectNode(nodeId, { fly = true } = {}) {
-    if (!nodeId || !this.nodeById.has(nodeId)) {
-      this.selectedId = null;
-      this._requestRender();
-      return;
+    const node = this.nodeById.get(nodeId);
+    if (!node) return this.clearSelection();
+    if (fly && !this.returnView) {
+      this.returnView = { ...this.cam, autoFit: this.autoFit, width: this.width, height: this.height };
+      this.autoFit = false;
     }
+    this._setHovered(null, null, 0, 0);
     this.selectedId = nodeId;
-    if (fly) {
-      this.flyToNode(nodeId);
-    }
+    // Show the inspector first so the camera can use its actual dimensions.
+    this.callbacks.onNodeSelect?.(node);
+    if (fly) this.flyToNode(nodeId);
     this._requestRender();
   }
 
   clearSelection() {
     this.selectedId = null;
+    const view = this.returnView;
+    this.returnView = null;
+    if (view) {
+      this.autoFit = view.autoFit;
+      const tx = view.x + (this.width - view.width) / 2;
+      const ty = view.y + (this.height - view.height) / 2;
+      this._animateCamera(tx, ty, view.scale, 520);
+    }
     this._requestRender();
   }
 
@@ -2249,23 +2277,30 @@ export class ConstellationGraph {
   }
 
   getVisibleCounts() {
-    let nodes = 0;
+    const ids = new Set();
+    let edges = 0;
     let active = 0;
     let historical = 0;
     for (const n of this.nodes) {
       if (!this.isNodeVisible(n)) continue;
-      nodes += 1;
+      ids.add(n.id);
       const st = this.getNodeTemporalState(n);
       if (st.activeAtTime) active += 1;
       if (st.historicalActive) historical += 1;
     }
-    return { nodes, active, historical };
+    for (const e of this.edges) {
+      if (e.xray_only && !this.xrayMode && !this.onlyIssues) continue;
+      if (ids.has(e.source) && ids.has(e.target)) edges++;
+    }
+    return { nodes: ids.size, edges, active, historical };
   }
 
   /* ---------- Camera Animations ---------- */
 
   zoomBy(factor, screenX = this.width / 2, screenY = this.height / 2) {
-    const newScale = clamp(this.cam.scale * factor, 0.24, 3.6);
+    this.autoFit = false;
+    this.returnView = null;
+    const newScale = clamp(this.cam.scale * factor, 0.08, 3.6);
     const wx = (screenX - this.cam.x) / this.cam.scale;
     const wy = (screenY - this.cam.y) / this.cam.scale;
     this.cam.scale = newScale;
@@ -2275,31 +2310,53 @@ export class ConstellationGraph {
     this._requestRender();
   }
 
-  flyToNode(nodeId, { targetScale = null, offsetLeft = true } = {}) {
+  flyToNode(nodeId, { targetScale = null } = {}) {
     const node = this.nodeById.get(nodeId);
     if (!node) return;
-    const desiredScale = clamp(targetScale ?? Math.max(this.cam.scale, 1.15), 0.7, 2.2);
-    // Slightly left of center when right Inspector panel is open
-    const targetScreenX = offsetLeft && this.width > 920 ? this.width * 0.42 : this.width * 0.5;
-    const targetScreenY = this.height * 0.49;
+    this.autoFit = false;
+    const { left, top, bottom, right } = this.viewportInsets;
+    // Frame direct connections around the selection in the area left by the
+    // inspector. Bound the zoom so one distant node cannot shrink the whole view.
+    const w = Math.max(80, this.width - left - right);
+    const h = Math.max(80, this.height - top - bottom);
+    let dx = 150;
+    let dy = 150;
+    for (const id of this.adjacency.get(nodeId) || []) {
+      const peer = this.nodeById.get(id);
+      if (!this.isNodeVisible(peer)) continue;
+      dx = Math.max(dx, Math.abs(peer.x - node.x));
+      dy = Math.max(dy, Math.abs(peer.y - node.y));
+    }
+    const minScale = Math.min(0.6, Math.min(w, h) / 1200);
+    const focusScale = clamp(Math.min((w - 80) / (2 * dx), (h - 78) / (2 * dy)), minScale, 1.25);
+    const desiredScale = targetScale ?? Math.max(this.cam.scale, focusScale);
+    const targetScreenX = (left + this.width - right) / 2;
+    const targetScreenY = (top + this.height - bottom) / 2;
     this._animateCamera(
       targetScreenX - node.x * desiredScale,
       targetScreenY - node.y * desiredScale,
       desiredScale,
-      460
+      540
     );
   }
 
   setViewportInsets({ top = 0, right = 0, bottom = 0, left = 0 } = {}) {
+    const prev = this.viewportInsets;
     this.viewportInsets = {
       top: Math.max(0, Number(top) || 0),
       right: Math.max(0, Number(right) || 0),
       bottom: Math.max(0, Number(bottom) || 0),
       left: Math.max(0, Number(left) || 0),
     };
+    if (prev.left !== left || prev.right !== right || prev.top !== top || prev.bottom !== bottom) {
+      if (this.nodes.length && this.autoFit && !this.camAnim) this.fitToView(false);
+      else this._requestRender();
+    }
   }
 
   fitToView(animate = true) {
+    this.autoFit = true;
+    this.returnView = null;
     const ins = this.viewportInsets || { top: 0, right: 0, bottom: 0, left: 0 };
     const safeLeft = clamp(ins.left, 0, Math.max(0, this.width - 80));
     const safeRight = clamp(ins.right, 0, Math.max(0, this.width - safeLeft - 80));
@@ -2329,13 +2386,21 @@ export class ConstellationGraph {
       minY = Math.min(minY, n.y - (r + 24));
       maxY = Math.max(maxY, n.y + (r + 36));
     }
+    // Keep a complete map exactly concentric with the declination circles.
+    // Subsets and user-pinned outliers still fit to their individual bounds.
+    if (visible.length === this.nodes.length && !visible.some(n => n.pinnedPos)) {
+      const extent = Math.max(this.chartRadius * 1.07, -minX, maxX, -minY, maxY);
+      minX = minY = -extent;
+      maxX = maxY = extent;
+    }
     const spanX = Math.max(120, maxX - minX);
     const spanY = Math.max(120, maxY - minY);
     const marginX = Math.min(24, Math.floor(safeW * 0.06));
     const marginY = Math.min(24, Math.floor(safeH * 0.06));
     const availW = Math.max(60, safeW - marginX * 2);
     const availH = Math.max(60, safeH - marginY * 2);
-    const scale = clamp(Math.min(availW / spanX, availH / spanY), 0.24, 1.45);
+    const scale = clamp(Math.min(availW / spanX, availH / spanY), 0.08, 1.45);
+    this.fitScale = scale;
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
     const tx = safeCenterX - cx * scale;
@@ -2368,31 +2433,39 @@ export class ConstellationGraph {
   _stepCamera(now) {
     if (!this.camAnim) return;
     const t = clamp((now - this.camAnim.startTime) / this.camAnim.duration, 0, 1);
-    const ease = 1 - (1 - t) ** 3;
+    const ease = smoothstep(0, 1, t);
     this.cam.x = this.camAnim.from.x + (this.camAnim.to.x - this.camAnim.from.x) * ease;
     this.cam.y = this.camAnim.from.y + (this.camAnim.to.y - this.camAnim.from.y) * ease;
     this.cam.scale = this.camAnim.from.scale + (this.camAnim.to.scale - this.camAnim.from.scale) * ease;
     if (t >= 1) this.camAnim = null;
   }
 
-  /* ---------- Physics Step (unchanged constants & dynamics) ---------- */
+  /* ---------- Physics Step ---------- */
 
   _stepPhysics() {
     const activeNodes = this.nodes.filter((n) => this.isNodeVisible(n));
     const nLen = activeNodes.length;
-    if (nLen === 0) return;
+    if (nLen === 0) {
+      this.alpha = 0;
+      return;
+    }
 
     const a = this.alpha;
-    const repulseBase = nLen > 120 ? 5200 : 10800;
+    const repulseBase = 3900;
 
-    // 1. Pairwise repulsion + soft collision clearance
+    // Sweep along x so distant stars never enter the pair loop.
+    // Only the filtered array is sorted. Drawing and hit-test order stay intact.
+    activeNodes.sort((a, b) => a.x - b.x);
+    const range = 360;
     for (let i = 0; i < nLen; i += 1) {
       const ni = activeNodes[i];
       for (let j = i + 1; j < nLen; j += 1) {
         const nj = activeNodes[j];
         let dx = nj.x - ni.x;
         let dy = nj.y - ni.y;
+        if (dx > range) break;
         let d2 = dx * dx + dy * dy;
+        if (d2 > range * range) continue;
         if (d2 < 1) {
           dx = (hashString(ni.id + nj.id) - 0.5) * 2;
           dy = (hashString(nj.id + ni.id) - 0.5) * 2;
@@ -2410,7 +2483,7 @@ export class ConstellationGraph {
         nj.vy += uy * force;
 
         // Minimum breathing separation so labels never pile up
-        const minSep = ni.radius + nj.radius + 76;
+        const minSep = ni.radius + nj.radius + (ni.isHub || nj.isHub ? 52 : 42);
         if (dist < minSep) {
           const push = (minSep - dist) * 0.16 * a;
           ni.vx -= ux * push;
@@ -2423,11 +2496,11 @@ export class ConstellationGraph {
 
     // 2. Spring attraction along visible non-xray edges
     const restByKind = {
-      has_entity: 148,
-      fact_link: 215,
-      supersedes: 175,
-      evidence: 192,
-      tag_affinity: 220,
+      has_entity: 110,
+      fact_link: 155,
+      supersedes: 130,
+      evidence: 142,
+      tag_affinity: 175,
     };
     const stiffByKind = {
       has_entity: 0.042,
@@ -2437,17 +2510,19 @@ export class ConstellationGraph {
       tag_affinity: 0.015,
     };
 
+    const activeSet = new Set(activeNodes);
     for (const e of this.edges) {
       if (e.xray_only) continue;
       const src = e.srcNode;
       const dst = e.dstNode;
-      if (!this.isNodeVisible(src) || !this.isNodeVisible(dst)) continue;
+      if (!activeSet.has(src) || !activeSet.has(dst)) continue;
       const dx = dst.x - src.x;
       const dy = dst.y - src.y;
       const dist = Math.hypot(dx, dy) || 1;
       const rest = restByKind[e.kind] || 140;
       const k = (stiffByKind[e.kind] || 0.032) * a;
-      const disp = (dist - rest) * k;
+      // A long connection may change a star's angle without collapsing its orbit.
+      const disp = Math.min(dist - rest, 115) * k;
       const fx = (dx / dist) * disp;
       const fy = (dy / dist) * disp;
       src.vx += fx;
@@ -2456,27 +2531,12 @@ export class ConstellationGraph {
       dst.vy -= fy;
     }
 
-    // 3. Gentle center gravity (entities & high-heat facts anchor core; Zone 1 sessions gently orbit)
+    // 3. Keep the central cluster loose, and let outer stars follow tighter arcs.
     for (const n of activeNodes) {
-      if (n.kind === "session") {
-        // Keep Zone 1 isolated sessions gracefully in an outer ring (~470px)
-        const dist = Math.hypot(n.x, n.y) || 1;
-        const targetR = 470;
-        const pull = (targetR - dist) * 0.012 * a;
-        n.vx += (n.x / dist) * pull;
-        n.vy += (n.y / dist) * pull;
-      } else {
-        const g =
-          n.kind === "entity"
-            ? 0.014
-            : n.kind === "fact"
-              ? 0.009
-              : n.degree === 0
-                ? 0.007
-                : 0.006;
-        n.vx -= n.x * g * a;
-        n.vy -= n.y * g * a;
-      }
+      const r = Math.hypot(n.x, n.y) || 1;
+      const pull = (n.orbit - r) * n.radialStrength * a / r;
+      n.vx += n.x * pull + (n.homeX - n.x) * n.anchorStrength * a;
+      n.vy += n.y * pull + (n.homeY - n.y) * n.anchorStrength * a;
 
       if (n.fx !== null && n.fx !== undefined) {
         n.x = n.fx;
@@ -2548,6 +2608,11 @@ export class ConstellationGraph {
     return null;
   }
 
+  _hitTestLabel(sx, sy) {
+    return this.atlasLabels.find(r => sx >= r.bx && sx <= r.bx + r.bw &&
+      sy >= r.by - 3 && sy <= r.by + r.bh + 3)?.node;
+  }
+
   _setHovered(node, edge, sx, sy, clientX = null, clientY = null) {
     const nextNodeId = node ? node.id : null;
     const nextEdgeId = edge ? edge.id : null;
@@ -2587,14 +2652,18 @@ export class ConstellationGraph {
       return;
     }
 
-    const hit = this._hitTestNode(sx, sy);
+    const label = this._hitTestLabel(sx, sy);
+    const hit = label || this._hitTestNode(sx, sy);
     if (hit) {
-      this.pointer.mode = "drag";
+      // A label can be tapped without dragging its star onto the text.
+      this.pointer.mode = label ? "label" : "drag";
       this.pointer.dragNode = hit;
-      hit.fx = hit.x;
-      hit.fy = hit.y;
+      if (!label) {
+        hit.fx = hit.x;
+        hit.fy = hit.y;
+      }
       this.canvas.style.cursor = "grabbing";
-      this.reheat(0.32);
+      this._requestRender();
     } else {
       this.pointer.mode = "pan";
       this.pointer.dragNode = null;
@@ -2633,8 +2702,10 @@ export class ConstellationGraph {
         this._setHovered(null, pillEdge, sx, sy, ev.clientX, ev.clientY);
         return;
       }
-      const hit = this._hitTestNode(sx, sy);
+      const label = this._hitTestLabel(sx, sy);
+      const hit = label ? null : this._hitTestNode(sx, sy);
       this._setHovered(hit, null, sx, sy, ev.clientX, ev.clientY);
+      if (!hit) this.canvas.style.cursor = label ? "pointer" : "grab";
       return;
     }
 
@@ -2647,6 +2718,10 @@ export class ConstellationGraph {
     this.pointer.lastY = sy;
 
     if (this.pointer.mode === "pan") {
+      if (this.pointer.moved) {
+        this.autoFit = false;
+        this.returnView = null;
+      }
       this.cam.x += dx;
       this.cam.y += dy;
       this._requestRender();
@@ -2681,7 +2756,9 @@ export class ConstellationGraph {
       return;
     }
 
-    if (mode === "drag" && dragNode) {
+    if (mode === "label" && dragNode && !moved) {
+      this.selectNode(dragNode.id);
+    } else if (mode === "drag" && dragNode) {
       if (!dragNode.pinnedPos) {
         dragNode.fx = null;
         dragNode.fy = null;
@@ -2701,15 +2778,11 @@ export class ConstellationGraph {
             this.callbacks.onNodePinToggle(dragNode);
           }
         }
-        this.selectedId = dragNode.id;
-        this.flyToNode(dragNode.id);
-        if (typeof this.callbacks.onNodeSelect === "function") {
-          this.callbacks.onNodeSelect(dragNode);
-        }
+        this.selectNode(dragNode.id);
       }
     } else if (mode === "pan" && !moved) {
       if (this.selectedId !== null) {
-        this.selectedId = null;
+        this.clearSelection();
         if (typeof this.callbacks.onCanvasClick === "function") {
           this.callbacks.onCanvasClick();
         }
@@ -2784,13 +2857,14 @@ export class ConstellationGraph {
 
   _drawCelestialGraticule(ctx, pal, theme, w, h) {
     const scale = this.cam.scale;
-    // Fade gracefully at extreme zoom levels
-    const lowFade = clamp((scale - 0.22) / 0.16, 0, 1);
+    const poleRadius = Math.max(200, this.chartRadius * 1.06);
+    const rim = poleRadius * scale;
+    const lowFade = smoothstep(45, 128, rim);
     const highFade = clamp(1 - (scale - 2.45) / 1.15, 0.22, 1);
     const masterAlpha = lowFade * highFade;
     if (masterAlpha <= 0.02 || w < 80 || h < 80) return;
 
-    const origin = this.worldToScreen(this._graticuleOrigin.x, this._graticuleOrigin.y);
+    const origin = this.worldToScreen(0, 0);
     const ox = origin.x;
     const oy = origin.y;
 
@@ -2806,17 +2880,46 @@ export class ConstellationGraph {
     const nearestY = clamp(oy, 0, h);
     const minScreenDist = Math.hypot(nearestX - ox, nearestY - oy);
 
-    // 15° declination spacing = 148 world units; smooth minor 7.5° subdivisions when zoomed in
-    const worldStep = 148;
+    // Use the 0° declination circle as the outer scale for the full map.
+    const worldStep = poleRadius / 6;
     const screenStep = worldStep * scale;
-    const minorAlpha = clamp((scale - 1.05) / 0.55, 0, 1);
+    const minorAlpha = smoothstep(100, 180, screenStep);
     const isLight = theme === "light";
 
     const firstRing = Math.max(1, Math.floor((minScreenDist - 12) / Math.max(1, screenStep)));
     const lastRing = Math.min(40, Math.ceil(maxScreenDist / Math.max(1, screenStep)));
 
     ctx.save();
-    ctx.globalAlpha = masterAlpha;
+    // Subtle graduations run around the equator, independent of screen DPI.
+    const rimAlpha = masterAlpha * (1 - smoothstep(1.1, 1.7, scale / this.fitScale));
+    if (this.nodes.length && rimAlpha > 0.01 && rim > 88) {
+      ctx.globalAlpha = rimAlpha;
+      ctx.strokeStyle = isLight ? "rgba(64,75,90,0.40)" : "rgba(167,197,231,0.36)";
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      const marks = rim < 200 ? 96 : 192;
+      for (let i = 0; i < marks; i++) {
+        const theta = Math.PI * 2 * i / marks;
+        const dx = Math.cos(theta);
+        const dy = Math.sin(theta);
+        const len = i % (marks / 12) === 0 ? 9 : i % (marks / 24) === 0 ? 5 : 2;
+        ctx.moveTo(ox + rim * dx, oy + rim * dy);
+        ctx.lineTo(ox + (rim + len) * dx, oy + (rim + len) * dy);
+      }
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.lineWidth = 0.8;
+      ctx.arc(ox, oy, rim, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = masterAlpha * 0.65;
+    if (this.nodes.length && rimAlpha > 0.01) {
+      // The full-field grid recedes into the sky past the chart edge.
+      const fade = ctx.createRadialGradient(ox, oy, rim * 0.86, ox, oy, rim * 1.45);
+      fade.addColorStop(0, pal.graticuleLine);
+      fade.addColorStop(1, pal.graticuleMinor);
+      pal = { ...pal, graticuleLine: fade, graticuleMajor: fade };
+    }
 
     // 1. Minor intermediate declination circles (7.5° steps at close zoom)
     if (minorAlpha > 0.04) {
@@ -2882,7 +2985,7 @@ export class ConstellationGraph {
 
     ctx.beginPath();
     ctx.strokeStyle = pal.graticuleLine;
-    ctx.lineWidth = 0.72;
+    ctx.lineWidth = 0.52;
     for (let hIdx = 0; hIdx < 24; hIdx += 2) {
       const ang = (hIdx * Math.PI) / 12 - Math.PI / 2;
       const ca = Math.cos(ang);
@@ -2911,7 +3014,7 @@ export class ConstellationGraph {
     const mTop = Math.max(76, Math.min(h * 0.25, ins.top + 10));
     const mBottom = h - Math.max(78, Math.min(h * 0.25, ins.bottom + 10));
 
-    if (mRight > mLeft + 80 && mBottom > mTop + 80) {
+    if (rimAlpha < 0.1 && screenStep >= 44 && mRight > mLeft + 80 && mBottom > mTop + 80) {
       const labelFont = isLight ? `500 9.5px ${FONT_SERIF}` : `500 9.5px ${FONT_MONO}`;
       ctx.font = labelFont;
       ctx.fillStyle = pal.graticuleLabel;
@@ -3084,6 +3187,7 @@ export class ConstellationGraph {
     const reduced = this.reducedMotion;
 
     this.clickableEdgePills = [];
+    this.atlasLabels = [];
     this._lerpsActive = false;
     this._hasActiveXrayVisuals = false;
     this._hasActiveFlowOrbs = false;
@@ -3139,6 +3243,17 @@ export class ConstellationGraph {
     const focusNeighbors = focusId ? this.adjacency.get(focusId) || new Set() : null;
     const hasSearch = this.searchHits.size > 0;
     const scaleSqrt = Math.sqrt(clamp(this.cam.scale, 0.55, 1.5));
+    const overview = !focusId && !hasSearch && !this.xrayMode;
+    const zoom = this.cam.scale / this.fitScale;
+    const ins = this.viewportInsets;
+    const bounds = { left: ins.left, right: w - ins.right, top: ins.top + 10, bottom: h - ins.bottom };
+    const area = Math.max(0, bounds.right - bounds.left) * Math.max(0, bounds.bottom - bounds.top);
+    // The fitted view is a quiet map, even for small data sets that fit at high scale.
+    const detail = smoothstep(1.1, 2.8, zoom);
+    const labelBudget = overview
+      ? Math.round(area / 52000 * detail)
+      : clamp(Math.round(area / 90000), 3, 12);
+    const opticalScale = Math.sqrt(clamp(0.51 / this.cam.scale, 1, 3));
 
     // 4. Draw Constellation Lines (Edges) in world space
     ctx.save();
@@ -3175,7 +3290,7 @@ export class ConstellationGraph {
 
       let alpha = 1.0;
       if (focusId !== null) {
-        alpha = isFocusEdge ? 0.96 : isDup && this.xrayMode ? 0.45 : 0.10;
+        alpha = isFocusEdge ? 0.80 : isDup && this.xrayMode ? 0.45 : 0.06;
       } else if (hasSearch) {
         const bothHit = this.searchHits.has(e.source) || this.searchHits.has(e.target);
         alpha = isSearchPath ? 0.98 : bothHit ? 0.42 : isDup && this.xrayMode ? 0.55 : 0.11;
@@ -3187,6 +3302,16 @@ export class ConstellationGraph {
       const dx = dst.x - src.x;
       const dy = dst.y - src.y;
       const dist = Math.hypot(dx, dy) || 1;
+      if (overview && !isSupersede && !isDup) {
+        const fade = smoothstep(125, 425, dist);
+        const degree = Math.max(12, src.degree || 0, dst.degree || 0);
+        alpha *= (0.92 + 0.08 * detail) * (1 - fade * (0.97 - 0.35 * detail)) * Math.sqrt(12 / degree);
+      }
+      if (isFocusEdge && this.selectedId === focusId && this.camAnim && !reduced && !isDup && !isSearchPath) {
+        const progress = (now - this.camAnim.startTime) / this.camAnim.duration;
+        const delay = 0.24 * e.idSeed;
+        alpha *= 0.23 + 0.77 * smoothstep(delay, delay + 0.6, progress);
+      }
       const mx = (src.x + dst.x) / 2;
       const my = (src.y + dst.y) / 2;
 
@@ -3339,11 +3464,12 @@ export class ConstellationGraph {
       ctx.restore();
 
       // Queue edge labels
+      const showRelation = (isFocusEdge && this.selectedId === focusId) || (overview && zoom > 1.5);
       const showLabel =
         isDup ||
         isSearchPath ||
-        (e.kind === "fact_link" && (isFocusEdge || this.cam.scale >= 1.38)) ||
-        (isSupersede && (isFocusEdge || this.cam.scale >= 1.25));
+        (showRelation && e.kind === "fact_link" && (isFocusEdge || this.cam.scale >= 1.38)) ||
+        (showRelation && isSupersede && (isFocusEdge || this.cam.scale >= 1.25));
       if (showLabel && e.relation) {
         const mid = quadPoint(seg.x0, seg.y0, seg.cx, seg.cy, seg.x1, seg.y1, 0.5);
         const angle = quadTangentAngle(seg.x0, seg.y0, seg.cx, seg.cy, seg.x1, seg.y1, 0.5);
@@ -3365,6 +3491,7 @@ export class ConstellationGraph {
     const scaleLerpK = 1 - Math.exp(-14 * dt);
     const labelLerpK = 1 - Math.exp(-12 * dt);
     const labelCandidates = [];
+    const starBounds = [];
 
     for (const n of this.nodes) {
       if (!this.isNodeVisible(n)) {
@@ -3381,7 +3508,7 @@ export class ConstellationGraph {
 
       let targetAlpha = 1.0;
       if (focusId !== null) {
-        targetAlpha = isHovered || isSelected || isNeighbor ? 1.0 : 0.18;
+        targetAlpha = isHovered || isSelected || isNeighbor ? 1.0 : 0.12;
       } else if (hasSearch) {
         targetAlpha = searchHit ? 1.0 : 0.20;
       } else if (this.xrayMode) {
@@ -3414,7 +3541,8 @@ export class ConstellationGraph {
       const bloomS = n._bloomScale ?? 1;
       const alpha = n.renderAlpha * bloomA;
       const style = pal.kinds[n.kind] || pal.kinds.fact;
-      const vr = (n.visualRadius || 4.5) * n.renderScale * bloomS;
+      const emphasis = n.orbit === 0 && n.isHub && n.magBucket === 0 ? 1 + 0.48 * (1 - detail) : 1;
+      const vr = (n.visualRadius || 4.5) * n.renderScale * bloomS * opticalScale * emphasis;
       const ringLw = 1.35 / Math.sqrt(clamp(this.cam.scale, 0.6, 1.6));
 
       if (alpha > 0.005) {
@@ -3551,7 +3679,14 @@ export class ConstellationGraph {
         ctx.restore();
       }
 
-      // Collect screen-space star-name label candidate (upper-right of star, NO pill boxes!)
+      // Reserve the bright points before deciding which names fit around them.
+      const sr = vr * this.cam.scale;
+      if (alpha > 0.5 && labelBudget > 0) {
+        const pos = this.worldToScreen(n.x, n.y);
+        if (pos.x >= 0 && pos.x <= w && pos.y >= 0 && pos.y <= h) {
+          starBounds.push({ x: pos.x, y: pos.y, r: sr + 3 });
+        }
+      }
       const isImportant =
         n.kind === "entity" ||
         n.pinned ||
@@ -3559,24 +3694,26 @@ export class ConstellationGraph {
         (n.kind === "fact" && (n.heat >= 5 || n.degree >= 3)) ||
         (this.xrayMode && hasIssues);
       const priority = isHovered || isSelected || Boolean(searchHit);
-      const wantsLabel =
-        (priority ||
-          isNeighbor ||
-          this.cam.scale >= 0.84 ||
-          (this.cam.scale >= 0.52 && isImportant)) &&
-        alpha > 0.18;
+      const wantsLabel = alpha > 0.18 && (
+        priority ||
+        (isNeighbor && this.selectedId === focusId) ||
+        (this.xrayMode && hasIssues) ||
+        (overview && !this.autoFit && labelBudget > 0 && (isImportant || detail > 0.5))
+      );
+      if (!wantsLabel && n.labelAlpha <= 0.015) {
+        n.labelAlpha = 0;
+        continue;
+      }
 
       const sc = this.worldToScreen(n.x, n.y);
       const onScreen = sc.x >= -140 && sc.x <= w + 140 && sc.y >= -70 && sc.y <= h + 70;
-      const labelTxt = shortLabel(n.label, priority ? 24 : 15);
-      const fontFamily = isDark ? FONT_SANS : FONT_SERIF;
-      const fontSize = priority ? (isDark ? 12.5 : 13) : n.kind === "entity" ? (isDark ? 11.5 : 12) : isDark ? 10.5 : 11.5;
-      const fontWeight = priority ? 600 : n.kind === "entity" ? (isDark ? 500 : 600) : 500;
-      const font = `${fontWeight} ${fontSize}px ${fontFamily}`;
-      const letterSpacing = isDark ? "0.04em" : "0.025em";
-      const tw = wantsLabel || n.labelAlpha > 0.015 ? this._measureTextWidth(ctx, font, labelTxt, letterSpacing) : 0;
+      const displayName = n.kind === "entity" ? String(n.label || "").replace(/^@/, "") : n.label;
+      const labelTxt = shortLabel(displayName, priority ? 24 : 15);
+      const fontSize = priority ? 13 : 12;
+      const font = `${priority ? 500 : 400} ${fontSize}px ${FONT_SANS}`;
+      const letterSpacing = "0px";
+      const tw = this._measureTextWidth(ctx, font, labelTxt, letterSpacing);
 
-      const sr = vr * this.cam.scale;
       const reticleScreenR = Math.max(vr * 2.0 + 6.5, 13.5 / scaleSqrt) * this.cam.scale;
       let gapX = sr + (n.kind === "entity" ? 9.5 : 6.5);
       let gapY = Math.max(4.0, sr * 0.48 + 3.0);
@@ -3587,10 +3724,10 @@ export class ConstellationGraph {
       const bh = fontSize + 3;
       const bw = tw + 4;
 
-      // Upper-right star-name placement (flip left only if priority label would clip right edge)
+      // Leave space for the open details panel.
       let lx = sc.x + gapX;
       let textAlign = "left";
-      if (priority && lx + tw > w - 14) {
+      if (lx + tw > bounds.right && sc.x - gapX - tw > bounds.left) {
         lx = sc.x - gapX;
         textAlign = "right";
       }
@@ -3603,6 +3740,9 @@ export class ConstellationGraph {
         (isSelected ? 500 : 0) +
         (searchHit ? 300 - searchHit.rank : 0) +
         (isNeighbor ? 150 : 0) +
+        (n.isHub ? 35 : 0) +
+        (n.pinned ? 20 : 0) +
+        (temporal.supersededGhost ? -80 : 0) +
         (isImportant ? 50 : 0) +
         Number(n.degree || 0) * 0.5 +
         (n.idSeed || 0) * 0.1;
@@ -3683,21 +3823,20 @@ export class ConstellationGraph {
         if (item.priority) {
           item.slotAllowed = true;
           placedLabelRects.push({ x: item.bx, y: item.by, w: item.bw, h: item.bh });
-        } else {
-          let overlaps = false;
-          for (const rBox of placedLabelRects) {
-            if (
-              item.bx < rBox.x + rBox.w + 5 &&
-              item.bx + item.bw + 5 > rBox.x &&
-              item.by < rBox.y + rBox.h + 3 &&
-              item.by + item.bh + 3 > rBox.y
-            ) {
-              overlaps = true;
-              break;
-            }
-          }
-          if (!overlaps) {
+        } else if (placedLabelRects.length < labelBudget &&
+            item.bx >= bounds.left && item.bx + item.bw <= bounds.right &&
+            item.by >= bounds.top && item.by + item.bh <= bounds.bottom) {
+          const overlaps = placedLabelRects.some(r =>
+            item.bx < r.x + r.w + 8 && item.bx + item.bw + 8 > r.x &&
+            item.by < r.y + r.h + 5 && item.by + item.bh + 5 > r.y
+          );
+          const coversStar = starBounds.some(p =>
+            item.bx < p.x + p.r && item.bx + item.bw > p.x - p.r &&
+            item.by < p.y + p.r && item.by + item.bh > p.y - p.r
+          );
+          if (!overlaps && !coversStar) {
             item.slotAllowed = true;
+            if (overview) this.atlasLabels.push(item);
             placedLabelRects.push({ x: item.bx, y: item.by, w: item.bw, h: item.bh });
           }
         }
@@ -3768,11 +3907,11 @@ export class ConstellationGraph {
 
       let textColor;
       if (item.priority) {
-        textColor = n.kind === "entity" ? pal.labelPriorityEntityText : pal.labelPriorityText;
+        textColor = pal.labelPriorityText;
       } else if (item.supersededGhost) {
         textColor = pal.labelMuted;
       } else {
-        textColor = n.kind === "entity" ? pal.labelEntityText : pal.labelText;
+        textColor = pal.labelText;
       }
 
       ctx.save();
@@ -3783,7 +3922,7 @@ export class ConstellationGraph {
       ctx.textBaseline = "bottom";
       ctx.lineJoin = "round";
       ctx.miterLimit = 2;
-      ctx.lineWidth = isDark ? 3.2 : 3.4;
+      ctx.lineWidth = 2;
       ctx.strokeStyle = pal.labelHalo;
       ctx.strokeText(item.labelTxt, lx, ly);
       ctx.fillStyle = textColor;

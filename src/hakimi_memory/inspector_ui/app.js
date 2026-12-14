@@ -372,7 +372,6 @@ function setMobileLeftRailOpen(open) {
   const next = Boolean(open);
   hudLeftRail.classList.toggle("mobile-open", next);
   if (next) {
-    hudLeftRail.classList.remove("collapsed");
     graphHud.hideTooltip();
     if (window.innerWidth <= 760) {
       graph.clearSelection();
