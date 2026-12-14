@@ -65,7 +65,7 @@ async def status(
         base["world"] = svc.world.stats(now=now)
         return base
     # owner or admin
-    wstat = svc.workers.status()
+    wstat = svc.workers.status(iso_dates=True)
     llm_stat = svc.llm_router.status()
     return {
         **base,
@@ -73,17 +73,10 @@ async def status(
         "owner": svc.owner.stats(now=now),
         "client_activity": svc.owner.client_activity(),
         "pipeline": {
-            "embed_queue_depth": wstat["embed_queue_depth"],
-            "archive_queue_depth": wstat["archive_queue_depth"],
+            **wstat,
             "summarizer_backend": llm_stat["summarizer_backend"],
             "fallback_backend": llm_stat["fallback_backend"],
             "openclaw_healthy": llm_stat["openclaw_healthy"],
-            "last_export_at": _iso_utc(wstat["last_export_at"])
-            if wstat["last_export_at"]
-            else None,
-            "last_backup_at": _iso_utc(wstat["last_backup_at"])
-            if wstat["last_backup_at"]
-            else None,
         },
     }
 
@@ -143,9 +136,7 @@ async def admin_export(
     _p: Principal = Depends(require_admin_zone),
 ) -> dict[str, Any]:
     svc = _svc(request)
-    res = await svc.exporter.run_markdown_export()
-    svc.workers.last_export_at = time.time()
-    return res
+    return await svc.workers.run_export()
 
 
 @router.post("/admin/backup")
@@ -154,6 +145,4 @@ async def admin_backup(
     _p: Principal = Depends(require_admin_zone),
 ) -> dict[str, Any]:
     svc = _svc(request)
-    res = await svc.exporter.run_encrypted_backup()
-    svc.workers.last_backup_at = time.time()
-    return res
+    return await svc.workers.run_backup()

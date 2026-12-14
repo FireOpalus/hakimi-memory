@@ -274,6 +274,8 @@ Note: `rendered_context` strictly escapes `<` → `\u003c` and `>` → `\u003e` 
 
 Idempotent append-only ingestion. Accepts either a single event object or `{"events": [...]}` (up to 100 events per request for offline outbox replay). `POST /v1/events/batch` accepts `{"events": [...]}` with the exact same handler and response shape.
 
+Both routes validate all 1–100 events, including the dialogue fields and timestamps, before starting a single write transaction. Invalid input returns `422 validation_error`. A write failure rolls back every new event and the cursor. The server notifies workers only after commit. Supply a stable `dedupe_key` or `id` for retries.
+
 **Single Event Request**:
 ```json
 {
@@ -504,7 +506,9 @@ Non-destructive annotation on an immutable Layer 0 event.
 
 - `GET /v1/sync/hot-cache`
   - Query params: `since_cursor` (int, optional), `recent_limit` (default `50`, max `100`), `episodes_days` (default `90`, max `365`).
-  - `cursor` is a **global Zone 2 monotonic counter** advancing on ANY Zone 2 mutation (events, amendments, notebook, notes, episodes, semantic facts, owner ledger/shares).
+  - `cursor` advances on Zone 2 mutations, including successful vector backfills.
+  - Use only the last fully applied hot-cache snapshot cursor for `since_cursor`. A matching value returns `full_snapshot=false` with no changes. Any mismatch returns a full snapshot.
+  - SessionStart may show a newer cursor. Its partial data cannot advance the sync cursor. Keep complete cached records when `context_excerpt_only` or `notebook_truncated` is true. Preserve these flags for offline callers when only a partial copy exists.
   - Response `200`:
     ```json
     {
@@ -547,7 +551,8 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
   - Response `200`: `{recorded: bool, id?: "e:..."}`
 - `POST /v1/sessions/{scope}/slices`
   - Request: `{id?: str, epoch: int, first_seq: int, last_seq: int, kind: str, messages: [{seq, role, user_id?, speaker?, text, created_at?}], created_at?: float}`
-  - Immutable insert (`cold_history_slices` has SQLite `BEFORE UPDATE` abort trigger); idempotent on `id`; queues server-side extraction job.
+  - Inserts an immutable slice, deduplicates by `id` and queues extraction. The server checks the epoch in the write transaction before reserving any sequence numbers.
+  - For both `/slices` and `/compress` with messages, omission means epoch 0. After a clear, send the current `epoch` from `/clear` or `/stats`. Stale and future epochs return `409 session_changed`. Discard retries from the previous epoch.
   - Response `200`: `{slice_id: str, status: "pending"|"covered"|"existing", duplicate: bool}`
 - `POST /v1/sessions/{scope}/compress`
   - Request: `{force?: false, retry_failed?: false, epoch?: int, messages?: [...]}`
@@ -581,6 +586,7 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
 - `visibility="owner_private"` lives in Zone 2 `owner.sqlite3` (accessible **ONLY** to `owner` and `admin`; `world` tokens receive `403 owner_private_forbidden`).
 
 - `POST /v1/world/ledger`
+  - Owner and admin callers must explicitly set `visibility`. Omission returns `422 validation_error`. Only world callers default to `public`.
   - Request: `{source_module, event_type, summary, payload?: {}, target_module?: "", dedupe_key?: str, due_at?: float, ttl_seconds?: 259200, visibility?: "public"|"owner_private", now?: float}`
   - Response `200`: `LedgerEvent` object (`{id, dedupe_key, source_module, target_module, event_type, visibility, status, created_at, due_at, expires_at, updated_at, consumed_at, consumed_by, summary, payload}`).
 - `GET /v1/world/ledger`
@@ -649,7 +655,8 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
 - `GET  /v1/admin/sessions` — List all Zone 1 session DB summaries (`scope`, `scope_hash`, `enabled`, `ready`, `epoch`, `version`, `dual_entries_count`, `dual_chars`, `archive_failed_slices`, `archive_unconfirmed_slices`).
 - `POST /v1/admin/backfill` — `{zone: "owner"|"sessions"|"all", limit: 50}` → `{updated: int}`.
 - `POST /v1/admin/export` — Trigger one-way Google Drive readable Markdown export to `Antigravity_Memory_Export/` (strictly never touches `Antigravity_Memory/`).
-- `POST /v1/admin/backup` — Trigger encrypted SQLite `VACUUM INTO` snapshot backup to `Hakimi_Memory_Backup/`.
+- `POST /v1/admin/backup` — Create and verify an encrypted SQLite snapshot. `verified` describes local integrity. `drive_status` is `disabled`, `missing_oauth`, `failed` or `uploaded`. Only `uploaded` includes a confirmed `drive_file_id`. A verified local snapshot can return HTTP 200 with a failed upload.
+- Scheduled exports and backups run independently when enabled. Drive retries use the newest verified encrypted snapshot and recheck its SHA-256 before upload. The pending retry lives in memory. Pipeline status reports local verification time, the last successful upload, errors and the next retry time separately.
 
 ---
 

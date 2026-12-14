@@ -457,7 +457,16 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
         "div",
         { className: "flex flex-wrap items-center gap-3 text-xs secondary mb-3" },
         el("span", { text: `最近导出 Markdown: ${formatTimestamp(pipeline.last_export_at)}` }),
-        el("span", { text: `最近加密冷备: ${formatTimestamp(pipeline.last_backup_at)}` }),
+        el("span", { text: `最近本地备份校验 ${formatTimestamp(pipeline.last_backup_at)}` }),
+        el("span", { text: `最近 Drive 备份上传 ${formatTimestamp(pipeline.last_backup_upload_at)}` }),
+        pipeline.backup_drive_status
+          ? badge(backupDeliveryLabel(pipeline.backup_drive_status), backupDeliveryStyle(pipeline.backup_drive_status))
+          : null,
+        pipeline.backup_retry_at
+          ? el("span", { text: `下次上传重试 ${formatTimestamp(pipeline.backup_retry_at)}` })
+          : null,
+        pipeline.last_export_error ? badge(`导出失败 ${pipeline.last_export_error}`, "badge-warn") : null,
+        pipeline.last_backup_error ? badge(`本地备份失败 ${pipeline.last_backup_error}`, "badge-warn") : null,
         el("span", { text: `运行时长: ${formatUptime(data.uptime_seconds)}` }),
         router.last_primary_error
           ? badge(`主路由告警: ${truncateText(router.last_primary_error, 48)}`, "badge-warn")
@@ -525,7 +534,8 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
             const reqPayload = act.id === "backfill" ? { limit: backfillLimit } : act.payload;
             const res = await api.post(act.endpoint, reqPayload);
             const detail = summarizeActionResult(act.id, res);
-            showToast(`${act.label}完成：${detail}`, "ok", 5000);
+            const pendingDrive = ["failed", "missing_oauth"].includes(res.result?.drive_status);
+            showToast(`${act.label} · ${detail}`, pendingDrive ? "warn" : "ok", 5000);
             pendingConfirmAction = null;
             renderConfirmBar();
             await load(false);
@@ -622,6 +632,20 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
   return { load };
 }
 
+function backupDeliveryLabel(status) {
+  return {
+    disabled: "Drive 上传已关闭",
+    missing_oauth: "缺少 OAuth 文件，尚未上传",
+    failed: "Drive 上传失败",
+    uploaded: "Drive 已上传",
+  }[status] || "Drive 上传状态未知";
+}
+
+function backupDeliveryStyle(status) {
+  if (status === "uploaded") return "badge-ok";
+  return status === "disabled" ? "badge-info" : "badge-warn";
+}
+
 function summarizeActionResult(actionId, res) {
   if (!res) return "OK";
   if (actionId === "backfill") {
@@ -630,6 +654,10 @@ function summarizeActionResult(actionId, res) {
   if (actionId === "invalidate-index") {
     const docs = res.snapshot_stats?.total_docs;
     return docs !== undefined ? `快照已刷新（${docs} 文档）` : "索引已失效并重建";
+  }
+  if (actionId === "backup" && res.result) {
+    const local = res.result.verified ? "本地校验通过" : "本地校验未通过";
+    return `${local}，${backupDeliveryLabel(res.result.drive_status)}`;
   }
   if (res.result && typeof res.result === "object") {
     const keys = Object.entries(res.result)

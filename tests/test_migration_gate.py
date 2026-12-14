@@ -6,7 +6,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from hakimi_memory.migrate import run_migration
+from hakimi_memory.migrate import main, run_migration
 from hakimi_memory.vault import Vault, pack_semantic_vector, seal_vector_blob
 
 
@@ -398,3 +398,127 @@ def test_migration_dry_run_real_idempotent_and_5point_gate(tmp_path: Path) -> No
     )
     assert rep2["verification_gate"]["all_passed"] is True
     assert rep2["verification_gate"]["gate1_zero_loss_counts"]["actual"]["events_total"] == 3
+
+
+def test_skipped_session_blocks_even_if_target_already_populated(tmp_path):
+    key = Vault.generate_key()
+    ag, surf = _build_synthetic_sources(tmp_path, key)
+    args = dict(
+        antigravity_dir=ag,
+        surf_data_dir=surf,
+        target_data_dir=tmp_path / "dst",
+        encryption_key=key,
+        durable=False,
+    )
+    assert run_migration(**args)["verification_gate"]["all_passed"]
+    db = sqlite3.connect(next((surf / "sessions").rglob("*.sqlite3")))
+    try:
+        with db:
+            db.execute("UPDATE session_meta SET identity=?", (b"unreadable",))
+    finally:
+        db.close()
+    report = run_migration(**args)
+    assert report["surf_sessions"]["sessions_found"] == 1
+    assert report["surf_sessions"]["sessions_imported"] == 0
+    assert report["surf_sessions"]["skipped"]
+    assert not report["verification_gate"]["gate1_zero_loss_counts"]["pass"]
+    assert not report["verification_gate"]["all_passed"]
+
+
+def test_vector_gate_reads_back_reencrypted_vectors(tmp_path, monkeypatch):
+    from hakimi_memory import migrate_surf
+
+    source_key = Vault.generate_key()
+    ag, surf = _build_synthetic_sources(tmp_path, source_key)
+
+    # Substitute another valid E1 vector of the same dimension on the target side only.
+    def substitute(vault, context, raw_vec):
+        return seal_vector_blob(vault, context, pack_semantic_vector([1, 0, 0, 0]))
+
+    monkeypatch.setattr(migrate_surf, "seal_vector_blob", substitute)
+    report = run_migration(
+        antigravity_dir=ag,
+        surf_data_dir=surf,
+        target_data_dir=tmp_path / "dst",
+        encryption_key=Vault.generate_key(),
+        source_encryption_key=source_key,
+        durable=False,
+    )
+    gate = report["verification_gate"]
+    assert gate["gate1_zero_loss_counts"]["pass"]
+    assert gate["gate4_vectors"]["surf_owner_semantic_preserved"] == 1
+    assert gate["gate4_vectors"]["surf_sessions_semantic_expected"] == 1
+    assert gate["gate4_vectors"]["surf_sessions_semantic_preserved"] == 0
+    assert not gate["gate4_vectors"]["pass"]
+    assert not gate["all_passed"]
+
+
+def test_cli_rejects_missing_source_and_skips_in_both_modes(tmp_path, capsys):
+    src = tmp_path / "source"
+    dst = tmp_path / "dst"
+    args = [
+        "--surf-data-dir",
+        str(src),
+        "--target-data-dir",
+        str(dst),
+        "--encryption-key",
+        Vault.generate_key(),
+    ]
+    assert main(args) == 2
+    assert not dst.exists()
+    sessions = src / "sessions"
+    sessions.mkdir(parents=True)
+    sqlite3.connect(sessions / "empty.sqlite3").close()
+    capsys.readouterr()
+    assert main([*args, "--dry-run"]) == 1
+    assert not dst.exists()
+    assert json.loads(capsys.readouterr().out)["surf_sessions"]["skipped"]
+    assert main(args) == 1
+    assert not json.loads(capsys.readouterr().out)["verification_gate"]["all_passed"]
+
+
+def test_gate_checks_source_evidence_even_when_all_edges_are_missing(tmp_path, monkeypatch):
+    from hakimi_memory.storage.owner_store import OwnerStore
+
+    original = OwnerStore.save_episode
+
+    def omit_edges(self, **kwargs):
+        return original(self, **{**kwargs, "evidence_event_ids": []})
+
+    monkeypatch.setattr(OwnerStore, "save_episode", omit_edges)
+    key = Vault.generate_key()
+    ag, _ = _build_synthetic_sources(tmp_path, key)
+    report = run_migration(
+        antigravity_dir=ag,
+        surf_data_dir=None,
+        target_data_dir=tmp_path / "dst",
+        encryption_key=key,
+        durable=False,
+    )
+    gate = report["verification_gate"]
+    assert gate["gate1_zero_loss_counts"]["pass"]
+    assert not gate["gate3_evidence_chain"]["pass"]
+    assert gate["gate3_evidence_chain"]["hit_rate"] == 0
+    assert not gate["all_passed"]
+
+
+def test_declared_semantic_vector_that_cannot_decrypt_fails_gate(tmp_path):
+    key = Vault.generate_key()
+    ag, surf = _build_synthetic_sources(tmp_path, key)
+    conn = sqlite3.connect(surf / "owner_memory.sqlite3")
+    try:
+        with conn:
+            conn.execute("UPDATE owner_memory_entries SET vector_blob=?", (b"invalid",))
+    finally:
+        conn.close()
+    report = run_migration(
+        antigravity_dir=ag,
+        surf_data_dir=surf,
+        target_data_dir=tmp_path / "dst",
+        encryption_key=key,
+        durable=False,
+    )
+    gate = report["verification_gate"]
+    assert gate["gate4_vectors"]["unreadable_semantic"] == 1
+    assert not gate["gate4_vectors"]["pass"]
+    assert not gate["all_passed"]

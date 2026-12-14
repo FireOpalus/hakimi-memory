@@ -54,6 +54,10 @@ async def post_ledger(
     p: Principal = Depends(require_world_or_owner_zone),
 ) -> dict[str, Any]:
     svc = _svc(request)
+    if p.zone in {"owner", "admin"} and "visibility" not in body.model_fields_set:
+        raise ApiError(
+            422, "validation_error", "Owner and admin ledger writes require explicit visibility."
+        )
     if body.visibility == "owner_private":
         _assert_owner_private_allowed(p)
         return svc.owner.post_owner_ledger(

@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import sys
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,13 @@ from pydantic import SecretStr
 
 from .app import MemoryService, create_app
 from .config import Settings
-from .migrate_surf import import_surf_main_db, import_surf_owner_memory, import_surf_sessions
+from .migrate_surf import (
+    SurfManifest,
+    import_surf_main_db,
+    import_surf_owner_memory,
+    import_surf_sessions,
+    verify_surf_manifest,
+)
 from .storage.owner_store import OwnerStore
 from .storage.session_store import SessionStoreManager
 from .storage.world_store import WorldStore
@@ -359,6 +366,7 @@ def import_antigravity_dir(
         "notes_anchor_hashes": notes_anchor_hashes,
         "expect_first_meeting": expect_first_meeting,
         "episode_evidence_pairs": len(episode_evidence_pairs),
+        "expected_evidence": episode_evidence_pairs,
     }
 
 
@@ -373,20 +381,55 @@ def run_verification_gate(
     surf_owner_report: dict[str, Any],
     surf_main_report: dict[str, Any],
     surf_sessions_report: dict[str, Any],
+    manifest: SurfManifest | None = None,
 ) -> dict[str, Any]:
     """Execute the mandatory 5-Point Migration Verification Gate."""
+    manifest = manifest or SurfManifest()
     stats = owner_store.stats()
 
-    # Gate 1: Zero-loss counts
+    # Gate 1 compares against the source inventory, including skipped databases.
+    verified = verify_surf_manifest(manifest, owner_store, session_store)
+    main_tables = (
+        (
+            owner_store,
+            {
+                "ledger_owner_private": "owner_ledger",
+                "pending_shares_owner": "owner_pending_shares",
+                "engagement_owner": "owner_share_engagement",
+            },
+        ),
+        (
+            world_store,
+            {
+                "ledger_public": "event_ledger",
+                "pending_shares_group": "pending_shares",
+                "engagement_group": "share_engagement",
+                "public_interactions": "public_interactions",
+                "public_session_epochs": "public_session_epochs",
+            },
+        ),
+    )
+    main_checks = {}
+    for store, tables in main_tables:
+        with closing(store._connect(readonly=True)) as conn:
+            for name, table in tables.items():
+                actual = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                main_checks[f"surf_{name}_match"] = actual >= surf_main_report.get(name, 0)
     g1_checks = {
+        **main_checks,
+        "surf_main_no_skips": not surf_main_report.get("skipped"),
         "events_count_match": stats["events_total"] == ag_report["expected_unique_events"],
         "episodes_count_match": stats["episodes_count"] == ag_report["expected_episodes"],
         "notebook_entries_match": stats["notebook_entries"]
         >= ag_report["expected_notebook_entries"],
         "notes_docs_match": stats["notes_docs"] == ag_report["expected_notes_docs"],
-        "surf_owner_facts_match": stats["total_entries"] >= surf_owner_report["entries"],
-        "surf_sessions_match": len(session_store.list_sessions())
-        >= surf_sessions_report["sessions_imported"],
+        "surf_owner_facts_match": verified["facts"] == surf_owner_report["entries"],
+        "surf_sessions_match": (
+            not surf_sessions_report["skipped"]
+            and verified["sessions"]
+            == surf_sessions_report["sessions_found"]
+            == surf_sessions_report["sessions_imported"]
+        ),
     }
     gate1_pass = all(g1_checks.values())
 
@@ -394,7 +437,7 @@ def run_verification_gate(
     event_hash_mismatches: list[str] = []
     for eid, expected_sha in ag_report["anchor_event_hashes"].items():
         ev = owner_store.get_event(eid)
-        if ev is None or ev["verbatim_sha256"] != expected_sha:
+        if ev is None or hashlib.sha256(ev["verbatim"].encode()).hexdigest() != expected_sha:
             event_hash_mismatches.append(eid)
 
     nb_by_dk = {
@@ -404,7 +447,7 @@ def run_verification_gate(
     first_meeting_verified = False
     for dk, expected_sha in ag_report["notebook_anchor_hashes"].items():
         entry = nb_by_dk.get(dk)
-        if entry is None or entry["content_sha256"] != expected_sha:
+        if entry is None or hashlib.sha256(entry["content"].encode()).hexdigest() != expected_sha:
             nb_hash_mismatches.append(dk)
         elif "初次相遇原话" in entry["content"]:
             first_meeting_verified = True
@@ -412,7 +455,7 @@ def run_verification_gate(
     notes_mismatches: list[str] = []
     for slug, expected_sha in ag_report["notes_anchor_hashes"].items():
         doc = owner_store.get_note_doc(slug)
-        if doc is None or doc["content_sha256"] != expected_sha:
+        if doc is None or hashlib.sha256(doc["content"].encode()).hexdigest() != expected_sha:
             notes_mismatches.append(slug)
 
     expect_fm = bool(ag_report.get("expect_first_meeting", False))
@@ -420,26 +463,43 @@ def run_verification_gate(
         first_meeting_verified or not expect_fm
     )
 
-    # Gate 3: Evidence chain integrity
-    conn = owner_store._connect(readonly=True)
-    try:
-        total_links = int(conn.execute("SELECT COUNT(*) FROM episode_evidence").fetchone()[0])
-        missing_rows = conn.execute(
-            "SELECT ee.episode_id, ee.event_id FROM episode_evidence ee "
-            "LEFT JOIN events e ON e.id = ee.event_id WHERE e.id IS NULL"
-        ).fetchall()
-    finally:
-        conn.close()
-    missing_evidence = [{"episode_id": str(r[0]), "event_id": str(r[1])} for r in missing_rows]
-    hit_rate = round((total_links - len(missing_evidence)) / total_links, 6) if total_links else 1.0
-    gate3_pass = len(missing_evidence) == 0
+    # Gate 3 also catches an entirely missing edge, which a dangling-link query cannot see.
+    expected_links = set(ag_report.get("expected_evidence", ()))
+    with closing(owner_store._connect(readonly=True)) as conn:
+        actual_links = {
+            (str(r[0]), str(r[1]))
+            for r in conn.execute("SELECT episode_id, event_id FROM episode_evidence")
+        }
+        dangling = {
+            (str(r[0]), str(r[1]))
+            for r in conn.execute(
+                "SELECT ee.episode_id, ee.event_id FROM episode_evidence ee "
+                "LEFT JOIN events e ON e.id = ee.event_id "
+                "LEFT JOIN episodes ep ON ep.id = ee.episode_id "
+                "WHERE e.id IS NULL OR ep.id IS NULL"
+            )
+        }
+    missing = (expected_links - actual_links) | dangling
+    missing_evidence = [{"episode_id": ep, "event_id": ev} for ep, ev in sorted(missing)]
+    total_links = len(expected_links | actual_links)
+    hit_rate = round((total_links - len(missing)) / total_links, 6) if total_links else 1.0
+    gate3_pass = not missing
 
     # Gate 4: Vector coverage & preservation
+    expected_owner = surf_owner_report["semantic_vectors_preserved"]
+    expected_sessions = surf_sessions_report["semantic_vectors_preserved"]
     gate4 = {
-        "pass": True,
+        "pass": (
+            manifest.unreadable_semantic == 0
+            and verified["owner_vectors"] == expected_owner
+            and verified["session_vectors"] == expected_sessions
+        ),
         "vector_coverage": stats["vector_coverage"],
-        "surf_owner_semantic_preserved": surf_owner_report["semantic_vectors_preserved"],
-        "surf_sessions_semantic_preserved": surf_sessions_report["semantic_vectors_preserved"],
+        "unreadable_semantic": manifest.unreadable_semantic,
+        "surf_owner_semantic_expected": expected_owner,
+        "surf_owner_semantic_preserved": verified["owner_vectors"],
+        "surf_sessions_semantic_expected": expected_sessions,
+        "surf_sessions_semantic_preserved": verified["session_vectors"],
         "backfill_remaining": len(owner_store.select_backfill_candidates(limit=5000)),
     }
 
@@ -525,6 +585,9 @@ def run_migration(
     durable: bool = True,
 ) -> dict[str, Any]:
     """Run full lossless migration + 5-point Verification Gate."""
+    for source in (antigravity_dir, surf_data_dir):
+        if source is not None and not source.is_dir():
+            raise NotADirectoryError(f"Migration source directory not found: {source}")
     settings = Settings(
         memory_data_dir=target_data_dir,
         memory_encryption_key=encryption_key,
@@ -544,7 +607,7 @@ def run_migration(
 
     ag_report = (
         import_antigravity_dir(antigravity_dir, owner_store=owner_store, dry_run=dry_run)
-        if antigravity_dir is not None and antigravity_dir.is_dir()
+        if antigravity_dir is not None
         else {
             "raw_archive_files": 0,
             "raw_events_seen": 0,
@@ -561,11 +624,13 @@ def run_migration(
         }
     )
 
+    manifest = SurfManifest()
     surf_owner_report = (
         import_surf_owner_memory(
             surf_data_dir / "owner_memory.sqlite3",
             src_vault=src_vault,
             owner_store=owner_store,
+            manifest=manifest,
             dry_run=dry_run,
         )
         if surf_data_dir is not None
@@ -600,6 +665,7 @@ def run_migration(
             surf_data_dir / "sessions",
             src_vault=src_vault,
             session_store=session_store,
+            manifest=manifest,
             dry_run=dry_run,
         )
         if surf_data_dir is not None
@@ -615,13 +681,20 @@ def run_migration(
         }
     )
 
+    surf_owner_report["unreadable_semantic"] = manifest.unreadable_semantic
     report: dict[str, Any] = {
         "dry_run": dry_run,
         "target_data_dir": str(target_data_dir),
         "antigravity": {
             k: v
             for k, v in ag_report.items()
-            if k not in {"anchor_event_hashes", "notebook_anchor_hashes", "notes_anchor_hashes"}
+            if k
+            not in {
+                "anchor_event_hashes",
+                "notebook_anchor_hashes",
+                "notes_anchor_hashes",
+                "expected_evidence",
+            }
         },
         "surf_owner_memory": surf_owner_report,
         "surf_main_db": surf_main_report,
@@ -638,7 +711,15 @@ def run_migration(
             surf_owner_report=surf_owner_report,
             surf_main_report=surf_main_report,
             surf_sessions_report=surf_sessions_report,
+            manifest=manifest,
         )
+        vector_gate = report["verification_gate"]["gate4_vectors"]
+        for section, prefix in (
+            (surf_owner_report, "surf_owner"),
+            (surf_sessions_report, "surf_sessions"),
+        ):
+            section["semantic_vectors_expected"] = vector_gate[f"{prefix}_semantic_expected"]
+            section["semantic_vectors_preserved"] = vector_gate[f"{prefix}_semantic_preserved"]
     return report
 
 
@@ -679,19 +760,29 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": "missing_encryption_key"}), file=sys.stderr)
         return 2
 
-    report = run_migration(
-        antigravity_dir=args.antigravity_dir,
-        surf_data_dir=args.surf_data_dir,
-        target_data_dir=args.target_data_dir,
-        encryption_key=enc_key,
-        source_encryption_key=args.source_encryption_key.strip() or None,
-        dry_run=args.dry_run,
-    )
+    try:
+        report = run_migration(
+            antigravity_dir=args.antigravity_dir,
+            surf_data_dir=args.surf_data_dir,
+            target_data_dir=args.target_data_dir,
+            encryption_key=enc_key,
+            source_encryption_key=args.source_encryption_key.strip() or None,
+            dry_run=args.dry_run,
+        )
+    except NotADirectoryError as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 2
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
     if args.report_out is not None:
         args.report_out.parent.mkdir(parents=True, exist_ok=True)
         args.report_out.write_text(rendered + "\n", encoding="utf-8")
     print(rendered)
+    if (
+        report["surf_sessions"]["skipped"]
+        or report["surf_main_db"].get("skipped")
+        or report["surf_owner_memory"]["unreadable_semantic"]
+    ):
+        return 1
     if not args.dry_run and not report.get("verification_gate", {}).get("all_passed", False):
         return 1
     return 0

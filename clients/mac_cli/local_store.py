@@ -85,6 +85,8 @@ def _normalize_recent_item(item: dict[str, Any], tz_name: str = DEFAULT_TIMEZONE
     amendments = item.get("amendments")
     if isinstance(amendments, list) and amendments:
         normalized["amendments"] = amendments
+    if item.get("context_excerpt_only"):
+        normalized["context_excerpt_only"] = True
     if item.get("pending_sync"):
         normalized["pending_sync"] = True
     return normalized
@@ -245,6 +247,7 @@ class HotCacheStore:
                     user_text TEXT NOT NULL DEFAULT '',
                     assistant_text TEXT NOT NULL DEFAULT '',
                     amendments_json TEXT NOT NULL DEFAULT '[]',
+                    context_excerpt_only INTEGER NOT NULL DEFAULT 0,
                     sort_ts REAL NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_recent_events_sort
@@ -270,6 +273,15 @@ class HotCacheStore:
                 );
                 """
             )
+            # Older clients stored both excerpts and complete events without a flag.
+            # A missing sync_cursor forces the first sync after upgrade to refresh them.
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(recent_events)")}
+            if "context_excerpt_only" not in columns:
+                conn.execute(
+                    "ALTER TABLE recent_events ADD COLUMN "
+                    "context_excerpt_only INTEGER NOT NULL DEFAULT 0"
+                )
             try:
                 conn.execute(
                     """
@@ -347,8 +359,8 @@ class HotCacheStore:
             INSERT INTO recent_events (
                 id, dedupe_key, source_client, source_badge, conversation_id,
                 timestamp, timestamp_utc, local_date, tag, user_text,
-                assistant_text, amendments_json, sort_ts
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                assistant_text, amendments_json, sort_ts, context_excerpt_only
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 dedupe_key = COALESCE(excluded.dedupe_key, recent_events.dedupe_key),
                 source_client = excluded.source_client,
@@ -361,7 +373,13 @@ class HotCacheStore:
                 user_text = excluded.user_text,
                 assistant_text = excluded.assistant_text,
                 amendments_json = excluded.amendments_json,
-                sort_ts = excluded.sort_ts
+                sort_ts = excluded.sort_ts,
+                context_excerpt_only = excluded.context_excerpt_only
+            WHERE excluded.context_excerpt_only = 0 OR (
+                recent_events.context_excerpt_only = 1
+                AND length(excluded.user_text) >= length(recent_events.user_text)
+                AND length(excluded.assistant_text) >= length(recent_events.assistant_text)
+            )
             """,
             (
                 event_id,
@@ -377,6 +395,7 @@ class HotCacheStore:
                 assistant_text,
                 json.dumps(amendments, ensure_ascii=False),
                 sort_ts,
+                int(bool(event.get("context_excerpt_only"))),
             ),
         )
 
@@ -400,11 +419,17 @@ class HotCacheStore:
         with self._connect() as conn:
             if data.get("cursor") is not None:
                 self._set_meta(conn, "cursor", str(data["cursor"]))
+            if full:
+                # SessionStart only sees a subset. Advance sync state in the same
+                # transaction as the complete snapshot, never on a partial response.
+                cursor = data.get("cursor")
+                self._set_meta(conn, "sync_cursor", str(cursor) if cursor is not None else "")
             if data.get("generated_at"):
                 self._set_meta(conn, "generated_at", str(data["generated_at"]))
             self._set_meta(conn, "synced_at", str(time.time()))
             if "notebook_evergreen_md" in data and isinstance(data["notebook_evergreen_md"], str):
                 self._set_meta(conn, "notebook_evergreen_md", data["notebook_evergreen_md"])
+                self._set_meta(conn, "notebook_truncated", "0")
             if isinstance(data.get("server_stats"), dict):
                 self._set_meta(conn, "server_stats_json", data["server_stats"])
 
@@ -537,7 +562,18 @@ class HotCacheStore:
             if ctx.get("cursor") is not None:
                 self._set_meta(conn, "cursor", str(ctx["cursor"]))
             if isinstance(ctx.get("notebook"), str) and ctx["notebook"]:
-                self._set_meta(conn, "notebook_evergreen_md", ctx["notebook"])
+                truncated = bool(ctx.get("notebook_truncated"))
+                cached = self._get_meta(conn, "notebook_evergreen_md")
+                if (
+                    not truncated
+                    or not cached
+                    or (
+                        self._get_meta(conn, "notebook_truncated") == "1"
+                        and len(ctx["notebook"]) >= len(cached)
+                    )
+                ):
+                    self._set_meta(conn, "notebook_evergreen_md", ctx["notebook"])
+                    self._set_meta(conn, "notebook_truncated", "1" if truncated else "0")
             if isinstance(ctx.get("client_activity"), dict):
                 self._set_meta(conn, "client_activity_json", ctx["client_activity"])
             self._set_meta(conn, "warmed_at", str(time.time()))
@@ -574,8 +610,9 @@ class HotCacheStore:
             self._rebuild_fts(conn)
 
     def cursor(self) -> int | None:
+        """Last fully applied hot-cache snapshot, suitable for since_cursor."""
         with self._connect() as conn:
-            raw = self._get_meta(conn, "cursor", "")
+            raw = self._get_meta(conn, "sync_cursor", "")
         try:
             return int(raw) if raw else None
         except ValueError:
@@ -640,6 +677,8 @@ class HotCacheStore:
                 "dialogue": {"user": row["user_text"], "assistant": row["assistant_text"]},
                 "amendments": json.loads(row["amendments_json"] or "[]"),
             }
+            if row["context_excerpt_only"]:
+                item["context_excerpt_only"] = True
             _register(float(row["sort_ts"]), item)
 
         for pending in pending_outbox_events or []:
@@ -722,6 +761,7 @@ class HotCacheStore:
                 ).fetchall()
             ]
             cursor_val = self._get_meta(conn, "cursor", "")
+            notebook_truncated = self._get_meta(conn, "notebook_truncated") == "1"
 
         recent = self.list_recent(
             limit=recent_limit,
@@ -731,7 +771,7 @@ class HotCacheStore:
             "storage": "hakimi-memory:offline-cache",
             "cursor": int(cursor_val) if cursor_val.isdigit() else None,
             "notebook": notebook,
-            "notebook_truncated": False,
+            "notebook_truncated": notebook_truncated,
             "recent": recent,
             "resonance": hints,
             "total_active": len(recent),
@@ -749,7 +789,8 @@ class HotCacheStore:
             # Prefer substring match (always accurate for CJK without external tokenizers).
             for row in conn.execute(
                 """
-                SELECT id, source_client, source_badge, local_date, tag, user_text, assistant_text
+                SELECT id, source_client, source_badge, local_date, tag, user_text, assistant_text,
+                       context_excerpt_only
                 FROM recent_events
                 WHERE user_text LIKE ? OR assistant_text LIKE ? OR tag LIKE ?
                 ORDER BY sort_ts DESC LIMIT ?
@@ -765,6 +806,7 @@ class HotCacheStore:
                         "topic": row["tag"],
                         "text": f"BOISER: {row['user_text']}\n哈基米: {row['assistant_text']}",
                         "date": row["local_date"],
+                        "context_excerpt_only": bool(row["context_excerpt_only"]),
                         "offline": True,
                     }
                 )
@@ -853,6 +895,7 @@ class HotCacheStore:
                                 "assistant": row["assistant_text"],
                             },
                             "amendments": json.loads(row["amendments_json"] or "[]"),
+                            "context_excerpt_only": bool(row["context_excerpt_only"]),
                             "offline": True,
                         }
                     )
@@ -882,11 +925,13 @@ class HotCacheStore:
             notebook_n = conn.execute("SELECT COUNT(*) FROM notebook_entries").fetchone()[0]
             notes_n = conn.execute("SELECT COUNT(*) FROM notes_docs").fetchone()[0]
             nb_md = self._get_meta(conn, "notebook_evergreen_md", "")
-            cursor_raw = self._get_meta(conn, "cursor", "")
+            cursor_raw = self._get_meta(conn, "sync_cursor", "")
+            seen_raw = self._get_meta(conn, "cursor", "")
             synced_raw = self._get_meta(conn, "synced_at", "0")
         return {
             "db_path": str(self.db_path),
             "cursor": int(cursor_raw) if cursor_raw.isdigit() else None,
+            "seen_cursor": int(seen_raw) if seen_raw.isdigit() else None,
             "synced_at": float(synced_raw) if synced_raw else 0.0,
             "recent_events": int(events_n),
             "recent_episodes": int(episodes_n),

@@ -7,6 +7,7 @@ import math
 import sqlite3
 import threading
 import time
+import weakref
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -111,17 +112,14 @@ class _IndexSnapshot:
         self.links_by_node: dict[str, tuple[tuple[str, str, float], ...]] = {}
         self.raw_link_count: int = 0
         self.fts = sqlite3.connect(":memory:", check_same_thread=False)
+        # A query retains its snapshot across embedding awaits. Only the last reference
+        # releases the SQLite handle, even when the cache is invalidated mid-query.
+        weakref.finalize(self, self.fts.close)
         self.fts.execute(
             "CREATE VIRTUAL TABLE fts_docs USING fts5("
             "doc_key UNINDEXED, layer UNINDEXED, tokens, tokenize='unicode61')"
         )
         self.fts_lock = threading.Lock()
-
-    def close(self) -> None:
-        try:
-            self.fts.close()
-        except Exception:
-            pass
 
 
 class HybridRetriever:
@@ -144,9 +142,7 @@ class HybridRetriever:
 
     def invalidate(self) -> None:
         with self._lock:
-            if self._snap is not None:
-                self._snap.close()
-                self._snap = None
+            self._snap = None
 
     def _build_snapshot(self, cursor: int, now: float) -> _IndexSnapshot:
         snap = _IndexSnapshot(cursor)
@@ -369,14 +365,10 @@ class HybridRetriever:
         return snap
 
     def _get_snapshot(self, now: float) -> _IndexSnapshot:
-        cur = self.owner.cursor()
         with self._lock:
-            if self._snap is not None and self._snap.cursor == cur:
-                return self._snap
-            old = self._snap
-            self._snap = self._build_snapshot(cur, now)
-            if old is not None:
-                old.close()
+            cur = self.owner.cursor()
+            if self._snap is None or self._snap.cursor != cur:
+                self._snap = self._build_snapshot(cur, now)
             return self._snap
 
     def _snapshot_stats_from_snap(self, snap: _IndexSnapshot) -> dict[str, Any]:
@@ -1160,7 +1152,7 @@ class HybridRetriever:
                     self._format_debug_hit(
                         doc,
                         rank=rank_num,
-                        is_active_at_ref=active_map.get(doc["doc_key"], bool(doc["is_active"])),
+                        is_active_at_ref=active_map[doc["doc_key"]],
                         via_hop=0,
                         include_evidence=include_raw_evidence,
                         breakdown={
@@ -1222,7 +1214,7 @@ class HybridRetriever:
                 self._format_debug_hit(
                     doc,
                     rank=rank_num,
-                    is_active_at_ref=active_map.get(dk, bool(doc["is_active"])),
+                    is_active_at_ref=active_map[dk],
                     via_hop=via_hop,
                     include_evidence=include_raw_evidence,
                     breakdown=bd,
@@ -1305,7 +1297,9 @@ class HybridRetriever:
         def _eligible(doc: dict[str, Any]) -> bool:
             if doc["layer"] not in allowed_layers:
                 return False
-            if not include_superseded and not doc["is_active"]:
+            if not include_superseded and not self._is_doc_active_at(
+                doc, ts, historical_as_of=False
+            ):
                 return False
             if allowed_sources is not None and doc["source"] not in allowed_sources:
                 return False
@@ -1335,6 +1329,7 @@ class HybridRetriever:
                 "items": [
                     self._format_hit(
                         d,
+                        ref_ts=ts,
                         score=0.5,
                         rrf=0.0,
                         vec=0.0,
@@ -1370,6 +1365,7 @@ class HybridRetriever:
         items = [
             self._format_hit(
                 snap.docs[dk],
+                ref_ts=ts,
                 score=score,
                 rrf=float(bd["raw_rrf"]),
                 vec=float(bd["vec_sim"]),
@@ -1390,6 +1386,7 @@ class HybridRetriever:
         self,
         doc: dict[str, Any],
         *,
+        ref_ts: float,
         score: float,
         rrf: float,
         vec: float,
@@ -1416,7 +1413,7 @@ class HybridRetriever:
             "valid_from": doc["valid_from"],
             "valid_until": doc["valid_until"],
             "superseded_by": doc["superseded_by"],
-            "is_active": doc["is_active"],
+            "is_active": self._is_doc_active_at(doc, ref_ts, historical_as_of=False),
             "via_hop": via_hop,
             "evidence_event_ids": list(doc.get("evidence_event_ids") or []),
         }

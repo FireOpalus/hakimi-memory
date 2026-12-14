@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
+from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +19,83 @@ from .vault import (
     seal_vector_blob,
     try_open_vector_blob,
 )
+
+
+@dataclass
+class SessionManifest:
+    profiles: set[tuple[str, str]]
+    chronicles: dict[str, bytes | None]
+    slices: set[str]
+
+
+@dataclass
+class SurfManifest:
+    """Keep source identities and vector digests in memory, outside the public report."""
+
+    facts: dict[str, bytes | None] = field(default_factory=dict)
+    sessions: dict[str, SessionManifest] = field(default_factory=dict)
+    unreadable_semantic: int = 0
+
+
+def _semantic_digest(raw: bytes | None) -> bytes | None:
+    # Include the E1 header (encoding and dimension) as well as the vector values.
+    return hashlib.sha256(raw).digest() if raw and is_semantic_blob(raw) else None
+
+
+def verify_surf_manifest(
+    manifest: SurfManifest, owner_store: OwnerStore, session_store: SessionStoreManager
+) -> dict[str, int]:
+    """Read back the exact source IDs, under the target key and per-record contexts."""
+    facts = owner_vectors = sessions = session_vectors = 0
+    with closing(owner_store._connect(readonly=True)) as conn:
+        for fid, expected in manifest.facts.items():
+            row = conn.execute(
+                "SELECT vector_blob, vector_kind FROM semantic_facts WHERE id=?", (fid,)
+            ).fetchone()
+            if row is None:
+                continue
+            facts += 1
+            if expected is not None and row["vector_kind"] == "semantic":
+                raw = try_open_vector_blob(
+                    owner_store.vault, f"owner-memory:v:{fid}", row["vector_blob"]
+                )
+                owner_vectors += int(_semantic_digest(raw) == expected)
+
+    for scope, source in manifest.sessions.items():
+        opened = session_store._open_or_init(scope, create=False, readonly=True)
+        if opened is None:
+            continue
+        conn, _, shash = opened
+        with closing(conn):
+            if not conn.execute("SELECT 1 FROM session_meta WHERE singleton=1").fetchone():
+                continue
+            profiles = {
+                (str(r[0]), str(r[1]))
+                for r in conn.execute("SELECT member_id, slot FROM member_profiles")
+            }
+            slices = {str(r[0]) for r in conn.execute("SELECT id FROM cold_history_slices")}
+            chronicles = set()
+            for cid, token in conn.execute("SELECT id, vector FROM chronicle_events"):
+                chronicles.add(str(cid))
+                expected = source.chronicles.get(str(cid))
+                if expected is not None:
+                    raw = try_open_vector_blob(
+                        session_store.vault, session_store._ctx(shash, f"v:{cid}"), token
+                    )
+                    session_vectors += int(_semantic_digest(raw) == expected)
+            if (
+                source.profiles <= profiles
+                and source.slices <= slices
+                and source.chronicles.keys() <= chronicles
+            ):
+                sessions += 1
+
+    return {
+        "facts": facts,
+        "sessions": sessions,
+        "owner_vectors": owner_vectors,
+        "session_vectors": session_vectors,
+    }
 
 
 def _open_ro(path: Path) -> sqlite3.Connection:
@@ -42,6 +122,7 @@ def import_surf_owner_memory(
     *,
     src_vault: Vault,
     owner_store: OwnerStore,
+    manifest: SurfManifest | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Import owner_memory.sqlite3 preserving IDs, bi-temporal state, graph, and E1 vectors."""
@@ -92,6 +173,10 @@ def import_surf_owner_memory(
             data = src_vault.open(f"owner-memory:e:{eid}", row["payload_blob"])
             raw_vec = try_open_vector_blob(src_vault, f"owner-memory:v:{eid}", row["vector_blob"])
             is_sem = is_semantic_blob(raw_vec)
+            if manifest is not None:
+                manifest.facts[eid] = _semantic_digest(raw_vec)
+                if not is_sem and "vector_kind" in row.keys() and row["vector_kind"] == "semantic":
+                    manifest.unreadable_semantic += 1
             if is_sem:
                 sem_preserved += 1
             if not dry_run:
@@ -147,6 +232,7 @@ def import_surf_main_db(
         "public_interactions": 0,
         "pending_shares_group": 0,
         "pending_shares_owner": 0,
+        "skipped": [],
         "engagement_group": 0,
         "engagement_owner": 0,
     }
@@ -161,7 +247,8 @@ def import_surf_main_db(
                 if str(r["status"]) != "pending":
                     continue
                 body = src_vault.open(f"event-ledger:{r['id']}", r["body_blob"])
-                if not isinstance(body, dict):
+                if not isinstance(body, dict) or vis not in {"public", "owner_private"}:
+                    stats["skipped"].append("event_ledger:invalid_record")
                     continue
                 ttl = max(
                     300.0, float(r["expires_at"]) - max(float(r["created_at"]), float(r["due_at"]))
@@ -216,6 +303,7 @@ def import_surf_main_db(
                 try:
                     data = src_vault.open(f"public-interaction:{r['id']}", r["payload"])
                 except Exception:
+                    stats["skipped"].append("public_interactions:decrypt_failed")
                     continue
                 scope = str(r["scope"])
                 epoch = int(data.get("session_epoch", epochs.get(scope, 0)))
@@ -243,6 +331,7 @@ def import_surf_main_db(
                 try:
                     payload = src_vault.open(f"share-resonance:{scope}:{sid}", r["payload_blob"])
                 except Exception:
+                    stats["skipped"].append("pending_shares:decrypt_failed")
                     continue
                 is_owner = bool(r["is_owner"])
                 if is_owner:
@@ -312,6 +401,7 @@ def import_surf_sessions(
     *,
     src_vault: Vault,
     session_store: SessionStoreManager,
+    manifest: SurfManifest | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Import legacy hakimi-surf sessions/{group,private}/*.sqlite3 into canonical Zone 1 DBs."""
@@ -431,6 +521,15 @@ def import_surf_sessions(
                 else None
             )
 
+            if manifest is not None:
+                manifest.sessions[scope] = SessionManifest(
+                    profiles={(str(p["member_id"]), str(p["slot"])) for p in profiles},
+                    chronicles={
+                        cid: _semantic_digest(vec) for _, cid, _, vec in decoded_chronicles
+                    },
+                    slices={sid for _, sid, _ in decoded_slices},
+                )
+
             if not dry_run:
                 clean, shash, _ = session_store.db_path(scope)
                 opened = session_store._open_or_init(clean, create=True, readonly=False)
@@ -536,9 +635,11 @@ def import_surf_sessions(
                                     int(j.get("screened") or 0),
                                 ),
                             )
-                    tconn.executemany(
-                        "INSERT OR IGNORE INTO memory_covered(seq) VALUES (?)",
-                        [(s,) for s in covered],
+                    session_store._ensure_coverage_epoch(
+                        tconn,
+                        shash,
+                        int(rrow["epoch"]) if rrow is not None else 0,
+                        imported=covered,
                     )
                     if ctrl is not None:
                         sealed_mir = (

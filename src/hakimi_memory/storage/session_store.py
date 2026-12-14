@@ -120,7 +120,7 @@ SESSION_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS memory_jobs_by_status_batch ON memory_slice_jobs(status, batch_id)",
-    "CREATE TABLE IF NOT EXISTS memory_covered (seq INTEGER PRIMARY KEY)",
+    "CREATE TABLE IF NOT EXISTS memory_covered (seq INTEGER PRIMARY KEY, epoch INTEGER NOT NULL)",
     """
     CREATE TABLE IF NOT EXISTS memory_control (
         singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -523,6 +523,50 @@ class SessionStoreManager:
             finally:
                 conn.close()
 
+    def _ensure_coverage_epoch(
+        self, conn: sqlite3.Connection, shash: str, epoch: int, *, imported: Sequence[int] = ()
+    ) -> None:
+        """Upgrade sequence-only coverage in the same transaction as append/import."""
+        legacy = not any(
+            row["name"] == "epoch" for row in conn.execute("PRAGMA table_info(memory_covered)")
+        )
+        if not legacy and not imported:
+            return
+        if legacy:
+            conn.execute("ALTER TABLE memory_covered ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0")
+            # Pruning may have removed the original slices. Preserve their coverage.
+            conn.execute("UPDATE memory_covered SET epoch=?", (epoch,))
+
+        # Old builds accepted stale slices after clear. Attribute their reservations
+        # to the original epoch without editing any immutable message payload.
+        stale = {}
+        for row in conn.execute(
+            "SELECT id, payload, epoch FROM cold_history_slices WHERE epoch!=?", (epoch,)
+        ):
+            messages = self.vault.open(self._ctx(shash, f"cold:{row['id']}"), row["payload"])
+            for msg in messages:
+                if isinstance(msg, dict) and "seq" in msg and msg.get("archive_eligible", True):
+                    stale[int(msg["seq"])] = int(row["epoch"])
+        if stale:
+            # A current-epoch slice already accepted by an earlier writer takes priority.
+            for row in conn.execute(
+                "SELECT id, payload FROM cold_history_slices WHERE epoch=?", (epoch,)
+            ):
+                messages = self.vault.open(self._ctx(shash, f"cold:{row['id']}"), row["payload"])
+                for msg in messages:
+                    if isinstance(msg, dict) and "seq" in msg and msg.get("archive_eligible", True):
+                        stale.pop(int(msg["seq"]), None)
+        if legacy:
+            conn.executemany(
+                "UPDATE memory_covered SET epoch=? WHERE seq=?",
+                [(old, seq) for seq, old in stale.items()],
+            )
+        if imported:
+            conn.executemany(
+                "INSERT OR IGNORE INTO memory_covered(seq, epoch) VALUES (?,?)",
+                [(seq, stale.get(seq, epoch)) for seq in imported],
+            )
+
     def append_slice(
         self,
         scope: str,
@@ -545,20 +589,31 @@ class SessionStoreManager:
             conn, _, _ = opened
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                # Check before deduplication or claiming sequence numbers reused after clear.
+                current_epoch = conn.execute(
+                    "SELECT epoch FROM rolling_state WHERE singleton=1"
+                ).fetchone()["epoch"]
+                if int(epoch) != int(current_epoch):
+                    raise ApiError(409, "session_changed", "Session epoch mismatch.")
                 seqs = [int(m.get("seq", idx + 1)) for idx, m in enumerate(messages)]
                 ident = (slice_id or "").strip() or self.vault.digest(
                     "cold-slice", shash, int(epoch), kind, seqs
                 )[:32]
                 ex = conn.execute(
-                    "SELECT status FROM memory_slice_jobs WHERE id=?", (ident,)
+                    "SELECT j.status, c.epoch FROM memory_slice_jobs j "
+                    "JOIN cold_history_slices c ON c.id=j.id WHERE j.id=?",
+                    (ident,),
                 ).fetchone()
                 if ex is not None:
+                    if int(ex["epoch"]) != int(epoch):
+                        raise ApiError(409, "session_changed", "Slice ID belongs to another epoch.")
                     conn.execute("COMMIT")
                     return {"slice_id": ident, "status": str(ex["status"]), "duplicate": True}
 
+                self._ensure_coverage_epoch(conn, shash, int(epoch))
                 cov_rows = conn.execute(
-                    "SELECT seq FROM memory_covered WHERE seq BETWEEN ? AND ?",
-                    (min(seqs), max(seqs)),
+                    "SELECT seq FROM memory_covered WHERE epoch=? AND seq BETWEEN ? AND ?",
+                    (int(epoch), min(seqs), max(seqs)),
                 ).fetchall()
                 covered = {int(r["seq"]) for r in cov_rows}
                 enriched = []
@@ -567,6 +622,7 @@ class SessionStoreManager:
                     seq = int(m.get("seq", idx + 1))
                     is_fresh = seq not in covered
                     if is_fresh:
+                        covered.add(seq)
                         fresh_seqs.append(seq)
                     enriched.append({**m, "seq": seq, "archive_eligible": is_fresh})
                 status = "pending" if fresh_seqs else "covered"
@@ -589,8 +645,9 @@ class SessionStoreManager:
                     (ident, status),
                 )
                 conn.executemany(
-                    "INSERT OR IGNORE INTO memory_covered(seq) VALUES (?)",
-                    [(s,) for s in fresh_seqs],
+                    "INSERT INTO memory_covered(seq, epoch) VALUES (?,?) "
+                    "ON CONFLICT(seq) DO UPDATE SET epoch=excluded.epoch",
+                    [(seq, int(epoch)) for seq in fresh_seqs],
                 )
                 conn.execute("COMMIT")
                 return {"slice_id": ident, "status": status, "duplicate": False}
@@ -629,9 +686,9 @@ class SessionStoreManager:
                 pending = conn.execute(
                     "SELECT c.id, c.payload, c.created FROM cold_history_slices c "
                     "JOIN memory_slice_jobs j ON j.id = c.id "
-                    "WHERE j.status='pending' AND (j.retry_at=0 OR j.retry_at<=?) "
+                    "WHERE c.epoch=? AND j.status='pending' AND (j.retry_at=0 OR j.retry_at<=?) "
                     "ORDER BY c.created ASC, c.id ASC LIMIT 16",
-                    (int(ts),),
+                    (epoch, int(ts)),
                 ).fetchall()
                 if not pending:
                     conn.execute("COMMIT")
