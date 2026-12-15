@@ -267,6 +267,13 @@ OWNER_SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at REAL NOT NULL
     )
     """,
+    # An encrypted, verifiable ordering overlay. Never rewrite a Layer 0 event.
+    """
+    CREATE TABLE IF NOT EXISTS agy_origins (
+        event_id TEXT PRIMARY KEY REFERENCES events(id),
+        position_blob BLOB NOT NULL
+    )
+    """,
 )
 
 # Indexes on columns added by idempotent ALTER TABLE migrations for pre-existing DBs.

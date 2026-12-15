@@ -1131,6 +1131,8 @@ class MemoryDiagnostics:
             ("notebook_entries", "payload_blob"),
             ("notes_docs", "payload_blob"),
             ("owner_ledger", "body_blob"),
+            ("agy_origins", "position_blob"),
+            ("embedding_cache", "vector_blob"),
         )
         for tbl, col in owner_blob_tables:
             for r in owner_conn.execute(
@@ -2370,6 +2372,24 @@ class MemoryDiagnostics:
         finally:
             conn.close()
 
+        # Only connect nodes already in the graph window. The inspector uses the compact
+        # turn list to follow a conversation across the window without adding every event.
+        dialogue = self.svc.agy.graph_turns(ts) if self.svc.agy is not None else []
+        for turn in dialogue:
+            if "previous_id" not in turn:
+                continue
+            src, dst = f"event:{turn['previous_id']}", f"event:{turn['id']}"
+            if src in nodes_map and dst in nodes_map:
+                _add_edge(
+                    src,
+                    dst,
+                    "followup",
+                    "存档跟进" if turn["archived"] else "后续对话",
+                    0.75,
+                    directed=True,
+                    meta={"archived": turn["archived"]},
+                )
+
         # 5. Layer 1 Notebook entries & Notes docs
         def _bridge_by_tags(node_id: str, tags: list[str]) -> None:
             linked = 0
@@ -2567,6 +2587,9 @@ class MemoryDiagnostics:
             if node["issues"]:
                 issue_nodes += 1
 
+        # The oldest linked task can predate every star in the loaded window.
+        for turn in dialogue:
+            _track_ts(turn["created_at"])
         min_ts = min(timestamps) if timestamps else ts - 86400.0
         max_ts = max(max(timestamps), ts) if timestamps else ts
 
@@ -2589,6 +2612,7 @@ class MemoryDiagnostics:
             },
             "nodes": list(nodes_map.values()),
             "edges": edges,
+            "dialogue_turns": dialogue,
             "duplicate_pairs": duplicate_pairs,
             "truncated": truncated,
         }

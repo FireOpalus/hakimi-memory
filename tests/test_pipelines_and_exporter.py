@@ -1,10 +1,11 @@
-"""LLMRouter failover, Zone 1 OpenClaw isolation, Archiver, Embedder cache, and Exporter tests."""
+"""LLMRouter failover, Zone 1 Hermes isolation, Archiver, Embedder cache, and Exporter tests."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from hakimi_memory.config import LEGACY_FROZEN_DRIVE_FOLDER_ID, Settings
@@ -12,7 +13,7 @@ from hakimi_memory.exporter import MemoryExporter, assert_not_legacy_target
 from hakimi_memory.pipeline.archiver import EpisodeArchiver
 from hakimi_memory.pipeline.embedder import EmbeddingService
 from hakimi_memory.pipeline.fact_extractor import FactExtractor
-from hakimi_memory.pipeline.llm_router import LLMRouter
+from hakimi_memory.pipeline.llm_router import HermesProvider, LLMProviderError, LLMRouter
 from hakimi_memory.pipeline.session_compressor import SessionCompressor
 from hakimi_memory.storage.owner_store import OwnerStore
 from hakimi_memory.storage.session_store import SessionStoreManager
@@ -23,11 +24,9 @@ from .conftest import PINNED_SCOPE, FakeEmbedder, FakeLLMProvider
 
 
 @pytest.mark.asyncio
-async def test_llm_router_failover_and_zone1_bypasses_openclaw(settings: Settings) -> None:
-    # 1. Zone 2 fails over cleanly from OpenClaw error -> Vertex gemini-4-hydrogen
-    p_fail = FakeLLMProvider(
-        "openclaw", fail_code="openclaw_endpoint_disabled", model="openclaw/main"
-    )
+async def test_llm_router_failover_and_zone1_bypasses_hermes(settings: Settings) -> None:
+    # 1. Zone 2 fails over cleanly from Hermes error -> Vertex gemini-4-hydrogen
+    p_fail = FakeLLMProvider("hermes", fail_code="hermes_endpoint_disabled", model="hermes-agent")
     fb = FakeLLMProvider("vertex", responses=['{"ok": true}'], model="gemini-4-hydrogen")
     router = LLMRouter(settings, primary=p_fail, fallback=fb, cooldown_seconds=60.0)
     parsed, resp = await router.generate_json(
@@ -36,9 +35,13 @@ async def test_llm_router_failover_and_zone1_bypasses_openclaw(settings: Setting
     assert parsed == {"ok": True}
     assert resp.provider == "vertex" and resp.used_fallback is True
     assert router.failover_count == 1
+    st = router.status()
+    assert st["hermes_configured"] is True
+    assert st["hermes_healthy"] is False
+    assert st["zone1_isolated_hermes"] is False
 
-    # 2. CRITICAL AUDIT CHECK (#10): Zone 1 NEVER calls Owner-privileged openclaw/main!
-    p_healthy = FakeLLMProvider("openclaw", responses=['{"leaked": true}'], model="openclaw/main")
+    # 2. CRITICAL AUDIT CHECK (#10): Zone 1 NEVER calls Owner-privileged Hermes Agent!
+    p_healthy = FakeLLMProvider("hermes", responses=['{"leaked": true}'], model="hermes-agent")
     fb_z1 = FakeLLMProvider(
         "vertex",
         responses=['{"profiles": [], "chronicles": []}'],
@@ -59,9 +62,158 @@ async def test_llm_router_failover_and_zone1_bypasses_openclaw(settings: Setting
     res = await compressor.compress_scope(PINNED_SCOPE)
     assert res["status"] == "compressed"
     assert len(p_healthy.calls) == 0, (
-        "CRITICAL: Zone 1 MUST NEVER touch Owner-privileged openclaw/main!"
+        "CRITICAL: Zone 1 MUST NEVER touch Owner-privileged Hermes Agent!"
     )
     assert len(fb_z1.calls) == 1
+
+    # 3. Default unconfigured Hermes routes directly to Vertex without failover penalty
+    direct_fb = FakeLLMProvider("vertex", responses=['{"direct": true}'], model="gemini-4-hydrogen")
+    router_direct = LLMRouter(settings, primary=None, fallback=direct_fb)
+    parsed_d, resp_d = await router_direct.generate_json(
+        zone="owner", system_prompt="sys", user_prompt="usr", job_id="j2"
+    )
+    assert parsed_d == {"direct": True}
+    assert resp_d.provider == "vertex"
+    assert router_direct.failover_count == 0
+    assert router_direct.status()["hermes_configured"] is False
+    assert router_direct.status()["summarizer_backend"] == f"vertex:{settings.llm_fallback_model}"
+
+    # 4. Zone 1 with explicit isolated_primary uses isolated route & independent circuit breaker
+    p_z2 = FakeLLMProvider("hermes", responses=['{"z2": true}'], model="gemini-4-neon")
+    p_z1_iso = FakeLLMProvider(
+        "hermes",
+        responses=['{"profiles": [], "chronicles": []}'],
+        model="gemini-4-neon",
+    )
+    fb_unused = FakeLLMProvider("vertex", responses=['{"fallback": true}'])
+    router_both = LLMRouter(
+        settings,
+        primary=p_z2,
+        isolated_primary=p_z1_iso,
+        fallback=fb_unused,
+        cooldown_seconds=60.0,
+    )
+    parsed_z1, resp_z1 = await router_both.generate_json(
+        zone="session", system_prompt="sys", user_prompt="usr", job_id="z1-ok"
+    )
+    assert parsed_z1 == {"profiles": [], "chronicles": []}
+    assert resp_z1.provider == "hermes" and resp_z1.used_fallback is False
+    assert len(p_z2.calls) == 0 and len(p_z1_iso.calls) == 1 and len(fb_unused.calls) == 0
+    st_both = router_both.status()
+    assert st_both["zone1_isolated_hermes"] is True
+    assert st_both["zone1_isolated_healthy"] is True
+    assert st_both["isolated_calls"] == 1
+    assert st_both["zone1_backend"] == "hermes:gemini-4-neon"
+
+    # Zone 1 failure only opens Zone 1 breaker, leaving Zone 2 healthy!
+    p_z1_fail = FakeLLMProvider("hermes", fail_code="hermes_timeout", model="gemini-4-neon")
+    router_split = LLMRouter(
+        settings,
+        primary=p_z2,
+        isolated_primary=p_z1_fail,
+        fallback=FakeLLMProvider("vertex", responses=['{"profiles": [], "chronicles": []}']),
+        cooldown_seconds=60.0,
+    )
+    parsed_z1_fb, resp_z1_fb = await router_split.generate_json(
+        zone="session", system_prompt="sys", user_prompt="usr", job_id="z1-fb"
+    )
+    assert parsed_z1_fb == {"profiles": [], "chronicles": []}
+    assert resp_z1_fb.provider == "vertex"
+    st_split = router_split.status()
+    assert st_split["hermes_healthy"] is True
+    assert st_split["zone1_isolated_healthy"] is False
+    assert st_split["last_isolated_error"] == "hermes_timeout"
+
+
+@pytest.mark.asyncio
+async def test_hermes_provider_sends_provider_effort_and_cleans_up_session() -> None:
+    seen: list[tuple[str, str, dict[str, object] | None, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        seen.append((request.method, str(request.url), body, dict(request.headers)))
+        if request.method == "POST":
+            return httpx.Response(
+                200,
+                headers={"X-Hermes-Session-Id": "api-ephemeral-123"},
+                json={"choices": [{"message": {"role": "assistant", "content": '{"ok": true}'}}]},
+            )
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"deleted": True})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+        prov = HermesProvider(
+            base_url="http://hermes-agent:8642/p/memory-isolated",
+            api_key="isolated-secret",
+            model="gemini-4-neon",
+            provider="google-ai-ultra",
+            reasoning_effort="xhigh",
+            cleanup_sessions=True,
+            http_client=mock_client,
+        )
+        res = await prov.generate_json(
+            system_prompt="sys",
+            user_prompt="usr",
+            json_schema={"type": "object", "required": ["member_id", "text"]},
+            job_id="job-42",
+        )
+        assert res.text == '{"ok": true}'
+        assert res.provider == "hermes"
+        assert res.model == "gemini-4-neon"
+
+    assert len(seen) == 2
+    post_method, post_url, post_body, post_hdrs = seen[0]
+    assert post_method == "POST"
+    assert post_url == "http://hermes-agent:8642/p/memory-isolated/v1/chat/completions"
+    assert post_body is not None
+    assert post_body["provider"] == "google-ai-ultra"
+    assert post_body["model"] == "gemini-4-neon"
+    assert post_body["model_options"] == {"reasoning_effort": "xhigh"}
+    assert '"member_id"' in post_body["messages"][0]["content"]
+    assert post_hdrs.get("x-hermes-session-key") == "memory-bg:job-42"
+    assert post_hdrs.get("authorization") == "Bearer isolated-secret"
+
+    del_method, del_url, _, del_hdrs = seen[1]
+    assert del_method == "DELETE"
+    assert del_url == "http://hermes-agent:8642/p/memory-isolated/api/sessions/api-ephemeral-123"
+    assert del_hdrs.get("authorization") == "Bearer isolated-secret"
+
+    # Tool-call response MUST still be rejected while still cleaning up session
+    del_called = False
+
+    def tool_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal del_called
+        if request.method == "POST":
+            return httpx.Response(
+                200,
+                headers={"X-Hermes-Session-Id": "api-bad-tool-1"},
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{"id": "c1", "function": {"name": "terminal"}}],
+                            }
+                        }
+                    ]
+                },
+            )
+        del_called = request.method == "DELETE"
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(tool_handler)) as mock_client2:
+        prov2 = HermesProvider(
+            base_url="http://hermes-agent:8642/p/memory-isolated",
+            api_key="isolated-secret",
+            model="gemini-4-neon",
+            http_client=mock_client2,
+        )
+        with pytest.raises(LLMProviderError) as exc_info:
+            await prov2.generate_json(system_prompt="sys", user_prompt="usr")
+        assert exc_info.value.code == "hermes_tool_call_rejected"
+    assert del_called is True
 
 
 @pytest.mark.asyncio
@@ -90,7 +242,7 @@ async def test_episode_archiver_evidence_validation_and_fact_extractor(settings:
     )
     bad_router = LLMRouter(
         settings,
-        primary=FakeLLMProvider("openclaw", responses=[bad_summary]),
+        primary=FakeLLMProvider("hermes", responses=[bad_summary]),
         fallback=FakeLLMProvider("vertex", responses=[bad_summary]),
     )
     arch_bad = EpisodeArchiver(settings, owner, bad_router, FakeEmbedder())
@@ -124,7 +276,7 @@ async def test_episode_archiver_evidence_validation_and_fact_extractor(settings:
     )
     good_router = LLMRouter(
         settings,
-        primary=FakeLLMProvider("openclaw", responses=[good_summary, good_facts]),
+        primary=FakeLLMProvider("hermes", responses=[good_summary, good_facts]),
         fallback=FakeLLMProvider("vertex", responses=[]),
     )
     arch = EpisodeArchiver(settings, owner, good_router, FakeEmbedder())

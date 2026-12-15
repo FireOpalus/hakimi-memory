@@ -228,7 +228,7 @@ def test_zone0_taint_firewall_rejects_secrets(client: TestClient) -> None:
         "/v1/world/events",
         headers=auth_header(OWNER_TOKEN),
         json={
-            "source": "openclaw",
+            "source": "hermes",
             "event_type": "note",
             "topic": "leak",
             "summary": "Here is api_key: sk-1234567890abcdefghijklmnop",
@@ -276,7 +276,7 @@ def test_zone1_never_opens_owner_sqlite_even_with_real_embedder(
     real_embedder = EmbeddingService(settings, owner, vertex_client=fake_vertex)
     router = LLMRouter(
         settings,
-        primary=FakeLLMProvider("openclaw"),
+        primary=FakeLLMProvider("hermes"),
         fallback=FakeLLMProvider(
             "vertex",
             responses=[

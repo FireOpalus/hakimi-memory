@@ -28,7 +28,7 @@ const CANONICAL_CLIENTS = [
   { key: "surf_tg", badge: "[TG]" },
   { key: "surf_qq", badge: "[QQ]" },
   { key: "surf_voice", badge: "[Voice]" },
-  { key: "openclaw", badge: "[OpenClaw]" },
+  { key: "hermes", badge: "[Hermes]" },
   { key: "antigravity_cloud", badge: "[AGY-Cloud]" },
 ];
 
@@ -431,7 +431,7 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
       el(
         "div",
         { className: "section-header" },
-        el("h4", { className: "section-title" }, "后台管道 & LLM 路由实时状态", el("span", { className: "section-subtitle", text: "Workers, OpenClaw & Vertex AI" })),
+        el("h4", { className: "section-title" }, "后台管道 & LLM 路由实时状态", el("span", { className: "section-subtitle", text: "Workers, Hermes & Vertex AI" })),
         badge(
           pipeline.background_workers_enabled ? "Background Workers 运行中" : "Workers 未启用 (Standalone)",
           pipeline.background_workers_enabled ? "badge-ok" : "badge-info"
@@ -443,14 +443,22 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
         miniStat("Embed 队列深度", formatInt(pipeline.embed_queue_depth), pipeline.embedding_model || "gemini-embedding-001"),
         miniStat("Archive 队列深度", formatInt(pipeline.archive_queue_depth), `待归档批次: ${formatInt(owner.archive_pending_count)}`),
         miniStat(
-          "OpenClaw 主路由",
-          router.openclaw_configured ? (router.openclaw_healthy ? "Healthy" : "Degraded") : "未配置",
-          `Primary ${formatInt(router.primary_calls)} / Failover ${formatInt(router.failover_count)}`
+          router.hermes_configured ? "Hermes 主路由" : "Hermes 可选主路由",
+          router.hermes_configured ? (router.hermes_healthy ? "Healthy" : "Degraded") : "未启用 (直连 Vertex)",
+          router.hermes_configured
+            ? `${router.hermes_model || "hermes"}${router.hermes_reasoning_effort ? `/${router.hermes_reasoning_effort}` : ""} · Z2 ${formatInt(router.primary_calls)} / Z1 ${formatInt(router.isolated_calls)} / Failover ${formatInt(router.failover_count)}`
+            : `Primary ${formatInt(router.primary_calls)} / Failover ${formatInt(router.failover_count)}`
         ),
         miniStat(
-          "Vertex 回退路由",
+          router.hermes_configured ? "Vertex 回退路由" : "Vertex 主力路由",
           router.fallback_backend || "vertex",
-          `Fallback ${formatInt(router.fallback_calls)} · Z1隔离=${router.zone1_isolated_openclaw ? "ON" : "OFF"}`
+          `Fallback ${formatInt(router.fallback_calls)} · Z1隔离=${
+            router.zone1_isolated_hermes
+              ? router.zone1_isolated_healthy
+                ? `ON (${router.zone1_isolated_model || "hermes"}${router.zone1_isolated_reasoning_effort ? `/${router.zone1_isolated_reasoning_effort}` : ""})`
+                : "Degraded"
+              : "OFF"
+          }`
         )
       ),
       el(
@@ -469,7 +477,10 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
         pipeline.last_backup_error ? badge(`本地备份失败 ${pipeline.last_backup_error}`, "badge-warn") : null,
         el("span", { text: `运行时长: ${formatUptime(data.uptime_seconds)}` }),
         router.last_primary_error
-          ? badge(`主路由告警: ${truncateText(router.last_primary_error, 48)}`, "badge-warn")
+          ? badge(`Z2主路由告警: ${truncateText(router.last_primary_error, 48)}`, "badge-warn")
+          : null,
+        router.last_isolated_error
+          ? badge(`Z1隔离路由告警: ${truncateText(router.last_isolated_error, 48)}`, "badge-warn")
           : null
       ),
       buildActionsToolbar()

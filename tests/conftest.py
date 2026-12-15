@@ -143,7 +143,7 @@ def settings(tmp_path: Path, vault_key: str) -> Settings:
 @pytest.fixture()
 def service(settings: Settings) -> MemoryService:
     embedder = FakeEmbedder()
-    primary = FakeLLMProvider("openclaw", model="openclaw/main")
+    primary = FakeLLMProvider("hermes", model="hermes-agent")
     fallback = FakeLLMProvider("vertex", model="gemini-4-hydrogen")
     router = LLMRouter(settings, primary=primary, fallback=fallback)
     svc = MemoryService(settings, embedder=embedder, llm_router=router)

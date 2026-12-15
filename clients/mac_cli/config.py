@@ -27,13 +27,13 @@ SOURCE_BADGES: dict[str, str] = {
     "qq_private": "[QQ]",
     "tg_private": "[TG]",
     "voice": "[Voice]",
-    "openclaw": "[OpenClaw]",
+    "hermes": "[Hermes]",
     "hakimi_surf": "[Surf]",
 }
 
 
 def source_badge_for(source_client: str | None) -> str:
-    """Return canonical cross-client badge such as [AGY], [QQ], [OpenClaw]."""
+    """Return canonical cross-client badge such as [AGY], [QQ], [Hermes]."""
     key = (source_client or "").strip().lower()
     if key in SOURCE_BADGES:
         return SOURCE_BADGES[key]
@@ -47,6 +47,8 @@ def source_badge_for(source_client: str | None) -> str:
         return "[TG]"
     if key.startswith("voice"):
         return "[Voice]"
+    if key.startswith("hermes"):
+        return "[Hermes]"
     if key.startswith("openclaw"):
         return "[OpenClaw]"
     return "[Surf]"
@@ -241,6 +243,9 @@ class ClientConfig:
     max_context_chars: int = 32000
     max_notebook_chars: int = 6000
     inject_recent: int = 20
+    agy_capture_from: str = ""
+    agy_capture_all_models: bool = False
+    compact_history: bool = False
     timezone: str = DEFAULT_TIMEZONE
     ignore_exact_user_messages: list[str] = field(
         default_factory=lambda: list(DEFAULT_IGNORE_EXACT)
@@ -433,6 +438,9 @@ class ClientConfig:
             max_context_chars=_as_int(data.get("max_context_chars"), 32000, 2048, 200000),
             max_notebook_chars=_as_int(data.get("max_notebook_chars"), 6000, 256, 50000),
             inject_recent=_as_int(data.get("inject_recent"), 20, 1, 50),
+            agy_capture_from=str(data.get("agy_capture_from") or "").strip(),
+            agy_capture_all_models=data.get("agy_capture_all_models") is True,
+            compact_history=data.get("compact_history") is True,
             timezone=str(data.get("timezone") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE,
             ignore_exact_user_messages=copy.deepcopy(ignore_list),
         )

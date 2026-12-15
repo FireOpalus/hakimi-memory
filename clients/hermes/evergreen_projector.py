@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""One-way read-only evergreen digest projector for DX4600 OpenClaw workspace.
+"""One-way read-only evergreen digest projector for DX4600 Hermes workspace.
 
 Projects selected evergreen entries from hakimi-memory (/v1/notebook + optional
 /v1/session-context recent highlights) into a single read-only Markdown file:
-  /volume2/docker/openclaw/workspace/HAKIMI_EVERGREEN_DIGEST.md
+  /volume2/docker/hermes/workspace/HAKIMI_EVERGREEN_DIGEST.md
 
-Prevents OpenClaw from growing a second divergent MEMORY.md while giving it
-fast local visibility into BOISER's preferences, contracts, and ongoing work.
+Gives Hermes fast local read-only visibility into BOISER's preferences,
+contracts, and ongoing work without maintaining a divergent second memory file.
 
 Pure Python 3.9+ standard library only. Bypasses ambient HTTP_PROXY/HTTPS_PROXY
 for private/Docker-internal hakimi-memory addresses.
@@ -32,9 +32,9 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_API_URL = "http://hakimi-memory:12150"
-DEFAULT_OUTPUT = Path("/volume2/docker/openclaw/workspace/HAKIMI_EVERGREEN_DIGEST.md")
+DEFAULT_OUTPUT = Path("/volume2/docker/hermes/workspace/HAKIMI_EVERGREEN_DIGEST.md")
 DEFAULT_SECTIONS = ("pinned_contract", "preference", "manual_memo")
-DEFAULT_EXCLUDE_TAGS = ("private_only", "no_openclaw", "secret")
+DEFAULT_EXCLUDE_TAGS = ("private_only", "no_hermes", "secret")
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
@@ -71,7 +71,7 @@ def _http_get_json(url: str, token: str, timeout_s: float = 5.0) -> dict[str, An
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
-            "User-Agent": "hakimi-openclaw-projector/2.0.0",
+            "User-Agent": "hakimi-hermes-projector/2.0.0",
         },
     )
     with opener.open(req, timeout=timeout_s) as resp:
@@ -122,11 +122,11 @@ def render_evergreen_digest(
     }
 
     body_lines: list[str] = [
-        "# 哈基米统一记忆 · 常青只读投影（OpenClaw）",
+        "# 哈基米统一记忆 · 常青只读投影（Hermes）",
         "",
         (
             "> **只读提示**：本文件由 `hakimi-memory` 单向自动投影，"
-            "**严禁手工编辑**，也不要在工作区新建独立的 `MEMORY.md`。"
+            "**严禁手工编辑**，避免在工作区产生分叉记忆副本。"
         ),
         (
             "> 如需写入长期偏好、调研结论或任务汇报，请直接调用 MCP 工具 "
@@ -160,7 +160,7 @@ def render_evergreen_digest(
             body_lines.append(fallback_md)
             body_lines.append("")
     else:
-        body_lines.append("*(当前无符合 OpenClaw 投影条件的常青条目)*")
+        body_lines.append("*(当前无符合 Hermes 投影条件的常青条目)*")
         body_lines.append("")
 
     if isinstance(session_context, dict):
@@ -255,7 +255,7 @@ def project_once(
     if include_recent:
         try:
             ctx_payload = _http_get_json(
-                f"{base}/v1/session-context?client=openclaw&recent_limit=5&include_resonance=true",
+                f"{base}/v1/session-context?client=hermes&recent_limit=5&include_resonance=true",
                 token,
                 timeout_s=timeout_s,
             )
@@ -288,7 +288,7 @@ def project_once(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api-url", default=os.environ.get("HAKIMI_MEMORY_URL") or DEFAULT_API_URL)
-    parser.add_argument("--token-env", default="HAKIMI_TOKEN_OPENCLAW_OWNER")
+    parser.add_argument("--token-env", default="HAKIMI_TOKEN_HERMES_OWNER")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--sections", default=",".join(DEFAULT_SECTIONS))
     parser.add_argument("--exclude-tags", default=",".join(DEFAULT_EXCLUDE_TAGS))

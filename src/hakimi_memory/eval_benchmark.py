@@ -276,7 +276,7 @@ _CONCEPT_TRIGGERS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "gemini 2.5 pro",
             "gemini 4 hydrogen",
             "llmrouter",
-            "openclaw",
+            "hermes",
             "vertex",
             "推理模型配置",
         ),
@@ -865,11 +865,12 @@ def _populate_benchmark_corpus(tmp_dir: Path) -> _CorpusBundle:
         source="antigravity_mac",
         topic="主力推理模型配置",
         text=(
-            "系统默认主力推理模型已切换为 Gemini 4 Hydrogen，本地 OpenClaw 优先并自动回退 Vertex。"
+            "系统默认主力推理模型已切换为 Gemini 4 Hydrogen，"
+            "支持可选本地 Hermes 路由并默认直连 Vertex。"
         ),
         category="config",
         tags=("llm", "model"),
-        entities=("LLMRouter", "OpenClaw"),
+        entities=("LLMRouter", "Hermes"),
         valid_from=_T_SWITCH,
         supersede_id="fact_llm_v1",
         now=_T_SWITCH,

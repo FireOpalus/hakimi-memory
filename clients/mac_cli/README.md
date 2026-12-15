@@ -27,6 +27,31 @@ python3 clients/mac_cli/cli.py sync-cache --full
 # 4. Flip ~/.hakimi-memory/config.json "mode" to "unified" when ready for cutover
 ```
 
+## Antigravity transcript recovery
+
+The Mac Stop hook can scan its main conversation for completed user and assistant pairs. Background work can continue while a completed reply enters the outbox. If the assistant later adds a different final reply to the same user step, the new event links to the earlier event through `metadata.previous_event_id`. The outbox stores hash receipts separately from the seven-day sent queue. Canceled responses, tool-only results, archive maintenance and spawned agents are excluded.
+
+For a fresh installation of the unified Mac plugin, copy `__init__.py`, `config.py`, `client.py`, `router.py`, `local_store.py`, `mcp_stdio_bridge.py` and `agy.py` into its `scripts/hakimi_thin/` directory. Apply [the hook changes](agy_hooks.patch) from the plugin root with `git apply` after checking compatibility with `git apply --check`. The patch targets the v2 unified hooks.
+
+Configure the following fields in the Mac client's private `config.json`.
+
+- Set `agy_capture_from` to an ISO 8601 cutover timestamp with a time zone. An empty value keeps the original Stop behavior.
+- Set `agy_capture_all_models` to `true` to record main turns across models. Gemini retains exclusive access to automatic SessionStart injection.
+- With `compact_history` enabled, the client requests up to `inject_recent` recent turns across active and archived events. A value of 40 fits a broad window into the default 32,000-character budget by marking long replies as excerpts. Up to three cached episode summaries are selected locally using the initial user input when available. Full evidence remains accessible by ID.
+
+To compare local profiles against the owner API, run this command from the repository root. You can repeat `--mac` or provide `--cloud` for a local copy of a cloud profile.
+
+```bash
+python3 -m clients.mac_cli.agy_reconcile --lan-only \
+  --mac ~/.gemini/antigravity --mac ~/.gemini/antigravity-cli
+```
+
+The default run reports counts without appending events. It checks main sessions listed in each profile's `conversation_summaries.db` with available JSONL transcripts and matches the UTC second and SHA-256 of the exact dialogue. Missing transcripts and incomplete turns cannot be verified. After reviewing the counts and backing up the owner database, add `--apply` to append missing pairs and verify their timestamps and hashes by reading them back. The procedure preserves the existing events and their original IDs.
+
+For context-aware recall, the Stop hook records `previous_user_step` when the prior turn is complete. A value of `-1` marks a boundary. A revision's `previous_event_id` identifies a different answer to that same user step. The hot cache keeps the bounded `event_context` excerpt and earlier evidence IDs for offline use.
+
+The [AGY maintenance guide](../../docs/AGY_CONTEXT.md) covers `--origins-only`, optional `--archive-root`, and the difference between a transcript and an earlier archived turn. This mode emits private matching metadata to a pipe. Keep it out of logs.
+
 ## Rollback
 
 Set `"mode": "legacy"` in `~/.hakimi-memory/config.json` (or `MEMORY_KEEPER_MODE=legacy`) to return immediately to v1 local JSON hooks without touching `~/Documents/Antigravity/`.

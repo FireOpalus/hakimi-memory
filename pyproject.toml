@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "hakimi-memory"
 version = "1.0.0"
-description = "Unified multi-zone memory hub for Antigravity, hakimi-surf, and OpenClaw"
+description = "Unified multi-zone memory hub for Antigravity, hakimi-surf, and Hermes"
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115,<1",

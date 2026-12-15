@@ -283,6 +283,7 @@ async function applyRoute(route, _meta = {}) {
   if (!isAuthenticated || !route) return;
   const mySeq = ++routeApplySeq;
   const mySession = authSessionSeq;
+  graphHud.cancelPendingEvent();
 
   withRouteSyncSuppressed(() => {
     const desiredEv = route.ev || null;
@@ -320,7 +321,7 @@ async function applyRoute(route, _meta = {}) {
         }
       }
       withRouteSyncSuppressed(() => {
-        if (graph.nodeById.has(route.nodeId)) {
+        if (graph.nodeById.has(route.nodeId) || route.nodeId.startsWith("event:")) {
           graphHud.jumpToNode(route.nodeId);
         } else if (
           (typeof graphHud.getSelectedNodeId === "function" && graphHud.getSelectedNodeId()) ||
@@ -745,6 +746,8 @@ document.addEventListener("keydown", (ev) => {
     } else if (isMobileLeftRailOpen()) {
       closeMobileLeftRail();
       camLayersBtn?.focus();
+    } else if (graphHud.closeDialogueBrowser()) {
+      ev.preventDefault();
     } else {
       graph.clearSelection();
       graphHud.closeNodeInspector();

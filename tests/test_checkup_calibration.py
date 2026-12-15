@@ -61,7 +61,7 @@ def _make_service(
     emb = embedder if embedder is not None else FakeEmbedder()
     router = LLMRouter(
         s,
-        primary=FakeLLMProvider("openclaw", model="openclaw/main"),
+        primary=FakeLLMProvider("hermes", model="hermes-agent"),
         fallback=FakeLLMProvider("vertex", model="gemini-4-hydrogen"),
     )
     svc = MemoryService(s, embedder=emb, llm_router=router)
@@ -624,9 +624,9 @@ def test_graph_hygiene_allows_superseded_historical_entities_and_catches_real_is
         fact_id="fact_old_v1",
         source="episode:ep_30",
         topic="主力模型版本",
-        text="旧版本主力推理模型部署在 DX4600 并接入 OpenClaw。",
+        text="旧版本主力推理模型部署在 DX4600 并接入 Hermes。",
         category="infra",
-        entities=("DX4600", "OpenClaw", "GeminiOld"),
+        entities=("DX4600", "Hermes", "GeminiOld"),
         evidence_event_ids=(ev["id"],),
         valid_from=BASE_TS - 20 * DAY,
         embedding=emb.embed_sync("旧版本主力推理模型"),
@@ -636,9 +636,9 @@ def test_graph_hygiene_allows_superseded_historical_entities_and_catches_real_is
         fact_id="fact_new_v2",
         source="episode:ep_31",
         topic="主力模型版本",
-        text="新版本主力推理模型部署在 DX4600 并接入 OpenClaw 与 Vertex。",
+        text="新版本主力推理模型部署在 DX4600 并接入 Hermes 与 Vertex。",
         category="infra",
-        entities=("DX4600", "OpenClaw", "VertexAI"),
+        entities=("DX4600", "Hermes", "VertexAI"),
         evidence_event_ids=(ev["id"],),
         valid_from=BASE_TS - 2 * DAY,
         supersede_id="fact_old_v1",

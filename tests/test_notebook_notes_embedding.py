@@ -52,7 +52,7 @@ def _make_service(
     emb = embedder if embedder is not None else SyntheticSemanticEmbedder(dim=EMBEDDING_DIM)
     router = LLMRouter(
         s,
-        primary=FakeLLMProvider("openclaw", model="openclaw/main"),
+        primary=FakeLLMProvider("hermes", model="hermes-agent"),
         fallback=FakeLLMProvider("vertex", model="gemini-4-hydrogen"),
     )
     svc = MemoryService(s, embedder=emb, llm_router=router)

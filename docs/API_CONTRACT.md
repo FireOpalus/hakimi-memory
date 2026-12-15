@@ -42,7 +42,7 @@ Tokens are **never** accepted in URL query strings or request bodies. All token 
 | :--- | :--- | :--- | :--- |
 | `HAKIMI_TOKEN_ANTIGRAVITY_MAC` (`antigravity_mac`) | `owner` | Zone 2 RW, `/v1/session-context`, `/v1/sync/hot-cache`, `/v1/status`, `/mcp`, Zone 0 read + owner ledger/shares + sanitized public ledger/world events | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
 | `HAKIMI_TOKEN_ANTIGRAVITY_CLOUD` (`antigravity_cloud`) | `owner` | Same as `antigravity_mac` | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
-| `HAKIMI_TOKEN_OPENCLAW_OWNER` (`openclaw_owner`) | `owner` | Same as `antigravity_mac` | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
+| `HAKIMI_TOKEN_HERMES_OWNER` (`hermes_owner`) | `owner` | Same as `antigravity_mac` | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
 | `HAKIMI_TOKEN_SURF_OWNER` (`hakimi_surf_owner`) | `owner` | Same as `antigravity_mac` + `GET /v1/world/public-interactions` | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
 | `HAKIMI_TOKEN_SURF_WORLD` (`hakimi_surf_world`) | `world` | Zone 0 ONLY (`public` ledger, `public-interactions`, `is_owner=false` pending-shares, group `share_engagement`, `world/events`), `GET /v1/status` (world-only summary) | **ALL Zone 2**, **ALL Zone 1**, `/mcp`, `owner_private` ledger, `is_owner=true` shares, owner engagement, `/v1/admin/*` |
 | `HAKIMI_TOKEN_SURF_SESSION` (`hakimi_surf_session`) | `session` | Zone 1 `/v1/sessions/{scope}/*` ONLY (optionally pinned via `allowed_scopes` in `HAKIMI_MEMORY_TOKENS_JSON`), `GET /v1/status` (minimal session-only summary) | **ALL Zone 2**, **ALL Zone 0**, `/mcp`, `/v1/admin/*` |
@@ -64,7 +64,7 @@ Zone 1 `{scope}` MUST match `hakimi-surf`'s `message.session_parts(namespace)` j
 - **Production Hardening**:
   - Max request body size: `4 MiB` (`HAKIMI_MEMORY_MAX_BODY_BYTES=4194304`; returns `413 payload_too_large`).
   - OpenAPI / Swagger UI (`/docs`, `/redoc`, `/openapi.json`) disabled by default (`HAKIMI_MEMORY_DOCS_ENABLED=false`).
-  - Outbound Google Vertex AI & Google Drive clients honor `HAKIMI_MEMORY_PROXY_URL` / `HTTPS_PROXY` (`socks5h://` supported via `httpx[socks]` + `pysocks`), while local DX4600 OpenClaw client ALWAYS bypasses proxy (`trust_env=False`).
+  - Outbound Google Vertex AI & Google Drive clients honor `HAKIMI_MEMORY_PROXY_URL` / `HTTPS_PROXY` (`socks5h://` supported via `httpx[socks]` + `pysocks`), while local DX4600 Hermes client ALWAYS bypasses proxy (`trust_env=False`).
 
 ### 1.4 Standard Error Envelope & HTTP Status Codes
 
@@ -124,6 +124,7 @@ Used by Mac 4-tier auto-routing probe (`150ms` timeout), Docker `HEALTHCHECK`, a
 ### 2.3 `GET /v1/status` (Authenticated; scoped to token's zone)
 
 For `owner` / `admin` tokens, returns Zone 2 + pipeline health + per-client activity (used by CLI `status`/`doctor`, MCP `memory_status`, `hakimi-surf` `social_policy._desktop_latest_activity()` & `/admin`).
+When `HAKIMI_AGY_INDEX_ENABLED=true`, `pipeline.agy_index` adds counts for `events`, `positioned`, `archive_positions`, `passages`, `passage_vectors`, `contexts`, `archive_contexts`, `context_vectors`, `pending` and `failed_attempts`. Archive counts are subsets. Pending counts distinct inputs and failed attempts are cumulative for the process.
 For `world` tokens, returns ONLY minimal Zone 0 status (omitting `owner`, `client_activity`, `pipeline`):
 ```json
 {
@@ -187,9 +188,11 @@ For `session` tokens, returns ONLY `{status, principal, zone, server_time_utc}` 
   "pipeline": {
     "embed_queue_depth": 0,
     "archive_queue_depth": 0,
-    "summarizer_backend": "openclaw",
+    "summarizer_backend": "hermes:gemini-4-neon",
+    "zone1_backend": "hermes:gemini-4-neon",
     "fallback_backend": "vertex:gemini-4-hydrogen",
-    "openclaw_healthy": true,
+    "hermes_healthy": true,
+    "zone1_isolated_healthy": true,
     "last_export_at": "2026-12-07T07:00:00Z",
     "last_backup_at": "2026-12-07T04:00:00Z"
   }
@@ -202,10 +205,10 @@ For `session` tokens, returns ONLY `{status, principal, zone, server_time_utc}` 
 
 ### 3.1 `GET /v1/session-context`
 
-Fast single-call boot context for Mac `SessionStart`, Cloud Sandbox, OpenClaw, and `hakimi-surf` Owner DM/Voice/Screen/Planner.
+Fast single-call boot context for Mac `SessionStart`, Cloud Sandbox, Hermes, and `hakimi-surf` Owner DM/Voice/Screen/Planner.
 
 **Query Params**:
-- `client`: `antigravity_mac | antigravity_cloud | openclaw | qq_private | tg_private | voice | screen | planner` (default `antigravity_mac`)
+- `client`: `antigravity_mac | antigravity_cloud | hermes | qq_private | tg_private | voice | screen | planner` (default `antigravity_mac`)
 - `max_chars`: int `1024..200000` (default `32000`)
 - `max_notebook_chars`: int `256..50000` (default `6000`)
 - `recent_limit`: int `0..50` (default `20`)
@@ -219,7 +222,7 @@ Fast single-call boot context for Mac `SessionStart`, Cloud Sandbox, OpenClaw, a
 - `qq_private` → `[QQ]`
 - `tg_private` → `[TG]`
 - `voice` → `[Voice]`
-- `openclaw` → `[OpenClaw]`
+- `hermes` → `[Hermes]`
 - `hakimi_surf` / other → `[Surf]`
 
 **Response `200`**:
@@ -429,6 +432,10 @@ Non-destructive annotation on an immutable Layer 0 event.
 
 ### 3.7 Layer 3 — Unified 4-Way Hybrid Recall & Reverse Resonance
 
+With [AGY indexing](AGY_CONTEXT.md) enabled, an AGY event hit may show the matched passage in `text`. Read the immutable event by ID for the entire dialogue. A short reply may have `event_context.previous_event_ids` and `excerpt`. A hit on the original task may have `event_context.followup_event_ids` (up to eight IDs) and `followups` (up to two objects with `id` and `excerpt`). The cited turns must pass the same retrieval filters. A hit carries `evidence_event_ids` and optionally `evidence_events` when raw evidence was requested.
+
+Event reads, unbounded event lists, session context, hot-cache sync and MCP evidence can include an optional `event_context`. For a legacy event this can contain the recovered `conversation_id`, `user_step`, nullable `assistant_step`, `earlier_reply` and `archive_only`. A relation of `previous_archived_turn` means the preceding saved turn in the same conversation. It does not establish that every intermediate step survived. The original top-level conversation and dialogue fields remain unchanged.
+
 - `POST /v1/recall`
   - Request:
     ```json
@@ -556,7 +563,7 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
   - Response `200`: `{slice_id: str, status: "pending"|"covered"|"existing", duplicate: bool}`
 - `POST /v1/sessions/{scope}/compress`
   - Request: `{force?: false, retry_failed?: false, epoch?: int, messages?: [...]}`
-  - If `messages` provided, appends slice first; if `retry_failed`, requeues `failed` (never `unconfirmed`) slices; runs extraction via `llm_router` (`zone="session"`, Vertex `gemini-4-hydrogen` direct — NEVER Owner-privileged `openclaw/main`, per §8) and commits verified `profiles` & `chronicles`.
+  - If `messages` provided, appends slice first; if `retry_failed`, requeues `failed` (never `unconfirmed`) slices; runs extraction via `llm_router` (`zone="session"`, Vertex `gemini-4-hydrogen` direct — NEVER Owner-privileged Hermes Agent, per §8) and commits verified `profiles` & `chronicles`.
   - Response `200`: `{status: "compressed"|"not_due"|"queued"|"failed"|"provider_backoff", compressed_messages: int, profiles_written: int, chronicles_written: int, requeued_failed: int}`
 - `GET /v1/sessions/{scope}/view`
   - Query: `query` (optional filter)
@@ -678,8 +685,8 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
 | `memory_recall` | `query` | `top_k` (8), `time_range`, `source_clients`, `layers`, `include_evidence` (false), `expand_hops` (1) | 4-way RRF hybrid search (FTS5 + `gemini-embedding-001` + 1-hop graph + recency/heat) across Zone 2 |
 | `memory_get_evidence` | `ids` (`list[str]`) | `include_amendments` (true) | Fetch exact immutable verbatim Layer 0 events (`mem_*`) and/or Layer 2 episodes (`archive_*`/`ep_*`) |
 | `memory_add_note` | `section`, `content` | `title`, `tags`, `slug` | Add evergreen memo (`pinned_contract`/`manual_memo`/`preference`) or categorized `/notes` entry (`note_doc`) |
-| `memory_record_experience` | `summary` | `topic`, `entities`, `tags`, `source` (`openclaw`), `visibility` (`owner_private`\|`public`), `dedupe_key` | Record cross-client milestone/discovery into Zone 2 `semantic_facts` (or Zone 0 `world_events` if `public`) |
-| `memory_list_recent` | *(none)* | `limit` (20), `source_filter`, `archive_state` (`active`) | Chronological cross-client interaction timeline with `[AGY]`/`[AGY-Cloud]`/`[QQ]`/`[TG]`/`[Voice]`/`[OpenClaw]` badges |
+| `memory_record_experience` | `summary` | `topic`, `entities`, `tags`, `source` (`hermes`), `visibility` (`owner_private`\|`public`), `dedupe_key` | Record cross-client milestone/discovery into Zone 2 `semantic_facts` (or Zone 0 `world_events` if `public`) |
+| `memory_list_recent` | *(none)* | `limit` (20), `source_filter`, `archive_state` (`active`) | Chronological cross-client interaction timeline with `[AGY]`/`[AGY-Cloud]`/`[QQ]`/`[TG]`/`[Voice]`/`[Hermes]` badges |
 | `memory_status` | *(none)* | *(none)* | Unified memory health, counts, vector coverage, archive progress, per-client last active time |
 | `memory_amend_event` | `event_id`, `content` | `kind` (`note`\|`correction`\|`tag_override`\|`retraction_note`) | Attach non-destructive annotation to an immutable Layer 0 event |
 
@@ -690,9 +697,17 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
 All server-side summarization routes through `pipeline/llm_router.py` with **strict security-zone routing**:
 
 - **Zone 2 (`archiver.py` 40→20 episode batching & `fact_extractor.py`)**:
-  1. **Priority 1 — Local DX4600 OpenClaw Gateway** (`POST /v1/chat/completions`, `model="openclaw/main"`, `stream=false`, ephemeral `x-openclaw-session-key: memory-bg:<job_id>`, `trust_env=False` bypassing SOCKS5 proxy; rejects any `tool_calls` response; enforces strict JSON schema + `evidence_event_ids ⊆ input_batch_ids`). Skipped when unconfigured or circuit-open.
+  1. **Priority 1 — Local DX4600 Hermes Isolated Profile** (`POST /p/memory-isolated/v1/chat/completions`, `provider="google-ai-ultra"`, `model="gemini-4-neon"`, `model_options={"reasoning_effort": "xhigh"}`, `stream=false`, ephemeral `X-Hermes-Session-Key: memory-bg:<job_id>`, `trust_env=False` bypassing SOCKS5 proxy; rejects any `tool_calls` response; best-effort `DELETE /api/sessions/{X-Hermes-Session-Id}` cleanup; enforces strict JSON schema + `evidence_event_ids ⊆ input_batch_ids`). Skipped when unconfigured or circuit-open.
   2. **Priority 2 — Vertex AI `gemini-4-hydrogen`** (`store=False`, zero tools, Flex with Standard fallback, routed via `HAKIMI_MEMORY_PROXY_URL` / `HTTPS_PROXY`).
   3. Automatic transparent failover on connection error, timeout, HTTP 401/403/404/405/429/5xx, quota exhaustion, `tool_calls` injection, or invalid JSON/evidence output — never losing Layer 0 raw events.
 - **Zone 1 (`session_compressor.py`, untrusted group chats)**:
-  - **NEVER routes through Owner-privileged `openclaw/main`** (prevents prompt injection from untrusted QQ/TG group messages from invoking Zone 2 MCP tools or exfiltrating `USER.md`).
-  - Routes directly to **Vertex AI `gemini-4-hydrogen`** (`store=False`, zero tools, zero owner context) — unless an explicit separate `HAKIMI_OPENCLAW_ISOLATED_MODEL` (tool-less, zero-owner-context agent) is configured.
+  - **NEVER routes through Owner-privileged default Hermes Agent** (prevents prompt injection from untrusted QQ/TG group messages from invoking Zone 2 MCP tools or exfiltrating `USER.md`).
+  - Routes through the strictly tool-less, zero-MCP, zero-memory `memory-isolated` profile (`platform_toolsets.api_server: []`, dedicated profile-scoped `API_SERVER_KEY`) when `HAKIMI_HERMES_ISOLATED_MODEL` is configured (independent circuit breaker & 35s timeout), with automatic transparent failover to **Vertex AI `gemini-4-hydrogen`** (`store=False`, zero tools, zero owner context).
+
+## 9. Inspector dialogue paths (port 12151)
+
+`GET /api/graph/constellation` requires an Inspector session or its configured bearer token. The Inspector falls back to the admin token if no separate token is configured. Responses use `Cache-Control: no-store`. The client API on port 12150 does not serve this route.
+
+With [AGY indexing](AGY_CONTEXT.md) enabled, `dialogue_turns` contains brief previews from linked Zone 2 events, including events outside the graph's `max_events` window. Each turn has `id`, `created_at` (Unix seconds), `source`, `user` and `assistant`. A follow-up also has `previous_id`, an excerpt of the earlier answer in `proposal`, and `archived`. When `archived` is true, the previous saved turn may be separated by missing steps. Only directly linked pairs whose endpoints are loaded produce directed `followup` edges. The UI filters both endpoints at the selected time. With indexing disabled the array is empty.
+
+The Inspector loads an out-of-window original using `GET /api/explore/events/{event_id}`. This read leaves graph membership and stored events unchanged.

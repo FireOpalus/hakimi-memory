@@ -21,7 +21,7 @@ SOURCE_BADGES: dict[str, str] = {
     "qq_private": "[QQ]",
     "tg_private": "[TG]",
     "voice": "[Voice]",
-    "openclaw": "[OpenClaw]",
+    "hermes": "[Hermes]",
     "hakimi_surf": "[Surf]",
     "migration": "[AGY]",
 }
@@ -37,6 +37,8 @@ def source_badge_for(source_client: str) -> str:
         return "[TG]"
     if key.startswith("voice"):
         return "[Voice]"
+    if key.startswith("hermes"):
+        return "[Hermes]"
     if key.startswith("openclaw"):
         return "[OpenClaw]"
     if key.startswith("antigravity_cloud") or key.startswith("cloud"):
@@ -68,7 +70,7 @@ class Settings(BaseSettings):
     inspector_port: int = Field(default=12151, ge=1, le=65535)
     inspector_token: SecretStr = Field(default=SecretStr(""))
 
-    # Outbound SOCKS5/HTTP proxy for Google Vertex & Drive (local OpenClaw ALWAYS bypasses proxy)
+    # Outbound SOCKS5/HTTP proxy for Google Vertex & Drive (local Hermes ALWAYS bypasses proxy)
     memory_proxy_url: str = Field(default="")
 
     # Fernet key (base64 URL-safe 32-byte; compatible with hakimi-surf HAKIMI_ENCRYPTION_KEY)
@@ -78,6 +80,8 @@ class Settings(BaseSettings):
     # Scoped Bearer tokens
     token_antigravity_mac: SecretStr = Field(default=SecretStr(""))
     token_antigravity_cloud: SecretStr = Field(default=SecretStr(""))
+    token_hermes_owner: SecretStr = Field(default=SecretStr(""))
+    # Legacy alias accepted during rolling upgrade from OpenClaw -> Hermes
     token_openclaw_owner: SecretStr = Field(default=SecretStr(""))
     token_surf_owner: SecretStr = Field(default=SecretStr(""))
     token_surf_world: SecretStr = Field(default=SecretStr(""))
@@ -85,14 +89,25 @@ class Settings(BaseSettings):
     token_admin: SecretStr = Field(default=SecretStr(""))
     memory_tokens_json: SecretStr = Field(default=SecretStr(""))
 
-    # Priority 1 LLM: Local DX4600 OpenClaw Gateway (OpenAI-compatible /v1/chat/completions)
-    openclaw_base_url: str = Field(default="")
-    openclaw_api_key: SecretStr = Field(default=SecretStr(""))
-    openclaw_model: str = Field(default="openclaw/main")
-    # Optional strictly tool-less, zero-owner-context OpenClaw agent for Zone 1 group compression;
-    # empty by default so Zone 1 ALWAYS bypasses Owner-privileged openclaw/main and uses Vertex!
-    openclaw_isolated_model: str = Field(default="")
-    openclaw_timeout_seconds: float = Field(default=60.0, ge=2.0, le=600.0)
+    # Priority 1 LLM: Local DX4600 Hermes API Server (OpenAI-compatible /v1/chat/completions)
+    # Recommended: point at the dedicated tool-less, zero-MCP, zero-memory isolated profile
+    # (e.g. http://hermes-agent:8642/p/memory-isolated) with a profile-scoped API_SERVER_KEY.
+    hermes_base_url: str = Field(default="")
+    hermes_api_key: SecretStr = Field(default=SecretStr(""))
+    hermes_provider: str = Field(default="")
+    hermes_model: str = Field(default="hermes-agent")
+    hermes_reasoning_effort: str = Field(default="")
+    hermes_timeout_seconds: float = Field(default=180.0, ge=2.0, le=600.0)
+    # Dedicated strictly tool-less, zero-owner-context Hermes route for Zone 1 group compression;
+    # empty hermes_isolated_model keeps Zone 1 strictly on Vertex (NEVER calling Owner Hermes).
+    hermes_isolated_base_url: str = Field(default="")
+    hermes_isolated_api_key: SecretStr = Field(default=SecretStr(""))
+    hermes_isolated_provider: str = Field(default="")
+    hermes_isolated_model: str = Field(default="")
+    hermes_isolated_reasoning_effort: str = Field(default="")
+    hermes_isolated_timeout_seconds: float = Field(default=35.0, ge=2.0, le=600.0)
+    # Best-effort DELETE {base_url}/api/sessions/{X-Hermes-Session-Id} after each background job
+    hermes_cleanup_sessions: bool = Field(default=True)
 
     # Priority 2 LLM & Embeddings: Vertex AI + Developer API fallback
     vertex_enabled: bool = Field(default=True)
@@ -105,6 +120,7 @@ class Settings(BaseSettings):
     llm_fallback_model: str = Field(default="gemini-4-hydrogen")
     embedding_model: str = Field(default="gemini-embedding-001")
     embedding_dim: int = Field(default=768, ge=64, le=3072)
+    agy_index_enabled: bool = Field(default=False)
 
     # Archival & background workers
     background_workers_enabled: bool = Field(default=True)
@@ -180,13 +196,15 @@ class Settings(BaseSettings):
             self.encryption_key.get_secret_value(),
             self.token_antigravity_mac.get_secret_value(),
             self.token_antigravity_cloud.get_secret_value(),
+            self.token_hermes_owner.get_secret_value(),
             self.token_openclaw_owner.get_secret_value(),
             self.token_surf_owner.get_secret_value(),
             self.token_surf_world.get_secret_value(),
             self.token_surf_session.get_secret_value(),
             self.token_admin.get_secret_value(),
             self.inspector_token.get_secret_value(),
-            self.openclaw_api_key.get_secret_value(),
+            self.hermes_api_key.get_secret_value(),
+            self.hermes_isolated_api_key.get_secret_value(),
             self.vertex_api_key.get_secret_value(),
             self.gemini_api_key.get_secret_value(),
         ]

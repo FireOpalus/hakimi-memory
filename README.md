@@ -1,6 +1,6 @@
 # Hakimi Memory (`hakimi-memory`)
 
-Unified, physically zone-isolated memory hub for **Antigravity (Mac & Cloud)**, **`hakimi-surf` (QQ / TG / MC / Bilibili / Voice)**, and **DX4600 OpenClaw**.
+Unified, physically zone-isolated memory hub for **Antigravity (Mac & Cloud)**, **`hakimi-surf` (QQ / TG / MC / Bilibili / Voice)**, and **DX4600 Hermes Agent**.
 
 ## Architecture Highlights
 
@@ -10,8 +10,8 @@ Unified, physically zone-isolated memory hub for **Antigravity (Mac & Cloud)**, 
   - **Zone 0 (`data/world.sqlite3`)**: Public `event_ledger`, `public_interactions`, group `pending_shares`, group `share_engagement`, and `world_events`. Physically contains zero `owner_private` data.
 - **Layer 3 Hybrid Retrieval**: In-memory SQLite `:memory:` FTS5 (CJK bigram + ASCII tokenization, zero plaintext FTS5 on disk) + `gemini-embedding-001` 768-dim `float16` NumPy dot product + 1-hop entity/link graph + recency/heat + RRF fusion.
 - **Zone-Isolated LLM Pipeline**:
-  - Zone 2 background archival (`40 -> 20`) & fact extraction: Priority 1 Local OpenClaw Gateway (`POST /v1/chat/completions`, proxy bypassed, rejects tool calls) → Priority 2 Vertex AI `gemini-4-hydrogen` (`store=False`, via SOCKS5 egress proxy).
-  - Zone 1 group compression: NEVER calls Owner-privileged `openclaw/main`; routes directly to isolated Vertex AI `gemini-4-hydrogen`.
+  - Zone 2 background archival (`40 -> 20`) & fact extraction: Priority 1 local DX4600 Hermes isolated zero-tool profile (`POST /p/memory-isolated/v1/chat/completions`, proxy bypassed, rejects tool calls, auto-cleans ephemeral sessions) → Priority 2 Vertex AI `gemini-4-hydrogen` (`store=False`, via SOCKS5 egress proxy).
+  - Zone 1 group compression: NEVER calls Owner-privileged Hermes; routes through the strictly tool-less, zero-MCP, zero-memory `memory-isolated` profile (when `HAKIMI_HERMES_ISOLATED_MODEL` is set) with transparent failover to isolated Vertex AI `gemini-4-hydrogen`.
 - **Dual Protocols**: REST `/v1/*` + Stateless Streamable HTTP MCP `/mcp` (7 tools, `owner|admin` only). See [docs/API_CONTRACT.md](docs/API_CONTRACT.md).
 - **One-Way Drive Exporter & Encrypted Backup**: Exports readable Markdown to `Antigravity_Memory_Export/` and encrypted `VACUUM INTO` backups (7 daily + 4 weekly) to `Hakimi_Memory_Backup/`. Strictly refuses to touch legacy `Antigravity_Memory` (`1WctDT2BK3osejwowFcoEuMy6cBD_PhEx`).
 
@@ -55,5 +55,10 @@ HAKIMI_INSPECTOR_ENABLED=true HAKIMI_INSPECTOR_HOST=127.0.0.1 HAKIMI_INSPECTOR_P
 uv run python -m hakimi_memory.eval_benchmark
 uv run python -m hakimi_memory.eval_benchmark --json
 ```
+
+Set `HAKIMI_AGY_INDEX_ENABLED=true` to include the complete AGY text, passage vectors and
+short-reply context in owner recall. This is enabled on DX4600 and defaults to off on new
+installations. Read the [deployment results and maintenance guide](docs/AGY_CONTEXT.md)
+and the [initial passage experiment](docs/AGY_PASSAGE_TRIAL.md) before backfilling.
 
 > **DX4600 Deployment Note**: In `compose.yaml`, port `12151` is bound IPv4-only (`0.0.0.0:12151:12151`, never `[::]`) for LAN/Tailscale access only and is not forwarded through public tunnels.

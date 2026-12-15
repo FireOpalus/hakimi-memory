@@ -30,8 +30,8 @@ services:
       - HAKIMI_INSPECTOR_ENABLED=true
       - HAKIMI_INSPECTOR_HOST=0.0.0.0
       - HAKIMI_INSPECTOR_PORT=12151
-      - NO_PROXY=localhost,127.0.0.1,openclaw-gateway,hakimi-memory,172.27.0.0/24,172.28.0.0/24
-      - no_proxy=localhost,127.0.0.1,openclaw-gateway,hakimi-memory,172.27.0.0/24,172.28.0.0/24
+      - NO_PROXY=localhost,127.0.0.1,hermes-agent,hakimi-memory,172.27.0.0/24,172.28.0.0/24
+      - no_proxy=localhost,127.0.0.1,hermes-agent,hakimi-memory,172.27.0.0/24,172.28.0.0/24
     ports:
       # IPv4-only LAN bind — NEVER [::] (DX4600 has public IPv6!)
       - "0.0.0.0:12150:12150"

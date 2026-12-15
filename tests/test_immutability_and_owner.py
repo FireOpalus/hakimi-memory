@@ -258,10 +258,10 @@ def test_mcp_streamable_http_tools(client: TestClient) -> None:
             "params": {
                 "name": "memory_record_experience",
                 "arguments": {
-                    "summary": "OpenClaw 完成了 DX4600 磁盘健康巡检，全部 SSD 正常",
+                    "summary": "Hermes 完成了 DX4600 磁盘健康巡检，全部 SSD 正常",
                     "topic": "dx4600_ssd_check",
                     "entities": ["DX4600", "SSD"],
-                    "source": "openclaw",
+                    "source": "hermes",
                 },
             },
         },

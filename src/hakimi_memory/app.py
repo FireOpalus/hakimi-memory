@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -23,6 +24,7 @@ from .pipeline.llm_router import LLMRouter
 from .pipeline.session_compressor import SessionCompressor
 from .pipeline.workers import BackgroundSupervisor
 from .retrieval import HybridRetriever
+from .storage.agy_index import AgyIndex
 from .storage.owner_store import OwnerStore
 from .storage.session_store import SessionStoreManager
 from .storage.world_store import WorldStore
@@ -58,7 +60,11 @@ class MemoryService:
         self.sessions = SessionStoreManager(settings, self.vault)
         self.embedder = embedder if embedder is not None else EmbeddingService(settings, self.owner)
         self.llm_router = llm_router if llm_router is not None else LLMRouter(settings)
-        self.retriever = HybridRetriever(settings, self.owner, self.world, embedder=self.embedder)
+        self.agy = AgyIndex(self.owner) if settings.agy_index_enabled else None
+        self._warmup: asyncio.Task | None = None
+        self.retriever = HybridRetriever(
+            settings, self.owner, self.world, embedder=self.embedder, agy=self.agy
+        )
         self.archiver = EpisodeArchiver(settings, self.owner, self.llm_router, self.embedder)
         self.fact_extractor = FactExtractor(self.owner, self.llm_router, self.embedder)
         self.session_compressor = SessionCompressor(self.sessions, self.llm_router, self.embedder)
@@ -70,6 +76,7 @@ class MemoryService:
             self.archiver,
             self.fact_extractor,
             self.exporter,
+            agy=self.agy,
         )
 
     def initialize(self) -> None:
@@ -79,10 +86,16 @@ class MemoryService:
 
     async def start(self) -> None:
         self.initialize()
+        if self.agy is not None:
+            await asyncio.to_thread(self.agy.refresh)
+            self._warmup = asyncio.create_task(asyncio.to_thread(self.retriever.snapshot_stats))
         self.workers.start()
 
     async def close(self) -> None:
         await self.workers.stop()
+        if self._warmup is not None:
+            await asyncio.gather(self._warmup, return_exceptions=True)
+            self._warmup = None
         self.retriever.invalidate()
         await self.embedder.close()
         await self.llm_router.close()

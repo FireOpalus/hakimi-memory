@@ -2,7 +2,7 @@
 
 CRITICAL SECURITY INVARIANT (audit #10):
 - Always calls `llm_router.generate_json(zone="session", ...)`, which NEVER routes through
-  Owner-privileged `openclaw/main`! Untrusted group chat messages are processed strictly
+  Owner-privileged Hermes Agent! Untrusted group chat messages are processed strictly
   by isolated Vertex `gemini-4-hydrogen` (`store=False`, zero tools, zero owner context).
 """
 
@@ -141,7 +141,7 @@ class SessionCompressor:
         }
 
         try:
-            # STRICT ZONE ISOLATION: zone="session" NEVER calls Owner-privileged openclaw/main!
+            # STRICT ZONE ISOLATION: zone="session" NEVER calls Owner-privileged Hermes Agent!
             parsed, _resp = await self.llm.generate_json(
                 zone="session",
                 system_prompt=EXTRACTION_INSTRUCTION,

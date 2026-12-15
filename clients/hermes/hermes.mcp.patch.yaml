@@ -1,0 +1,8 @@
+# Streamable HTTP MCP server entry for /volume2/docker/hermes/data/config.yaml
+# Hermes natively interpolates ${HAKIMI_TOKEN_HERMES_OWNER} from HERMES_HOME/.env (/opt/data/.env).
+mcp_servers:
+  hakimi-memory:
+    url: "http://hakimi-memory:12150/mcp"
+    headers:
+      Authorization: "Bearer ${HAKIMI_TOKEN_HERMES_OWNER}"
+    timeout: 30

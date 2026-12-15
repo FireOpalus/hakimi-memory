@@ -12,6 +12,7 @@ from typing import Any
 
 from ..config import Settings
 from ..exporter import MemoryExporter
+from ..storage.agy_index import AgyIndex
 from ..storage.owner_store import OwnerStore
 from .archiver import EpisodeArchiver
 from .embedder import EmbeddingService
@@ -31,6 +32,8 @@ class BackgroundSupervisor:
         archiver: EpisodeArchiver,
         fact_extractor: FactExtractor,
         exporter: MemoryExporter,
+        *,
+        agy: AgyIndex | None = None,
     ) -> None:
         self.s = settings
         self.owner = owner_store
@@ -38,6 +41,7 @@ class BackgroundSupervisor:
         self.archiver = archiver
         self.fact_extractor = fact_extractor
         self.exporter = exporter
+        self.agy = agy
         self._tasks: list[asyncio.Task[None]] = []
         self._stop = asyncio.Event()
         self._embed_wakeup = asyncio.Event()
@@ -88,13 +92,18 @@ class BackgroundSupervisor:
 
     async def _embed_loop(self) -> None:
         while not self._stop.is_set():
+            self._embed_wakeup.clear()
             try:
                 await self.run_backfill_pass(limit=24)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 log.debug("event=embed_loop_error exc=%s", type(exc).__name__)
-            self._embed_wakeup.clear()
+            if self.agy is not None:
+                try:
+                    await self.agy.backfill(self.embedder, limit=12)
+                except Exception as exc:
+                    log.warning("event=agy_index_error exc=%s", type(exc).__name__)
             try:
                 await asyncio.wait_for(self._embed_wakeup.wait(), timeout=self.s.embed_poll_seconds)
             except TimeoutError:
@@ -213,6 +222,11 @@ class BackgroundSupervisor:
 
         return {
             "embed_queue_depth": len(self.owner.select_backfill_candidates(limit=100)),
+            **(
+                {"agy_index": {**self.agy.view.stats(), "failed_attempts": self.agy.failures}}
+                if self.agy is not None
+                else {}
+            ),
             "archive_queue_depth": self.owner.stats()["archive_pending_count"],
             "last_export_at": stamp(self.last_export_at),
             "last_backup_at": stamp(self.last_backup_at),

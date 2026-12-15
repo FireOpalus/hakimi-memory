@@ -79,7 +79,7 @@ def _make_service(
     embedder: Any | None = None,
 ) -> MemoryService:
     emb = embedder if embedder is not None else FakeEmbedder()
-    primary = FakeLLMProvider("openclaw", model="openclaw/main")
+    primary = FakeLLMProvider("hermes", model="hermes-agent")
     fallback = FakeLLMProvider("vertex", model="gemini-4-hydrogen")
     router = LLMRouter(settings, primary=primary, fallback=fallback)
     svc = MemoryService(settings, embedder=emb, llm_router=router)

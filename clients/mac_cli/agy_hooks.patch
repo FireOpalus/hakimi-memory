@@ -1,0 +1,79 @@
+--- a/scripts/on_turn_stop.py
++++ b/scripts/on_turn_stop.py
+@@ -1,13 +1,9 @@
+ #!/usr/bin/env python3
+ """Capture real dialogue in legacy or unified mode.
+ 
+-Preserves all safety filters before touching any storage or network:
+-- MEMORY_KEEPER_ARCHIVE_WORKER isolation
+-- is_gemini_model
+-- detect_subagent
+-- fullyIdle
+-- aborted / error / terminationReason handling
+-- transcript latest_turn completeness & non-empty meaningful filter
++The archive worker and spawned agents are always excluded. Legacy mode keeps
++the original Gemini and fullyIdle filters. Unified mode can recover completed
++main turns across Stop notifications while background work is still running.
+ 
+ In unified mode:
+ - Pushes idempotently to hakimi-memory (/v1/events) via 4-tier routing
+@@ -92,7 +88,12 @@
+ 
+     if os.environ.get("MEMORY_KEEPER_ARCHIVE_WORKER") == "1":
+         return skip("isolated_archive_worker")
+-    if not is_gemini_model(payload.get("modelName")):
++    unified = resolve_mode() == "unified"
++    cfg = ClientConfig.load() if unified else None
++    recover = bool(cfg and cfg.agy_capture_from)
++    if not is_gemini_model(payload.get("modelName")) and not (
++        recover and cfg.agy_capture_all_models
++    ):
+         return skip("model_not_enabled")
+     is_subagent, subagent_reason = detect_subagent(payload)
+     if is_subagent:
+@@ -101,7 +102,7 @@
+             "reason": "subagent_not_enabled",
+             "detail": subagent_reason,
+         }
+-    if payload.get("fullyIdle") is False:
++    if not recover and payload.get("fullyIdle") is False:
+         return skip("background_tasks_active")
+     reason = str(payload.get("terminationReason", "")).casefold()
+     aborted = bool(payload.get("error")) or any(
+@@ -115,7 +116,13 @@
+     if not path.is_absolute():
+         raise ValueError("transcriptPath must be absolute")
+ 
+-    if resolve_mode() == "unified":
++    if recover:
++        from hakimi_thin.agy import capture_completed
++        return allow, capture_completed(
++            cfg, path, conversation, str(payload.get("modelName") or ""),
++            aborted=aborted, dry_run=dry_run,
++        )
++    if unified:
+         return _process_unified_stop(payload, path, conversation, aborted, dry_run)
+ 
+     # Legacy v1 local storage + local harness archival path.
+--- a/scripts/on_session_start.py
++++ b/scripts/on_session_start.py
+@@ -20,6 +20,7 @@
+ from hakimi_thin.config import resolve_mode
+ from hook_common import detect_subagent, diagnostic, emit, is_gemini_model, read_payload
+ from memory_manager import MemoryStore
++from transcript import clean_user_input
+ 
+ 
+ def main():
+@@ -40,7 +41,10 @@
+ 
+         mode = resolve_mode()
+         if mode == "unified":
+-            context, meta = HakimiMemoryClient().session_start_context()
++            hint = payload.get("lastUserInput")
++            context, meta = HakimiMemoryClient().session_start_context(
++                context_hint=clean_user_input(hint) if isinstance(hint, str) else ""
++            )
+             emit({"injectSteps": [{"systemMessage": {"systemMessage": context}}]})
+             diagnostic("context_injected", mode="unified", **meta)
+             return 0
