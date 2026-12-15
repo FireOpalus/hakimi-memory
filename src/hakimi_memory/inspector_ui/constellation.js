@@ -2076,7 +2076,8 @@ export class ConstellationGraph {
     }
     const t = this.asOfTs;
     const birth = Number(node.valid_from || node.created_at || 0);
-    if (birth > t + 1) {
+    // Evidence and the dialogue directory must share the same exact cutoff.
+    if (birth > (node.kind === "event" ? t : t + 1)) {
       return { visible: false, activeAtTime: false, historicalActive: false, supersededGhost: false };
     }
     if (node.kind === "fact") {
@@ -3270,6 +3271,7 @@ export class ConstellationGraph {
       const isFocusEdge = focusId !== null && (e.source === focusId || e.target === focusId);
       const isDup = e.kind === "duplicate";
       const isSupersede = e.kind === "supersedes";
+      const isFollowup = e.kind === "followup";
 
       // LOD: when zoomed out (< 0.5), hide unfocused tag_affinity and evidence base edges
       if (
@@ -3343,7 +3345,13 @@ export class ConstellationGraph {
       let lw = 0.95;
       let dash = null;
 
-      if (isSearchPath) {
+      if (isFollowup) {
+        stroke = arrowColor = e.meta?.archived
+          ? (isDark ? "#efc084" : "#976221")
+          : (isDark ? "#88d7cf" : "#126b70");
+        lw = isFocusEdge ? 2.1 : 1.35;
+        if (e.meta?.archived) dash = [5, 4];
+      } else if (isSearchPath) {
         stroke = pal.edgeSearchPath;
         arrowColor = pal.edgeSearchPath;
         lw = 1.75;
@@ -3412,7 +3420,7 @@ export class ConstellationGraph {
       ctx.stroke();
 
       // Delicate arrowhead for directed functional / focused links
-      if (e.directed && (isFocusEdge || isSearchPath || isDup || isSupersede || e.kind === "fact_link")) {
+      if (e.directed && (isFocusEdge || isSearchPath || isDup || isSupersede || isFollowup || e.kind === "fact_link")) {
         const pt = { x: seg.x1, y: seg.y1 };
         const ang = quadTangentAngle(seg.x0, seg.y0, seg.cx, seg.cy, seg.x1, seg.y1, 1);
         const arrSize = (isDup || isSearchPath ? 6.5 : 5.0) / Math.sqrt(clamp(this.cam.scale, 0.65, 1.4));
@@ -3468,6 +3476,7 @@ export class ConstellationGraph {
       const showLabel =
         isDup ||
         isSearchPath ||
+        (isFocusEdge && isFollowup) ||
         (showRelation && e.kind === "fact_link" && (isFocusEdge || this.cam.scale >= 1.38)) ||
         (showRelation && isSupersede && (isFocusEdge || this.cam.scale >= 1.25));
       if (showLabel && e.relation) {

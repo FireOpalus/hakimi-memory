@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
   <title>Hakimi Memory Constellation — 独立记忆星图与体检控制台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/constellation.svg">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -132,8 +133,24 @@
           >
           <button type="button" id="spotlight-clear-btn" class="spotlight-clear" hidden aria-label="清除搜索">×</button>
           <span class="kbd-hint" aria-hidden="true">⌘K</span>
+          <button id="dialogue-toggle" type="button" aria-label="对话链" aria-controls="dialogue-browser" aria-expanded="false" class="dialogue-toggle" title="浏览已关联的对话" hidden>
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M4 13 9 6 16 12" /><circle cx="4" cy="14" r="2.25"/><circle cx="9" cy="5" r="2.25"/><circle cx="16" cy="13" r="2.25"/>
+            </svg>
+            <span>对话链</span>
+          </button>
           <button type="submit" class="btn btn-primary btn-xs spotlight-go">检索</button>
         </form>
+
+        <section id="dialogue-browser" class="hud-island dialogue-browser" aria-label="浏览对话链" hidden>
+          <div class="dialogue-browser-header">
+            <strong>对话链</strong>
+            <span id="dialogue-count" aria-live="polite"></span>
+            <button type="button" id="dialogue-browser-close" class="btn btn-icon btn-xs btn-ghost" aria-label="关闭对话链列表">×</button>
+          </div>
+          <input type="search" id="dialogue-filter" aria-label="筛选对话链" placeholder="按原始问题或跟进内容筛选" autocomplete="off">
+          <div id="dialogue-list" class="dialogue-list"></div>
+        </section>
 
         <!-- Floating Spotlight Hit Tray -->
         <div id="spotlight-tray" class="hud-island spotlight-tray" hidden>
@@ -408,6 +425,7 @@
     </div>
 
     <!-- Right Floating Glass Node Inspector (Slides in on Node Click without blocking Canvas) -->
+    <div id="dialogue-stage" class="dialogue-stage" hidden></div>
     <aside id="node-inspector" class="hud-island node-inspector" hidden aria-label="节点详情面板">
       <div class="ni-header">
         <div class="ni-header-main">
@@ -520,7 +538,7 @@
                   </div>
                   <div class="field-group">
                     <label for="debug-source" class="field-label">来源过滤 (Source)</label>
-                    <input id="debug-source" type="text" class="input mono" placeholder="如 AGY / TG / QQ / OpenClaw">
+                    <input id="debug-source" type="text" class="input mono" placeholder="如 AGY / TG / QQ / Hermes">
                   </div>
                   <div class="field-group">
                     <label for="debug-tag" class="field-label">标签过滤 (Tag)</label>

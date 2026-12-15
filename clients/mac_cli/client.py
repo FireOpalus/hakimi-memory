@@ -5,6 +5,7 @@ Pure Python 3.9+ standard library only.
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -75,6 +76,7 @@ class HakimiMemoryClient:
         max_notebook_chars: int | None = None,
         recent_limit: int | None = None,
         include_resonance: bool = True,
+        context_hint: str = "",
     ) -> tuple[str, dict[str, Any]]:
         """Fetch SessionStart context under a hard wall-clock ceiling (default 1.5s).
 
@@ -97,6 +99,19 @@ class HakimiMemoryClient:
         result_box: dict[str, Any] = {}
         done_event = threading.Event()
 
+        def add_hints(ctx: dict) -> None:
+            if not self.config.compact_history or eff_recent <= 0:
+                return
+            recent = ctx.get("recent") or []
+            hint = context_hint.strip()
+            if not hint and recent:
+                hint = (recent[-1].get("dialogue") or {}).get("user") or ""
+            try:
+                ctx["archive_hints"] = self.cache.archive_hints(hint, recent)
+            except (ValueError, OSError, TypeError, sqlite3.Error):
+                # An unreadable optional hint must not hide a valid online response.
+                ctx["archive_hints"] = []
+
         def _fetch_online() -> None:
             try:
                 data, route = self.router.request_json(
@@ -114,6 +129,23 @@ class HakimiMemoryClient:
                 )
                 result_box["data"] = data
                 result_box["route"] = route
+                # The server's rendered active-only window may have dropped long turns.
+                # Keep the first response if the optional history fetch times out.
+                if self.config.compact_history and eff_recent > 0:
+                    history, _ = self.router.request_json(
+                        "GET",
+                        "/v1/events",
+                        query={
+                            "archive_state": "all",
+                            "limit": min(50, eff_recent),
+                            "order": "desc",
+                        },
+                        timeout_s=max(0.05, deadline - time.monotonic() - 0.05),
+                        deadline=deadline - 0.05,
+                    )
+                    items = history.get("items", [])
+                    if items and len(items) >= len(data.get("recent") or []):
+                        result_box["data"] = {**data, "recent": list(reversed(items))}
             except Exception as exc:
                 result_box["error"] = exc
             finally:
@@ -125,7 +157,11 @@ class HakimiMemoryClient:
         wait_budget = max(0.01, deadline - time.monotonic())
         finished = done_event.wait(timeout=wait_budget)
 
-        if finished and "data" in result_box and "route" in result_box:
+        if (
+            (finished or self.config.compact_history)
+            and "data" in result_box
+            and "route" in result_box
+        ):
             data = result_box["data"]
             route = result_box["route"]
             # Warm local cache asynchronously-safe (<5ms) so Tier 4 stays fresh.
@@ -167,6 +203,7 @@ class HakimiMemoryClient:
                         }
                     )
                 merged_data["recent"] = existing_recent
+            add_hints(merged_data)
             rendered = render_session_context(
                 merged_data,
                 max_chars=eff_max_chars,
@@ -175,6 +212,7 @@ class HakimiMemoryClient:
                 route_tier=route.name,
                 offline=False,
                 timezone_name=self.config.timezone,
+                compact_history=self.config.compact_history,
             )
             elapsed_ms = (time.monotonic() - started) * 1000.0
             return rendered, {
@@ -198,6 +236,7 @@ class HakimiMemoryClient:
             recent_limit=eff_recent,
             pending_outbox_events=pending,
         )
+        add_hints(offline_data)
         rendered = render_session_context(
             offline_data,
             max_chars=eff_max_chars,
@@ -206,6 +245,7 @@ class HakimiMemoryClient:
             route_tier="offline",
             offline=True,
             timezone_name=self.config.timezone,
+            compact_history=self.config.compact_history,
         )
         elapsed_ms = (time.monotonic() - started) * 1000.0
         return rendered, {

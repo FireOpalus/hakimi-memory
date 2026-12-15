@@ -160,11 +160,12 @@ class EmbeddingService:
         return hashlib.sha256(f"{task_type}:{text}".encode()).hexdigest()
 
     async def _call_client(
-        self, client: Any, texts: list[str], task_type: str
+        self, client: Any, texts: list[str], task_type: str, *, strict: bool = False
     ) -> list[bytes | None]:
         cfg = types.EmbedContentConfig(
             task_type=task_type,
             output_dimensionality=self.s.embedding_dim,
+            auto_truncate=False if strict else None,
         )
         resp = await client.aio.models.embed_content(
             model=self.s.embedding_model,
@@ -172,15 +173,36 @@ class EmbeddingService:
             config=cfg,
         )
         embs = getattr(resp, "embeddings", None) or []
+        if strict and len(embs) != len(texts):
+            raise ValueError("unexpected embedding count")
         out: list[bytes | None] = []
         for idx in range(len(texts)):
             if idx < len(embs):
                 vals = getattr(embs[idx], "values", None)
+                stats = getattr(embs[idx], "statistics", None)
+                if strict and (
+                    getattr(stats, "truncated", False)
+                    or not vals
+                    or len(vals) != self.s.embedding_dim
+                    or not any(vals)
+                ):
+                    raise ValueError("truncated or invalid embedding")
                 if vals:
                     out.append(pack_semantic_vector(list(vals)))
                     continue
             out.append(None)
         return out
+
+    async def embed_strict(self, text: str, *, task_type: str = "RETRIEVAL_DOCUMENT") -> bytes:
+        """Single exact Vertex input for passage trials, without trimming, cache or fallback."""
+        self._ensure_clients()
+        if self._vertex_client is None:
+            raise RuntimeError("strict embeddings require Vertex")
+        async with self._sem:
+            (vector,) = await self._call_client(self._vertex_client, [text], task_type, strict=True)
+        if vector is None:
+            raise ValueError("missing embedding")
+        return vector
 
     def _now_monotonic(self) -> float:
         return (

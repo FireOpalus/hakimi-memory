@@ -6,7 +6,9 @@ Pure Python 3.9+ standard library only (sqlite3 + json).
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -87,9 +89,45 @@ def _normalize_recent_item(item: dict[str, Any], tz_name: str = DEFAULT_TIMEZONE
         normalized["amendments"] = amendments
     if item.get("context_excerpt_only"):
         normalized["context_excerpt_only"] = True
+    link = item.get("event_context")
+    if isinstance(link, dict) and link.get("previous_event_ids"):
+        normalized["event_context"] = {
+            "previous_event_ids": list(link["previous_event_ids"])[:4],
+            "excerpt": str(link.get("excerpt") or "")[:360],
+        }
+        if link.get("relation") == "previous_archived_turn":
+            normalized["event_context"]["relation"] = "previous_archived_turn"
     if item.get("pending_sync"):
         normalized["pending_sync"] = True
     return normalized
+
+
+def _excerpt(entry: dict, budget: int) -> dict:
+    """Prefer the user's words and the beginning and conclusion of long replies."""
+    dialogue = entry["dialogue"]
+    user, answer = dialogue["user"], dialogue["assistant"]
+    if len(user) + len(answer) <= budget:
+        return entry
+    user_size = min(len(user), max(budget // 2, budget - len(answer)))
+
+    def clip(text: str, size: int) -> str:
+        if len(text) <= size:
+            return text
+        head = (size - 3) * 2 // 3
+        return text[:head] + "[…]" + text[-(size - 3 - head) :]
+
+    return {
+        **entry,
+        "context_excerpt_only": True,
+        "dialogue": {"user": clip(user, user_size), "assistant": clip(answer, budget - user_size)},
+    }
+
+
+def _hint_terms(text: str) -> set[str]:
+    terms = set(re.findall(r"[a-z0-9][a-z0-9_-]{2,}", text.lower()))
+    for run in re.findall(r"[\u3400-\u9fff]{2,}", text):
+        terms.update(run[i : i + 2] for i in range(len(run) - 1))
+    return terms
 
 
 def render_session_context(
@@ -101,6 +139,7 @@ def render_session_context(
     route_tier: str = "",
     offline: bool = False,
     timezone_name: str = DEFAULT_TIMEZONE,
+    compact_history: bool = False,
 ) -> str:
     """Render safe SessionStart context string with strict char budget and tag escaping."""
     limit = max(1024, int(max_chars))
@@ -137,11 +176,15 @@ def render_session_context(
         payload["resonance"] = resonance[:5]
     if pending_ledger:
         payload["pending_ledger"] = pending_ledger[:5]
+    if compact_history and data.get("archive_hints"):
+        payload["archive_hints"] = data["archive_hints"][:3]
 
     def _encode() -> str:
         body = json.dumps(payload, ensure_ascii=False)
         return CONTEXT_SAFETY_HEADER + body.replace("<", "\\u003c").replace(">", "\\u003e")
 
+    if len(_encode()) > limit * 0.6:
+        payload.pop("archive_hints", None)
     # Drop optional extras first if even empty recent exceeds limit.
     if len(_encode()) > limit:
         payload.pop("resonance", None)
@@ -153,6 +196,44 @@ def render_session_context(
     selected: list[dict[str, Any]] = []
     window = normalized_recent[-inject_recent:] if inject_recent > 0 else []
     total_count = payload["total_active"]
+
+    if compact_history and window:
+        # Fit a broad window before spending remaining space on longer excerpts.
+        # Measure the serialized payload including escaped tags, not just the text.
+        payload["history_notice"] = (
+            "近期对话包括已归档的记录。标记 context_excerpt_only 的内容是节选。"
+            "更早的对话可用 memory_recall 检索，原文可按 ID 用 memory_get_evidence 核对。"
+        )
+        payload["total_active"] = total_active
+        active_ids = {e.get("id") for e in raw_recent if e.get("archive_state") != "archived"}
+
+        def fit(size: int) -> str:
+            payload["recent"] = [
+                _excerpt(item, size * (6 if i >= len(window) - 2 else 1))
+                for i, item in enumerate(window)
+            ]
+            included = sum(item.get("id") in active_ids for item in window)
+            payload["omitted"] = max(0, total_active - included)
+            return _encode()
+
+        while window:
+            low, high = 160, limit
+            best = fit(low)
+            if len(best) <= limit:
+                while low + 1 < high:
+                    mid = (low + high) // 2
+                    candidate_str = fit(mid)
+                    if len(candidate_str) <= limit:
+                        low, best = mid, candidate_str
+                    else:
+                        high = mid
+                return best
+            window = window[1:]
+        payload.pop("history_notice", None)
+        payload.pop("archive_hints", None)
+        payload["recent"] = []
+        payload["omitted"] = total_count
+        window = normalized_recent[-inject_recent:]
 
     for entry in reversed(window):
         candidate = [entry] + selected
@@ -247,6 +328,7 @@ class HotCacheStore:
                     user_text TEXT NOT NULL DEFAULT '',
                     assistant_text TEXT NOT NULL DEFAULT '',
                     amendments_json TEXT NOT NULL DEFAULT '[]',
+                    event_context_json TEXT NOT NULL DEFAULT '{}',
                     context_excerpt_only INTEGER NOT NULL DEFAULT 0,
                     sort_ts REAL NOT NULL DEFAULT 0
                 );
@@ -277,6 +359,11 @@ class HotCacheStore:
             # A missing sync_cursor forces the first sync after upgrade to refresh them.
             conn.execute("BEGIN IMMEDIATE")
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(recent_events)")}
+            if "event_context_json" not in columns:
+                conn.execute(
+                    "ALTER TABLE recent_events ADD COLUMN "
+                    "event_context_json TEXT NOT NULL DEFAULT '{}'"
+                )
             if "context_excerpt_only" not in columns:
                 conn.execute(
                     "ALTER TABLE recent_events ADD COLUMN "
@@ -359,8 +446,8 @@ class HotCacheStore:
             INSERT INTO recent_events (
                 id, dedupe_key, source_client, source_badge, conversation_id,
                 timestamp, timestamp_utc, local_date, tag, user_text,
-                assistant_text, amendments_json, sort_ts, context_excerpt_only
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                assistant_text, amendments_json, sort_ts, context_excerpt_only, event_context_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 dedupe_key = COALESCE(excluded.dedupe_key, recent_events.dedupe_key),
                 source_client = excluded.source_client,
@@ -373,6 +460,7 @@ class HotCacheStore:
                 user_text = excluded.user_text,
                 assistant_text = excluded.assistant_text,
                 amendments_json = excluded.amendments_json,
+                event_context_json = excluded.event_context_json,
                 sort_ts = excluded.sort_ts,
                 context_excerpt_only = excluded.context_excerpt_only
             WHERE excluded.context_excerpt_only = 0 OR (
@@ -396,6 +484,7 @@ class HotCacheStore:
                 json.dumps(amendments, ensure_ascii=False),
                 sort_ts,
                 int(bool(event.get("context_excerpt_only"))),
+                json.dumps(event.get("event_context") or {}, ensure_ascii=False),
             ),
         )
 
@@ -679,6 +768,8 @@ class HotCacheStore:
             }
             if row["context_excerpt_only"]:
                 item["context_excerpt_only"] = True
+            if row["event_context_json"] != "{}":
+                item["event_context"] = json.loads(row["event_context_json"])
             _register(float(row["sort_ts"]), item)
 
         for pending in pending_outbox_events or []:
@@ -778,6 +869,31 @@ class HotCacheStore:
             "omitted": 0,
         }
 
+    def archive_hints(self, query: str, recent: list[dict]) -> list[dict]:
+        """Rank cached episode summaries locally. Skip episodes already in the window."""
+        present = {e.get("id") for e in recent}
+        terms = _hint_terms(query[:500])
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, period, overview, tags_json, evidence_ids_json FROM recent_episodes "
+                "ORDER BY CAST(end_ts AS REAL) DESC LIMIT 60"
+            ).fetchall()
+        ranked = []
+        for row in rows:
+            evidence = set(json.loads(row["evidence_ids_json"]))
+            if not row["overview"] or (evidence and evidence <= present):
+                continue
+            tags = " ".join(json.loads(row["tags_json"]))
+            score = len(terms & _hint_terms(tags + " " + row["overview"]))
+            ranked.append(
+                (
+                    score,
+                    {"id": row["id"], "period": row["period"], "overview": row["overview"][:480]},
+                )
+            )
+        ranked.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in ranked[:3]]
+
     def search(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
         """Offline lexical search across cached events, episodes, notebook, and notes."""
         needle = query.strip()
@@ -790,12 +906,13 @@ class HotCacheStore:
             for row in conn.execute(
                 """
                 SELECT id, source_client, source_badge, local_date, tag, user_text, assistant_text,
-                       context_excerpt_only
+                       context_excerpt_only, event_context_json
                 FROM recent_events
                 WHERE user_text LIKE ? OR assistant_text LIKE ? OR tag LIKE ?
+                    OR (event_context_json != '{}' AND event_context_json LIKE ?)
                 ORDER BY sort_ts DESC LIMIT ?
                 """,
-                (like, like, like, limit),
+                (like, like, like, like, limit),
             ).fetchall():
                 results.append(
                     {
@@ -806,6 +923,7 @@ class HotCacheStore:
                         "topic": row["tag"],
                         "text": f"BOISER: {row['user_text']}\n哈基米: {row['assistant_text']}",
                         "date": row["local_date"],
+                        "event_context": json.loads(row["event_context_json"] or "{}"),
                         "context_excerpt_only": bool(row["context_excerpt_only"]),
                         "offline": True,
                     }
@@ -895,6 +1013,7 @@ class HotCacheStore:
                                 "assistant": row["assistant_text"],
                             },
                             "amendments": json.loads(row["amendments_json"] or "[]"),
+                            "event_context": json.loads(row["event_context_json"] or "{}"),
                             "context_excerpt_only": bool(row["context_excerpt_only"]),
                             "offline": True,
                         }
@@ -977,8 +1096,63 @@ class OutboxStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_outbox_status_created
                     ON outbox_events(status, created_at ASC);
+                CREATE TABLE IF NOT EXISTS agy_receipts (
+                    fingerprint TEXT PRIMARY KEY,
+                    turn_key TEXT NOT NULL,
+                    event_id TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_agy_receipts_key ON agy_receipts(turn_key);
                 """
             )
+
+    def enqueue_approved_turns(
+        self, turns: list, canceled: Any, client_name: str, tz: Any
+    ) -> list[dict[str, Any]]:
+        """Remember completed and canceled versions even after sent rows expire.
+
+        Forks can contain the parent's original transcript. Match those copies by the
+        original time and exact text. Different replies to one user step stay distinct.
+        """
+        queued = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for turn in turns:
+                fingerprint = hashlib.sha256(
+                    f"{turn.stamp or turn.key}:{turn.digest}".encode()
+                ).hexdigest()
+                if conn.execute(
+                    "SELECT 1 FROM agy_receipts WHERE fingerprint=?", (fingerprint,)
+                ).fetchone():
+                    continue
+                event_id = None
+                if turn is not canceled:
+                    old = conn.execute(
+                        "SELECT event_id FROM agy_receipts WHERE turn_key=? "
+                        "AND event_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                        (turn.key,),
+                    ).fetchone()
+                    event = turn.event(client_name, tz, previous=old[0] if old else "")
+                    event_id = event["id"]
+                    now = time.time()
+                    added = conn.execute(
+                        "INSERT INTO outbox_events "
+                        "(dedupe_key, event_id, payload_json, created_at, updated_at) "
+                        "VALUES (?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING",
+                        (
+                            event["dedupe_key"],
+                            event_id,
+                            json.dumps(event, ensure_ascii=False),
+                            now,
+                            now,
+                        ),
+                    )
+                    if added.rowcount:
+                        queued.append(event)
+                conn.execute(
+                    "INSERT INTO agy_receipts(fingerprint,turn_key,event_id) VALUES (?,?,?)",
+                    (fingerprint, turn.key, event_id),
+                )
+        return queued
 
     def lookup(self, dedupe_key: str) -> dict[str, Any] | None:
         with self._connect() as conn:

@@ -1,4 +1,4 @@
-"""Comprehensive tests for hakimi-memory clients (mac_cli, antigravity_cloud, openclaw).
+"""Comprehensive tests for hakimi-memory clients (mac_cli, antigravity_cloud, hermes).
 
 Runs cleanly on BOTH macOS system Python 3.9.6 (`python3.9 -m unittest`) and
 Python 3.12 (`uv run pytest clients/tests`).
@@ -25,6 +25,7 @@ if str(CLIENTS_ROOT) not in sys.path:
     sys.path.insert(0, str(CLIENTS_ROOT))
 
 from antigravity_cloud.cloud_boot import CloudMemoryClient  # noqa: E402
+from hermes.evergreen_projector import project_once, render_evergreen_digest  # noqa: E402
 from mac_cli.client import HakimiMemoryClient  # noqa: E402
 from mac_cli.config import (  # noqa: E402
     ClientConfig,
@@ -35,7 +36,6 @@ from mac_cli.config import (  # noqa: E402
 from mac_cli.local_store import render_session_context  # noqa: E402
 from mac_cli.mcp_stdio_bridge import McpStdioBridge  # noqa: E402
 from mac_cli.router import EndpointRouter, HttpError, is_private_or_local_url  # noqa: E402
-from openclaw.evergreen_projector import project_once, render_evergreen_digest  # noqa: E402
 
 
 class _MockMemoryServer:
@@ -754,7 +754,7 @@ class SessionStartAndOutboxTests(unittest.TestCase):
                 {
                     "id": "mem_3",
                     "timestamp": "2026-12-07 10:10:00",
-                    "source_client": "openclaw",
+                    "source_client": "hermes",
                     "tag": "科研",
                     "dialogue": {"user": "抓新论文", "assistant": "已整理 3 篇"},
                 },
@@ -767,7 +767,7 @@ class SessionStartAndOutboxTests(unittest.TestCase):
         self.assertIn("\\u003c/system\\u003e", rendered)
         self.assertIn("[AGY]", rendered)
         self.assertIn("[QQ]", rendered)
-        self.assertIn("[OpenClaw]", rendered)
+        self.assertIn("[Hermes]", rendered)
 
         # Budget guard for huge single turn marks context_excerpt_only.
         huge = {
@@ -853,7 +853,7 @@ class SessionStartAndOutboxTests(unittest.TestCase):
         self.assertTrue(write_resp["result"]["isError"])
 
 
-class CloudAndOpenClawClientTests(unittest.TestCase):
+class CloudAndHermesClientTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="hakimi-eco-test-")
         self.base = Path(self.tmp.name)
@@ -895,44 +895,85 @@ class CloudAndOpenClawClientTests(unittest.TestCase):
         recalled = client.recall("论文")
         self.assertEqual(len(recalled["items"]), 1)
 
-    def test_openclaw_patcher_preserves_existing_and_hides_token(self) -> None:
-        cfg_path = self.base / "openclaw.json"
+    def test_hermes_patcher_preserves_comments_idempotency_and_hides_token(self) -> None:
+        cfg_path = self.base / "config.yaml"
         cfg_path.write_text(
-            json.dumps(
-                {
-                    "agents": {"defaults": {"model": "google/gemini-4-hydrogen"}},
-                    "mcp": {"servers": {"other": {"url": "http://x"}}},
-                }
-            ),
+            "# Hermes config header comment\n"
+            "model:\n"
+            '  default: "gemini-4-hydrogen"\n'
+            "# mcp_servers:\n"
+            "#   example:\n"
+            "#     url: http://example\n",
             encoding="utf-8",
         )
-        env = os.environ.copy()
-        env["HAKIMI_TOKEN_OPENCLAW_OWNER"] = "super-secret-openclaw-tok"
-        proc = subprocess.run(
+        # 1. Default mode writes ${HAKIMI_TOKEN_HERMES_OWNER} placeholder and preserves comments.
+        proc1 = subprocess.run(
             [
                 sys.executable,
-                str(CLIENTS_ROOT / "openclaw" / "apply_openclaw_patch.py"),
+                str(CLIENTS_ROOT / "hermes" / "apply_hermes_patch.py"),
                 "--config",
                 str(cfg_path),
-                "--enable-chat-completions",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc1.returncode, 0, proc1.stderr)
+        patched1 = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("# Hermes config header comment", patched1)
+        self.assertIn('default: "gemini-4-hydrogen"', patched1)
+        self.assertIn("mcp_servers:\n", patched1)
+        self.assertIn('url: "http://hakimi-memory:12150/mcp"', patched1)
+        self.assertIn('Authorization: "Bearer ${HAKIMI_TOKEN_HERMES_OWNER}"', patched1)
+        self.assertTrue(list(self.base.glob("config.yaml.bak-*")))
+
+        # 2. Inline-token update is idempotent (replaces existing entry) and never logs token.
+        env = os.environ.copy()
+        env["HAKIMI_TOKEN_HERMES_OWNER"] = "super-secret-hermes-tok"
+        proc2 = subprocess.run(
+            [
+                sys.executable,
+                str(CLIENTS_ROOT / "hermes" / "apply_hermes_patch.py"),
+                "--config",
+                str(cfg_path),
+                "--inline-token",
+                "--no-backup",
             ],
             env=env,
             capture_output=True,
             text=True,
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        # Token must NEVER appear in stdout/stderr!
-        self.assertNotIn("super-secret-openclaw-tok", proc.stdout + proc.stderr)
-        patched = json.loads(cfg_path.read_text(encoding="utf-8"))
-        self.assertIn("other", patched["mcp"]["servers"])
-        hm = patched["mcp"]["servers"]["hakimi-memory"]
-        self.assertEqual(hm["transport"], "streamable-http")
-        self.assertEqual(hm["url"], "http://hakimi-memory:12150/mcp")
-        self.assertEqual(hm["headers"]["Authorization"], "Bearer super-secret-openclaw-tok")
-        self.assertTrue(patched["gateway"]["http"]["endpoints"]["chatCompletions"]["enabled"])
-        self.assertTrue(list(self.base.glob("openclaw.json.bak-*")))
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertNotIn("super-secret-hermes-tok", proc2.stdout + proc2.stderr)
+        patched2 = cfg_path.read_text(encoding="utf-8")
+        lines2 = patched2.splitlines()
+        self.assertEqual(lines2.count("mcp_servers:"), 1)
+        self.assertEqual(lines2.count("  hakimi-memory:"), 1)
+        self.assertIn("# mcp_servers:", lines2)
+        self.assertIn('Authorization: "Bearer super-secret-hermes-tok"', patched2)
 
-    def test_openclaw_evergreen_projector_filters_readonly_and_dedupes_writes(self) -> None:
+        # 3. Existing mcp_servers with another server preserves sibling server cleanly.
+        sibling_cfg = self.base / "config_sibling.yaml"
+        sibling_cfg.write_text(
+            "mcp_servers:\n  time:\n    command: uvx\n    args: [mcp-server-time]\n",
+            encoding="utf-8",
+        )
+        proc3 = subprocess.run(
+            [
+                sys.executable,
+                str(CLIENTS_ROOT / "hermes" / "apply_hermes_patch.py"),
+                "--config",
+                str(sibling_cfg),
+                "--no-backup",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc3.returncode, 0, proc3.stderr)
+        patched3 = sibling_cfg.read_text(encoding="utf-8")
+        self.assertIn("  time:\n    command: uvx", patched3)
+        self.assertIn('url: "http://hakimi-memory:12150/mcp"', patched3)
+
+    def test_hermes_evergreen_projector_filters_readonly_and_dedupes_writes(self) -> None:
         out_path = self.base / "workspace" / "HAKIMI_EVERGREEN_DIGEST.md"
         res1 = project_once(
             api_url=self.srv.url,
@@ -946,7 +987,7 @@ class CloudAndOpenClawClientTests(unittest.TestCase):
         self.assertIn("DO NOT EDIT", text)
         self.assertIn("称呼对方为 BOISER", text)
         self.assertIn("开发偏好", text)
-        # Tagged private_only MUST be excluded from OpenClaw digest!
+        # Tagged private_only MUST be excluded from Hermes digest!
         self.assertNotIn("仅限本体私密可见", text)
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(out_path.stat().st_mode), 0o400)
@@ -961,7 +1002,7 @@ class CloudAndOpenClawClientTests(unittest.TestCase):
         self.assertFalse(res2["changed"])
         self.assertFalse(res2["written"])
 
-    def test_openclaw_projector_does_not_fail_open_when_all_entries_filtered(self) -> None:
+    def test_hermes_projector_does_not_fail_open_when_all_entries_filtered(self) -> None:
         md, _ = render_evergreen_digest(
             {
                 "entries": [
@@ -977,7 +1018,7 @@ class CloudAndOpenClawClientTests(unittest.TestCase):
             }
         )
         self.assertNotIn("SECRET_PRIVATE_BODY", md)
-        self.assertIn("无符合 OpenClaw 投影条件", md)
+        self.assertIn("无符合 Hermes 投影条件", md)
 
     def test_outbox_and_recent_dedupe_when_server_omits_dedupe_key_and_path_quoting(self) -> None:
         cfg = ClientConfig(

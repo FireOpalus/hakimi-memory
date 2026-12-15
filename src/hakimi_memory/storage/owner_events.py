@@ -58,7 +58,7 @@ def infer_tag(user_text: str, assistant_text: str) -> str:
         ("sefa", "novel-sefa"),
         ("塞法", "novel-sefa"),
         ("论文", "thesis"),
-        ("openclaw", "openclaw"),
+        ("hermes", "hermes"),
         ("headscale", "network"),
         ("bilibili", "bilibili"),
     ):

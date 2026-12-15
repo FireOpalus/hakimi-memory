@@ -1,0 +1,158 @@
+{
+  "coverage": {
+    "alternate_transcripts": 18,
+    "dialogue_chars": 4671603,
+    "events": 1995,
+    "long_events": 1011,
+    "max_passages_per_event": 57,
+    "omitted_chars": 2312730,
+    "passage_input_bytes": 9466101,
+    "passages": 6625,
+    "reconstructed_events": 1995,
+    "single_passage_events": 602,
+    "unique_passages": 6581
+  },
+  "real": {
+    "current": {
+      "child_vectors": 0,
+      "events": 2034,
+      "fact_replay": {
+        "n": 105,
+        "p50_ms": 52.95,
+        "p95_ms": 76.35,
+        "top1": 92,
+        "top5": 101
+      },
+      "head": {
+        "any_visible_top5": 1010,
+        "at_most_five": 569,
+        "at_most_five_top5": 567,
+        "n": 1011,
+        "p50_ms": 16.14,
+        "p95_ms": 20.46,
+        "top1": 539,
+        "top5": 679,
+        "visible_top5": 679
+      },
+      "middle": {
+        "any_visible_top5": 393,
+        "at_most_five": 609,
+        "at_most_five_top5": 105,
+        "n": 1005,
+        "p50_ms": 15.23,
+        "p95_ms": 19.96,
+        "top1": 58,
+        "top5": 143,
+        "visible_top5": 36
+      },
+      "snapshot_ms": 3742,
+      "tail": {
+        "any_visible_top5": 393,
+        "at_most_five": 632,
+        "at_most_five_top5": 624,
+        "n": 1011,
+        "p50_ms": 15.63,
+        "p95_ms": 20.55,
+        "top1": 557,
+        "top5": 749,
+        "visible_top5": 43
+      }
+    },
+    "trial": {
+      "child_vectors": 0,
+      "events": 2034,
+      "fact_replay": {
+        "n": 105,
+        "p50_ms": 66.91,
+        "p95_ms": 99.84,
+        "top1": 93,
+        "top5": 101
+      },
+      "head": {
+        "any_visible_top5": 1011,
+        "at_most_five": 569,
+        "at_most_five_top5": 569,
+        "n": 1011,
+        "p50_ms": 20.99,
+        "p95_ms": 27.94,
+        "top1": 543,
+        "top5": 671,
+        "visible_top5": 671
+      },
+      "middle": {
+        "any_visible_top5": 1005,
+        "at_most_five": 609,
+        "at_most_five_top5": 609,
+        "n": 1005,
+        "p50_ms": 20.39,
+        "p95_ms": 27.91,
+        "top1": 565,
+        "top5": 737,
+        "visible_top5": 737
+      },
+      "snapshot_ms": 6606,
+      "tail": {
+        "any_visible_top5": 1011,
+        "at_most_five": 632,
+        "at_most_five_top5": 632,
+        "n": 1011,
+        "p50_ms": 21.03,
+        "p95_ms": 29.27,
+        "top1": 565,
+        "top5": 744,
+        "visible_top5": 744
+      }
+    }
+  },
+  "synthetic_vertex": {
+    "model": "gemini-embedding-001",
+    "dim": 768,
+    "inputs": 52,
+    "current": {
+      "snapshot_ms": 3958,
+      "events": 2046,
+      "child_vectors": 0,
+      "vector_only": {
+        "n": 12,
+        "top1": 0,
+        "top5": 0,
+        "p50_ms": 14.46,
+        "p95_ms": 16.23,
+        "visible_top5": 0,
+        "any_visible_top5": 0
+      },
+      "hybrid": {
+        "n": 12,
+        "top1": 0,
+        "top5": 0,
+        "p50_ms": 34.3,
+        "p95_ms": 40.81,
+        "visible_top5": 0,
+        "any_visible_top5": 0
+      }
+    },
+    "trial": {
+      "snapshot_ms": 7193,
+      "events": 2046,
+      "child_vectors": 48,
+      "vector_only": {
+        "n": 12,
+        "top1": 11,
+        "top5": 12,
+        "p50_ms": 14.39,
+        "p95_ms": 15.58,
+        "visible_top5": 12,
+        "any_visible_top5": 12
+      },
+      "hybrid": {
+        "n": 12,
+        "top1": 9,
+        "top5": 12,
+        "p50_ms": 37.95,
+        "p95_ms": 120.41,
+        "visible_top5": 12,
+        "any_visible_top5": 12
+      }
+    }
+  }
+}

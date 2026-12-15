@@ -75,8 +75,10 @@ async def status(
         "pipeline": {
             **wstat,
             "summarizer_backend": llm_stat["summarizer_backend"],
+            "zone1_backend": llm_stat["zone1_backend"],
             "fallback_backend": llm_stat["fallback_backend"],
-            "openclaw_healthy": llm_stat["openclaw_healthy"],
+            "hermes_healthy": llm_stat["hermes_healthy"],
+            "zone1_isolated_healthy": llm_stat["zone1_isolated_healthy"],
         },
     }
 

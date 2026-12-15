@@ -98,7 +98,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "topic": {"type": "string", "default": ""},
                 "entities": {"type": "array", "items": {"type": "string"}},
                 "tags": {"type": "array", "items": {"type": "string"}},
-                "source": {"type": "string", "default": "openclaw"},
+                "source": {"type": "string", "default": "hermes"},
                 "visibility": {
                     "type": "string",
                     "enum": ["owner_private", "public"],
@@ -112,7 +112,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "memory_list_recent",
         "description": (
             "List chronological cross-client recent dialogue events with source badges "
-            "([AGY]/[AGY-Cloud]/[QQ]/[Voice]/[OpenClaw])."
+            "([AGY]/[AGY-Cloud]/[QQ]/[TG]/[Voice]/[Hermes])."
         ),
         "inputSchema": {
             "type": "object",
@@ -202,6 +202,8 @@ async def _dispatch_tool(
             ident = str(raw_id).strip()
             ev = svc.owner.get_event(ident)
             if ev is not None:
+                if svc.agy is not None:
+                    ev = svc.agy.view.annotate(ev)
                 if not include_amd:
                     ev = {k: v for k, v in ev.items() if k != "amendments"}
                 found.append({"kind": "event", **ev})
@@ -275,12 +277,15 @@ async def _dispatch_tool(
         )
 
     if name == "memory_list_recent":
-        return svc.owner.list_events(
+        result = svc.owner.list_events(
             archive_state=str(args.get("archive_state") or "active"),
             source_client=args.get("source_filter"),
             limit=int(args.get("limit", 20)),
             order="desc",
         )
+        if svc.agy is not None:
+            result["items"] = [svc.agy.view.annotate(ev) for ev in result["items"]]
+        return result
 
     if name == "memory_status":
         now = time.time()

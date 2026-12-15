@@ -46,7 +46,7 @@ SOURCE_BADGES: dict[str, str] = {
     "qq_private": "[QQ]",
     "tg_private": "[TG]",
     "voice": "[Voice]",
-    "openclaw": "[OpenClaw]",
+    "hermes": "[Hermes]",
     "hakimi_surf": "[Surf]",
 }
 
@@ -82,6 +82,8 @@ def source_badge_for(source_client: str | None) -> str:
         return "[TG]"
     if key.startswith("voice"):
         return "[Voice]"
+    if key.startswith("hermes"):
+        return "[Hermes]"
     if key.startswith("openclaw"):
         return "[OpenClaw]"
     return "[Surf]"

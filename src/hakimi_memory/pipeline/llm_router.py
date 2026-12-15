@@ -1,12 +1,13 @@
-"""Zone-isolated dual-priority LLM Router: OpenClaw P1 -> Vertex gemini-4-hydrogen P2.
+"""Zone-isolated dual-priority LLM Router: optional Hermes P1 -> Vertex gemini-4-hydrogen P2.
 
 Security invariant (audit #10):
-- Zone 2 background jobs (archiver / fact_extractor) try Priority 1 local OpenClaw (bypassing proxy,
-  sending ephemeral `x-openclaw-session-key: memory-bg:<job_id>`, rejecting any `tool_calls`), and
-  cleanly fail over to Priority 2 Vertex `gemini-4-hydrogen` (`store=False`, zero tools, via proxy).
-- Zone 1 group compression (untrusted group chats) NEVER calls Owner-privileged `openclaw/main`!
+- Zone 2 background jobs (archiver / fact_extractor) can optionally try Priority 1 local Hermes
+  API Server (bypassing proxy, sending ephemeral `X-Hermes-Session-Key: memory-bg:<job_id>`,
+  rejecting any `tool_calls`), and cleanly fail over (or route directly when P1 is unconfigured)
+  to Priority 2 Vertex `gemini-4-hydrogen` (`store=False`, zero tools, via proxy).
+- Zone 1 group compression (untrusted group chats) NEVER calls Owner-privileged Hermes!
   It routes directly to Vertex `gemini-4-hydrogen` (`store=False`, zero tools, zero owner context),
-  unless an explicit separate `openclaw_isolated_model` is configured.
+  unless an explicit separate `hermes_isolated_model` is configured.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import asyncio
 import json
 import logging
 import random
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -123,24 +125,33 @@ class LLMProvider(Protocol):
     ) -> LLMResponse: ...
 
 
-class OpenClawProvider:
-    """Priority 1 local DX4600 OpenClaw Gateway adapter (OpenAI-compatible /v1/chat/completions)."""
+_SAFE_HERMES_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
-    name = "openclaw"
+
+class HermesProvider:
+    """Priority 1 local DX4600 Hermes API adapter (OpenAI-compatible /v1/chat/completions)."""
+
+    name = "hermes"
 
     def __init__(
         self,
         *,
         base_url: str,
         api_key: str,
-        model: str = "openclaw/main",
-        timeout_seconds: float = 60.0,
+        model: str = "hermes-agent",
+        provider: str = "",
+        reasoning_effort: str = "",
+        timeout_seconds: float = 180.0,
+        cleanup_sessions: bool = True,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key.strip()
-        self.model = model.strip() or "openclaw/main"
+        self.model = model.strip() or "hermes-agent"
+        self.provider = provider.strip()
+        self.reasoning_effort = reasoning_effort.strip().lower()
         self.timeout_seconds = float(timeout_seconds)
+        self.cleanup_sessions = bool(cleanup_sessions)
         self._client = http_client
         self._owns_client = http_client is None
 
@@ -162,6 +173,23 @@ class OpenClawProvider:
             await self._client.aclose()
             self._client = None
 
+    async def _cleanup_session(self, session_id: str) -> None:
+        if not self.cleanup_sessions or not session_id:
+            return
+        if not _SAFE_HERMES_SESSION_ID_RE.match(session_id):
+            return
+        headers: dict[str, str] = {}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        try:
+            await self._get_client().delete(
+                f"{self.base_url}/api/sessions/{session_id}",
+                headers=headers,
+                timeout=5.0,
+            )
+        except Exception:
+            pass
+
     async def generate_json(
         self,
         *,
@@ -173,19 +201,28 @@ class OpenClawProvider:
         temperature: float = 0.2,
     ) -> LLMResponse:
         if not self.is_available():
-            raise LLMProviderError("openclaw_unconfigured")
+            raise LLMProviderError("hermes_unconfigured")
         url = f"{self.base_url}/v1/chat/completions"
         headers: dict[str, str] = {
             "Content-Type": "application/json",
-            "x-openclaw-session-key": f"memory-bg:{job_id or uuid.uuid4().hex[:12]}",
+            "X-Hermes-Session-Key": f"memory-bg:{job_id or uuid.uuid4().hex[:12]}",
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
+        effective_system = system_prompt
+        if json_schema is not None:
+            schema_text = json.dumps(json_schema, ensure_ascii=False, separators=(",", ":"))
+            effective_system = (
+                f"{system_prompt.rstrip()}\n\n"
+                "Output ONLY a single JSON object strictly matching this JSON Schema "
+                f"(exact field names and types):\n{schema_text}"
+            )
+
         body: dict[str, Any] = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": effective_system},
                 {"role": "user", "content": user_prompt},
             ],
             "stream": False,
@@ -193,36 +230,47 @@ class OpenClawProvider:
             "max_completion_tokens": int(max_tokens),
             "response_format": {"type": "json_object"},
         }
+        if self.provider:
+            body["provider"] = self.provider
+        if self.reasoning_effort:
+            body["model_options"] = {"reasoning_effort": self.reasoning_effort}
         try:
             resp = await self._get_client().post(url, headers=headers, json=body)
         except httpx.TimeoutException as exc:
-            raise LLMProviderError("openclaw_timeout", str(exc)) from exc
+            raise LLMProviderError("hermes_timeout", str(exc)) from exc
         except httpx.HTTPError as exc:
-            raise LLMProviderError("openclaw_network_error", str(exc)) from exc
+            raise LLMProviderError("hermes_network_error", str(exc)) from exc
 
-        if resp.status_code in {404, 405, 501}:
-            raise LLMProviderError("openclaw_endpoint_disabled", f"HTTP {resp.status_code}")
-        if resp.status_code == 429:
-            raise LLMProviderError("openclaw_rate_limited", "HTTP 429")
-        if resp.status_code >= 400:
-            raise LLMProviderError("openclaw_http_error", f"HTTP {resp.status_code}")
-
+        session_id = str(resp.headers.get("X-Hermes-Session-Id") or "").strip()
         try:
-            data = resp.json()
-        except ValueError as exc:
-            raise LLMProviderError("openclaw_invalid_json") from exc
+            if resp.status_code in {404, 405, 501}:
+                raise LLMProviderError("hermes_endpoint_disabled", f"HTTP {resp.status_code}")
+            if resp.status_code == 429:
+                raise LLMProviderError("hermes_rate_limited", "HTTP 429")
+            if resp.status_code >= 400:
+                raise LLMProviderError("hermes_http_error", f"HTTP {resp.status_code}")
 
-        choices = data.get("choices") or []
-        if not choices or not isinstance(choices[0], dict):
-            raise LLMProviderError("openclaw_empty_choices")
-        message = choices[0].get("message") or {}
-        # Security gate: reject any response attempting tool calls
-        if message.get("tool_calls") or message.get("function_call"):
-            raise LLMProviderError("openclaw_tool_call_rejected")
-        content = str(message.get("content") or "").strip()
-        if not content:
-            raise LLMProviderError("openclaw_empty_content")
-        return LLMResponse(text=content, provider="openclaw", model=self.model, used_fallback=False)
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise LLMProviderError("hermes_invalid_json") from exc
+
+            choices = data.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                raise LLMProviderError("hermes_empty_choices")
+            message = choices[0].get("message") or {}
+            # Security gate: reject any response attempting tool calls
+            if message.get("tool_calls") or message.get("function_call"):
+                raise LLMProviderError("hermes_tool_call_rejected")
+            content = str(message.get("content") or "").strip()
+            if not content:
+                raise LLMProviderError("hermes_empty_content")
+            return LLMResponse(
+                text=content, provider="hermes", model=self.model, used_fallback=False
+            )
+        finally:
+            if session_id:
+                await self._cleanup_session(session_id)
 
 
 class VertexGeminiProvider:
@@ -427,7 +475,7 @@ class VertexGeminiProvider:
 
 
 class LLMRouter:
-    """Zone-aware LLM router with OpenClaw P1 -> Vertex P2 failover and circuit breaker."""
+    """Zone-aware LLM router with optional Hermes P1 -> Vertex P2 failover and circuit breaker."""
 
     def __init__(
         self,
@@ -439,17 +487,26 @@ class LLMRouter:
         cooldown_seconds: float = 120.0,
     ) -> None:
         self.s = settings
+        iso_base_url = settings.hermes_isolated_base_url.strip() or settings.hermes_base_url.strip()
+        iso_api_key = (
+            settings.hermes_isolated_api_key.get_secret_value().strip()
+            or settings.hermes_api_key.get_secret_value().strip()
+        )
+        iso_provider = settings.hermes_isolated_provider.strip() or settings.hermes_provider.strip()
         self.primary: LLMProvider | None = (
             primary
             if primary is not None
             else (
-                OpenClawProvider(
-                    base_url=settings.openclaw_base_url,
-                    api_key=settings.openclaw_api_key.get_secret_value(),
-                    model=settings.openclaw_model,
-                    timeout_seconds=settings.openclaw_timeout_seconds,
+                HermesProvider(
+                    base_url=settings.hermes_base_url,
+                    api_key=settings.hermes_api_key.get_secret_value(),
+                    model=settings.hermes_model,
+                    provider=settings.hermes_provider,
+                    reasoning_effort=settings.hermes_reasoning_effort,
+                    timeout_seconds=settings.hermes_timeout_seconds,
+                    cleanup_sessions=settings.hermes_cleanup_sessions,
                 )
-                if settings.openclaw_base_url.strip()
+                if settings.hermes_base_url.strip()
                 else None
             )
         )
@@ -457,13 +514,16 @@ class LLMRouter:
             isolated_primary
             if isolated_primary is not None
             else (
-                OpenClawProvider(
-                    base_url=settings.openclaw_base_url,
-                    api_key=settings.openclaw_api_key.get_secret_value(),
-                    model=settings.openclaw_isolated_model,
-                    timeout_seconds=settings.openclaw_timeout_seconds,
+                HermesProvider(
+                    base_url=iso_base_url,
+                    api_key=iso_api_key,
+                    model=settings.hermes_isolated_model,
+                    provider=iso_provider,
+                    reasoning_effort=settings.hermes_isolated_reasoning_effort,
+                    timeout_seconds=settings.hermes_isolated_timeout_seconds,
+                    cleanup_sessions=settings.hermes_cleanup_sessions,
                 )
-                if settings.openclaw_base_url.strip() and settings.openclaw_isolated_model.strip()
+                if iso_base_url and settings.hermes_isolated_model.strip()
                 else None
             )
         )
@@ -472,10 +532,13 @@ class LLMRouter:
         )
         self._cooldown_seconds = float(cooldown_seconds)
         self._primary_cooldown_until = 0.0
+        self._isolated_cooldown_until = 0.0
         self.primary_calls = 0
+        self.isolated_calls = 0
         self.fallback_calls = 0
         self.failover_count = 0
         self.last_primary_error: str | None = None
+        self.last_isolated_error: str | None = None
 
     @staticmethod
     def _extract_json_text(raw: str) -> str:
@@ -501,10 +564,12 @@ class LLMRouter:
         temperature: float = 0.2,
     ) -> tuple[dict[str, Any], LLMResponse]:
         """Generate & parse JSON respecting strict Zone 1 vs Zone 2 isolation."""
-        p1: LLMProvider | None = self.primary if zone == "owner" else self.isolated_primary
+        is_owner = zone == "owner"
+        p1: LLMProvider | None = self.primary if is_owner else self.isolated_primary
+        cooldown_until = self._primary_cooldown_until if is_owner else self._isolated_cooldown_until
         now = time.monotonic()
 
-        if p1 is not None and p1.is_available() and now >= self._primary_cooldown_until:
+        if p1 is not None and p1.is_available() and now >= cooldown_until:
             try:
                 resp = await p1.generate_json(
                     system_prompt=system_prompt,
@@ -517,17 +582,27 @@ class LLMRouter:
                 parsed = json.loads(self._extract_json_text(resp.text))
                 if not isinstance(parsed, dict):
                     raise LLMProviderError("primary_non_object_json")
-                self.primary_calls += 1
-                self.last_primary_error = None
+                if is_owner:
+                    self.primary_calls += 1
+                    self.last_primary_error = None
+                else:
+                    self.isolated_calls += 1
+                    self.last_isolated_error = None
                 return parsed, resp
             except (LLMProviderError, ValueError) as exc:
                 self.failover_count += 1
-                self.last_primary_error = getattr(exc, "code", type(exc).__name__)
-                self._primary_cooldown_until = time.monotonic() + self._cooldown_seconds
+                err_code = getattr(exc, "code", type(exc).__name__)
+                next_ok = time.monotonic() + self._cooldown_seconds
+                if is_owner:
+                    self.last_primary_error = err_code
+                    self._primary_cooldown_until = next_ok
+                else:
+                    self.last_isolated_error = err_code
+                    self._isolated_cooldown_until = next_ok
                 log.warning(
                     "event=llm_primary_failover zone=%s reason=%s",
                     zone,
-                    self.last_primary_error,
+                    err_code,
                 )
 
         # Priority 2: Vertex AI gemini-4-hydrogen (zero tools, store=False)
@@ -549,25 +624,45 @@ class LLMRouter:
         return parsed, resp
 
     def status(self) -> dict[str, Any]:
-        primary_ok = bool(
-            self.primary is not None
-            and self.primary.is_available()
-            and time.monotonic() >= self._primary_cooldown_until
+        now = time.monotonic()
+        primary_configured = bool(self.primary is not None and self.primary.is_available())
+        primary_ok = bool(primary_configured and now >= self._primary_cooldown_until)
+        iso_configured = bool(
+            self.isolated_primary is not None and self.isolated_primary.is_available()
+        )
+        iso_ok = bool(iso_configured and now >= self._isolated_cooldown_until)
+        primary_model = str(getattr(self.primary, "model", "") or "")
+        primary_effort = str(getattr(self.primary, "reasoning_effort", "") or "")
+        iso_model = str(getattr(self.isolated_primary, "model", "") or "")
+        iso_effort = str(getattr(self.isolated_primary, "reasoning_effort", "") or "")
+        z2_backend = (
+            f"hermes:{primary_model}"
+            if (primary_ok and primary_model)
+            else ("hermes" if primary_ok else f"vertex:{self.s.llm_fallback_model}")
+        )
+        z1_backend = (
+            f"hermes:{iso_model}"
+            if (iso_ok and iso_model)
+            else ("hermes" if iso_ok else f"vertex:{self.s.llm_fallback_model}")
         )
         return {
-            "summarizer_backend": "openclaw"
-            if primary_ok
-            else f"vertex:{self.s.llm_fallback_model}",
+            "summarizer_backend": z2_backend,
+            "zone1_backend": z1_backend,
             "fallback_backend": f"vertex:{self.s.llm_fallback_model}",
-            "openclaw_configured": bool(self.primary is not None and self.primary.is_available()),
-            "openclaw_healthy": primary_ok,
-            "zone1_isolated_openclaw": bool(
-                self.isolated_primary is not None and self.isolated_primary.is_available()
-            ),
+            "hermes_configured": primary_configured,
+            "hermes_healthy": primary_ok,
+            "hermes_model": primary_model if primary_configured else "",
+            "hermes_reasoning_effort": primary_effort if primary_configured else "",
+            "zone1_isolated_hermes": iso_configured,
+            "zone1_isolated_healthy": iso_ok,
+            "zone1_isolated_model": iso_model if iso_configured else "",
+            "zone1_isolated_reasoning_effort": iso_effort if iso_configured else "",
             "primary_calls": self.primary_calls,
+            "isolated_calls": self.isolated_calls,
             "fallback_calls": self.fallback_calls,
             "failover_count": self.failover_count,
             "last_primary_error": self.last_primary_error,
+            "last_isolated_error": self.last_isolated_error,
         }
 
     async def close(self) -> None:

@@ -147,7 +147,8 @@ async def list_events(
     offset: int = Query(default=0, ge=0),
     order: str = Query(default="desc"),
 ) -> dict[str, Any]:
-    return _svc(request).owner.list_events(
+    svc = _svc(request)
+    result = svc.owner.list_events(
         archive_state=archive_state,
         source_client=source_client,
         since=since,
@@ -156,6 +157,9 @@ async def list_events(
         offset=offset,
         order=order,
     )
+    if svc.agy is not None and since is None and until is None:
+        result["items"] = [svc.agy.view.annotate(ev) for ev in result["items"]]
+    return result
 
 
 @router.get("/events/{event_id}")
@@ -167,7 +171,8 @@ async def get_event(
     ev = _svc(request).owner.get_event(event_id)
     if ev is None:
         raise ApiError(404, "event_not_found", f"Event '{event_id}' not found.")
-    return ev
+    svc = _svc(request)
+    return svc.agy.view.annotate(ev) if svc.agy is not None else ev
 
 
 @router.put("/events/{event_id}")
@@ -527,6 +532,8 @@ async def sync_hot_cache(
             svc.owner.list_events(archive_state="active", limit=recent_limit, order="desc")["items"]
         )
     )
+    if svc.agy is not None:
+        recent_events = [svc.agy.view.annotate(ev) for ev in recent_events]
     since_ts = now - int(episodes_days) * 86400.0
     recent_episodes = svc.owner.list_episodes(since_ts=since_ts, limit=60)["items"]
     recent_facts = svc.owner.list_facts(include_superseded=False, limit=50)["items"]

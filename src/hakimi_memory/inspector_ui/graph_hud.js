@@ -6,6 +6,7 @@
  */
 
 import { renderScoreBreakdownBar } from "./charts.js";
+import { createDialogueController } from "./dialogues.js";
 import {
   badge,
   clear,
@@ -180,6 +181,25 @@ export function createGraphHudController({
   let currentNode = null;
   let asOfTs = null;
   let hudTopBottom = 64;
+  const eventReq = createLatestRequest();
+  const dialogues = createDialogueController({
+    select: jumpToNode,
+    inspector: inspectorEl,
+    body: inspectorBody,
+    onLayoutChange: () => {
+      syncViewportInsets();
+      if (graph.selectedId && graph.returnView) graph.flyToNode(graph.selectedId);
+    },
+    hideSearch: () => {
+      // A late search response must not reopen the tray over the dialogue list.
+      if (spotlightSubmitBtn?.disabled) {
+        searchSeq += 1;
+        spotlightSubmitBtn.disabled = false;
+      }
+      if (spotlightTray) spotlightTray.hidden = true;
+      hideTooltip();
+    },
+  });
 
   /* ---------- HUD Preferences Persistence (Privacy-Safe Enumerated Only) ---------- */
 
@@ -446,6 +466,7 @@ export function createGraphHudController({
         right = Math.ceil(window.innerWidth - rect.left + 10);
       }
     }
+    left = dialogues.layout({ top, right, bottom, left });
     graph.setViewportInsets({ top, right, bottom, left });
     return { top, right, bottom, left };
   }
@@ -474,6 +495,7 @@ export function createGraphHudController({
   };
 
   graph.callbacks.onNodeSelect = (node) => {
+    eventReq.cancel();
     openNodeInspector(node);
   };
 
@@ -520,6 +542,7 @@ export function createGraphHudController({
       );
       if (req.isStale()) return null;
       constellationData = data;
+      dialogues.update(data.dialogue_turns, asOfTs);
       syncViewportInsets();
       graph.setData(data, { preservePositions });
       const totalNodes = Array.isArray(data?.nodes) ? data.nodes.length : 0;
@@ -547,7 +570,10 @@ export function createGraphHudController({
       if (currentNode) {
         const refreshed = graph.nodeById.get(currentNode.id);
         if (refreshed) {
-          openNodeInspector(refreshed);
+          if (currentNode.external) graph.selectNode(refreshed.id, { fly: false });
+          else openNodeInspector(refreshed);
+        } else if (currentNode.kind === "event") {
+          openNodeInspector({ ...currentNode, external: true });
         } else {
           closeNodeInspector();
         }
@@ -745,6 +771,7 @@ export function createGraphHudController({
             syncLensButtons();
             graph.setOnlyIssues(false);
             graph.setVisibleKinds(visibleKinds);
+            respectSelectionFilters();
             saveHudPrefs();
             renderLayerFilters();
             updateGraphStats();
@@ -784,6 +811,7 @@ export function createGraphHudController({
       graph.setVisibleKinds(visibleKinds);
       graph.setOnlyIssues(true);
     }
+    respectSelectionFilters();
     saveHudPrefs();
     renderLayerFilters();
     updateGraphStats();
@@ -918,6 +946,7 @@ export function createGraphHudController({
   /* ---------- Spotlight Semantic Search on the Live Starfield ---------- */
 
   async function runSpotlightSearch(query) {
+    dialogues.closeBrowser();
     const q = String(query || "").trim();
     lastSearchQuery = q;
     if (!q) {
@@ -1037,9 +1066,9 @@ export function createGraphHudController({
             type: "button",
             className: "spotlight-hit-item",
             onClick: () => {
-              if (node) {
+              if (node || r.layer === "events") {
                 if (spotlightTray) spotlightTray.hidden = true;
-                graph.selectNode(nid, { fly: true });
+                jumpToNode(nid);
               } else {
                 showToast("该命中项不在当前星图截断窗口内，可在检索实验室查看完整细节", "info");
               }
@@ -1054,9 +1083,10 @@ export function createGraphHudController({
               "div",
               { className: "spotlight-hit-title" },
               el("span", { text: truncateText(r.topic || r.text || r.id, 32) }),
+              r.layer === "events" && dialogues.connected(r.id) ? badge("对话链", "badge-accent") : null,
               r.via_hop > 0 ? badge("1-Hop 扩展", "badge-info") : null
             ),
-            el("div", { className: "spotlight-hit-sub", text: truncateText(r.text || "", 58) })
+            el("div", { className: "spotlight-hit-sub", text: truncateText(r.event_context?.excerpt || r.text || "", 58) })
           ),
           el("span", { className: "spotlight-hit-score mono", text: formatScore(r.score, 3) })
         );
@@ -1162,6 +1192,19 @@ export function createGraphHudController({
       if (timelineReadout) timelineReadout.textContent = date;
       timelineSlider.setAttribute("aria-valuetext", date);
     }
+    eventReq.cancel();
+    hideTooltip();
+    dialogues.update(constellationData.dialogue_turns, asOfTs);
+    // Never leave a previous query's future matches in a historical view.
+    if (lastSearchResponse || spotlightSubmitBtn?.disabled) {
+      searchSeq += 1;
+      lastSearchResponse = null;
+      if (spotlightSubmitBtn) spotlightSubmitBtn.disabled = false;
+      if (spotlightTray) spotlightTray.hidden = true;
+      clear(spotlightTrayBody);
+      graph.clearSearchOverlay();
+    }
+    respectSelectionFilters();
     updateGraphStats();
     if (currentNode) {
       openNodeInspector(currentNode);
@@ -1233,8 +1276,11 @@ export function createGraphHudController({
   }
 
   function closeNodeInspector() {
+    eventReq.cancel();
     currentNode = null;
+    dialogues.renderSelection(null);
     if (inspectorEl) inspectorEl.hidden = true;
+    clear(inspectorBody);
     syncViewportInsets();
     if (typeof onNodeSelectionChange === "function") {
       onNodeSelectionChange(null);
@@ -1268,12 +1314,16 @@ export function createGraphHudController({
         camLayers.classList.remove("active");
       }
     }
+    const changed = node.id !== currentNode?.id;
     currentNode = node;
     const meta = KIND_META[node.kind] || KIND_META.fact;
     const temporal = graph.getNodeTemporalState(node);
-    const searchHit = graph.searchHits.get(node.id);
+    const searchHit = graph.searchHits.get(node.id) || (node.external && {
+      result: lastSearchResponse?.results?.find(r => r.layer === "events" && r.id === node.raw_id),
+    });
 
     if (inspectorTitle) inspectorTitle.textContent = node.label || node.raw_id;
+    if (inspectorPinBtn) inspectorPinBtn.hidden = Boolean(node.external);
     updatePinButton(node);
 
     if (inspectorBadges) {
@@ -1287,6 +1337,7 @@ export function createGraphHudController({
         )
       );
       inspectorBadges.appendChild(badge(`Zone ${node.zone ?? 2}`, node.zone === 1 ? "badge-info" : "badge-accent"));
+      if (node.external) inspectorBadges.appendChild(badge("窗口外原话", "badge-info"));
       if (node.kind === "fact") {
         if (asOfTs !== null && temporal.historicalActive) {
           inspectorBadges.appendChild(badge("ACTIVE @ as_of", "badge-ok"));
@@ -1505,6 +1556,8 @@ export function createGraphHudController({
     }
 
     inspectorEl.hidden = false;
+    if (changed) inspectorBody.scrollTop = 0;
+    dialogues.renderSelection(node.kind === "event" ? node.raw_id : null);
     syncViewportInsets();
     if (typeof onNodeSelectionChange === "function") {
       onNodeSelectionChange(node.id);
@@ -1638,17 +1691,77 @@ export function createGraphHudController({
       else if (e.target === nodeId) peerId = e.source;
       if (!peerId || seen.has(peerId)) continue;
       const peer = graph.nodeById.get(peerId);
-      if (!peer) continue;
+      if (!peer || !graph.isNodeVisible(peer)) continue;
       seen.add(peerId);
-      out.push({ node: peer, relation: e.relation || e.kind });
+      let relation = e.relation || e.kind;
+      if (e.kind === "followup") {
+        const prev = e.target === nodeId;
+        relation = e.meta?.archived ? (prev ? "前次存档" : "后续存档") : (prev ? "上轮对话" : "后续对话");
+      }
+      out.push({ node: peer, relation });
     }
     return out;
   }
 
+  function respectSelectionFilters() {
+    if (!visibleKinds.has("event") || graph.onlyIssues) eventReq.cancel();
+    if (currentNode && !graph.isNodeVisible(currentNode)) {
+      graph.clearSelection();
+      closeNodeInspector();
+    }
+  }
+
+  async function openOutsideEvent(nodeId) {
+    const eventId = nodeId.slice("event:".length);
+    if (!eventId) return;
+    const req = eventReq.begin();
+    try {
+      const ev = await api.get(`/api/explore/events/${encodeURIComponent(eventId)}`, null, {
+        signal: req.signal,
+      });
+      if (req.isStale() || ev.id !== eventId) return;
+      if (asOfTs !== null && ev.timestamp_epoch > asOfTs) {
+        showToast("该轮对话晚于当前回溯时间", "info");
+        return;
+      }
+      if (graph.nodeById.has(nodeId)) return jumpToNode(nodeId);
+      graph.clearSelection();
+      openNodeInspector({
+        id: nodeId, raw_id: ev.id, external: true, kind: "event", zone: 2,
+        label: truncateText(ev.dialogue.user || ev.tag, 22),
+        created_at: ev.timestamp_epoch, valid_from: ev.timestamp_epoch,
+        vector_kind: ev.vector_kind, tags: ev.tag ? [ev.tag] : [],
+        meta: { seq: ev.seq, dialogue: ev.dialogue, amendments_count: ev.amendments?.length || 0 },
+      });
+    } catch (err) {
+      if (!req.isStale() && !isAbortError(err)) showToast(`无法打开原话：${err.message}`, "error");
+    }
+  }
+
   function jumpToNode(nodeId) {
+    eventReq.cancel();
     const node = graph.nodeById.get(nodeId);
+    if (nodeId.startsWith("event:") && graph.onlyIssues) {
+      graph.setOnlyIssues(false);
+      activeLens = "custom";
+      syncLensButtons();
+      updateGraphStats();
+    }
+    if (!node && nodeId.startsWith("event:")) {
+      if (!visibleKinds.has("event")) {
+        visibleKinds.add("event");
+        graph.setVisibleKinds(visibleKinds);
+        renderLayerFilters();
+        updateGraphStats();
+      }
+      return openOutsideEvent(nodeId);
+    }
     if (!node) {
       showToast("未在当前星图中找到该节点", "info", 2000);
+      return;
+    }
+    if (asOfTs !== null && node.kind === "event" && node.created_at > asOfTs) {
+      showToast("该轮对话晚于当前回溯时间", "info");
       return;
     }
     if (!visibleKinds.has(node.kind)) {
@@ -1695,6 +1808,8 @@ export function createGraphHudController({
   return {
     load,
     jumpToNode,
+    cancelPendingEvent: () => eventReq.cancel(),
+    closeDialogueBrowser: () => dialogues.closeBrowser(true),
     focusFactById,
     closeNodeInspector,
     clearSpotlight,
@@ -1711,10 +1826,16 @@ export function createGraphHudController({
         scaleReloadTimer = null;
       }
       constellationReq.cancel();
+      dialogues.reset();
+      constellationData = null;
+      graph.clearSelection();
       hideTooltip();
       hideGraphStateCard();
-      clearSpotlight();
       closeNodeInspector();
+      clearSpotlight();
+      clear(spotlightTrayBody);
+      graph.setData({ nodes: [], edges: [] }, { preservePositions: false });
+      graph.setAsOfTimestamp(null);
       xrayActive = false;
       asOfTs = null;
       syncXrayUI();

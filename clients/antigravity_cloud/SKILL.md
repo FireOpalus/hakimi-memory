@@ -1,6 +1,6 @@
 ---
 name: cloud-memory
-description: 在 Antigravity 云端沙盒中通过 hakimi-memory 统一记忆中枢（HTTPS REST + Streamable HTTP MCP）无缝读写与 Mac、QQ、OpenClaw 实时同步的跨端记忆。
+description: 在 Antigravity 云端沙盒中通过 hakimi-memory 统一记忆中枢（HTTPS REST + Streamable HTTP MCP）无缝读写与 Mac、QQ、TG、Hermes 实时同步的跨端记忆。
 ---
 
 # ☁️ 哈基米云端沙盒统一记忆 (`cloud-memory` v2)
@@ -15,7 +15,7 @@ description: 在 Antigravity 云端沙盒中通过 hakimi-memory 统一记忆中
 python3 .agents/plugins/hakimi-cloud-memory/scripts/cloud_boot.py cloud-boot
 ```
 
-自动刷新上次残余队列，并拉取常青《小本本》、跨端近期时间线（带 `[AGY]` / `[AGY-Cloud]` / `[QQ]` / `[Voice]` / `[OpenClaw]` 角标）与高优先级共振提示。
+自动刷新上次残余队列，并拉取常青《小本本》、跨端近期时间线（带 `[AGY]` / `[AGY-Cloud]` / `[QQ]` / `[TG]` / `[Voice]` / `[Hermes]` 角标）与高优先级共振提示。
 
 ## 2. 语义回忆与原话查证（优先使用 MCP）
 

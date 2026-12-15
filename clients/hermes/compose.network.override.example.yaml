@@ -1,0 +1,26 @@
+# Example Docker Compose override for DX4600 /volume2/docker/hermes/compose.yaml
+#
+# CRITICAL PROXY CAVEAT:
+# hermes-agent sets HTTP_PROXY/HTTPS_PROXY=http://mihomo:7890.
+# When attaching hermes-agent to hakimi-mem-net, you MUST append
+# `hakimi-memory,172.27.0.10` to NO_PROXY / no_proxy so Hermes MCP HTTP
+# connections reach hakimi-memory directly instead of routing through Mihomo.
+
+services:
+  hermes-agent:
+    networks:
+      openclaw_openclaw_net: {}
+      hermes_hands_net:
+        aliases:
+          - hermes-agent
+      hakimi-mem-net:
+        aliases:
+          - hermes-agent
+    environment:
+      - NO_PROXY=localhost,127.0.0.1,::1,mihomo,hermes-agent,hakimi-memory,172.27.0.10
+      - no_proxy=localhost,127.0.0.1,::1,mihomo,hermes-agent,hakimi-memory,172.27.0.10
+
+networks:
+  hakimi-mem-net:
+    external: true
+    name: hakimi-mem-net

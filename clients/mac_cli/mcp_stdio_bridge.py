@@ -88,7 +88,9 @@ OFFLINE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_list_recent",
-        "description": "List recent cross-client interactions with [AGY]/[QQ]/[OpenClaw] badges.",
+        "description": (
+            "List recent cross-client interactions with [AGY]/[QQ]/[TG]/[Hermes] badges."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import sqlite3
@@ -14,8 +15,11 @@ from typing import Any
 
 import numpy as np
 
+from .agy_context import TurnContext
 from .auth import escape_host_tags
 from .config import Settings, source_badge_for
+from .passages import AGY_SOURCES, PassageIndex, Span, event_body, match_span
+from .storage.agy_index import AgyIndex
 from .storage.owner_store import OwnerStore, sample_head_tail_text
 from .storage.sqlite_util import build_fts5_match_query, cjk_fts_text
 from .storage.world_store import WorldStore
@@ -106,12 +110,20 @@ class _IndexSnapshot:
         self.sem_key_to_idx: dict[str, int] = {}
         self.sem_matrix: np.ndarray | None = None
         self.sem_dim: int = 0
+        self.event_bodies: dict[str, str] = {}
+        self.child_spans: dict[int, Span] = {}
+        self.agy_generation = 0
+        self.context_rows: set[int] = set()
+        self.contexts: dict[str, TurnContext] = {}
+        self.context_terms: dict[str, frozenset[str]] = {}
+        self.followups: dict[str, list[str]] = {}
         self.fact_entity_norms: dict[str, frozenset[str]] = {}
         self.norm_to_facts: dict[str, frozenset[str]] = {}
         self.norm_to_label: dict[str, str] = {}
         self.links_by_node: dict[str, tuple[tuple[str, str, float], ...]] = {}
         self.raw_link_count: int = 0
         self.fts = sqlite3.connect(":memory:", check_same_thread=False)
+        self.fts.execute("PRAGMA temp_store=MEMORY")
         # A query retains its snapshot across embedding awaits. Only the last reference
         # releases the SQLite handle, even when the cache is invalidated mid-query.
         weakref.finalize(self, self.fts.close)
@@ -132,11 +144,19 @@ class HybridRetriever:
         world_store: WorldStore | None = None,
         *,
         embedder: Any = None,
+        passages: PassageIndex | None = None,
+        agy: AgyIndex | None = None,
     ) -> None:
         self.s = settings
         self.owner = owner_store
         self.world = world_store
         self.embedder = embedder
+        if passages is not None and (
+            passages.model != settings.embedding_model or passages.dim != settings.embedding_dim
+        ):
+            raise ValueError("passage embedding model or dimension mismatch")
+        self.passages = passages
+        self.agy = agy
         self._lock = threading.RLock()
         self._snap: _IndexSnapshot | None = None
 
@@ -147,7 +167,20 @@ class HybridRetriever:
     def _build_snapshot(self, cursor: int, now: float) -> _IndexSnapshot:
         snap = _IndexSnapshot(cursor)
         sem_rows: list[tuple[str, np.ndarray]] = []
+        child_rows: list[tuple[str, Span | None, np.ndarray]] = []
+        event_terms: dict[str, str] = {}
         fts_batch: list[tuple[str, str, str]] = []
+        view = self.agy.refresh() if self.agy is not None else None
+        previous = self._snap if view is not None else None
+        stale_events: set[str] = set()
+        if view is not None:
+            snap.agy_generation = view.generation
+        if previous is not None:
+            # Copy on write. An in-flight query can keep reading the prior snapshot.
+            with previous.fts_lock:
+                previous.fts.backup(snap.fts)
+            snap.fts.execute("DELETE FROM fts_docs WHERE layer!='events'")
+            stale_events = {k for k, d in previous.docs.items() if d["layer"] == "events"}
 
         # 1. Layer 2 Semantic Facts + 1-hop graph
         facts, norm_to_facts, links_by_node = self.owner.load_fact_graph_snapshot(ts=now)
@@ -222,15 +255,51 @@ class HybridRetriever:
             user_raw = str(dlg.get("user") or "")
             asst_raw = str(dlg.get("assistant") or "")
             summary_txt = f"BOISER: {user_raw[:500]}\n哈基米: {asst_raw[:500]}"
-            search_user = sample_head_tail_text(
-                user_raw, max_chars=1500, head_chars=1000, tail_chars=500
-            )
-            search_asst = sample_head_tail_text(
-                asst_raw, max_chars=1500, head_chars=1000, tail_chars=500
-            )
-            text_for_search = (
-                f"{ev['tag']} {ev['source_client']} BOISER: {search_user}\n哈基米: {search_asst}"
-            )
+            if (view is not None or self.passages is not None) and ev[
+                "source_client"
+            ] in AGY_SOURCES:
+                body = event_body(ev)
+                snap.event_bodies[key] = body
+                if (
+                    previous is not None
+                    and previous.event_bodies.get(key) == body
+                    and previous.docs[key]["topic"] == ev["tag"]
+                    and previous.docs[key]["source"] == ev["source_client"]
+                ):
+                    stale_events.discard(key)
+                    snap.terms[key] = previous.terms[key]
+                else:
+                    text_for_search = f"{ev['tag']} {ev['source_client']} {body}"
+                    snap.terms[key] = frozenset(
+                        event_terms.setdefault(t, t) for t in tokenize_cjk_terms(text_for_search)
+                    )
+                    fts_batch.append((key, "events", cjk_fts_text(text_for_search)))
+                turn = view.turns.get(ev["id"]) if view is not None else None
+                if view is not None and turn is not None and turn.body == body:
+                    for span, digest in turn.passages:
+                        if digest in view.vectors:
+                            child_rows.append((key, span, view.vectors[digest]))
+                    if turn.context:
+                        snap.contexts[key] = turn.context
+                        snap.context_terms[key] = frozenset(
+                            tokenize_cjk_terms(turn.context.excerpt)
+                        )
+                        for prior in turn.context.event_ids:
+                            snap.followups.setdefault(f"events:{prior}", []).append(key)
+                        if turn.context_key in view.vectors:
+                            child_rows.append((key, None, view.vectors[turn.context_key]))
+                elif self.passages is not None:
+                    for span, vector in self.passages.rows(ev["id"], body):
+                        child_rows.append((key, span, vector))
+            else:
+                search_user = sample_head_tail_text(user_raw)
+                search_asst = sample_head_tail_text(asst_raw)
+                text_for_search = (
+                    f"{ev['tag']} {ev['source_client']} BOISER: {search_user}\n"
+                    f"哈基米: {search_asst}"
+                )
+                snap.terms[key] = frozenset(tokenize_cjk_terms(text_for_search))
+                fts_batch.append((key, "events", cjk_fts_text(text_for_search)))
             snap.docs[key] = {
                 "id": ev["id"],
                 "layer": "events",
@@ -250,8 +319,6 @@ class HybridRetriever:
                 "is_active": True,
                 "evidence_event_ids": [ev["id"]],
             }
-            snap.terms[key] = frozenset(tokenize_cjk_terms(text_for_search))
-            fts_batch.append((key, "events", cjk_fts_text(text_for_search)))
             if raw_vec is not None:
                 if is_semantic_blob(raw_vec):
                     arr = semantic_blob_to_numpy(raw_vec)
@@ -346,18 +413,29 @@ class HybridRetriever:
                 snap.legacy_vecs[key] = hash_vector_192(text_for_search)
             fts_batch.append((key, "notes", cjk_fts_text(text_for_search)))
 
+        if stale_events:
+            snap.fts.executemany(
+                "DELETE FROM fts_docs WHERE doc_key=?", ((key,) for key in stale_events)
+            )
         if fts_batch:
             snap.fts.executemany(
                 "INSERT INTO fts_docs(doc_key, layer, tokens) VALUES (?,?,?)", fts_batch
             )
-            snap.fts.commit()
+        snap.fts.commit()
 
-        if sem_rows:
-            dim = int(sem_rows[0][1].shape[0])
+        if sem_rows or child_rows:
+            dim = self.s.embedding_dim if child_rows else int(sem_rows[0][1].shape[0])
             aligned = [(k, arr) for k, arr in sem_rows if arr.shape[0] == dim]
+            # Each parent keeps its original vector for MMR. Children share the same doc key.
+            snap.sem_key_to_idx = {k: idx for idx, (k, _) in enumerate(aligned)}
+            for key, span, vector in child_rows:
+                if span is None:
+                    snap.context_rows.add(len(aligned))
+                else:
+                    snap.child_spans[len(aligned)] = span
+                aligned.append((key, vector))
             if aligned:
                 snap.sem_keys = [k for k, _ in aligned]
-                snap.sem_key_to_idx = {k: idx for idx, k in enumerate(snap.sem_keys)}
                 snap.sem_matrix = np.vstack([arr for _, arr in aligned]).astype(
                     np.float32, copy=False
                 )
@@ -367,9 +445,18 @@ class HybridRetriever:
     def _get_snapshot(self, now: float) -> _IndexSnapshot:
         with self._lock:
             cur = self.owner.cursor()
-            if self._snap is None or self._snap.cursor != cur:
+            if (
+                self._snap is None
+                or self._snap.cursor != cur
+                or (self.agy and self.agy.view.generation != self._snap.agy_generation)
+            ):
                 self._snap = self._build_snapshot(cur, now)
             return self._snap
+
+    async def _query_snapshot(self, now: float) -> _IndexSnapshot:
+        if self.agy is not None:
+            return await asyncio.to_thread(self._get_snapshot, now)
+        return self._get_snapshot(now)
 
     def _snapshot_stats_from_snap(self, snap: _IndexSnapshot) -> dict[str, Any]:
         by_layer = {layer: 0 for layer in ALL_LAYERS}
@@ -382,6 +469,15 @@ class HybridRetriever:
             "total_docs": len(snap.docs),
             "by_layer": by_layer,
             "semantic_vectors": len(snap.sem_keys),
+            **(
+                {
+                    "passage_vectors": len(snap.child_spans),
+                    "context_vectors": len(snap.context_rows),
+                    "context_links": len(snap.contexts),
+                }
+                if self.passages is not None or self.agy is not None
+                else {}
+            ),
             "legacy_vectors": len(snap.legacy_vecs),
             "graph_entities": len(snap.norm_to_facts),
             "graph_links": snap.raw_link_count,
@@ -594,6 +690,14 @@ class HybridRetriever:
                 sem_qvec = None
         embed_ms = round((time.perf_counter() - t_emb0) * 1000.0, 2)
         used_sem_query = bool(enable_vector and is_semantic_blob(sem_qvec))
+        # A derived vector/quote is allowed only when ALL contributing turns pass
+        # the same source, time, tag and as-of restrictions as the returned event.
+        allowed_context = {
+            key
+            for key, ctx in snap.contexts.items()
+            if key in eligible_keys
+            and all(f"events:{ref}" in eligible_keys for ref in ctx.event_ids)
+        }
 
         # Channel 1: SQLite FTS5 BM25
         t_fts0 = time.perf_counter()
@@ -627,6 +731,8 @@ class HybridRetriever:
         t_vec0 = time.perf_counter()
         vec_scores: dict[str, float] = {}
         vec_used_sem: dict[str, bool] = {}
+        winning_spans: dict[str, Span] = {}
+        winning_context: set[str] = set()
         used_hash_fallback = False
         if enable_vector:
             if used_sem_query and snap.sem_matrix is not None:
@@ -634,11 +740,19 @@ class HybridRetriever:
                 if q_arr is not None and q_arr.shape[0] == snap.sem_dim:
                     dots = snap.sem_matrix @ q_arr
                     for idx, dk in enumerate(snap.sem_keys):
+                        if idx in snap.context_rows and dk not in allowed_context:
+                            continue
                         if dk in eligible_keys:
                             sim = max(0.0, min(1.0, float(dots[idx])))
-                            if math.isfinite(sim) and sim > 0.0:
+                            # Collapse by event before the top-120 cut, fusion, and MMR.
+                            if math.isfinite(sim) and sim > vec_scores.get(dk, 0.0):
                                 vec_scores[dk] = sim
                                 vec_used_sem[dk] = True
+                                if idx in snap.child_spans:
+                                    winning_spans[dk] = snap.child_spans[idx]
+                                if idx in snap.context_rows:
+                                    winning_context.add(dk)
+                                    winning_spans.pop(dk, None)
             leg_qvec = hash_vector_192(q_clean) if q_clean else None
             if leg_qvec is not None and snap.legacy_vecs:
                 used_hash_fallback = True
@@ -666,6 +780,14 @@ class HybridRetriever:
         t_fus0 = time.perf_counter()
         q_lower = q_clean.lower()
         candidates = set(fts_ranks) | set(vec_ranks)
+        context_lex: dict[str, float] = {}
+        if enable_fts and q_terms:
+            for key in allowed_context:
+                terms = snap.context_terms[key]
+                if any(len(term) > 1 for term in terms & q_terms):
+                    # Evidence in the current turn has priority over inherited wording.
+                    context_lex[key] = 0.85 * weighted_lexical_overlap_norm(q_terms, terms)
+                    candidates.add(key)
         if enable_fts and q_lower:
             for dk in eligible_keys:
                 doc = snap.docs[dk]
@@ -692,11 +814,19 @@ class HybridRetriever:
             doc = snap.docs[dk]
             if enable_fts:
                 doc_terms = snap.terms.get(dk, frozenset())
+                # Length normalization should still damp scattered terms. A contiguous
+                # phrase has the same evidence whether the rest of the turn is 1 or 50 pages.
+                literal = (
+                    dk in snap.event_bodies
+                    and len(q_clean) >= 4
+                    and q_terms.issubset(doc_terms)
+                    and q_lower in snap.event_bodies[dk].lower()
+                )
                 weighted_lex = (
                     weighted_lexical_overlap_norm(
                         q_terms,
                         doc_terms,
-                        doc_term_count=len(doc_terms),
+                        doc_term_count=len(q_terms) if literal else len(doc_terms),
                     )
                     if q_terms
                     else 0.0
@@ -735,6 +865,7 @@ class HybridRetriever:
                     lex_norm = max(lex_norm, min(0.90, 0.55 + 0.35 * weighted_lex))
                 if entity_hit:
                     lex_norm = max(lex_norm, min(0.92, 0.60 + 0.32 * weighted_lex))
+                lex_norm = max(lex_norm, context_lex.get(dk, 0.0))
             else:
                 lex_norm = 0.0
                 topic_hit = False
@@ -990,6 +1121,26 @@ class HybridRetriever:
                     "mmr_penalty": round(mmr_pen, 4),
                     "final_score": round(max(0.0, min(1.0, mmr_score)), 4),
                 }
+            if dk in snap.event_bodies:
+                if dk in allowed_context:
+                    bd["context_event_ids"] = list(snap.contexts[dk].event_ids)
+                    bd["context_vector_won"] = dk in winning_context
+                    bd["context_lexical"] = round(context_lex.get(dk, 0.0), 4)
+                followups = sorted(
+                    (k for k in snap.followups.get(dk, ()) if k in allowed_context),
+                    key=lambda k: snap.docs[k]["created_at"],
+                )
+                if followups:
+                    bd["followup_event_ids"] = [snap.docs[k]["id"] for k in followups[:8]]
+                match = match_span(
+                    snap.event_bodies[dk],
+                    q_clean if enable_fts else "",
+                    winning_spans.get(dk),
+                    q_terms if dk in fts_ranks else None,
+                )
+                if match is not None:
+                    span, channel = match
+                    bd["passage"] = {"start": span.start, "end": span.end, "channel": channel}
             final_entries.append((dk, mmr_score, via_hop, bd))
 
         return {
@@ -1011,6 +1162,39 @@ class HybridRetriever:
                 "fusion": fusion_ms,
             },
         }
+
+    @staticmethod
+    def _matched_doc(snap: _IndexSnapshot, dk: str, breakdown: dict[str, Any]) -> dict[str, Any]:
+        doc = snap.docs[dk]
+        match = breakdown.get("passage")
+        context = {}
+        if breakdown.get("context_event_ids"):
+            context["previous_event_ids"] = breakdown["context_event_ids"]
+            context["excerpt"] = snap.contexts[dk].excerpt
+            if snap.contexts[dk].archived:
+                context["relation"] = "previous_archived_turn"
+        if breakdown.get("followup_event_ids"):
+            context["followup_event_ids"] = breakdown["followup_event_ids"]
+            # Keep the question and the action it led to together, without requiring
+            # a low-information reply to win a separate slot in the top-k.
+            context["followups"] = [
+                {"id": item_id, "excerpt": snap.contexts[f"events:{item_id}"].outcome}
+                for item_id in context["followup_event_ids"][:2]
+            ]
+        if not match and not context:
+            return doc
+        # Snippets are query-local. Never mutate the snapshot shared by concurrent readers.
+        out = dict(doc)
+        if match:
+            out["text"] = snap.event_bodies[dk][match["start"] : match["end"]]
+        if context:
+            out["event_context"] = context
+            out["evidence_event_ids"] = [
+                doc["id"],
+                *context.get("previous_event_ids", []),
+                *context.get("followup_event_ids", [])[:2],
+            ]
+        return out
 
     async def debug_search(
         self,
@@ -1054,7 +1238,7 @@ class HybridRetriever:
         allowed_tags = self._normalize_filter_set(tag_filter, strip_hash=True, lower=True)
 
         t_snap0 = time.perf_counter()
-        snap = self._get_snapshot(current_ts)
+        snap = await self._query_snapshot(current_ts)
         snap_ms = round((time.perf_counter() - t_snap0) * 1000.0, 2)
         snap_stats = self._snapshot_stats_from_snap(snap)
 
@@ -1209,7 +1393,7 @@ class HybridRetriever:
 
         results = []
         for rank_num, (dk, _score, via_hop, bd) in enumerate(core["entries"], start=1):
-            doc = snap.docs[dk]
+            doc = self._matched_doc(snap, dk, bd)
             results.append(
                 self._format_debug_hit(
                     doc,
@@ -1253,6 +1437,7 @@ class HybridRetriever:
             "score": breakdown["final_score"],
             "via_hop": via_hop,
             "evidence_event_ids": ev_ids,
+            **({"event_context": doc["event_context"]} if "event_context" in doc else {}),
             "temporal": {
                 "created_at": doc["created_at"],
                 "updated_at": doc["updated_at"],
@@ -1292,7 +1477,7 @@ class HybridRetriever:
         bounded = max(1, min(int(limit), 50))
         allowed_layers = set(layers) if layers else set(ALL_LAYERS)
         allowed_sources = set(source_clients) if source_clients else None
-        snap = self._get_snapshot(ts)
+        snap = await self._query_snapshot(ts)
 
         def _eligible(doc: dict[str, Any]) -> bool:
             if doc["layer"] not in allowed_layers:
@@ -1364,7 +1549,7 @@ class HybridRetriever:
 
         items = [
             self._format_hit(
-                snap.docs[dk],
+                self._matched_doc(snap, dk, bd),
                 ref_ts=ts,
                 score=score,
                 rrf=float(bd["raw_rrf"]),
@@ -1416,6 +1601,7 @@ class HybridRetriever:
             "is_active": self._is_doc_active_at(doc, ref_ts, historical_as_of=False),
             "via_hop": via_hop,
             "evidence_event_ids": list(doc.get("evidence_event_ids") or []),
+            **({"event_context": doc["event_context"]} if "event_context" in doc else {}),
         }
         if include_evidence and out["evidence_event_ids"]:
             evs = []
@@ -1566,6 +1752,8 @@ class HybridRetriever:
                 "dialogue": ev["dialogue"],
                 "amendments": ev["amendments"],
             }
+            if self.agy is not None:
+                entry_view = self.agy.view.annotate(entry_view)
             cand = [entry_view, *selected_recent]
             render_payload["recent"] = cand
             render_payload["omitted"] = max(0, total_active - len(cand))

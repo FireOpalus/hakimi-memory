@@ -72,15 +72,18 @@ class TokenRegistry:
         mapping: tuple[tuple[str, str, ZoneType], ...] = (
             ("token_antigravity_mac", "antigravity_mac", "owner"),
             ("token_antigravity_cloud", "antigravity_cloud", "owner"),
-            ("token_openclaw_owner", "openclaw_owner", "owner"),
+            ("token_hermes_owner", "hermes_owner", "owner"),
+            ("token_openclaw_owner", "hermes_owner", "owner"),
             ("token_surf_owner", "hakimi_surf_owner", "owner"),
             ("token_surf_world", "hakimi_surf_world", "world"),
             ("token_surf_session", "hakimi_surf_session", "session"),
             ("token_admin", "admin", "admin"),
         )
+        seen_tokens: set[str] = set()
         for attr, principal_name, zone in mapping:
             raw = getattr(settings, attr).get_secret_value().strip()
-            if raw:
+            if raw and raw not in seen_tokens:
+                seen_tokens.add(raw)
                 entries.append((raw, Principal(principal=principal_name, zone=zone)))
 
         extra_json = settings.memory_tokens_json.get_secret_value().strip()
