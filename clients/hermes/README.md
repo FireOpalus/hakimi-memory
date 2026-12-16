@@ -19,7 +19,7 @@ Integrates DX4600 Hermes Agent (`nousresearch/hermes-agent:latest`, `/volume2/do
    python3 apply_hermes_patch.py --config /volume2/docker/hermes/data/config.yaml --dry-run
    python3 apply_hermes_patch.py --config /volume2/docker/hermes/data/config.yaml
    ```
-4. Recreate `hermes-agent` (`docker compose up -d`) and verify MCP discovery (`hakimi-memory` exposes all 7 Zone 2 memory tools).
+4. Recreate `hermes-agent` (`docker compose up -d`) and verify MCP discovery (`hakimi-memory` exposes [nine Zone 2 memory tools](../../docs/API_CONTRACT.md#exposed-mcp-tools)).
 5. (Optional) Project the read-only evergreen digest into `/volume2/docker/hermes/workspace/HAKIMI_EVERGREEN_DIGEST.md`:
    ```bash
    HAKIMI_TOKEN_HERMES_OWNER=... python3 evergreen_projector.py \

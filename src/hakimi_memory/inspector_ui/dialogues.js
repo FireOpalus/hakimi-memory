@@ -37,12 +37,18 @@ export function dialogueIndex(turns, asOf) {
   return { links, previous, connected, path };
 }
 
-export function createDialogueController({ select, hideSearch, inspector, body, onLayoutChange }) {
+export function createDialogueController({ select, hideSearch, inspector, body, onLayoutChange, episodes, conversations }) {
   const toggle = document.getElementById("dialogue-toggle");
   const browser = document.getElementById("dialogue-browser");
   const filter = document.getElementById("dialogue-filter");
   const count = document.getElementById("dialogue-count");
   const list = document.getElementById("dialogue-list");
+  const modes = document.getElementById("dialogue-modes");
+  const archiveMode = document.getElementById("episode-mode");
+  const followupMode = document.getElementById("followup-mode");
+  const conversationMode = document.getElementById("conversation-mode");
+  const buttons = [conversationMode, archiveMode, followupMode];
+  let selectedMode = conversationMode;
   const stage = document.getElementById("dialogue-stage");
   const map = el("section", { className: "dialogue-map", "aria-label": "当前对话链" });
   const opener = el("button", {
@@ -80,6 +86,16 @@ export function createDialogueController({ select, hideSearch, inspector, body, 
 
   function renderList() {
     const needle = filter.value.trim().toLocaleLowerCase();
+    conversationMode.hidden = !conversations.count();
+    archiveMode.hidden = !episodes.count();
+    followupMode.hidden = !index.links.length;
+    const available = buttons.filter(b => !b.hidden);
+    modes.hidden = available.length < 2;
+    const current = selectedMode.hidden ? available[0] : selectedMode;
+    for (const button of buttons) button.setAttribute("aria-pressed", String(button === current));
+    filter.placeholder = current === followupMode ? "按原始问题或跟进内容筛选" : "按原话预览、日期或来源筛选";
+    if (current === conversationMode) return conversations.directory(needle, list, count, closeBrowser);
+    if (current === archiveMode) return episodes.directory(needle, list, count, closeBrowser);
     const items = [];
     for (const turn of index.links) {
       const parent = index.previous.get(turn.id);
@@ -126,9 +142,19 @@ export function createDialogueController({ select, hideSearch, inspector, body, 
   toggle.addEventListener("click", () => {
     if (!closeBrowser()) openBrowser();
   });
+  for (const mode of buttons) {
+    mode.addEventListener("click", () => {
+      selectedMode = mode;
+      filter.value = "";
+      renderList();
+    });
+  }
   filter.addEventListener("input", renderList);
   filter.addEventListener("keydown", ev => {
     if (ev.isComposing || ev.key !== "Enter") return;
+    // Choosing a single match moves focus. Do not click the newly focused
+    // turn or step a second time with the same key press.
+    ev.preventDefault();
     const matches = list.querySelectorAll(".dialogue-entry");
     if (matches.length === 1) matches[0].click();
     else matches[0]?.focus();
@@ -143,7 +169,7 @@ export function createDialogueController({ select, hideSearch, inspector, body, 
 
   function update(turns, asOf) {
     index = dialogueIndex(turns || [], asOf);
-    toggle.hidden = !index.links.length;
+    toggle.hidden = !index.links.length && !episodes.count() && !conversations.count();
     if (toggle.hidden) closeBrowser();
     if (!browser.hidden) renderList();
   }
@@ -243,6 +269,7 @@ export function createDialogueController({ select, hideSearch, inspector, body, 
   }
 
   function reset() {
+    selectedMode = conversationMode;
     closeBrowser();
     filter.value = "";
     clear(list);

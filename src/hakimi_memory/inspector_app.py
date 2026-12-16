@@ -13,6 +13,7 @@ Security & isolation guarantees:
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import hmac
 import inspect
@@ -252,6 +253,20 @@ def _ui_asset_version(root: Path) -> str:
         with path.open("rb") as stream:
             digest.update(hashlib.file_digest(stream, "sha256").digest())
     return digest.hexdigest()[:16]
+
+
+def _graph_response(data: dict[str, Any], accept_encoding: str) -> Response:
+    """Serialize the full chart off the event loop. Only compress on explicit opt-in."""
+    headers = {"Vary": "Accept-Encoding"}
+    response = JSONResponse(data, headers=headers)
+    encodings = {item.strip().lower() for item in accept_encoding.split(",")}
+    if len(response.body) < 2048 or "gzip" not in encodings:
+        return response
+    return Response(
+        gzip.compress(response.body, compresslevel=2, mtime=0),
+        media_type="application/json",
+        headers={**headers, "Content-Encoding": "gzip"},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -542,15 +557,18 @@ def create_inspector_app(
 
     @app.get("/api/graph/constellation")
     async def api_graph_constellation(
+        request: Request,
         _auth: str = Depends(require_inspector_auth),
         include_superseded: bool = Query(default=True),
-        max_facts: int = Query(default=200, ge=10, le=400),
-        max_events: int = Query(default=80, ge=10, le=200),
-        max_episodes: int = Query(default=40, ge=5, le=100),
-        max_notebook: int = Query(default=30, ge=5, le=100),
-        max_notes: int = Query(default=30, ge=5, le=100),
-    ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        max_facts: int | None = Query(default=None, ge=1),
+        max_events: int | None = Query(default=None, ge=1),
+        max_episodes: int | None = Query(default=None, ge=1),
+        max_notebook: int | None = Query(default=None, ge=1),
+        max_notes: int | None = Query(default=None, ge=1),
+        max_sessions: int | None = Query(default=None, ge=1),
+        compact_events: bool = Query(default=False),
+    ) -> Response:
+        graph = await asyncio.to_thread(
             diag.build_constellation_graph,
             include_superseded=include_superseded,
             max_facts=max_facts,
@@ -558,6 +576,11 @@ def create_inspector_app(
             max_episodes=max_episodes,
             max_notebook=max_notebook,
             max_notes=max_notes,
+            max_sessions=max_sessions,
+            compact_events=compact_events,
+        )
+        return await asyncio.to_thread(
+            _graph_response, graph, request.headers.get("accept-encoding", "")
         )
 
     @app.post("/api/checkup/supersede-fact")

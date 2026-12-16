@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any
@@ -11,6 +12,8 @@ from fastapi.responses import JSONResponse, Response
 
 from .. import __version__
 from ..auth import Principal, require_owner_zone
+from ..entities import embedding_labels
+from ..storage.conversations import read_turn_window
 
 router = APIRouter(tags=["mcp"])
 
@@ -21,7 +24,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "memory_recall",
         "description": (
             "4-way hybrid semantic + lexical (FTS5 CJK) + 1-hop entity graph "
-            "+ recency recall across Zone 2 Owner memory."
+            "+ recency recall across Zone 2 Owner memory. For original words use layers "
+            '["events"]. conversation_context contains neighboring excerpts, not citations. '
+            "Fetch exact turns by ID with memory_get_evidence."
         ),
         "inputSchema": {
             "type": "object",
@@ -41,6 +46,41 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "include_evidence": {"type": "boolean", "default": False},
                 "expand_hops": {"type": "integer", "minimum": 0, "maximum": 1, "default": 1},
             },
+        },
+    },
+    {
+        "name": "memory_read_conversation",
+        "description": (
+            "Read full, unmodified owner turns around a recalled event, in order. Stops "
+            "at ambiguous links. No model call. To continue forward, pass next_event_id as "
+            "event_id with before=0 and preserve any time_range used in recall."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["event_id"],
+            "properties": {
+                "event_id": {"type": "string", "minLength": 1},
+                "before": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
+                "after": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
+                "time_range": {
+                    "type": "object",
+                    "properties": {"start": {"type": "number"}, "end": {"type": "number"}},
+                },
+            },
+        },
+    },
+    {
+        "name": "memory_review_conversation",
+        "description": (
+            "Only on explicit request for a whole conversation review, generate a cited "
+            "summary from all turns sharing the given event's private session. Calls the "
+            "configured owner model. Does not save a summary or change facts. If status is "
+            "processing, retry with the same event_id after poll_after_seconds."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["event_id"],
+            "properties": {"event_id": {"type": "string", "minLength": 1}},
         },
     },
     {
@@ -191,6 +231,20 @@ async def _dispatch_tool(
             expand_hops=int(args.get("expand_hops", 1)),
         )
 
+    if name == "memory_read_conversation":
+        tr = args.get("time_range") if isinstance(args.get("time_range"), dict) else {}
+        return await asyncio.to_thread(
+            read_turn_window,
+            svc.owner,
+            str(args.get("event_id") or "").strip(),
+            before=args.get("before", 2),
+            after=args.get("after", 2),
+            time_start=tr.get("start"),
+            time_end=tr.get("end"),
+        )
+    if name == "memory_review_conversation":
+        return await svc.archiver.request_review(str(args.get("event_id") or "").strip())
+
     if name == "memory_get_evidence":
         ids = args.get("ids")
         if not isinstance(ids, list) or not ids:
@@ -245,7 +299,8 @@ async def _dispatch_tool(
             raise ValueError("summary is required")
         source = str(args.get("source") or principal.principal).strip()
         topic = str(args.get("topic") or f"{source}_experience").strip()
-        entities = list(args.get("entities") or [])
+        supplied = args.get("entities")
+        entities = [e for e in supplied if isinstance(e, str)] if isinstance(supplied, list) else []
         tags = list(args.get("tags") or [])
         visibility = str(args.get("visibility") or "owner_private")
         dedupe_key = args.get("dedupe_key")
@@ -259,10 +314,12 @@ async def _dispatch_tool(
                 entities=entities,
                 dedupe_key=dedupe_key,
             )
+        entities, origins = svc.owner.entity_resolver.direct(topic, summary, entities)
         emb = None
         if svc.embedder is not None:
+            explicit = embedding_labels(entities, origins)
             emb = await svc.embedder.embed_one(
-                f"{topic} {summary} {' '.join(tags)} {' '.join(entities)}",
+                f"{topic} {summary} {' '.join(tags)} {' '.join(explicit)}",
                 task_type="RETRIEVAL_DOCUMENT",
             )
         return svc.owner.record_fact(
@@ -272,6 +329,7 @@ async def _dispatch_tool(
             category="experience",
             tags=tags,
             entities=entities,
+            entity_origins=origins,
             dedupe_key=dedupe_key,
             embedding=emb,
         )

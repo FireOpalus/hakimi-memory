@@ -6,7 +6,9 @@
  */
 
 import { renderScoreBreakdownBar } from "./charts.js";
+import { createConversationController } from "./conversations.js";
 import { createDialogueController } from "./dialogues.js";
+import { createEpisodeController } from "./episode_threads.js";
 import {
   badge,
   clear,
@@ -28,6 +30,7 @@ import {
 export const KIND_META = {
   fact: { label: "语义事实", color: "var(--kind-fact)", desc: "Layer 2 双时态知识" },
   entity: { label: "实体枢纽", color: "var(--kind-entity)", desc: "1-Hop 共享实体" },
+  conversation: { label: "原话会话", color: "var(--kind-conversation)", desc: "Zone 2 同会话原话" },
   episode: { label: "情景归档", color: "var(--kind-episode)", desc: "Layer 2 阶段摘要" },
   event: { label: "原话证据", color: "var(--kind-event)", desc: "Layer 0 不可变原话" },
   notebook: { label: "小本本", color: "var(--kind-notebook)", desc: "Layer 1 常青契约" },
@@ -38,43 +41,25 @@ export const KIND_META = {
 const ALL_KINDS = Object.keys(KIND_META);
 const HUD_PREFS_STORAGE_KEY = "hakimi.inspector.hud.v1";
 const VALID_LENSES = ["all", "kg", "issues"];
-const DEFAULT_GRAPH_SCALE = {
-  max_facts: 220,
-  max_events: 80,
-  max_episodes: 40,
-  max_notebook: 30,
-  max_notes: 30,
-  include_superseded: true,
-};
-const GRAPH_SCALE_LIMITS = {
-  max_facts: { min: 10, max: 400, fallback: DEFAULT_GRAPH_SCALE.max_facts },
-  max_events: { min: 10, max: 200, fallback: DEFAULT_GRAPH_SCALE.max_events },
-  max_episodes: { min: 5, max: 100, fallback: DEFAULT_GRAPH_SCALE.max_episodes },
-  max_notebook: { min: 5, max: 100, fallback: DEFAULT_GRAPH_SCALE.max_notebook },
-  max_notes: { min: 5, max: 100, fallback: DEFAULT_GRAPH_SCALE.max_notes },
-};
-
-function clampScaleInt(val, min, max, fallback) {
-  const n = Number.parseInt(val, 10);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(min, Math.min(max, n));
-}
+const SCALE_KEYS = [
+  "max_facts", "max_events", "max_episodes", "max_notebook", "max_notes", "max_sessions",
+];
+const DEFAULT_GRAPH_SCALE = { mode: "all", include_superseded: true };
 
 function sanitizeGraphScale(raw) {
   const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  return {
-    max_facts: clampScaleInt(src.max_facts, 10, 400, DEFAULT_GRAPH_SCALE.max_facts),
-    max_events: clampScaleInt(src.max_events, 10, 200, DEFAULT_GRAPH_SCALE.max_events),
-    max_episodes: clampScaleInt(src.max_episodes, 5, 100, DEFAULT_GRAPH_SCALE.max_episodes),
-    max_notebook: clampScaleInt(src.max_notebook, 5, 100, DEFAULT_GRAPH_SCALE.max_notebook),
-    max_notes: clampScaleInt(src.max_notes, 5, 100, DEFAULT_GRAPH_SCALE.max_notes),
-    include_superseded:
-      src.include_superseded === undefined
-        ? DEFAULT_GRAPH_SCALE.include_superseded
-        : Boolean(src.include_superseded),
+  // Older HUDs persisted numeric defaults even when untouched. Only restore
+  // explicit choices made in the new, opt-in layer controls.
+  const scale = {
+    mode: src.mode === "custom" ? "custom" : "all",
+    include_superseded: src.include_superseded !== false,
   };
+  for (const key of SCALE_KEYS) {
+    const value = src[key];
+    if (src.mode && Number.isSafeInteger(value) && value > 0) scale[key] = value;
+  }
+  return scale;
 }
-
 export function createGraphHudController({
   api,
   graph,
@@ -112,34 +97,13 @@ export function createGraphHudController({
   const scaleIndicator = document.getElementById("hud-scale-indicator");
   const scaleIncludeSupersededCb = document.getElementById("scale-include-superseded");
   const scaleResetBtn = document.getElementById("hud-scale-reset");
-  const scaleControls = [
-    {
-      key: "max_facts",
-      input: document.getElementById("scale-max-facts"),
-      output: document.getElementById("scale-max-facts-val"),
-    },
-    {
-      key: "max_events",
-      input: document.getElementById("scale-max-events"),
-      output: document.getElementById("scale-max-events-val"),
-    },
-    {
-      key: "max_episodes",
-      input: document.getElementById("scale-max-episodes"),
-      output: document.getElementById("scale-max-episodes-val"),
-    },
-    {
-      key: "max_notebook",
-      input: document.getElementById("scale-max-notebook"),
-      output: document.getElementById("scale-max-notebook-val"),
-    },
-    {
-      key: "max_notes",
-      input: document.getElementById("scale-max-notes"),
-      output: document.getElementById("scale-max-notes-val"),
-    },
-  ];
-
+  const scaleAll = document.getElementById("scale-all");
+  const scaleCustom = document.getElementById("scale-custom");
+  const scaleFields = document.getElementById("scale-fields");
+  const scaleStatus = document.getElementById("scale-status");
+  const scaleControls = SCALE_KEYS.map(key => ({
+    key, input: document.getElementById("scale-" + key.replace("_", "-")),
+  }));
   const xrayBtn = document.getElementById("btn-xray-toggle");
   const xrayScoreText = document.getElementById("xray-score-text");
   const xrayBanner = document.getElementById("hud-xray-banner");
@@ -182,7 +146,15 @@ export function createGraphHudController({
   let asOfTs = null;
   let hudTopBottom = 64;
   const eventReq = createLatestRequest();
+  const detailReq = createLatestRequest();
+  const readerOptions = {
+    graph, api, detailReq, select: jumpToNode,
+    body: inspectorBody, title: inspectorTitle, badges: inspectorBadges,
+  };
+  const episodes = createEpisodeController(readerOptions);
+  const conversations = createConversationController(readerOptions);
   const dialogues = createDialogueController({
+    episodes, conversations,
     select: jumpToNode,
     inspector: inspectorEl,
     body: inspectorBody,
@@ -203,31 +175,22 @@ export function createGraphHudController({
 
   /* ---------- HUD Preferences Persistence (Privacy-Safe Enumerated Only) ---------- */
 
-  function isScaleModified() {
-    return (
-      graphScale.max_facts !== DEFAULT_GRAPH_SCALE.max_facts ||
-      graphScale.max_events !== DEFAULT_GRAPH_SCALE.max_events ||
-      graphScale.max_episodes !== DEFAULT_GRAPH_SCALE.max_episodes ||
-      graphScale.max_notebook !== DEFAULT_GRAPH_SCALE.max_notebook ||
-      graphScale.max_notes !== DEFAULT_GRAPH_SCALE.max_notes ||
-      graphScale.include_superseded !== DEFAULT_GRAPH_SCALE.include_superseded
-    );
-  }
-
   function syncScaleControls() {
-    for (const { key, input, output } of scaleControls) {
-      const val = String(graphScale[key]);
-      if (input) input.value = val;
-      if (output) output.textContent = val;
+    const custom = graphScale.mode === "custom";
+    scaleAll?.setAttribute("aria-pressed", String(!custom));
+    scaleCustom?.setAttribute("aria-pressed", String(custom));
+    if (scaleFields) scaleFields.hidden = !custom;
+    if (scaleIndicator) scaleIndicator.textContent = custom ? "按层" : "不限";
+    for (const { key, input } of scaleControls) {
+      if (input) {
+        input.value = String(graphScale[key] ?? "");
+        input.setCustomValidity("");
+      }
     }
     if (scaleIncludeSupersededCb) {
-      scaleIncludeSupersededCb.checked = Boolean(graphScale.include_superseded);
-    }
-    if (scaleIndicator) {
-      scaleIndicator.hidden = !isScaleModified();
+      scaleIncludeSupersededCb.checked = graphScale.include_superseded;
     }
   }
-
   function scheduleScaleReload() {
     if (scaleReloadTimer !== null) {
       window.clearTimeout(scaleReloadTimer);
@@ -255,6 +218,10 @@ export function createGraphHudController({
             filtered.push(item);
           }
         }
+        // A saved all-layer preset from before conversation nodes existed.
+        if (!parsed.conversationLayer && parsed.lens === "all" && filtered.length === ALL_KINDS.length-1 && !seen.has("conversation")) {
+          filtered.push("conversation");
+        }
         if (filtered.length > 0) {
           kinds = filtered;
         }
@@ -279,6 +246,7 @@ export function createGraphHudController({
       const existing = readHudPrefs();
       const storedLens = VALID_LENSES.includes(activeLens) ? activeLens : "all";
       const payload = {
+        conversationLayer: true,
         visibleKinds: ALL_KINDS.filter((k) => visibleKinds.has(k)),
         lens: storedLens,
         railCollapsed: Boolean(leftRail && leftRail.classList.contains("collapsed")),
@@ -478,8 +446,12 @@ export function createGraphHudController({
 
   if (typeof ResizeObserver !== "undefined") {
     const hudResizeObserver = new ResizeObserver(() => {
-      syncViewportInsets();
+      const before = graph.viewportInsets;
+      const after = syncViewportInsets();
+      if (currentNode?.kind === "conversation" && graph.returnView &&
+          Object.keys(after).some(k => before[k] !== after[k])) graph.flyToNode(currentNode.id);
     });
+    if (inspectorEl) hudResizeObserver.observe(inspectorEl);
     if (hudTopbar) hudResizeObserver.observe(hudTopbar);
     if (leftRail) hudResizeObserver.observe(leftRail);
   }
@@ -515,6 +487,16 @@ export function createGraphHudController({
   };
 
   graph.callbacks.onEdgeClick = (edge) => {
+    if (edge.meta?.conversation_key) {
+      hideTooltip();
+      conversations.openEdge(edge);
+      return;
+    }
+    if (edge.kind === "episode_thread") {
+      hideTooltip();
+      episodes.openEdge(edge);
+      return;
+    }
     if (edge.kind === "duplicate" && edge.meta?.duplicate_fact_id && edge.meta?.canonical_fact_id) {
       if (typeof onOpenSupersede === "function") {
         onOpenSupersede(edge.meta.duplicate_fact_id, edge.meta.canonical_fact_id);
@@ -527,25 +509,33 @@ export function createGraphHudController({
   async function load({ preservePositions = true, silent = false } = {}) {
     const req = constellationReq.begin();
     const scaleParams = sanitizeGraphScale(graphScale);
+    const query = {
+      include_superseded: String(scaleParams.include_superseded),
+      compact_events: "true",
+    };
+    if (scaleParams.mode === "custom") {
+      for (const key of SCALE_KEYS) {
+        if (scaleParams[key]) query[key] = scaleParams[key];
+      }
+    }
+    if (scaleStatus) scaleStatus.textContent = "正在加载星图…";
     try {
-      const data = await api.get(
-        "/api/graph/constellation",
-        {
-          include_superseded: scaleParams.include_superseded ? "true" : "false",
-          max_facts: scaleParams.max_facts,
-          max_events: scaleParams.max_events,
-          max_episodes: scaleParams.max_episodes,
-          max_notebook: scaleParams.max_notebook,
-          max_notes: scaleParams.max_notes,
-        },
-        { signal: req.signal }
-      );
+      const data = await api.get("/api/graph/constellation", query, {
+        signal: req.signal,
+        timeoutMs: 120000, // Full archives can outlast the ordinary GET timeout on a remote link.
+      });
       if (req.isStale()) return null;
       constellationData = data;
-      dialogues.update(data.dialogue_turns, asOfTs);
       syncViewportInsets();
       graph.setData(data, { preservePositions });
+      conversations.update(data.conversations, asOfTs);
+      episodes.update(data.episode_threads, asOfTs);
+      dialogues.update(data.dialogue_turns, asOfTs);
       const totalNodes = Array.isArray(data?.nodes) ? data.nodes.length : 0;
+      if (scaleStatus) {
+        const limited = Object.values(data.truncated || {}).some(Boolean);
+        scaleStatus.textContent = `已载入 ${totalNodes.toLocaleString()} 个节点${limited ? " · 部分图层限量" : ""}`;
+      }
       if (totalNodes === 0) {
         showGraphEmptyCard();
       } else {
@@ -585,6 +575,7 @@ export function createGraphHudController({
       return data;
     } catch (err) {
       if (req.isStale() || isAbortError(err)) return null;
+      if (scaleStatus) scaleStatus.textContent = "加载失败，请刷新重试";
       showToast(`星图加载失败：${err.message}`, "error");
       showGraphErrorCard(err?.message);
       return null;
@@ -610,7 +601,7 @@ export function createGraphHudController({
   /* ---------- Hover Tooltip ---------- */
 
   function hideTooltip() {
-    if (tooltipEl) tooltipEl.hidden = true;
+    if (tooltipEl) { tooltipEl.hidden = true; clear(tooltipEl); }
   }
 
   function formatTooltipSubtitle(metaLabel, subtitle) {
@@ -667,7 +658,16 @@ export function createGraphHudController({
     }
 
     clear(tooltipEl);
-    if (edge && edge.kind === "duplicate") {
+    if (edge?.meta?.conversation_key) {
+      tooltipEl.append(el("strong", { text: edge.relation }),
+        el("div", { className: "tooltip-body", text: "点击查看会话原话" }));
+    } else if (edge?.kind === "episode_thread") {
+      tooltipEl.append(
+        el("strong", { text: edge.directed ? "原始步骤可核对" : "同一会话，顺序待确认" }),
+        el("div", { className: "tooltip-body",
+          text: `点击查看会话原话 · ${graph.visibleThreadIds(edge).length} 个会话` })
+      );
+    } else if (edge && edge.kind === "duplicate") {
       tooltipEl.appendChild(
         el(
           "div",
@@ -700,7 +700,7 @@ export function createGraphHudController({
       tooltipEl.appendChild(
         el("div", { className: "tooltip-sub", text: formatTooltipSubtitle(meta.label, node.subtitle) })
       );
-      if (node.preview) {
+      if (node.preview && !partialEpisode(node)) {
         tooltipEl.appendChild(
           el("div", { className: "tooltip-body", text: truncateText(node.preview, 96) })
         );
@@ -860,36 +860,41 @@ export function createGraphHudController({
     });
   }
 
-  for (const { key, input, output } of scaleControls) {
+  function chooseScale(mode) {
+    if (graphScale.mode === mode) return;
+    graphScale.mode = mode;
+    syncScaleControls();
+    saveHudPrefs();
+    if (SCALE_KEYS.some(key => graphScale[key])) scheduleScaleReload();
+    syncViewportInsets();
+  }
+
+  scaleAll?.addEventListener("click", () => chooseScale("all"));
+  scaleCustom?.addEventListener("click", () => chooseScale("custom"));
+
+  for (const { key, input } of scaleControls) {
     if (!input) continue;
-    const limits = GRAPH_SCALE_LIMITS[key];
-    const handleSlider = (isChangeEvent) => {
-      const nextVal = clampScaleInt(input.value, limits.min, limits.max, limits.fallback);
-      const changed = graphScale[key] !== nextVal;
-      graphScale[key] = nextVal;
-      input.value = String(nextVal);
-      if (output) output.textContent = String(nextVal);
-      if (scaleIndicator) scaleIndicator.hidden = !isScaleModified();
-      if (changed || !isChangeEvent) {
-        saveHudPrefs();
-        scheduleScaleReload();
-      } else if (scaleReloadTimer === null) {
-        saveHudPrefs();
-      }
-    };
-    input.addEventListener("input", () => handleSlider(false));
-    input.addEventListener("change", () => handleSlider(true));
+    input.addEventListener("input", () => {
+      const value = input.valueAsNumber;
+      const invalid = input.validity.badInput ||
+        (input.value !== "" && (!Number.isSafeInteger(value) || value < 1));
+      input.setCustomValidity(invalid ? "请输入正整数，或留空加载全部" : "");
+      if (invalid || graphScale.mode !== "custom") return;
+      if (input.value === "") delete graphScale[key];
+      else graphScale[key] = value;
+      saveHudPrefs();
+      scheduleScaleReload();
+    });
+    input.addEventListener("change", () => input.reportValidity());
   }
 
   if (scaleIncludeSupersededCb) {
     scaleIncludeSupersededCb.addEventListener("change", () => {
-      graphScale.include_superseded = Boolean(scaleIncludeSupersededCb.checked);
-      if (scaleIndicator) scaleIndicator.hidden = !isScaleModified();
+      graphScale.include_superseded = scaleIncludeSupersededCb.checked;
       saveHudPrefs();
       scheduleScaleReload();
     });
   }
-
   if (scaleResetBtn) {
     scaleResetBtn.addEventListener("click", () => {
       if (scaleReloadTimer !== null) {
@@ -1083,7 +1088,7 @@ export function createGraphHudController({
               "div",
               { className: "spotlight-hit-title" },
               el("span", { text: truncateText(r.topic || r.text || r.id, 32) }),
-              r.layer === "events" && dialogues.connected(r.id) ? badge("对话链", "badge-accent") : null,
+              r.layer === "events" && (conversations.connected(r.id) || dialogues.connected(r.id)) ? badge("对话链", "badge-accent") : null,
               r.via_hop > 0 ? badge("1-Hop 扩展", "badge-info") : null
             ),
             el("div", { className: "spotlight-hit-sub", text: truncateText(r.event_context?.excerpt || r.text || "", 58) })
@@ -1194,6 +1199,8 @@ export function createGraphHudController({
     }
     eventReq.cancel();
     hideTooltip();
+    conversations.update(constellationData.conversations, asOfTs);
+    episodes.update(constellationData.episode_threads, asOfTs);
     dialogues.update(constellationData.dialogue_turns, asOfTs);
     // Never leave a previous query's future matches in a historical view.
     if (lastSearchResponse || spotlightSubmitBtn?.disabled) {
@@ -1277,9 +1284,14 @@ export function createGraphHudController({
 
   function closeNodeInspector() {
     eventReq.cancel();
+    detailReq.cancel();
     currentNode = null;
+    episodes.reset();
+    conversations.reset();
     dialogues.renderSelection(null);
     if (inspectorEl) inspectorEl.hidden = true;
+    if (inspectorTitle) inspectorTitle.textContent = "";
+    if (inspectorBadges) clear(inspectorBadges);
     clear(inspectorBody);
     syncViewportInsets();
     if (typeof onNodeSelectionChange === "function") {
@@ -1304,8 +1316,13 @@ export function createGraphHudController({
     });
   }
 
+  function partialEpisode(node) {
+    return node.kind === "episode" && asOfTs !== null && node.updated_at > asOfTs;
+  }
+
   function openNodeInspector(node) {
     if (!inspectorEl || !inspectorBody || !node) return;
+    detailReq.cancel();
     if (window.innerWidth <= 760 && leftRail && leftRail.classList.contains("mobile-open")) {
       leftRail.classList.remove("mobile-open");
       const camLayers = document.getElementById("cam-layers");
@@ -1357,6 +1374,19 @@ export function createGraphHudController({
     }
 
     clear(inspectorBody);
+
+    inspectorEl.hidden = false;
+    const reading = episodes.render(node) || conversations.render(node);
+    if (reading || partialEpisode(node)) {
+      if (!reading) {
+        inspectorBody.append(el("p", { className: "et-note",
+          text: "当前时间早于归档结束时间，仅显示当时已有的会话原话。回到实时可查看完整摘要。" }));
+      }
+      dialogues.renderSelection(null);
+      syncViewportInsets();
+      onNodeSelectionChange?.(node.id);
+      return;
+    }
 
     // 1. Active Spotlight Search Score Breakdown (if matched!)
     if (searchHit && searchHit.result) {
@@ -1535,23 +1565,33 @@ export function createGraphHudController({
       const nbSec = el("div", { className: "ni-section" });
       nbSec.appendChild(el("div", { className: "ni-label", text: `星图关联节点 (${neighbors.length})` }));
       const list = el("div", { className: "ni-neighbor-list" });
-      for (const item of neighbors.slice(0, 14)) {
-        const km = KIND_META[item.node.kind] || KIND_META.fact;
-        list.appendChild(
-          el(
-            "button",
-            {
-              type: "button",
-              className: "ni-neighbor-btn",
-              onClick: () => jumpToNode(item.node.id),
-            },
-            el("span", { className: "kind-dot", style: { background: km.color } }),
-            el("span", { className: "ni-neighbor-title", text: truncateText(item.node.label, 24) }),
-            el("span", { className: "ni-neighbor-rel mono", text: item.relation })
-          )
-        );
+      let shown = 0;
+      const more = el("button", { type: "button", className: "btn btn-xs w-full" });
+      function appendPage() {
+        const page = neighbors.slice(shown, shown + 24);
+        for (const item of page) {
+          const km = KIND_META[item.node.kind] || KIND_META.fact;
+          list.appendChild(
+            el(
+              "button",
+              {
+                type: "button",
+                className: "ni-neighbor-btn",
+                onClick: () => jumpToNode(item.node.id),
+              },
+              el("span", { className: "kind-dot", style: { background: km.color } }),
+              el("span", { className: "ni-neighbor-title", text: truncateText(item.node.label, 24) }),
+              el("span", { className: "ni-neighbor-rel mono", text: item.relation })
+            )
+          );
+        }
+        shown += page.length;
+        more.hidden = shown === neighbors.length;
+        more.textContent = `显示更多关联（还剩 ${neighbors.length - shown} 条）`;
       }
-      nbSec.appendChild(list);
+      more.addEventListener("click", appendPage);
+      appendPage();
+      nbSec.append(list, more);
       inspectorBody.appendChild(nbSec);
     }
 
@@ -1565,6 +1605,39 @@ export function createGraphHudController({
   }
 
   function renderEventInspectorSection(node, container) {
+    if (node.meta?.compact) {
+      // Never retain a full transcript on every star. Request it only while selected.
+      const detail = el("div", { className: "ni-section" });
+      const notice = el("span", { className: "text-xs muted", role: "status" });
+      const retry = el("button", { type: "button", className: "btn btn-xs", text: "重试" });
+      detail.append(el("div", { className: "ni-content-text", text: node.preview }), notice, retry);
+      container.appendChild(detail);
+      const loadDetail = async () => {
+        const req = detailReq.begin();
+        notice.textContent = "正在加载完整原话…";
+        retry.hidden = true;
+        try {
+          const ev = await api.get(`/api/explore/events/${encodeURIComponent(node.raw_id)}`, null, {
+            signal: req.signal,
+          });
+          if (req.isStale() || currentNode !== node || !detail.isConnected) return;
+          if (ev.id !== node.raw_id || !ev.dialogue) throw new Error("未找到对应原话");
+          const fragment = document.createDocumentFragment();
+          renderEventInspectorSection({
+            ...node, meta: { ...node.meta, compact: false, dialogue: ev.dialogue },
+          }, fragment);
+          detail.replaceWith(fragment);
+          syncViewportInsets();
+        } catch (err) {
+          if (req.isStale() || isAbortError(err) || currentNode !== node) return;
+          notice.textContent = "完整原话暂未加载";
+          retry.hidden = false;
+        }
+      };
+      retry.addEventListener("click", loadDetail);
+      loadDetail();
+      return;
+    }
     const dlg = node.meta?.dialogue || {};
     const wrap = el("div", { className: "ni-section" });
     wrap.appendChild(
@@ -1690,10 +1763,12 @@ export function createGraphHudController({
       if (e.source === nodeId) peerId = e.target;
       else if (e.target === nodeId) peerId = e.source;
       if (!peerId || seen.has(peerId)) continue;
+      if (e.kind === "episode_thread" && !graph.isEdgeVisible(e)) continue;
       const peer = graph.nodeById.get(peerId);
       if (!peer || !graph.isNodeVisible(peer)) continue;
       seen.add(peerId);
       let relation = e.relation || e.kind;
+      if (e.kind === "next_turn") relation = e.target === nodeId ? "上一轮" : "下一轮";
       if (e.kind === "followup") {
         const prev = e.target === nodeId;
         relation = e.meta?.archived ? (prev ? "前次存档" : "后续存档") : (prev ? "上轮对话" : "后续对话");
@@ -1741,7 +1816,7 @@ export function createGraphHudController({
   function jumpToNode(nodeId) {
     eventReq.cancel();
     const node = graph.nodeById.get(nodeId);
-    if (nodeId.startsWith("event:") && graph.onlyIssues) {
+    if ((nodeId.startsWith("event:") || nodeId.startsWith("episode:") || nodeId.startsWith("conversation:")) && graph.onlyIssues) {
       graph.setOnlyIssues(false);
       activeLens = "custom";
       syncLensButtons();
@@ -1760,12 +1835,13 @@ export function createGraphHudController({
       showToast("未在当前星图中找到该节点", "info", 2000);
       return;
     }
-    if (asOfTs !== null && node.kind === "event" && node.created_at > asOfTs) {
+    if (asOfTs !== null && ["event","conversation"].includes(node.kind) && node.created_at > asOfTs) {
       showToast("该轮对话晚于当前回溯时间", "info");
       return;
     }
-    if (!visibleKinds.has(node.kind)) {
+    if (!visibleKinds.has(node.kind) || (node.kind === "conversation" && !visibleKinds.has("event"))) {
       visibleKinds.add(node.kind);
+      if (node.kind === "conversation") visibleKinds.add("event");
       graph.setVisibleKinds(visibleKinds);
       renderLayerFilters();
       updateGraphStats();
@@ -1808,6 +1884,8 @@ export function createGraphHudController({
   return {
     load,
     jumpToNode,
+    // Routes can open a drawer while keeping the same node selected. Its
+    // transcript is cancelled by changing or closing the node inspector.
     cancelPendingEvent: () => eventReq.cancel(),
     closeDialogueBrowser: () => dialogues.closeBrowser(true),
     focusFactById,
@@ -1826,6 +1904,8 @@ export function createGraphHudController({
         scaleReloadTimer = null;
       }
       constellationReq.cancel();
+      conversations.update([], null);
+      episodes.update([], null);
       dialogues.reset();
       constellationData = null;
       graph.clearSelection();

@@ -144,9 +144,14 @@
 
         <section id="dialogue-browser" class="hud-island dialogue-browser" aria-label="浏览对话链" hidden>
           <div class="dialogue-browser-header">
-            <strong>对话链</strong>
+            <strong>对话</strong>
             <span id="dialogue-count" aria-live="polite"></span>
             <button type="button" id="dialogue-browser-close" class="btn btn-icon btn-xs btn-ghost" aria-label="关闭对话链列表">×</button>
+          </div>
+          <div id="dialogue-modes" role="group" aria-label="对话链类型" hidden>
+            <button type="button" id="conversation-mode" aria-pressed="true">原话会话</button>
+            <button type="button" id="episode-mode" aria-pressed="false">跨归档</button>
+            <button type="button" id="followup-mode" aria-pressed="false">短句跟进</button>
           </div>
           <input type="search" id="dialogue-filter" aria-label="筛选对话链" placeholder="按原始问题或跟进内容筛选" autocomplete="off">
           <div id="dialogue-list" class="dialogue-list"></div>
@@ -272,92 +277,42 @@
             aria-controls="hud-scale-panel"
           >
             <span class="hud-scale-toggle-title">星图规模</span>
-            <span id="hud-scale-indicator" class="hud-scale-indicator" hidden aria-hidden="true">已调</span>
+            <span id="hud-scale-indicator" class="hud-scale-indicator">不限</span>
             <span id="hud-scale-caret" class="hud-scale-caret mono" aria-hidden="true">▼</span>
           </button>
           <div id="hud-scale-panel" class="hud-scale-panel" hidden>
-            <div class="hud-scale-sliders">
-              <div class="hud-scale-row">
-                <div class="hud-scale-row-head">
-                  <label for="scale-max-facts" class="hud-scale-label">语义事实</label>
-                  <output id="scale-max-facts-val" for="scale-max-facts" class="hud-scale-val mono">220</output>
-                </div>
-                <input
-                  id="scale-max-facts"
-                  type="range"
-                  min="10"
-                  max="400"
-                  step="10"
-                  value="220"
-                  class="hud-scale-slider"
-                  aria-label="最大语义事实节点数"
-                >
-              </div>
-              <div class="hud-scale-row">
-                <div class="hud-scale-row-head">
-                  <label for="scale-max-events" class="hud-scale-label">原话证据</label>
-                  <output id="scale-max-events-val" for="scale-max-events" class="hud-scale-val mono">80</output>
-                </div>
-                <input
-                  id="scale-max-events"
-                  type="range"
-                  min="10"
-                  max="200"
-                  step="5"
-                  value="80"
-                  class="hud-scale-slider"
-                  aria-label="最大原话证据节点数"
-                >
-              </div>
-              <div class="hud-scale-row">
-                <div class="hud-scale-row-head">
-                  <label for="scale-max-episodes" class="hud-scale-label">情景归档</label>
-                  <output id="scale-max-episodes-val" for="scale-max-episodes" class="hud-scale-val mono">40</output>
-                </div>
-                <input
-                  id="scale-max-episodes"
-                  type="range"
-                  min="5"
-                  max="100"
-                  step="5"
-                  value="40"
-                  class="hud-scale-slider"
-                  aria-label="最大情景归档节点数"
-                >
-              </div>
-              <div class="hud-scale-row">
-                <div class="hud-scale-row-head">
-                  <label for="scale-max-notebook" class="hud-scale-label">小本本</label>
-                  <output id="scale-max-notebook-val" for="scale-max-notebook" class="hud-scale-val mono">30</output>
-                </div>
-                <input
-                  id="scale-max-notebook"
-                  type="range"
-                  min="5"
-                  max="100"
-                  step="5"
-                  value="30"
-                  class="hud-scale-slider"
-                  aria-label="最大小本本节点数"
-                >
-              </div>
-              <div class="hud-scale-row">
-                <div class="hud-scale-row-head">
-                  <label for="scale-max-notes" class="hud-scale-label">笔记文档</label>
-                  <output id="scale-max-notes-val" for="scale-max-notes" class="hud-scale-val mono">30</output>
-                </div>
-                <input
-                  id="scale-max-notes"
-                  type="range"
-                  min="5"
-                  max="100"
-                  step="5"
-                  value="30"
-                  class="hud-scale-slider"
-                  aria-label="最大笔记文档节点数"
-                >
-              </div>
+            <div class="hud-scale-modes" role="group" aria-label="星图加载范围">
+              <button id="scale-all" type="button" aria-pressed="true">不限</button>
+              <button id="scale-custom" type="button" aria-pressed="false" aria-controls="scale-fields">按层设置</button>
             </div>
+            <div id="scale-fields" class="hud-scale-fields" hidden>
+              <span class="hud-scale-hint">留空加载该层全部节点</span>
+              <label class="hud-scale-row" for="scale-max-facts">
+                <span>语义事实</span>
+                <input id="scale-max-facts" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="语义事实数量，留空加载全部">
+              </label>
+              <label class="hud-scale-row" for="scale-max-events">
+                <span>原话证据</span>
+                <input id="scale-max-events" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="原话证据数量，留空加载全部">
+              </label>
+              <label class="hud-scale-row" for="scale-max-episodes">
+                <span>情景归档</span>
+                <input id="scale-max-episodes" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="情景归档数量，留空加载全部">
+              </label>
+              <label class="hud-scale-row" for="scale-max-notebook">
+                <span>小本本</span>
+                <input id="scale-max-notebook" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="小本本数量，留空加载全部">
+              </label>
+              <label class="hud-scale-row" for="scale-max-notes">
+                <span>笔记文档</span>
+                <input id="scale-max-notes" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="笔记文档数量，留空加载全部">
+              </label>
+              <label class="hud-scale-row" for="scale-max-sessions">
+                <span>独立会话</span>
+                <input id="scale-max-sessions" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="独立会话数量，留空加载全部">
+              </label>
+            </div>
+            <span id="scale-status" class="hud-scale-hint" role="status"></span>
             <label class="check-toggle hud-scale-check" for="scale-include-superseded">
               <input id="scale-include-superseded" type="checkbox" checked>
               <span>包含已过时事实</span>

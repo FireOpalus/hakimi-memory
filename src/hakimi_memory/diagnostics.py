@@ -6,6 +6,7 @@ import re
 import sqlite3
 import time
 import unicodedata
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from .config import (
     LEGACY_FROZEN_DRIVE_FOLDER_NAME,
     source_badge_for,
 )
+from .storage.episode_threads import EpisodeThreads
 from .storage.owner_events import _bump_cursor
 from .storage.session_store import RECENT_SLICE_WINDOW_DAYS, RECENT_SLICE_WINDOW_SECONDS
 from .storage.sqlite_util import open_sqlite
@@ -1915,15 +1917,36 @@ class MemoryDiagnostics:
         self,
         *,
         include_superseded: bool = True,
-        max_facts: int = 200,
-        max_events: int = 80,
-        max_episodes: int = 40,
-        max_notebook: int = 30,
-        max_notes: int = 30,
-        max_sessions: int = 30,
+        max_facts: int | None = None,
+        max_events: int | None = None,
+        max_episodes: int | None = None,
+        max_notebook: int | None = None,
+        max_notes: int | None = None,
+        max_sessions: int | None = None,
+        compact_events: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """Build a unified, checkup-annotated multi-zone constellation graph."""
+        """Load every eligible node by default. Explicit limits apply only to that layer."""
+        limits = {
+            "facts": max_facts,
+            "events": max_events,
+            "episodes": max_episodes,
+            "notebook": max_notebook,
+            "notes": max_notes,
+            "sessions": max_sessions,
+        }
+        if any(n is not None and (type(n) is not int or n < 1) for n in limits.values()):
+            raise ValueError("Graph limits must be positive integers or None")
+        truncated = dict.fromkeys(limits, False)
+
+        def window[T](layer: str, rows: Iterable[T]) -> Iterator[T]:
+            limit = limits[layer]
+            for i, row in enumerate(rows):
+                if limit is not None and i >= limit:
+                    truncated[layer] = True
+                    break
+                yield row
+
         self.owner.initialize()
         self.world.initialize()
         ts = float(self.owner._now() if now is None else now)
@@ -2033,7 +2056,6 @@ class MemoryDiagnostics:
         edges: list[dict[str, Any]] = []
         seen_edges: set[tuple[str, str, str]] = set()
         timestamps: list[float] = []
-        truncated = {"facts": False, "events": False, "episodes": False}
 
         def _track_ts(val: Any) -> None:
             try:
@@ -2074,13 +2096,6 @@ class MemoryDiagnostics:
                 }
             )
 
-        fact_limit = max(10, min(int(max_facts), 400))
-        event_limit = max(10, min(int(max_events), 200))
-        ep_limit = max(5, min(int(max_episodes), 100))
-        nb_limit = max(5, min(int(max_notebook), 100))
-        note_limit = max(5, min(int(max_notes), 100))
-        sess_limit = max(5, min(int(max_sessions), 80))
-
         entity_label_by_norm: dict[str, str] = {}
         entity_fact_ids: dict[str, list[str]] = {}
         fact_tag_index: dict[str, list[tuple[int, str]]] = {}
@@ -2089,18 +2104,16 @@ class MemoryDiagnostics:
 
         conn = self.owner._connect(readonly=True)
         try:
+            conn.execute("BEGIN")
             # 1. Layer 2 Semantic Facts
-            all_fact_rows = conn.execute(
-                "SELECT * FROM semantic_facts ORDER BY heat DESC, updated_at DESC"
-            ).fetchall()
+            fact_rows = conn.execute(
+                "SELECT * FROM semantic_facts WHERE ? OR superseded_by IS NULL "
+                "ORDER BY heat DESC, updated_at DESC",
+                (include_superseded,),
+            )
             kept_facts: list[dict[str, Any]] = []
-            for row in all_fact_rows:
+            for row in window("facts", fact_rows):
                 fact, _ = self.owner._decode_fact_row(conn, row, ts=ts)
-                if not include_superseded and fact["superseded_by"] is not None:
-                    continue
-                if len(kept_facts) >= fact_limit:
-                    truncated["facts"] = True
-                    break
                 kept_facts.append(fact)
 
             kept_fact_ids = {f["id"] for f in kept_facts}
@@ -2148,14 +2161,15 @@ class MemoryDiagnostics:
 
             # 2. Entities connected to kept facts
             if kept_fact_ids:
-                ph = ",".join("?" for _ in kept_fact_ids)
+                # A placeholder per ID (twice for links) exceeds SQLite's variable limit
+                # on large graphs. Stream the indices and filter before decryption.
                 ent_rows = conn.execute(
-                    f"SELECT fact_id, entity_norm, entity_label FROM fact_entities "
-                    f"WHERE fact_id IN ({ph})",
-                    tuple(kept_fact_ids),
-                ).fetchall()
+                    "SELECT fact_id, entity_norm, entity_label FROM fact_entities"
+                )
                 for er in ent_rows:
                     fid = str(er["fact_id"])
+                    if fid not in kept_fact_ids:
+                        continue
                     enorm = str(er["entity_norm"])
                     enid = f"entity:{enorm[:16]}"
                     if enorm not in entity_label_by_norm:
@@ -2216,12 +2230,10 @@ class MemoryDiagnostics:
                     }
 
                 # Explicit fact_links between kept facts
-                link_rows = conn.execute(
-                    f"SELECT src_id, dst_id, relation, weight FROM fact_links "
-                    f"WHERE src_id IN ({ph}) AND dst_id IN ({ph})",
-                    tuple(kept_fact_ids) + tuple(kept_fact_ids),
-                ).fetchall()
+                link_rows = conn.execute("SELECT src_id, dst_id, relation, weight FROM fact_links")
                 for lr in link_rows:
+                    if lr["src_id"] not in kept_fact_ids or lr["dst_id"] not in kept_fact_ids:
+                        continue
                     src_f = f"fact:{lr['src_id']}"
                     dst_f = f"fact:{lr['dst_id']}"
                     rel = str(lr["relation"] or "relates")
@@ -2249,11 +2261,12 @@ class MemoryDiagnostics:
                     )
 
             # 3. Layer 2 Episodes
-            ep_rows = conn.execute("SELECT * FROM episodes ORDER BY end_ts DESC").fetchall()
-            if len(ep_rows) > ep_limit:
-                truncated["episodes"] = True
-            for er in ep_rows[:ep_limit]:
+            paths = EpisodeThreads(conn, self.owner, ts)
+            visible_episodes: set[str] = set()
+            ep_rows = conn.execute("SELECT * FROM episodes ORDER BY end_ts DESC")
+            for er in window("episodes", ep_rows):
                 ep = self.owner._decode_episode_row(conn, er, include_events=False)
+                visible_episodes.add(ep["id"])
                 eid = f"episode:{ep['id']}"
                 _track_ts(ep["start_ts"])
                 _track_ts(ep["end_ts"])
@@ -2292,29 +2305,29 @@ class MemoryDiagnostics:
                     },
                 }
 
-            # 4. Layer 0 Events (prioritize referenced events + most recent)
-            ev_rows = conn.execute(
-                "SELECT * FROM events ORDER BY timestamp_utc DESC, seq DESC"
-            ).fetchall()
-            if len(ev_rows) > event_limit:
-                truncated["events"] = True
-            selected_ev_rows: list[sqlite3.Row] = []
-            seen_ev_ids: set[str] = set()
-            for r in ev_rows:
-                rid = str(r["id"])
-                if rid in referenced_event_ids and len(selected_ev_rows) < event_limit:
-                    selected_ev_rows.append(r)
-                    seen_ev_ids.add(rid)
-            for r in ev_rows:
-                if len(selected_ev_rows) >= event_limit:
-                    break
-                rid = str(r["id"])
-                if rid not in seen_ev_ids:
-                    selected_ev_rows.append(r)
-                    seen_ev_ids.add(rid)
+            # 4. Stream full history. A finite window prefers referenced, then recent turns.
+            def event_rows() -> Iterator[sqlite3.Row]:
+                if max_events is None:
+                    yield from conn.execute(
+                        "SELECT * FROM events ORDER BY timestamp_utc DESC, seq DESC"
+                    )
+                    return
+                ids = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT id FROM events ORDER BY timestamp_utc DESC, seq DESC"
+                    )
+                ]
+                ids.sort(key=lambda eid: eid not in referenced_event_ids)
+                for eid in window("events", ids):
+                    yield conn.execute("SELECT * FROM events WHERE id=?", (eid,)).fetchone()
 
-            for r in selected_ev_rows:
-                ev = self.owner._decode_event_row(conn, r, include_amendments=True)
+            amendments = dict(
+                conn.execute("SELECT event_id, COUNT(*) FROM event_amendments GROUP BY event_id")
+            )
+            for r in event_rows():
+                ev = self.owner._decode_event_row(conn, r, include_amendments=False)
+                paths.add(ev)
                 evid = f"event:{ev['id']}"
                 _track_ts(ev["timestamp_epoch"])
                 user_txt = str(ev["dialogue"].get("user") or "").strip()
@@ -2328,7 +2341,7 @@ class MemoryDiagnostics:
                     "label": short_lbl,
                     "subtitle": f"{ev['source_badge']} · #{ev['seq']} · {ev['archive_state']}",
                     "preview": f"BOISER: {user_txt[:140]}\n哈基米: {asst_txt[:140]}",
-                    "text": user_txt,
+                    "text": user_txt[:140] if compact_events else user_txt,
                     "category": ev["archive_state"],
                     "source": ev["source_client"],
                     "source_badge": ev["source_badge"],
@@ -2349,10 +2362,79 @@ class MemoryDiagnostics:
                         "seq": ev["seq"],
                         "timestamp_iso": ev.get("timestamp") or _iso_utc(ev["timestamp_epoch"]),
                         "archive_state": ev["archive_state"],
-                        "amendments_count": len(ev["amendments"]),
-                        "dialogue": ev["dialogue"],
+                        "amendments_count": amendments.get(ev["id"], 0),
+                        **({"compact": True} if compact_events else {"dialogue": ev["dialogue"]}),
                     },
                 }
+
+            # A window only changes rendered nodes. Resolve the remaining archive evidence
+            # in this same snapshot, so a hidden middle segment never becomes a shortcut.
+            if truncated["events"]:
+                paths.complete_window(conn, nodes_map)
+            episode_threads, thread_edges = paths.project(visible_episodes)
+            for edge in thread_edges:
+                _add_edge(**edge)
+
+            # Each private conversation anchors its contiguous runs. The remaining
+            # links go from one original turn to the next, never through a summary.
+            conversations = paths.conversations(nodes_map)
+            for convo in conversations:
+                members = convo["turns"]
+                hub = f"conversation:{convo['id']}"
+                first = min(members, key=lambda t: t["created_at"])
+                root = nodes_map[f"event:{first['id']}"]
+                nodes_map[hub] = {
+                    "id": hub,
+                    "raw_id": convo["id"],
+                    "kind": "conversation",
+                    "zone": 2,
+                    "label": root["label"],
+                    "subtitle": f"{convo['source_badge']} · 原话会话",
+                    "preview": root["preview"],
+                    "text": root["text"],
+                    "category": "conversation",
+                    "source": root["source"],
+                    "source_badge": convo["source_badge"],
+                    "tags": [],
+                    "entities": [],
+                    "heat": 4,
+                    "pinned": False,
+                    "vector_kind": "none",
+                    "created_at": first["created_at"],
+                    "valid_from": first["created_at"],
+                    "updated_at": max(m["created_at"] for m in members),
+                    "valid_until": None,
+                    "superseded_by": None,
+                    "is_active": True,
+                    "evidence_event_ids": [],
+                    "issues": [],
+                    "meta": {"order": convo["order"], "turn_count": len(members)},
+                }
+                for i, member in enumerate(members):
+                    target = f"event:{member['id']}"
+                    nodes_map[target]["meta"].update(
+                        conversation_key=convo["id"],
+                        conversation_index=i,
+                    )
+                    if member["linked"]:
+                        _add_edge(
+                            f"event:{members[i - 1]['id']}",
+                            target,
+                            "next_turn",
+                            "下一轮" if convo["order"] == "steps" else "时间相邻",
+                            0.66,
+                            directed=True,
+                            meta={"conversation_key": convo["id"]},
+                        )
+                    else:
+                        _add_edge(
+                            hub,
+                            target,
+                            "conversation_start",
+                            "会话片段",
+                            0.76,
+                            meta={"conversation_key": convo["id"]},
+                        )
 
             # Link facts & episodes -> kept Layer 0 events
             for fact in kept_facts:
@@ -2413,7 +2495,7 @@ class MemoryDiagnostics:
                 if linked >= 2:
                     break
 
-        for nb in self.owner.list_notebook_entries()[:nb_limit]:
+        for nb in window("notebook", self.owner.list_notebook_entries()):
             nbid = f"notebook:{nb['id']}"
             _track_ts(nb["created_at"])
             _track_ts(nb["updated_at"])
@@ -2451,7 +2533,7 @@ class MemoryDiagnostics:
             }
             _bridge_by_tags(nbid, list(nb.get("tags") or ()))
 
-        for doc in self.owner.list_note_docs()[:note_limit]:
+        for doc in window("notes", self.owner.list_note_docs()):
             docid = f"note:{doc['slug']}"
             _track_ts(doc["created_at"])
             _track_ts(doc["updated_at"])
@@ -2485,9 +2567,10 @@ class MemoryDiagnostics:
             _bridge_by_tags(docid, list(doc.get("tags") or ()))
 
         # 6. Zone 1 Isolated Sessions (outer-orbit isolated nodes)
-        for sess in self.sessions.list_sessions(
+        sessions = self.sessions.list_sessions(
             now=ts, recent_window_seconds=RECENT_SLICE_WINDOW_SECONDS
-        )[:sess_limit]:
+        )
+        for sess in window("sessions", sessions):
             scope = str(sess["scope"])
             shash = str(sess.get("scope_hash") or scope)
             sid = f"session:{shash[:16]}"
@@ -2613,6 +2696,8 @@ class MemoryDiagnostics:
             "nodes": list(nodes_map.values()),
             "edges": edges,
             "dialogue_turns": dialogue,
+            "episode_threads": episode_threads,
+            "conversations": conversations,
             "duplicate_pairs": duplicate_pairs,
             "truncated": truncated,
         }

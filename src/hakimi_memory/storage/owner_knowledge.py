@@ -6,11 +6,13 @@ import hashlib
 import math
 import sqlite3
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import closing, contextmanager
 from datetime import datetime
 from typing import Any
 
 from ..auth import SAFE_SLUG_RE, ApiError, sanitize_text
+from ..entities import EntityOrigin
 from ..vault import Vault, hash_vector_192, is_semantic_blob, seal_vector_blob, try_open_vector_blob
 from .owner_events import _bump_cursor
 
@@ -649,6 +651,30 @@ class OwnerKnowledgeMixin:
     # Layer 2: Bi-temporal Semantic Facts + 1-Hop Entity Graph
     # ------------------------------------------------------------------
 
+    def _index_fact_entities(
+        self, conn: sqlite3.Connection, fact_id: str, labels: Sequence[str]
+    ) -> None:
+        for label in labels:
+            norm = self.vault.digest("owner-memory-entity", label.lower().strip())
+            sealed = self.vault.seal(f"owner-memory:ent:{fact_id}:{norm}", label)
+            conn.execute(
+                "INSERT OR REPLACE INTO fact_entities(fact_id, entity_norm, entity_label) "
+                "VALUES (?,?,?)",
+                (fact_id, norm, sealed),
+            )
+
+    @contextmanager
+    def _fact_transaction(self, current: sqlite3.Connection | None) -> Iterator[sqlite3.Connection]:
+        if current is not None:
+            if not current.in_transaction:
+                raise ValueError("missing_fact_transaction")
+            yield current
+        else:
+            with self._lock, closing(self._connect()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn
+                _bump_cursor(conn)
+
     def record_fact(
         self,
         *,
@@ -658,6 +684,7 @@ class OwnerKnowledgeMixin:
         category: str = "event",
         tags: Sequence[str] = (),
         entities: Sequence[str] = (),
+        entity_origins: dict[str, EntityOrigin] | None = None,
         links: Sequence[dict[str, Any]] = (),
         evidence_event_ids: Sequence[str] = (),
         valid_from: float | None = None,
@@ -672,6 +699,7 @@ class OwnerKnowledgeMixin:
         heat_override: int | None = None,
         created_at_override: float | None = None,
         superseded_by_override: str | None = None,
+        _transaction: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         """OwnerMemoryStore.record() parity with bi-temporal history, 1-hop graph & evidence."""
         self._ensure_initialized()
@@ -739,153 +767,141 @@ class OwnerKnowledgeMixin:
             dk_digest = None
         superseding = bool(sup_topic_digest or (supersede_id and supersede_id.strip()))
 
-        with self._lock:  # type: ignore[attr-defined]
-            conn = self._connect(readonly=False)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                existing_id: str | None = None
-                existing_heat = 1
-                if dk_digest is not None:
-                    row = conn.execute(
-                        "SELECT id, heat FROM semantic_facts WHERE dedupe_key=?", (dk_digest,)
-                    ).fetchone()
-                    if row is not None:
-                        if superseding:
-                            conn.execute(
-                                "UPDATE semantic_facts SET dedupe_key=NULL WHERE id=?", (row["id"],)
-                            )
-                        else:
-                            existing_id = str(row["id"])
-                            existing_heat = min(100, int(row["heat"]) + 1)
-
-                eid = existing_id or (fact_id.strip() if fact_id else f"om_{uuid.uuid4().hex[:20]}")
-                eff_heat = int(heat_override) if heat_override is not None else existing_heat
-                eff_created = float(created_at_override) if created_at_override is not None else ts
-                payload_obj = {
-                    "source": clean_source,
-                    "category": clean_cat,
-                    "topic": clean_topic,
-                    "text": clean_body,
-                    "tags": clean_tags,
-                    "entities": clean_entities,
-                }
-                payload_blob = self.vault.seal(f"owner-memory:e:{eid}", payload_obj)
-                vector_blob = seal_vector_blob(self.vault, f"owner-memory:v:{eid}", raw_vec)
-
-                if existing_id is not None:
-                    conn.execute(
-                        "UPDATE semantic_facts SET source=?, category=?, "
-                        "topic_digest=?, payload_blob=?, vector_blob=?, vector_kind=?, "
-                        "heat=?, updated_at=?, valid_from=?, valid_until=?, "
-                        "superseded_by=NULL WHERE id=?",
-                        (
-                            clean_source,
-                            clean_cat,
-                            topic_digest,
-                            payload_blob,
-                            vector_blob,
-                            vkind,
-                            eff_heat,
-                            ts,
-                            v_from,
-                            v_until,
-                            eid,
-                        ),
-                    )
-                    conn.execute("DELETE FROM fact_entities WHERE fact_id=?", (eid,))
-                    created = False
-                else:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO semantic_facts("
-                        "id, dedupe_key, source, category, topic_digest, payload_blob, "
-                        "vector_blob, vector_kind, heat, created_at, updated_at, "
-                        "valid_from, valid_until, superseded_by"
-                        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            eid,
-                            dk_digest,
-                            clean_source,
-                            clean_cat,
-                            topic_digest,
-                            payload_blob,
-                            vector_blob,
-                            vkind,
-                            eff_heat,
-                            eff_created,
-                            ts,
-                            v_from,
-                            v_until,
-                            superseded_by_override,
-                        ),
-                    )
-                    created = True
-
-                superseded_ids: list[str] = []
-                if sup_topic_digest is not None:
-                    old_rows = conn.execute(
-                        "SELECT id FROM semantic_facts "
-                        "WHERE topic_digest=? AND id!=? AND superseded_by IS NULL",
-                        (sup_topic_digest, eid),
-                    ).fetchall()
-                    for old_r in old_rows:
-                        oid = str(old_r["id"])
-                        superseded_ids.append(oid)
+        with self._fact_transaction(_transaction) as conn:
+            existing_id: str | None = None
+            existing_heat = 1
+            if dk_digest is not None:
+                row = conn.execute(
+                    "SELECT id, heat FROM semantic_facts WHERE dedupe_key=?", (dk_digest,)
+                ).fetchone()
+                if row is not None:
+                    if superseding:
                         conn.execute(
-                            "UPDATE semantic_facts SET superseded_by=?, "
-                            "valid_until=CASE WHEN valid_until IS NULL OR valid_until>? "
-                            "THEN ? ELSE valid_until END, "
-                            "updated_at=? WHERE id=?",
-                            (eid, ts, ts, ts, oid),
+                            "UPDATE semantic_facts SET dedupe_key=NULL WHERE id=?", (row["id"],)
                         )
-                if supersede_id and supersede_id.strip() and supersede_id.strip() != eid:
-                    sid = supersede_id.strip()[:64]
-                    cur = conn.execute(
+                    else:
+                        existing_id = str(row["id"])
+                        existing_heat = min(100, int(row["heat"]) + 1)
+
+            eid = existing_id or (fact_id.strip() if fact_id else f"om_{uuid.uuid4().hex[:20]}")
+            eff_heat = int(heat_override) if heat_override is not None else existing_heat
+            eff_created = float(created_at_override) if created_at_override is not None else ts
+            payload_obj = {
+                "source": clean_source,
+                "category": clean_cat,
+                "topic": clean_topic,
+                "text": clean_body,
+                "tags": clean_tags,
+                "entities": clean_entities,
+            }
+            if entity_origins:
+                payload_obj["entity_origins"] = {
+                    name: entity_origins[name] for name in clean_entities if name in entity_origins
+                }
+            payload_blob = self.vault.seal(f"owner-memory:e:{eid}", payload_obj)
+            vector_blob = seal_vector_blob(self.vault, f"owner-memory:v:{eid}", raw_vec)
+
+            if existing_id is not None:
+                conn.execute(
+                    "UPDATE semantic_facts SET source=?, category=?, "
+                    "topic_digest=?, payload_blob=?, vector_blob=?, vector_kind=?, "
+                    "heat=?, updated_at=?, valid_from=?, valid_until=?, "
+                    "superseded_by=NULL WHERE id=?",
+                    (
+                        clean_source,
+                        clean_cat,
+                        topic_digest,
+                        payload_blob,
+                        vector_blob,
+                        vkind,
+                        eff_heat,
+                        ts,
+                        v_from,
+                        v_until,
+                        eid,
+                    ),
+                )
+                conn.execute("DELETE FROM fact_entities WHERE fact_id=?", (eid,))
+                created = False
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO semantic_facts("
+                    "id, dedupe_key, source, category, topic_digest, payload_blob, "
+                    "vector_blob, vector_kind, heat, created_at, updated_at, "
+                    "valid_from, valid_until, superseded_by"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        eid,
+                        dk_digest,
+                        clean_source,
+                        clean_cat,
+                        topic_digest,
+                        payload_blob,
+                        vector_blob,
+                        vkind,
+                        eff_heat,
+                        eff_created,
+                        ts,
+                        v_from,
+                        v_until,
+                        superseded_by_override,
+                    ),
+                )
+                created = True
+
+            superseded_ids: list[str] = []
+            if sup_topic_digest is not None:
+                old_rows = conn.execute(
+                    "SELECT id FROM semantic_facts "
+                    "WHERE topic_digest=? AND id!=? AND superseded_by IS NULL",
+                    (sup_topic_digest, eid),
+                ).fetchall()
+                for old_r in old_rows:
+                    oid = str(old_r["id"])
+                    superseded_ids.append(oid)
+                    conn.execute(
                         "UPDATE semantic_facts SET superseded_by=?, "
                         "valid_until=CASE WHEN valid_until IS NULL OR valid_until>? "
                         "THEN ? ELSE valid_until END, "
-                        "updated_at=? WHERE id=? AND superseded_by IS NULL",
-                        (eid, ts, ts, ts, sid),
+                        "updated_at=? WHERE id=?",
+                        (eid, ts, ts, ts, oid),
                     )
-                    if cur.rowcount:
-                        superseded_ids.append(sid)
+            if supersede_id and supersede_id.strip() and supersede_id.strip() != eid:
+                sid = supersede_id.strip()[:64]
+                cur = conn.execute(
+                    "UPDATE semantic_facts SET superseded_by=?, "
+                    "valid_until=CASE WHEN valid_until IS NULL OR valid_until>? "
+                    "THEN ? ELSE valid_until END, "
+                    "updated_at=? WHERE id=? AND superseded_by IS NULL",
+                    (eid, ts, ts, ts, sid),
+                )
+                if cur.rowcount:
+                    superseded_ids.append(sid)
 
-                for ent_label in clean_entities:
-                    enorm = self.vault.digest("owner-memory-entity", ent_label.lower().strip())
-                    esealed = self.vault.seal(f"owner-memory:ent:{eid}:{enorm}", ent_label)
-                    conn.execute(
-                        "INSERT OR REPLACE INTO fact_entities(fact_id, entity_norm, entity_label) "
-                        "VALUES (?,?,?)",
-                        (eid, enorm, esealed),
-                    )
-                for dst, rel, w in clean_links:
-                    if dst != eid:
-                        conn.execute(
-                            "INSERT OR REPLACE INTO fact_links("
-                            "src_id, dst_id, relation, weight, created_at) "
-                            "VALUES (?,?,?,?,?)",
-                            (eid, dst, rel, w, ts),
-                        )
-                for oid in superseded_ids:
+            self._index_fact_entities(conn, eid, clean_entities)
+            for dst, rel, w in clean_links:
+                if dst != eid:
                     conn.execute(
                         "INSERT OR REPLACE INTO fact_links("
                         "src_id, dst_id, relation, weight, created_at) "
                         "VALUES (?,?,?,?,?)",
-                        (eid, oid, "supersedes", 1.0, ts),
+                        (eid, dst, rel, w, ts),
                     )
-                for ev_id in dict.fromkeys(evidence_event_ids):
-                    if str(ev_id).strip():
-                        conn.execute(
-                            "INSERT OR IGNORE INTO fact_evidence(fact_id, event_id) VALUES (?,?)",
-                            (eid, str(ev_id).strip()),
-                        )
-                _bump_cursor(conn)
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-        self._on_mutation("facts", eid)
+            for oid in superseded_ids:
+                conn.execute(
+                    "INSERT OR REPLACE INTO fact_links("
+                    "src_id, dst_id, relation, weight, created_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (eid, oid, "supersedes", 1.0, ts),
+                )
+            for ev_id in dict.fromkeys(evidence_event_ids):
+                if str(ev_id).strip():
+                    conn.execute(
+                        "INSERT OR IGNORE INTO fact_evidence(fact_id, event_id) VALUES (?,?)",
+                        (eid, str(ev_id).strip()),
+                    )
+        if _transaction is None:
+            self._on_mutation("facts", eid)
         return {
             "id": eid,
             "superseded_ids": superseded_ids,
@@ -919,6 +935,7 @@ class OwnerKnowledgeMixin:
             "text": str(data.get("text") or ""),
             "tags": list(data.get("tags") or []),
             "entities": list(data.get("entities") or []),
+            "entity_origins": dict(data.get("entity_origins") or {}),
             "vector_kind": "semantic" if is_semantic_blob(raw_vec) else "legacy_hash",
             "heat": int(row["heat"]),
             "created_at": float(row["created_at"]),

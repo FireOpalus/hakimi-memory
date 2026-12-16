@@ -121,11 +121,14 @@ class Settings(BaseSettings):
     embedding_model: str = Field(default="gemini-embedding-001")
     embedding_dim: int = Field(default=768, ge=64, le=3072)
     agy_index_enabled: bool = Field(default=False)
+    # Zone 2 only. Explicit names and their approved alternate spellings.
+    owner_entity_aliases: dict[str, list[str]] = Field(default_factory=dict)
 
     # Archival & background workers
     background_workers_enabled: bool = Field(default=True)
     archive_threshold: int = Field(default=40, ge=4, le=500)
     archive_batch_size: int = Field(default=20, ge=2, le=200)
+    conversation_summary_turns: int = Field(default=60, ge=0, le=1000)
     embed_poll_seconds: float = Field(default=15.0, ge=1.0, le=3600.0)
     archive_poll_seconds: float = Field(default=30.0, ge=2.0, le=3600.0)
 
