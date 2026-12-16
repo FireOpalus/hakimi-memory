@@ -97,6 +97,7 @@ def test_event_slot_bounds():
 def test_frozen_trial_does_not_inherit_production_slots(tmp_path, settings):
     settings.recall_event_slots = 1
     assert variant_config(settings, tmp_path).recall_event_slots == 0
+    assert variant_config(settings, tmp_path).episodes_enabled
     assert settings.recall_event_slots == 1
 
 
@@ -221,3 +222,13 @@ async def test_events_use_their_own_parent_vector_window(search):
     mixed = (await search.recall("", **kw))["items"]
     assert identify(mixed[-2:]) == identify(expected[:2])
     assert search.embedder.calls == 0
+
+
+def test_lexical_rank_credit_fades_smoothly_at_the_shared_boundary():
+    from hakimi_memory.retrieval import CHANNEL_LIMIT, _fts_rrf
+
+    values = [_fts_rrf(rank) for rank in range(CHANNEL_LIMIT + 1)]
+    assert values[0] == 1 / 60
+    assert values[-1] == _fts_rrf(CHANNEL_LIMIT + 1) == 0
+    assert all(a > b for a, b in zip(values[:-1], values[1:], strict=True))
+    assert 2.7 * values[-2] < 0.0001

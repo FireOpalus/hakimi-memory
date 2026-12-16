@@ -924,7 +924,7 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
             for r in conn.execute(
                 "SELECT id, period, payload_blob FROM episodes WHERE vector_kind!='semantic' "
                 "ORDER BY end_ts DESC LIMIT ?",
-                (rem,),
+                (rem if self.s.episodes_enabled else 0,),
             ).fetchall():
                 data = self.vault.open(f"owner:episode:{r['id']}", r["payload_blob"])
                 txt = " ".join(

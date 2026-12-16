@@ -19,7 +19,7 @@ from typing import Any
 
 from hakimi_memory.config import Settings
 from hakimi_memory.vault import Vault
-from scripts.assess_entity_rebuild import conversations
+from scripts.assess_entity_rebuild import AUTO, conversations
 from scripts.compare_raw_history import VARIANTS, copy_service, groups_of_origin, target_dir
 from scripts.embed_trial_facts import QUERY, QUERY_CONTEXT, key, load_vectors
 from scripts.raw_trial_checks import evaluate, pack, schema
@@ -208,11 +208,7 @@ async def probe(svc, case: JSON, vector: bytes, when: float) -> JSON:
         result[scope] = find(items, case["target"])
         result[scope + "_order"] = [i["id"] for i in items]
         if scope == "facts":
-            top = [
-                i["id"]
-                for i in items[:3]
-                if i.get("source", "").startswith(("episode:", "events:raw_"))
-            ]
+            top = [i["id"] for i in items[:3] if i.get("source", "").startswith(AUTO)]
     result["candidates"] = top
     return result
 

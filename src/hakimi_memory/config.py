@@ -130,7 +130,7 @@ class Settings(BaseSettings):
     background_workers_enabled: bool = Field(default=True)
     archive_threshold: int = Field(default=40, ge=4, le=500)
     archive_batch_size: int = Field(default=20, ge=2, le=200)
-    conversation_summary_turns: int = Field(default=60, ge=0, le=1000)
+    conversation_summary_turns: int = Field(default=0, ge=0, le=1000)
     embed_poll_seconds: float = Field(default=15.0, ge=1.0, le=3600.0)
     archive_poll_seconds: float = Field(default=30.0, ge=2.0, le=3600.0)
 
@@ -148,6 +148,11 @@ class Settings(BaseSettings):
     gdrive_backup_interval_seconds: float = Field(default=86400.0, ge=300.0)
     local_export_dir: Path | None = Field(default=None)
     local_backup_dir: Path | None = Field(default=None)
+
+    @property
+    def episodes_enabled(self) -> bool:
+        """Compatibility for installations that explicitly retain saved summaries."""
+        return self.conversation_summary_turns > 0
 
     @property
     def tz(self) -> ZoneInfo:

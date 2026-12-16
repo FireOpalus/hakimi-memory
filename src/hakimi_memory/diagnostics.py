@@ -2261,9 +2261,13 @@ class MemoryDiagnostics:
                     )
 
             # 3. Layer 2 Episodes
-            paths = EpisodeThreads(conn, self.owner, ts)
+            paths = EpisodeThreads(conn, self.owner, ts, episodes=self.s.episodes_enabled)
             visible_episodes: set[str] = set()
-            ep_rows = conn.execute("SELECT * FROM episodes ORDER BY end_ts DESC")
+            ep_rows = (
+                conn.execute("SELECT * FROM episodes ORDER BY end_ts DESC")
+                if self.s.episodes_enabled
+                else ()
+            )
             for er in window("episodes", ep_rows):
                 ep = self.owner._decode_episode_row(conn, er, include_events=False)
                 visible_episodes.add(ep["id"])
@@ -2371,7 +2375,9 @@ class MemoryDiagnostics:
             # in this same snapshot, so a hidden middle segment never becomes a shortcut.
             if truncated["events"]:
                 paths.complete_window(conn, nodes_map)
-            episode_threads, thread_edges = paths.project(visible_episodes)
+            episode_threads, thread_edges = (
+                paths.project(visible_episodes) if visible_episodes else ([], [])
+            )
             for edge in thread_edges:
                 _add_edge(**edge)
 

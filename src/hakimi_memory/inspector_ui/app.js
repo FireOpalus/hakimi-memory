@@ -9,6 +9,7 @@ import { AmbientStarfield, ConstellationGraph } from "./constellation.js";
 import { createGraphHudController } from "./graph_hud.js";
 import { createRouter } from "./router.js";
 import {
+  EPISODES,
   ApiClient,
   createFocusTrap,
   formatUptime,
@@ -44,7 +45,7 @@ const OVERLAY_META = {
   },
   explorer: {
     title: "三区结构化记忆列表",
-    subtitle: "Layer 0/1/2 原话/事实/情景/小本本/笔记 · Zone 1 会话 · Zone 0 公共世界",
+    subtitle: `Layer 0/1/2 原话/事实/${EPISODES ? "情景/" : ""}小本本/笔记 · Zone 1 会话 · Zone 0 公共世界`,
   },
   benchmark: {
     title: "离线召回基准评测",

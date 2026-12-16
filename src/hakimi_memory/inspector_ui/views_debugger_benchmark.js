@@ -3,6 +3,8 @@
  */
 
 import {
+  EPISODES,
+  RECALL_LAYERS,
   el,
   clear,
   badge,
@@ -28,7 +30,7 @@ import {
 } from "./charts.js";
 
 const DEBUGGER_PREFS_KEY = "hakimi.inspector.debugger.v1";
-const ALLOWED_DEBUG_LAYERS = ["facts", "episodes", "events", "notebook", "notes"];
+const ALLOWED_DEBUG_LAYERS = RECALL_LAYERS;
 const ALLOWED_EXPAND_HOPS = [0, 1, 2];
 const ALLOWED_BENCH_TOPK = [1, 3, 5, 10, 20];
 
@@ -134,7 +136,7 @@ const DEBUG_PRESETS = [
   { label: "核心偏好与规范", query: "BOISER 偏好 规范" },
   { label: "DX4600 部署配置", query: "DX4600 docker 端口" },
   { label: "小本本常青备忘", query: "小本本 原则 契约", layers: ["notebook", "facts"] },
-  { label: "跨端原话检索", query: "记忆架构 SQLite", layers: ["events", "episodes", "facts"] },
+  { label: "跨端原话检索", query: "记忆架构 SQLite", layers: EPISODES ? ["events", "episodes", "facts"] : ["events", "facts"] },
 ];
 
 /* ==========================================================================

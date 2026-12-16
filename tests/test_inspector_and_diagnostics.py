@@ -926,6 +926,7 @@ def test_inspector_all_api_endpoints_layer0_immutability_and_zero_secret_leaks(
     tmp_path: Path, vault_key: str
 ) -> None:
     s = _make_settings(tmp_path, vault_key, inspector_token=INSPECTOR_TOKEN)
+    s.conversation_summary_turns = 60
     emb = SyntheticSemanticEmbedder(dim=EMBEDDING_DIM)
     svc = _make_service(s, embedder=emb)
 

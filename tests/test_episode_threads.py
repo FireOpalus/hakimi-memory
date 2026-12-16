@@ -72,6 +72,7 @@ def save(owner, name, ids, end=None):
 
 
 def paths(service, **limits):
+    service.s.conversation_summary_turns = 60
     g = MemoryDiagnostics(service).build_constellation_graph(compact_events=True, **limits)
     return g["episode_threads"], [e for e in g["edges"] if e["kind"] == "episode_thread"]
 

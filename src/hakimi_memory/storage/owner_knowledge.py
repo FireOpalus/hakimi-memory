@@ -400,7 +400,8 @@ class OwnerKnowledgeMixin:
             )
             lines.extend([heading, "", e["content"].rstrip(), ""])
 
-        if include_index:
+        legacy_rows = [e for e in entries if e["section"] == "legacy_index"]
+        if include_index and (self.s.episodes_enabled or legacy_rows):
             lines.extend(
                 [
                     "## 📑 长期记忆索引目录 (Long-term Index)",
@@ -408,12 +409,11 @@ class OwnerKnowledgeMixin:
                     "| :--- | :--- | :--- | :--- |",
                 ]
             )
-            legacy_rows = [e for e in entries if e["section"] == "legacy_index"]
             for lr in legacy_rows:
                 lines.append(lr["content"].strip())
             episodes: list[dict[str, Any]] = []
             offset = 0
-            while True:
+            while self.s.episodes_enabled:
                 page = self.list_episodes(limit=200, offset=offset)  # type: ignore[attr-defined]
                 batch = page["items"]
                 if not batch:

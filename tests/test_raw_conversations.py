@@ -27,6 +27,7 @@ def rows(owner):
 
 
 def test_hubs_are_private_and_span_archived_and_live_without_reassigning_evidence(service):
+    service.s.conversation_summary_turns = 60
     owner = service.owner
     add(owner, "second", 120, step=4, previous=0)
     add(owner, "first", 110, step=0)
@@ -58,6 +59,7 @@ def test_hubs_are_private_and_span_archived_and_live_without_reassigning_evidenc
 
 
 def test_render_window_does_not_make_shortcuts(service):
+    service.s.conversation_summary_turns = 60
     owner = service.owner
     for i in range(3):
         add(owner, str(i), 100 + i, step=i * 3)
@@ -478,6 +480,7 @@ def test_explicit_review_reads_every_turn_resolves_citations_and_never_persists(
 def test_manual_archive_uses_direct_fact_extraction_with_independent_summary(
     service, model, client
 ):
+    service.s.conversation_summary_turns = 60
     add(service.owner, "manual", 101, user="我决定采用 DX4600。")
     model.fact_builder = lambda v: [fact([v["events"][0]["id"]])]
     result = (
@@ -595,3 +598,20 @@ async def test_slow_review_returns_progress_reuses_model_task_and_releases_cache
     await arch.request_review("a", wait=0)
     await arch.close_reviews()
     assert not arch._reviews and not arch._expiry
+
+
+def test_force_process_only_extracts_facts_by_default(service, model, client):
+    add(service.owner, "manual", 101, user="我决定采用 DX4600。")
+    model.fact_builder = lambda v: [fact([v["events"][0]["id"]])]
+    result = (
+        client.post(
+            "/v1/episodes/archive-now", headers=auth_header(OWNER_TOKEN), json={"force": True}
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert result["facts_extracted"] == 1 and result["archived"]
+    assert result["summary_created"] is False and "episode" not in result
+    assert len(model.inputs) == 1 and "valid_event_ids" in model.inputs[0]
+    assert service.owner.stats()["episodes_count"] == 0
+    assert service.owner.list_facts()["items"][0]["evidence_event_ids"] == ["manual"]

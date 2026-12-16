@@ -28,6 +28,7 @@ from hakimi_memory.config import Settings
 from hakimi_memory.diagnostics import MemoryDiagnostics
 from hakimi_memory.vault import Vault, open_vector_blob
 from scripts.assess_entity_rebuild import (
+    AUTO,
     ContextIndex,
     Proposed,
     _keep_direct_facts,
@@ -45,7 +46,6 @@ from scripts.replay_raw_history import History, Journal, MissingPart, open_histo
 
 JSON = dict[str, Any]
 VARIANTS = ("baseline", "rebuilt", "dedup", "supplement")
-AUTO = ("episode:", "events:raw_")
 
 
 def target_dir(root: Path, target: str) -> Path:
@@ -65,6 +65,8 @@ def variant_config(s: Settings, folder: Path) -> Settings:
             # Reproduce the frozen trial's unreserved mixed ranking, even if
             # the live service now retains a turn. The slot probe merges once.
             "recall_event_slots": 0,
+            # The frozen comparison included the old summary corpus and its BM25 curve.
+            "conversation_summary_turns": 60,
             "background_workers_enabled": False,
             "gdrive_export_enabled": False,
             "inspector_enabled": False,

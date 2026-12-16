@@ -59,6 +59,7 @@ async def test_validity_changes_without_writes(service):
 
 
 async def test_backfill_visible_to_warm_index_and_duplicate_jobs_ignored(service):
+    service.s.conversation_summary_turns = 60
     owner = service.owner
     owner.ingest_event(user_text="u", assistant_text="a")
     owner.record_fact(source="test", topic="colour", text="blue")

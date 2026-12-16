@@ -1,3 +1,6 @@
+export const EPISODES = globalThis.document?.documentElement?.dataset?.episodes === "on";
+export const RECALL_LAYERS = ["facts", ...(EPISODES ? ["episodes"] : []), "events", "notebook", "notes"];
+
 /**
  * Hakimi Memory Inspector — Core Utilities, XSS-Safe DOM Builders & API Client
  * Security invariant: ZERO raw HTML string parsing with untrusted data; ZERO token storage in Web Storage.

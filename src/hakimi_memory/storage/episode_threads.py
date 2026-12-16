@@ -15,16 +15,20 @@ from .owner_store import OwnerStore
 class EpisodeThreads:
     """Project evidence onto session paths, never onto a clique of mixed summaries."""
 
-    def __init__(self, db: sqlite3.Connection, owner: OwnerStore, until: float) -> None:
+    def __init__(
+        self, db: sqlite3.Connection, owner: OwnerStore, until: float, *, episodes: bool = True
+    ) -> None:
         self.owner = owner
         self.until = until
         # One event in two imported summaries cannot establish a transition by itself.
-        self.episodes = dict(
-            db.execute(
-                "SELECT event_id, MIN(episode_id) FROM episode_evidence "
-                "GROUP BY event_id HAVING COUNT(*)=1"
+        self.episodes = {}
+        if episodes:
+            self.episodes = dict(
+                db.execute(
+                    "SELECT event_id, MIN(episode_id) FROM episode_evidence "
+                    "GROUP BY event_id HAVING COUNT(*)=1"
+                )
             )
-        )
         self.origins = dict(db.execute("SELECT event_id, position_blob FROM agy_origins"))
         self.groups: dict[tuple[str, str], list[Turn]] = defaultdict(list)
 

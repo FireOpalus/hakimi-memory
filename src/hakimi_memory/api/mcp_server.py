@@ -86,8 +86,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "memory_get_evidence",
         "description": (
-            "Fetch exact immutable Layer 0 verbatim dialogue events (mem_*) "
-            "and/or Layer 2 archive episodes (archive_*)."
+            "Fetch immutable original dialogue turns using their evidence IDs. "
+            "Legacy archive_* IDs resolve only if the old summary still exists."
         ),
         "inputSchema": {
             "type": "object",
@@ -171,7 +171,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "memory_status",
         "description": (
             "Return unified memory hub health, counts, vector coverage, "
-            "archive progress, and per-client last activity."
+            "fact extraction progress, and per-client last activity."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },

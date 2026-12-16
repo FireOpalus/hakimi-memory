@@ -475,6 +475,8 @@ def _populate_benchmark_corpus(tmp_dir: Path) -> _CorpusBundle:
     key = Vault.generate_key()
     settings = Settings(
         memory_data_dir=tmp_dir,
+        # The fixed cross-layer fixture includes three legacy summary targets.
+        conversation_summary_turns=60,
         memory_encryption_key=key,
         background_workers_enabled=False,
         sqlite_durable=False,
