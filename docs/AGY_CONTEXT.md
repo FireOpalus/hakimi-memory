@@ -80,6 +80,8 @@ AGY 原始事件、片段和上下文都属于 Zone 2。正式服务以空时间
 
 通过 `memory_recall` 或 `POST /v1/recall` 指定 `layers=["events"]` 可单查原话。对能定位会话的命中，`conversation_context` 给出前后各至多两轮摘录，遇到断点或不符合条件的原话就停。普通邻居不自动算证据。需要同时看有直接引用关系的事实和实体时，把 `facts` 也纳入检索层，检查 `related_facts`。短句专用的 `event_context` 仍保留。
 
+混合结果缺少原话证据时，用相同的问题、来源和时间条件再查一次 `memory_recall`，增加 `"layers":["events"],"top_k":10` 并保留首次结果。直接证据和相邻摘录的区别见[检索对照](RAW_HISTORY.md#检索对照)。
+
 用 `memory_read_conversation` 或 `GET /v1/events/{event_id}/conversation` 取连续原话。向后翻用 `next_event_id` 作为下一次的 `event_id` 并设 `before=0`。向前翻用 `previous_event_id` 并设 `after=0`。每次请求沿用用户给出的时间范围。只有锚点而无会话标识时，仅返回该轮。读取不调用模型。字段与范围见[接口约定](API_CONTRACT.md#reading-original-turns)。
 
 ### 新原话如何变成事实
