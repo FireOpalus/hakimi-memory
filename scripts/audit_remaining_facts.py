@@ -121,7 +121,14 @@ def exchange(dest: Path, v: Vault, secrets: list[str], message: JSON) -> JSON:
     q = load_queue(dest, v)
     if message["action"] == "pending" and not 0 <= message["take"] <= 500:
         raise ValueError("invalid_count")
-    return bridge(dest, v, DOMAIN + q["snapshot"], q["tasks"], secrets, message)
+    if message["action"] == "pending" and (dest / "pause").exists():
+        raise ValueError("queue_paused")
+    result = bridge(dest, v, DOMAIN + q["snapshot"], q["tasks"], secrets, message)
+    # A drain must never discard an in-flight judgment. Acknowledge the verified
+    # receipt before asking the Mac to stop picking up new work from its local list.
+    if message["action"] == "store" and (dest / "pause").exists():
+        return {**result, "paused": True}
+    return result
 
 
 def collect(

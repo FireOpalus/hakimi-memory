@@ -17,12 +17,15 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from scripts.neon_exchange import JSON, ROUTE, filename, read_reply, seal_once
 from scripts.rebuild_owner_entities import atomic_file, emit, snapshot
 from scripts.vertex_raw_history import canonical, inputs
 
+MAX_JOBS = 20
+START_INTERVAL = 2.5
 STAGE = "final-facts"
 AGY = "gemini-4-neon-xhigh"
 ORIGIN = "agy-cli:" + AGY + ":v1"
@@ -169,25 +172,54 @@ def remote(msg: JSON) -> JSON:
 
 
 async def mac(take: int, jobs: int, skip: list[int]) -> None:
+    if not 1 <= jobs <= MAX_JOBS or not 0 <= take <= 500:
+        raise ValueError("invalid_worker_count")
     batch = await asyncio.to_thread(remote, dict(action="pending", take=take, skip=skip))
     queue = iter(batch["items"])
-    emit(event="mac_plan", selected=len(batch["items"]), missing=batch["missing"], model=AGY)
+    workers = min(jobs, len(batch["items"]))
+    emit(
+        event="mac_plan",
+        selected=len(batch["items"]),
+        missing=batch["missing"],
+        model=AGY,
+        workers=workers,
+    )
+    if not workers:
+        return
+    if len({i["task"]["batch"] for i in batch["items"]}) != len(batch["items"]):
+        raise ValueError("duplicate_assignment")
     errors = []
+    stop = asyncio.Event()
+    # Each save opens a separate offline NAS reader. Bound those independently
+    # of inference so simultaneous completions cannot overload SSH or Docker.
+    writers = asyncio.Semaphore(2)
+    loop = asyncio.get_running_loop()
 
-    async def consume():
-        for item in queue:
-            if errors:
+    async def consume(worker: int):
+        if worker >= 3 and START_INTERVAL:
+            # Stagger CLI startup in the shared user profile. The first three
+            # can start together, as in the smaller runs.
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=(worker - 2) * START_INTERVAL)
+            except TimeoutError:
+                pass
+        while not stop.is_set():
+            item = next(queue, None)
+            if item is None:
                 break
             job, token = item["task"], item["binding"]
             index = job["batch"]
             emit(event="start", batch=index)
             started = time.monotonic()
             try:
-                receipt = await asyncio.to_thread(run_cli, job)
-                response = await asyncio.to_thread(
-                    remote, dict(action="store", batch=index, binding=token, receipt=receipt)
-                )
-                if response != {"saved": index}:
+                receipt = await loop.run_in_executor(pool, run_cli, job)
+                async with writers:
+                    response = await asyncio.to_thread(
+                        remote, dict(action="store", batch=index, binding=token, receipt=receipt)
+                    )
+                if response == {"saved": index, "paused": True}:
+                    stop.set()
+                elif response != {"saved": index}:
                     raise ValueError("missing_confirmation")
                 emit(
                     event="saved",
@@ -197,6 +229,7 @@ async def mac(take: int, jobs: int, skip: list[int]) -> None:
                     usage=receipt["usage"],
                 )
             except Exception as exc:
+                stop.set()
                 errors.append(index)
                 emit(
                     event="failed",
@@ -222,7 +255,11 @@ async def mac(take: int, jobs: int, skip: list[int]) -> None:
                     else "other",
                 )
 
-    await asyncio.gather(*(consume() for _ in range(jobs)))
+    # asyncio's default pool can be smaller than the requested CLI concurrency.
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="agy") as pool:
+        await asyncio.gather(*(consume(i) for i in range(workers)))
+    if stop.is_set():
+        emit(event="drained", failed=len(errors))
     if errors:
         raise SystemExit(2)
 
@@ -370,7 +407,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=("mac", "bridge", "collect", "verify"))
     p.add_argument("--take", type=int, default=500)
-    p.add_argument("--jobs", type=int, choices=(1, 2, 3), default=1)
+    p.add_argument("--jobs", type=int, choices=range(1, MAX_JOBS + 1), default=1)
     p.add_argument("--skip", type=int, nargs="*", default=[])
     args = p.parse_args()
     if args.mode == "mac":

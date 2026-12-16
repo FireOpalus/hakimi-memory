@@ -225,3 +225,136 @@ async def test_screen_only_rechecks_new_verified_rows_on_a_readonly_copy(
     prior["supplement"] += 1
     with pytest.raises(ValueError, match="review_scope_changed"):
         await audit.assess(tmp_path, tmp_path, current, service.s)
+
+
+async def test_parallel_cli_uses_one_queue_and_bounds_concurrent_receipts(monkeypatch):
+    import threading
+    import time
+
+    from scripts import agy_raw_audit as cli
+
+    workers = 20
+    group = threading.Barrier(workers, timeout=10)
+    lock = threading.Lock()
+    dispatched, saved = [], []
+    writing = peak = 0
+
+    def run(job):
+        with lock:
+            dispatched.append(job["batch"])
+        if job["batch"] < workers:
+            group.wait()
+        return dict(result={"results": [1]}, usage={})
+
+    def transport(message):
+        nonlocal peak, writing
+        if message["action"] == "pending":
+            return dict(
+                items=[dict(task=dict(batch=i), binding=str(i)) for i in range(43)],
+                missing=43,
+            )
+        index = message["batch"]
+        assert message["binding"] == str(index)
+        with lock:
+            writing += 1
+            peak = max(peak, writing)
+        time.sleep(0.005)
+        with lock:
+            saved.append(index)
+            writing -= 1
+        return dict(saved=index)
+
+    monkeypatch.setattr(cli, "START_INTERVAL", 0)
+    monkeypatch.setattr(cli, "run_cli", run)
+    monkeypatch.setattr(cli, "remote", transport)
+    await cli.mac(43, workers, [])
+    assert sorted(dispatched) == sorted(saved) == list(range(43))
+    assert 1 <= peak <= 2
+    with pytest.raises(ValueError, match="invalid_worker_count"):
+        await cli.mac(43, workers + 1, [])
+
+
+async def test_pause_saves_inflight_response_and_resume_skips_it(tmp_path, settings, monkeypatch):
+    from scripts import agy_raw_audit as cli
+    from scripts import audit_remaining_facts as review
+
+    v = Vault(settings.effective_encryption_key)
+    h = type("H", (), {"s": settings, "vault": v})()
+    data = cases()
+    facts = {k: dict(entities=c["names"], category="decision") for k, c in data.items()}
+    monkeypatch.setattr(review, "remaining", lambda *a: (data, facts))
+    dest = tmp_path / "output"
+    (dest / "reviews/agy").mkdir(parents=True)
+    evaluate(tmp_path, dest, h, "digest", "prepare")
+    pause = dest / "pause"
+    submitted = []
+
+    def run(job):
+        if not submitted:
+            pause.touch()
+        submitted.append(job["batch"])
+        return receipt(job)
+
+    monkeypatch.setattr(cli, "run_cli", run)
+    monkeypatch.setattr(cli, "remote", lambda msg: exchange(dest, v, [], msg))
+    await cli.mac(3, 1, [])
+    assert submitted == [0]
+    with pytest.raises(ValueError, match="queue_paused"):
+        await cli.mac(3, 1, [])
+    pause.unlink()
+    await cli.mac(3, 1, [])
+    assert submitted == [0, 1, 2]
+    assert evaluate(tmp_path, dest, h, "digest", "collect")["distinct"] == len(data)
+
+
+async def test_refuses_duplicate_work_before_starting_cli(monkeypatch):
+    from scripts import agy_raw_audit as cli
+
+    entry = dict(task=dict(batch=7), binding="duplicate")
+    monkeypatch.setattr(cli, "remote", lambda msg: dict(items=[entry, entry], missing=2))
+    monkeypatch.setattr(cli, "run_cli", lambda *_: pytest.fail("Unexpected CLI request"))
+    with pytest.raises(ValueError, match="duplicate_assignment"):
+        await cli.mac(2, 2, [])
+
+
+async def test_limited_cli_stops_new_batches_but_saves_inflight_results(monkeypatch):
+    import threading
+
+    from scripts import agy_raw_audit as cli
+
+    group = threading.Barrier(3, timeout=10)
+    stopped = threading.Event()
+    stored, assigned = [], []
+
+    def run(job):
+        index = job["batch"]
+        assigned.append(index)
+        group.wait()
+        if index == 0:
+            raise RuntimeError("cli_limit")
+        assert stopped.wait(10)
+        return dict(result={"results": [1]}, usage={})
+
+    def transport(message):
+        if message["action"] == "pending":
+            return dict(
+                items=[dict(task=dict(batch=i), binding=str(i)) for i in range(25)],
+                missing=25,
+            )
+        stored.append(message["batch"])
+        return dict(saved=message["batch"])
+
+    def event(**data):
+        if data["event"] == "failed":
+            assert data["code"] == "cli_limit"
+            stopped.set()
+
+    monkeypatch.setattr(cli, "remote", transport)
+    monkeypatch.setattr(cli, "run_cli", run)
+    monkeypatch.setattr(cli, "emit", event)
+    with pytest.raises(SystemExit) as outcome:
+        await cli.mac(25, 20, [])
+    assert outcome.value.code == 2
+    assert stopped.is_set()
+    assert sorted(assigned) == [0, 1, 2]
+    assert sorted(stored) == [1, 2]
