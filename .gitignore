@@ -14,6 +14,9 @@ exports/
 *.sqlite3-wal
 *.sqlite3-shm
 *.db
+# Encrypted replay checkpoints, import plans and rollback snapshots
+*.enc
+*.vault
 
 # Python & tooling
 .venv/
