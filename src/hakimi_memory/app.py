@@ -93,6 +93,7 @@ class MemoryService:
 
     async def close(self) -> None:
         await self.workers.stop()
+        await self.archiver.close_reviews()
         if self._warmup is not None:
             await asyncio.gather(self._warmup, return_exceptions=True)
             self._warmup = None

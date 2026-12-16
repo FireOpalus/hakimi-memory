@@ -6,11 +6,13 @@ import hashlib
 import sqlite3
 import uuid
 from collections.abc import Sequence
+from contextlib import closing
 from datetime import UTC, datetime
 from typing import Any
 
 from ..auth import ApiError
 from ..config import source_badge_for
+from ..entities import OWNER_LABEL
 from ..vault import Vault, hash_vector_192, is_semantic_blob, seal_vector_blob, try_open_vector_blob
 
 
@@ -44,7 +46,7 @@ def _bump_cursor(conn: sqlite3.Connection) -> int:
 
 
 def _format_verbatim(user_text: str, assistant_text: str) -> str:
-    return f'BOISER: "{user_text}"\n哈基米: "{assistant_text}"'
+    return f'{OWNER_LABEL}: "{user_text}"\n哈基米: "{assistant_text}"'
 
 
 def infer_tag(user_text: str, assistant_text: str) -> str:
@@ -471,6 +473,9 @@ class OwnerEventsMixin:
         model_meta: dict[str, Any] | None = None,
         snapshot_hash: str = "",
         mark_events_archived: bool = True,
+        require_active: bool = False,
+        require_uncovered: bool = False,
+        queue_extraction: bool = False,
         embedding: bytes | None = None,
         created_at: float | None = None,
     ) -> dict[str, Any]:
@@ -512,6 +517,42 @@ class OwnerEventsMixin:
                     )
                     conn.execute("COMMIT")
                     return {"created": False, "episode": ep}
+
+                if require_active:
+                    # The model ran outside the transaction. A concurrent manual or
+                    # automatic pass may already have taken part of the selected segment.
+                    active = conn.execute(
+                        "SELECT COUNT(*) FROM events WHERE archive_state='active' "
+                        f"AND id IN ({','.join('?' for _ in evidence_event_ids)})",
+                        tuple(evidence_event_ids),
+                    ).fetchone()[0]
+                    if active != len(evidence_event_ids):
+                        conn.execute("ROLLBACK")
+                        return {"created": False, "episode": None}
+                if require_uncovered and any(
+                    not conn.execute(
+                        "SELECT 1 FROM events e WHERE e.id=? AND e.archive_state='archived' "
+                        "AND e.batch_id GLOB 'raw_*' AND NOT EXISTS "
+                        "(SELECT 1 FROM episode_evidence x WHERE x.event_id=e.id)",
+                        (eid,),
+                    ).fetchone()
+                    for eid in evidence_event_ids
+                ):
+                    conn.execute("ROLLBACK")
+                    return {"created": False, "episode": None}
+                if queue_extraction:
+                    # One serialized extraction at a time. Never infer unfinished jobs
+                    # from historical episodes that happen to have emitted no facts.
+                    pending = self.vault.seal(
+                        "owner:pending-extraction", {"episode_id": episode_id, "facts": None}
+                    )
+                    if not conn.execute(
+                        "INSERT OR IGNORE INTO meta_state(key,value) "
+                        "VALUES ('pending_episode_extraction', ?)",
+                        (pending.decode("ascii"),),
+                    ).rowcount:
+                        conn.execute("ROLLBACK")
+                        return {"created": False, "episode": None}
 
                 blob = self.vault.seal(f"owner:episode:{episode_id}", payload)
                 vblob = seal_vector_blob(self.vault, f"owner:episode_vec:{episode_id}", raw_vec)
@@ -555,6 +596,40 @@ class OwnerEventsMixin:
                 conn.close()
         self._on_mutation("episodes", episode_id)
         return {"created": True, "episode": ep}
+
+    def pending_extraction(self) -> dict[str, Any] | None:
+        self._ensure_initialized()
+        with closing(self._connect(readonly=True)) as db:
+            row = db.execute(
+                "SELECT value FROM meta_state WHERE key='pending_episode_extraction'"
+            ).fetchone()
+            if not row:
+                return None
+            return self.vault.open("owner:pending-extraction", row[0].encode("ascii"))
+
+    def checkpoint_extraction(self, episode_id: str, facts: list | None) -> None:
+        """Save the exact proposals until processing completes, or clear on completion."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT value FROM meta_state WHERE key='pending_episode_extraction'"
+            ).fetchone()
+            if (
+                not row
+                or self.vault.open("owner:pending-extraction", row[0].encode("ascii"))["episode_id"]
+                != episode_id
+            ):
+                raise ValueError("extraction_checkpoint_changed")
+            if facts is None:
+                db.execute("DELETE FROM meta_state WHERE key='pending_episode_extraction'")
+            else:
+                blob = self.vault.seal(
+                    "owner:pending-extraction", {"episode_id": episode_id, "facts": facts}
+                )
+                db.execute(
+                    "UPDATE meta_state SET value=? WHERE key='pending_episode_extraction'",
+                    (blob.decode("ascii"),),
+                )
 
     def get_episode(
         self, episode_id: str, *, include_events: bool = False

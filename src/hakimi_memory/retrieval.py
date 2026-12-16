@@ -9,17 +9,20 @@ import sqlite3
 import threading
 import time
 import weakref
+from collections import defaultdict
 from collections.abc import Sequence
+from contextlib import closing
 from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
 
-from .agy_context import TurnContext
+from .agy_context import TurnContext, _sample, masked
 from .auth import escape_host_tags
 from .config import Settings, source_badge_for
 from .passages import AGY_SOURCES, PassageIndex, Span, event_body, match_span
 from .storage.agy_index import AgyIndex
+from .storage.conversations import Conversation, Turn
 from .storage.owner_store import OwnerStore, sample_head_tail_text
 from .storage.sqlite_util import build_fts5_match_query, cjk_fts_text
 from .storage.world_store import WorldStore
@@ -44,7 +47,7 @@ ALL_LAYERS = ("facts", "episodes", "events", "notebook", "notes")
 # Moderate, explainable layer priors
 LAYER_WEIGHT_NOTEBOOK = 1.06
 LAYER_WEIGHT_DISTILLED_FACT = 1.05
-LAYER_WEIGHT_EPISODE = 1.02
+LAYER_WEIGHT_EPISODE = 0.98
 LAYER_WEIGHT_NOTE = 1.02
 LAYER_WEIGHT_EVENT = 1.00
 LAYER_WEIGHT_LOG_RECAP_FACT = 0.94
@@ -114,6 +117,9 @@ class _IndexSnapshot:
         self.child_spans: dict[int, Span] = {}
         self.agy_generation = 0
         self.context_rows: set[int] = set()
+        self.conversations: dict[str, tuple[Conversation, int]] = {}
+        self.excerpts: dict[str, dict[str, Any]] = {}
+        self.event_facts: dict[str, list[str]] = defaultdict(list)
         self.contexts: dict[str, TurnContext] = {}
         self.context_terms: dict[str, frozenset[str]] = {}
         self.followups: dict[str, list[str]] = {}
@@ -204,6 +210,8 @@ class HybridRetriever:
             )
             snap.docs[key] = {**fact, "layer": "facts", "doc_key": key}
             snap.fact_entity_norms[fid] = enorms
+            for eid in fact.get("evidence_event_ids", ()):
+                snap.event_facts[eid].append(key)
             snap.terms[key] = frozenset(tokenize_cjk_terms(text_for_search))
             fts_batch.append((key, "facts", cjk_fts_text(text_for_search)))
             if raw_vec is not None:
@@ -248,12 +256,30 @@ class HybridRetriever:
                 else:
                     snap.legacy_vecs[key] = raw_vec
 
-        # 3. Layer 0 Events
+        # 3. Layer 0 Events. Positions are independent of embedding availability.
+        groups: dict[tuple[str, str], list[Turn]] = defaultdict(list)
+        secrets = self.s.configured_secrets()
+        with closing(self.owner._connect(readonly=True)) as conn:
+            origins = dict(conn.execute("SELECT event_id,position_blob FROM agy_origins"))
         for ev, raw_vec in self.owner.load_all_event_vectors():
             key = f"events:{ev['id']}"
             dlg = ev["dialogue"]
             user_raw = str(dlg.get("user") or "")
             asst_raw = str(dlg.get("assistant") or "")
+            member = Turn.resolve(self.owner, ev, origins.get(ev["id"]))
+            if member.key:
+                groups[member.key].append(member)
+                # Never truncate across a credential before masking it. Immutable
+                # event excerpts can be reused across index generations.
+                if previous is not None and member.id in previous.excerpts:
+                    snap.excerpts[member.id] = previous.excerpts[member.id]
+                else:
+                    snap.excerpts[member.id] = {
+                        "id": member.id,
+                        "created_at": member.timestamp,
+                        "user": _sample(masked(user_raw, secrets), 140),
+                        "assistant": _sample(masked(asst_raw, secrets), 220),
+                    }
             summary_txt = f"BOISER: {user_raw[:500]}\n哈基米: {asst_raw[:500]}"
             if (view is not None or self.passages is not None) and ev[
                 "source_client"
@@ -326,6 +352,11 @@ class HybridRetriever:
                         sem_rows.append((key, arr))
                 else:
                     snap.legacy_vecs[key] = raw_vec
+
+        for turns in groups.values():
+            convo = Conversation.build(self.owner, turns)
+            for index, member in enumerate(convo.turns):
+                snap.conversations[member.id] = convo, index
 
         # 4. Layer 1 Notebook entries (prefer E1 semantic vectors; fall back to legacy hash)
         load_nb_vecs = getattr(self.owner, "load_all_notebook_vectors", None)
@@ -1164,8 +1195,12 @@ class HybridRetriever:
         }
 
     @staticmethod
-    def _matched_doc(snap: _IndexSnapshot, dk: str, breakdown: dict[str, Any]) -> dict[str, Any]:
+    def _matched_doc(
+        snap: _IndexSnapshot, dk: str, breakdown: dict[str, Any], eligible: set[str]
+    ) -> dict[str, Any]:
         doc = snap.docs[dk]
+        if doc["layer"] != "events":
+            return doc
         match = breakdown.get("passage")
         context = {}
         if breakdown.get("context_event_ids"):
@@ -1181,10 +1216,30 @@ class HybridRetriever:
                 {"id": item_id, "excerpt": snap.contexts[f"events:{item_id}"].outcome}
                 for item_id in context["followup_event_ids"][:2]
             ]
-        if not match and not context:
-            return doc
         # Snippets are query-local. Never mutate the snapshot shared by concurrent readers.
         out = dict(doc)
+        if pair := snap.conversations.get(doc["id"]):
+            convo, index = pair
+            before, after = convo.window(index, lambda t: f"events:{t.id}" in eligible)
+            out["conversation_context"] = {
+                "id": convo.id,
+                "order": "steps" if convo.by_step else "time",
+                "before": [dict(snap.excerpts[e]) for e in before],
+                "after": [dict(snap.excerpts[e]) for e in after],
+            }
+        # Neighbors explain a match, never promote them to citations. Only attach
+        # eligible facts that actually cite this turn, not its whole conversation.
+        related = [snap.docs[k] for k in snap.event_facts.get(doc["id"], ()) if k in eligible]
+        if related:
+            out["related_facts"] = [
+                {
+                    "id": fact["id"],
+                    "topic": fact["topic"],
+                    "text": fact["text"][:240],
+                    "entities": list(fact["entities"]),
+                }
+                for fact in sorted(related, key=lambda f: f["updated_at"], reverse=True)[:3]
+            ]
         if match:
             out["text"] = snap.event_bodies[dk][match["start"] : match["end"]]
         if context:
@@ -1334,7 +1389,7 @@ class HybridRetriever:
                 age_sec = max(0.0, ref_ts - float(doc["updated_at"]))
                 results.append(
                     self._format_debug_hit(
-                        doc,
+                        self._matched_doc(snap, doc["doc_key"], {}, eligible_keys),
                         rank=rank_num,
                         is_active_at_ref=active_map[doc["doc_key"]],
                         via_hop=0,
@@ -1393,7 +1448,7 @@ class HybridRetriever:
 
         results = []
         for rank_num, (dk, _score, via_hop, bd) in enumerate(core["entries"], start=1):
-            doc = self._matched_doc(snap, dk, bd)
+            doc = self._matched_doc(snap, dk, bd, eligible_keys)
             results.append(
                 self._format_debug_hit(
                     doc,
@@ -1437,7 +1492,11 @@ class HybridRetriever:
             "score": breakdown["final_score"],
             "via_hop": via_hop,
             "evidence_event_ids": ev_ids,
-            **({"event_context": doc["event_context"]} if "event_context" in doc else {}),
+            **{
+                k: doc[k]
+                for k in ("event_context", "conversation_context", "related_facts")
+                if k in doc
+            },
             "temporal": {
                 "created_at": doc["created_at"],
                 "updated_at": doc["updated_at"],
@@ -1482,6 +1541,8 @@ class HybridRetriever:
         def _eligible(doc: dict[str, Any]) -> bool:
             if doc["layer"] not in allowed_layers:
                 return False
+            if doc["layer"] == "events" and doc["created_at"] > ts:
+                return False
             if not include_superseded and not self._is_doc_active_at(
                 doc, ts, historical_as_of=False
             ):
@@ -1513,7 +1574,7 @@ class HybridRetriever:
                 "timing_ms": round((time.perf_counter() - t0) * 1000, 2),
                 "items": [
                     self._format_hit(
-                        d,
+                        self._matched_doc(snap, d["doc_key"], {}, eligible_keys),
                         ref_ts=ts,
                         score=0.5,
                         rrf=0.0,
@@ -1549,7 +1610,7 @@ class HybridRetriever:
 
         items = [
             self._format_hit(
-                self._matched_doc(snap, dk, bd),
+                self._matched_doc(snap, dk, bd, eligible_keys),
                 ref_ts=ts,
                 score=score,
                 rrf=float(bd["raw_rrf"]),
@@ -1601,7 +1662,11 @@ class HybridRetriever:
             "is_active": self._is_doc_active_at(doc, ref_ts, historical_as_of=False),
             "via_hop": via_hop,
             "evidence_event_ids": list(doc.get("evidence_event_ids") or []),
-            **({"event_context": doc["event_context"]} if "event_context" in doc else {}),
+            **{
+                k: doc[k]
+                for k in ("event_context", "conversation_context", "related_facts")
+                if k in doc
+            },
         }
         if include_evidence and out["evidence_event_ids"]:
             evs = []
@@ -1707,9 +1772,11 @@ class HybridRetriever:
                 )
 
         recalled_facts: list[dict[str, Any]] = []
+        recalled_events: list[dict[str, Any]] = []
         if query and query.strip():
-            rec = await self.recall(query.strip(), limit=4, layers=("facts", "episodes"), now=now)
-            recalled_facts = rec["items"]
+            rec = await self.recall(query.strip(), limit=12, layers=("events", "facts"), now=now)
+            recalled_facts = [h for h in rec["items"] if h["layer"] == "facts"][:4]
+            recalled_events = [h for h in rec["items"] if h["layer"] == "events"][:3]
 
         heading = (
             "【哈基米记忆中枢已连接】\n"
@@ -1736,6 +1803,24 @@ class HybridRetriever:
 
         def _render() -> str:
             return heading + escape_host_tags(json.dumps(render_payload, ensure_ascii=False))
+
+        # Prefer a matching turn over its neighbors if the caller has a tight
+        # prompt budget. Keep the structured response available to owner clients.
+        if recalled_events:
+            render_payload["recalled_events"] = []
+            for hit in recalled_events:
+                compact = {"id": hit["id"], "text": hit["text"][:500]}
+                context = hit.get("conversation_context")
+                if context:
+                    compact["before"] = context["before"][-1:]
+                    compact["after"] = context["after"][:1]
+                render_payload["recalled_events"].append(compact)
+                if len(_render()) > max_chars:
+                    compact.pop("before", None)
+                    compact.pop("after", None)
+                    if len(_render()) > max_chars:
+                        render_payload["recalled_events"].pop()
+                        break
 
         selected_recent: list[dict[str, Any]] = []
         for ev in reversed(raw_recent):
@@ -1793,6 +1878,7 @@ class HybridRetriever:
             "resonance": resonance,
             "pending_ledger": pending_ledger,
             "recalled_facts": recalled_facts,
+            "recalled_events": recalled_events,
             "client_activity": self.owner.client_activity(),
             "total_active": total_active,
             "omitted": max(0, total_active - len(selected_recent)),

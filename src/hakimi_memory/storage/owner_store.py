@@ -8,12 +8,14 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..auth import sanitize_text
 from ..config import Settings
+from ..entities import EntityEvidence, EntityResolver, embedding_labels
 from ..vault import Vault, is_semantic_blob, seal_vector_blob, try_open_vector_blob
 from .owner_events import OwnerEventsMixin, _bump_cursor
 from .owner_knowledge import OwnerKnowledgeMixin
@@ -79,6 +81,7 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
     ) -> None:
         self.s = settings
         self.vault = vault
+        self.entity_resolver = EntityResolver(settings)
         self.db_path = Path(db_path) if db_path is not None else settings.owner_db_path
         self._clock = clock
         self._mutation_cb = on_mutation
@@ -87,6 +90,32 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
 
     def _tz(self) -> Any:
         return self.s.tz
+
+    def entity_evidence(
+        self, ids: Sequence[str], *, conn: sqlite3.Connection | None = None
+    ) -> dict[str, EntityEvidence]:
+        """Read the cited, unformatted dialogues in one Zone 2 query."""
+        if not ids:
+            return {}
+        if conn is None:
+            with closing(self._connect(readonly=True)) as reader:
+                return self.entity_evidence(ids, conn=reader)
+        placeholders = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT id, source_client, payload_blob FROM events WHERE id IN ({placeholders})",
+            tuple(ids),
+        )
+        result = {}
+        for row in rows:
+            eid = str(row["id"])
+            data = self.vault.open(f"owner:event:{eid}", row["payload_blob"])
+            dialogue = data.get("dialogue") or {}
+            result[eid] = self.entity_resolver.evidence(
+                str(row["source_client"]),
+                str(dialogue.get("user", "")),
+                str(dialogue.get("assistant", "")),
+            )
+        return result
 
     def _now(self) -> float:
         return float(self._clock())
@@ -878,7 +907,11 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                         str(data.get("topic") or ""),
                         str(data.get("text") or ""),
                         " ".join(data.get("tags") or []),
-                        " ".join(data.get("entities") or []),
+                        " ".join(
+                            embedding_labels(
+                                data.get("entities") or [], data.get("entity_origins") or {}
+                            )
+                        ),
                     )
                     if p
                 ).strip()

@@ -22,6 +22,8 @@ python3 .agents/plugins/hakimi-cloud-memory/scripts/cloud_boot.py cloud-boot
 挂载 `mcp_config.json` 后可直接使用以下 MCP 工具（或在终端调用 `cloud_boot.py`）：
 
 - `memory_recall(query, top_k=8, include_evidence=False)` — 四路混合检索（FTS5 + 语义向量 + 1-Hop 图谱 + RRF）。
+- `memory_read_conversation(event_id, before=2, after=2)` 可从 `memory_recall` 的 `events` 命中向前后读完整问答。沿用检索时的 `time_range`。用 `next_event_id` 继续向后读时设 `before=0`。相邻摘录仅作线索。
+- `memory_review_conversation(event_id)` 会调用模型，仅在用户明确需要回顾整场会话时使用。若返回 `processing`，按 `poll_after_seconds` 提示用原参数重试。结果不写入记忆库。
 - `memory_get_evidence(ids)` — 精确调阅不可变 Layer 0 原话（`mem_*`）与 Layer 2 归档批（`archive_*` / `ep_*`）。
 - `memory_add_note(section, content, title, tags, slug)` — 写入常青备忘（`pinned_contract` / `manual_memo` / `preference`）或 `/notes` 文档（`note_doc`）。
 - `memory_record_experience(summary, topic, entities, visibility)` — 记入跨端里程碑与发现。

@@ -10,7 +10,7 @@
  * ignition with meteor streaks, Checkup X-Ray duplicate arcs, and bi-temporal playback.
  */
 
-const KIND_ORDER = ["entity", "fact", "episode", "notebook", "note", "event", "session"];
+const KIND_ORDER = ["entity", "fact", "conversation", "episode", "notebook", "note", "event", "session"];
 
 const FONT_SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif';
 const FONT_SERIF = '"Songti SC", "STSong", Georgia, "Times New Roman", serif';
@@ -59,6 +59,7 @@ const PALETTES = {
     kinds: {
       fact: { fill: "#d4e2ff", core: "#ffffff", rim: "#6888c8", glow: "rgba(182, 206, 255, 0.44)", ring: "#e6efff" },
       entity: { fill: "#ffdab1", core: "#fffbf2", rim: "#b88758", glow: "rgba(255, 218, 177, 0.44)", ring: "#ffe2bf" },
+      conversation: { fill: "#76dfce", core: "#e9fffd", rim: "#18766c", glow: "rgba(95, 223, 207, 0.46)", ring: "#90f2df" },
       episode: { fill: "#82bdff", core: "#eef6ff", rim: "#2666b8", glow: "rgba(102, 178, 255, 0.48)", ring: "#99ccff" },
       event: { fill: "#d8d4c8", core: "#f5f3ec", rim: "#7c776b", glow: "rgba(216, 212, 200, 0.28)", ring: "#e8e4da" },
       notebook: { fill: "#d1e5cc", core: "#fffde8", rim: "#9e9028", glow: "rgba(244, 236, 138, 0.44)", ring: "#faf4b8" },
@@ -108,6 +109,7 @@ const PALETTES = {
     kinds: {
       fact: { fill: "#1e3557", core: "#f6f1e4", rim: "#0f1e36", glow: "rgba(30, 53, 87, 0)", ring: "#1e3557" },
       entity: { fill: "#b45d14", core: "#f6f1e4", rim: "#733707", glow: "rgba(180, 93, 20, 0)", ring: "#b45d14" },
+      conversation: { fill: "#09695e", core: "#f6f1e4", rim: "#04463d", glow: "rgba(9, 105, 94, 0)", ring: "#09695e" },
       episode: { fill: "#236e91", core: "#f6f1e4", rim: "#124661", glow: "rgba(35, 110, 145, 0)", ring: "#236e91" },
       event: { fill: "#6e6a60", core: "#f6f1e4", rim: "#46423a", glow: "rgba(110, 106, 96, 0)", ring: "#6e6a60" },
       notebook: { fill: "#4e7037", core: "#f6f1e4", rim: "#2f471f", glow: "rgba(78, 112, 55, 0)", ring: "#4e7037" },
@@ -329,6 +331,10 @@ function computeStarProfile(node) {
       const visualRadius = 3.2 + score * 2.8;
       return { magBucket, visualRadius, isHub: false };
     }
+    case "conversation": {
+      const count = Number(node.meta?.turn_count || 1);
+      return { magBucket: count >= 8 ? 1 : 2, visualRadius: 4.6 + Math.min(2.4, Math.log2(count) * 0.4), isHub: false };
+    }
     case "episode": {
       const magBucket = deg >= 3 ? 1 : 2;
       const visualRadius = clamp(4.4 + Math.min(deg, 5) * 0.26, 4.4, 5.7);
@@ -359,6 +365,42 @@ function computeStarProfile(node) {
 
 /* ---------- Circular star chart ---------- */
 
+// Sort existing sunflower positions along a Hilbert curve. Adjacent original turns
+// then start near one another while the overall circular density stays unchanged.
+function spatialOrder(x, y, radius) {
+  const size = 4096;
+  let a = Math.floor((x / radius + 1) * (size - 1) / 2);
+  let b = Math.floor((y / radius + 1) * (size - 1) / 2);
+  let order = 0;
+  for (let side = size >> 1; side; side >>= 1) {
+    const rx = (a & side) ? 1 : 0, ry = (b & side) ? 1 : 0;
+    order += side * side * ((3 * rx) ^ ry);
+    if (!ry) {
+      if (rx) { a = size - 1 - a; b = size - 1 - b; }
+      [a, b] = [b, a];
+    }
+  }
+  return order;
+}
+
+function placeConversations(layer, previous, outer) {
+  if (!layer.some(n => n.kind === "conversation")) return;
+  const slots = layer.map(n => ({ x: n.homeX, y: n.homeY, orbit: n.orbit,
+    order: spatialOrder(n.homeX, n.homeY, outer) })).sort((a, b) => a.order - b.order);
+  const key = n => n.kind === "conversation" ? n.raw_id : n.meta?.conversation_key || n.id;
+  const rank = n => n.meta?.conversation_index ?? -1;
+  layer.sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : rank(a) - rank(b));
+  layer.forEach((n, i) => {
+    const slot = slots[i];
+    const prior = previous.get(n.id);
+    n.homeX = prior?.x ?? slot.x;
+    n.homeY = prior?.y ?? slot.y;
+    n.orbit = prior ? Math.hypot(n.homeX, n.homeY) : slot.orbit;
+    if (n.kind === "conversation" || n.meta?.conversation_key) n.anchorStrength = 0.085;
+    if (!prior) { n.x = n.homeX; n.y = n.homeY; }
+  });
+}
+
 // Give each layer an annulus proportional to its population. Facts start near a
 // connected entity, and springs can then refine the angle without stretching
 // the circle to the aspect ratio of the screen.
@@ -368,8 +410,9 @@ function seedStarChart(nodes, previous, adjacency, nodeById) {
   const goldenAngle = Math.PI * (3 - Math.sqrt(5));
   const layers = new Map(order.map(kind => [kind, []]));
   for (const n of nodes) {
-    if (!layers.has(n.kind)) layers.set(n.kind, []);
-    layers.get(n.kind).push(n);
+    const kind = n.kind === "conversation" ? "event" : n.kind;
+    if (!layers.has(kind)) layers.set(kind, []);
+    layers.get(kind).push(n);
   }
   let offset = 0;
   for (const [kind, layer] of layers) {
@@ -404,6 +447,7 @@ function seedStarChart(nodes, previous, adjacency, nodeById) {
       n.x = n.homeX;
       n.y = n.homeY;
     });
+    if (kind === "event") placeConversations(layer, previous, outer);
     offset += layer.length;
   }
   return radiusAt(nodes.length);
@@ -1575,6 +1619,8 @@ export class ConstellationGraph {
     this.hoveredId = null;
     this.hoveredEdge = null;
     this.selectedId = null;
+    this.episodeFocus = null;
+    this.threadLines = [];
     this.searchHits = new Map(); // nodeId -> { rank, score, viaHop, result }
     this.searchPathEdges = new Set(); // edge.id highlighted by 1-hop graph paths
     this.clickableEdgePills = []; // populated during render for X-Ray duplicate clicks
@@ -1795,9 +1841,18 @@ export class ConstellationGraph {
     this._requestRender();
   }
 
+  // Keep the initial layout and reduced-motion redraws responsive as the map
+  // grows. This limits synchronous work, never the set of stars or links.
+  _layoutSteps(requested) {
+    const work = this.nodes.length + this.edges.length / 2;
+    if (work <= 1200) return requested;
+    return Math.min(requested, Math.max(1, Math.floor(70000 / work)));
+  }
+
   _settlePhysicsSync(maxSteps = 220) {
+    const budget = this._layoutSteps(maxSteps);
     let steps = 0;
-    while (!this.physicsPaused && this.alpha > 0.0025 && steps < maxSteps) {
+    while (!this.physicsPaused && this.alpha > 0.0025 && steps < budget) {
       this._stepPhysics();
       steps += 1;
     }
@@ -1929,6 +1984,7 @@ export class ConstellationGraph {
     }
 
     this.timeRange = payload.time_range || { min_ts: 0, max_ts: 0, now_ts: Date.now() / 1000 };
+    if (payload.truncated) this.truncatedEvents = Boolean(payload.truncated.events);
     const rawNodes = Array.isArray(payload.nodes) ? payload.nodes : [];
     const rawEdges = Array.isArray(payload.edges) ? payload.edges : [];
 
@@ -1984,7 +2040,8 @@ export class ConstellationGraph {
         curveSign: edgeSeed > 0.5 ? 1 : -1,
       };
       this.edges.push(edge);
-      if (!edge.xray_only) {
+      // Session links are a projection, not additional springs or retrieval neighbors.
+      if (!edge.xray_only && edge.kind !== "episode_thread") {
         if (!this.adjacency.has(src.id)) this.adjacency.set(src.id, new Set());
         if (!this.adjacency.has(dst.id)) this.adjacency.set(dst.id, new Set());
         this.adjacency.get(src.id).add(dst.id);
@@ -2001,7 +2058,7 @@ export class ConstellationGraph {
 
     // Pre-warm physics synchronously so initial frame is calm and harmoniously spaced
     this.alpha = preservePositions && prevPos.size > 0 ? 0.35 : 0.95;
-    const prewarmSteps = preservePositions && prevPos.size > 0 ? 24 : 95;
+    const prewarmSteps = this._layoutSteps(preservePositions && prevPos.size > 0 ? 24 : 95);
     for (let i = 0; i < prewarmSteps; i += 1) {
       this._stepPhysics();
     }
@@ -2055,6 +2112,7 @@ export class ConstellationGraph {
         return 10;
       case "event":
         return clamp(6.8 + Math.min(deg, 5) * 0.7, 6.8, 11.5);
+      case "conversation":
       case "session":
         return 12;
       default:
@@ -2077,7 +2135,7 @@ export class ConstellationGraph {
     const t = this.asOfTs;
     const birth = Number(node.valid_from || node.created_at || 0);
     // Evidence and the dialogue directory must share the same exact cutoff.
-    if (birth > (node.kind === "event" ? t : t + 1)) {
+    if (birth > (node.kind === "event" || node.kind === "episode" || node.kind === "conversation" ? t : t + 1)) {
       return { visible: false, activeAtTime: false, historicalActive: false, supersededGhost: false };
     }
     if (node.kind === "fact") {
@@ -2120,7 +2178,19 @@ export class ConstellationGraph {
   isEdgeVisible(edge) {
     if (edge.xray_only && !this.xrayMode && !this.onlyIssues) return false;
     if (!this.isNodeVisible(edge.srcNode) || !this.isNodeVisible(edge.dstNode)) return false;
+    if (edge.meta?.conversation_key && !this.visibleKinds.has("conversation")) return false;
+    if (edge.kind === "episode_thread" && !this.visibleThreadIds(edge).length) return false;
     return true;
+  }
+
+  visibleThreadIds(edge) {
+    const times = edge.meta?.threads || {};
+    return Object.keys(times).filter(id => this.asOfTs === null || times[id] <= this.asOfTs);
+  }
+
+  setEpisodeFocus(focus) {
+    this.episodeFocus = focus;
+    this._requestRender();
   }
 
   /* ---------- Public Controls ---------- */
@@ -2192,6 +2262,7 @@ export class ConstellationGraph {
 
   clearSelection() {
     this.selectedId = null;
+    this.episodeFocus = null;
     const view = this.returnView;
     this.returnView = null;
     if (view) {
@@ -2291,6 +2362,8 @@ export class ConstellationGraph {
     }
     for (const e of this.edges) {
       if (e.xray_only && !this.xrayMode && !this.onlyIssues) continue;
+      if (e.meta?.conversation_key && !this.visibleKinds.has("conversation")) continue;
+      if (e.kind === "episode_thread" && !this.visibleThreadIds(e).length) continue;
       if (ids.has(e.source) && ids.has(e.target)) edges++;
     }
     return { nodes: ids.size, edges, active, historical };
@@ -2301,7 +2374,8 @@ export class ConstellationGraph {
   zoomBy(factor, screenX = this.width / 2, screenY = this.height / 2) {
     this.autoFit = false;
     this.returnView = null;
-    const newScale = clamp(this.cam.scale * factor, 0.08, 3.6);
+    const minScale = Math.min(0.08, this.fitScale * 0.85);
+    const newScale = clamp(this.cam.scale * factor, minScale, 3.6);
     const wx = (screenX - this.cam.x) / this.cam.scale;
     const wy = (screenY - this.cam.y) / this.cam.scale;
     this.cam.scale = newScale;
@@ -2320,6 +2394,20 @@ export class ConstellationGraph {
     // inspector. Bound the zoom so one distant node cannot shrink the whole view.
     const w = Math.max(80, this.width - left - right);
     const h = Math.max(80, this.height - top - bottom);
+    if (this.episodeFocus?.nodes.has(nodeId) && this.episodeFocus.nodes.size > 1 && !targetScale) {
+      let x0 = node.x, y0 = node.y, x1 = node.x, y1 = node.y;
+      for (const id of this.episodeFocus.nodes) {
+        const n = this.nodeById.get(id);
+        if (!n || !this.isNodeVisible(n)) continue;
+        x0 = Math.min(x0, n.x); x1 = Math.max(x1, n.x);
+        y0 = Math.min(y0, n.y); y1 = Math.max(y1, n.y);
+      }
+      const scale = Math.min(1.55, Math.max(48, w - 120) / Math.max(x1 - x0, 1),
+        Math.max(48, h - 88) / Math.max(y1 - y0, 1));
+      this._animateCamera(left + (w - (x0 + x1) * scale) / 2,
+        top + (h - (y0 + y1) * scale) / 2, scale, 540);
+      return;
+    }
     let dx = 150;
     let dy = 150;
     for (const id of this.adjacency.get(nodeId) || []) {
@@ -2400,7 +2488,7 @@ export class ConstellationGraph {
     const marginY = Math.min(24, Math.floor(safeH * 0.06));
     const availW = Math.max(60, safeW - marginX * 2);
     const availH = Math.max(60, safeH - marginY * 2);
-    const scale = clamp(Math.min(availW / spanX, availH / spanY), 0.08, 1.45);
+    const scale = Math.min(availW / spanX, availH / spanY, 1.45);
     this.fitScale = scale;
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
@@ -2501,6 +2589,7 @@ export class ConstellationGraph {
       fact_link: 155,
       supersedes: 130,
       evidence: 142,
+      next_turn: 70, conversation_start: 84,
       tag_affinity: 175,
     };
     const stiffByKind = {
@@ -2508,12 +2597,13 @@ export class ConstellationGraph {
       fact_link: 0.032,
       supersedes: 0.038,
       evidence: 0.026,
+      next_turn: 0.05, conversation_start: 0.035,
       tag_affinity: 0.015,
     };
 
     const activeSet = new Set(activeNodes);
     for (const e of this.edges) {
-      if (e.xray_only) continue;
+      if (e.xray_only || e.kind === "episode_thread") continue;
       const src = e.srcNode;
       const dst = e.dstNode;
       if (!activeSet.has(src) || !activeSet.has(dst)) continue;
@@ -2609,6 +2699,28 @@ export class ConstellationGraph {
     return null;
   }
 
+  _hitTestThread(sx, sy) {
+    // Nodes and labels win. A drag starting on a thin path can still pan normally.
+    const p = this.screenToWorld(sx, sy);
+    let best = null, distance = 5 / this.cam.scale;
+    for (const { edge, seg } of this.threadLines) {
+      const { x0, y0, cx, cy, x1, y1 } = seg;
+      if (p.x < Math.min(x0, cx, x1) - distance || p.x > Math.max(x0, cx, x1) + distance ||
+          p.y < Math.min(y0, cy, y1) - distance || p.y > Math.max(y0, cy, y1) + distance) continue;
+      let a = { x: x0, y: y0 };
+      const steps = edge.directed ? 1 : 10;
+      for (let i = 1; i <= steps; i++) {
+        const b = quadPoint(x0, y0, cx, cy, x1, y1, i / steps);
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const t = clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1), 0, 1);
+        const d = Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+        if (d < distance) { distance = d; best = edge; }
+        a = b;
+      }
+    }
+    return best;
+  }
+
   _hitTestLabel(sx, sy) {
     return this.atlasLabels.find(r => sx >= r.bx && sx <= r.bx + r.bw &&
       sy >= r.by - 3 && sy <= r.by + r.bh + 3)?.node;
@@ -2668,6 +2780,7 @@ export class ConstellationGraph {
     } else {
       this.pointer.mode = "pan";
       this.pointer.dragNode = null;
+      this.pointer.clickedEdge = this._hitTestThread(sx, sy);
       this.canvas.style.cursor = "grabbing";
       this._requestRender();
     }
@@ -2705,8 +2818,9 @@ export class ConstellationGraph {
       }
       const label = this._hitTestLabel(sx, sy);
       const hit = label ? null : this._hitTestNode(sx, sy);
-      this._setHovered(hit, null, sx, sy, ev.clientX, ev.clientY);
-      if (!hit) this.canvas.style.cursor = label ? "pointer" : "grab";
+      const thread = !label && !hit ? this._hitTestThread(sx, sy) : null;
+      this._setHovered(hit, thread, sx, sy, ev.clientX, ev.clientY);
+      if (!hit) this.canvas.style.cursor = label || thread ? "pointer" : "grab";
       return;
     }
 
@@ -2749,7 +2863,7 @@ export class ConstellationGraph {
     this.pointer.clickedEdge = null;
     this.canvas.style.cursor = this.hoveredId || this.hoveredEdge ? "pointer" : "grab";
 
-    if (mode === "edge_pill" && !moved && clickedEdge) {
+    if ((mode === "edge_pill" || mode === "pan") && !moved && clickedEdge) {
       if (typeof this.callbacks.onEdgeClick === "function") {
         this.callbacks.onEdgeClick(clickedEdge);
       }
@@ -3188,6 +3302,7 @@ export class ConstellationGraph {
     const reduced = this.reducedMotion;
 
     this.clickableEdgePills = [];
+    this.threadLines = [];
     this.atlasLabels = [];
     this._lerpsActive = false;
     this._hasActiveXrayVisuals = false;
@@ -3240,8 +3355,9 @@ export class ConstellationGraph {
     this._drawCelestialGraticule(ctx, pal, theme, w, h);
 
     // Determine focus set (hover takes preview precedence; otherwise selected; otherwise search)
-    const focusId = this.hoveredId || this.selectedId;
-    const focusNeighbors = focusId ? this.adjacency.get(focusId) || new Set() : null;
+    const paths = this.episodeFocus;
+    const focusId = paths ? this.selectedId : this.hoveredId || this.selectedId;
+    const focusNeighbors = paths?.nodes || (focusId ? this.adjacency.get(focusId) : null);
     const hasSearch = this.searchHits.size > 0;
     const scaleSqrt = Math.sqrt(clamp(this.cam.scale, 0.55, 1.5));
     const overview = !focusId && !hasSearch && !this.xrayMode;
@@ -3254,7 +3370,8 @@ export class ConstellationGraph {
     const labelBudget = overview
       ? Math.round(area / 52000 * detail)
       : clamp(Math.round(area / 90000), 3, 12);
-    const opticalScale = Math.sqrt(clamp(0.51 / this.cam.scale, 1, 3));
+    // Keep even the smallest evidence dots legible in a phone-sized overview.
+    const opticalScale = Math.max(Math.sqrt(clamp(0.51 / this.cam.scale, 1, 3)), 0.165 / this.cam.scale);
 
     // 4. Draw Constellation Lines (Edges) in world space
     ctx.save();
@@ -3268,7 +3385,15 @@ export class ConstellationGraph {
       const src = e.srcNode;
       const dst = e.dstNode;
       const isSearchPath = this.searchPathEdges.has(e.id);
-      const isFocusEdge = focusId !== null && (e.source === focusId || e.target === focusId);
+      const isThread = e.kind === "episode_thread";
+      const isTurn = e.kind === "next_turn" || e.kind === "conversation_start";
+      const isFocusEdge = paths
+        ? paths.raw
+          ? isTurn && paths.nodes.has(e.source) && paths.nodes.has(e.target)
+          : isThread && this.visibleThreadIds(e).some(id => paths.ids.has(id))
+        : focusId !== null && (e.source === focusId || e.target === focusId);
+      if (paths?.exclusive && (isThread || isTurn) && !isFocusEdge) continue;
+      if (paths?.raw && e.kind === "followup") continue;
       const isDup = e.kind === "duplicate";
       const isSupersede = e.kind === "supersedes";
       const isFollowup = e.kind === "followup";
@@ -3304,7 +3429,7 @@ export class ConstellationGraph {
       const dx = dst.x - src.x;
       const dy = dst.y - src.y;
       const dist = Math.hypot(dx, dy) || 1;
-      if (overview && !isSupersede && !isDup) {
+      if (overview && !isSupersede && !isDup && !isThread) {
         const fade = smoothstep(125, 425, dist);
         const degree = Math.max(12, src.degree || 0, dst.degree || 0);
         alpha *= (0.92 + 0.08 * detail) * (1 - fade * (0.97 - 0.35 * detail)) * Math.sqrt(12 / degree);
@@ -3318,7 +3443,7 @@ export class ConstellationGraph {
       const my = (src.y + dst.y) / 2;
 
       // Crisp straight constellation lines for normal edges; graceful arc for duplicate/supersedes
-      const bend = isDup
+      const bend = isThread && !e.directed ? Math.min(24, dist * 0.14) : isDup
         ? Math.min(68, dist * 0.24)
         : isSupersede
           ? Math.min(18, dist * 0.08)
@@ -3345,7 +3470,24 @@ export class ConstellationGraph {
       let lw = 0.95;
       let dash = null;
 
-      if (isFollowup) {
+      if (isTurn && !isSearchPath) {
+        const hovered = e.id === this.hoveredEdge?.id;
+        stroke = arrowColor = isDark ? "#76dfce" : "#09695e";
+        if (!e.directed) dash = [3 / this.cam.scale, 3 / this.cam.scale];
+        if (hovered) alpha = 1;
+        else if (isFocusEdge) alpha = 0.95;
+        else alpha *= overview ? 0.48 : 0.68;
+        lw = (hovered ? 2.2 : isFocusEdge ? 1.8 : 0.68) * scaleSqrt / this.cam.scale;
+        if (isFocusEdge || (overview && zoom > 1.6)) this.threadLines.push({ edge: e, seg });
+      } else if (isThread) {
+        const hovered = e.id === this.hoveredEdge?.id;
+        stroke = arrowColor = e.directed
+          ? (isDark ? "#82cdff" : "#17648f") : (isDark ? "#f1bf80" : "#915915");
+        alpha = hovered ? 1 : isFocusEdge ? alpha * 1.2 : overview ? 0.29 * edgeBloom : alpha;
+        lw = (hovered ? 2.8 : isFocusEdge ? 2.05 : 0.85) * scaleSqrt / this.cam.scale;
+        if (!e.directed) dash = [5 / this.cam.scale, 4 / this.cam.scale];
+        if (isFocusEdge || overview || hovered) this.threadLines.push({ edge: e, seg });
+      } else if (isFollowup) {
         stroke = arrowColor = e.meta?.archived
           ? (isDark ? "#efc084" : "#976221")
           : (isDark ? "#88d7cf" : "#126b70");
@@ -3423,7 +3565,8 @@ export class ConstellationGraph {
       if (e.directed && (isFocusEdge || isSearchPath || isDup || isSupersede || isFollowup || e.kind === "fact_link")) {
         const pt = { x: seg.x1, y: seg.y1 };
         const ang = quadTangentAngle(seg.x0, seg.y0, seg.cx, seg.cy, seg.x1, seg.y1, 1);
-        const arrSize = (isDup || isSearchPath ? 6.5 : 5.0) / Math.sqrt(clamp(this.cam.scale, 0.65, 1.4));
+        const arrSize = isThread || isTurn ? 6 / this.cam.scale :
+          (isDup || isSearchPath ? 6.5 : 5.0) / Math.sqrt(clamp(this.cam.scale, 0.65, 1.4));
         ctx.setLineDash([]);
         ctx.fillStyle = arrowColor;
         ctx.beginPath();
@@ -3511,7 +3654,7 @@ export class ConstellationGraph {
       const temporal = this.getNodeTemporalState(n);
       const searchHit = this.searchHits.get(n.id);
       const isHovered = this.hoveredId === n.id;
-      const isSelected = this.selectedId === n.id;
+      const isSelected = this.selectedId === n.id || paths?.current === n.id;
       const isNeighbor = focusNeighbors ? focusNeighbors.has(n.id) : false;
       const hasIssues = Boolean(n.issues && n.issues.length > 0);
 
@@ -3699,7 +3842,7 @@ export class ConstellationGraph {
       const isImportant =
         n.kind === "entity" ||
         n.pinned ||
-        n.kind === "episode" ||
+        n.kind === "episode" || n.kind === "conversation" ||
         (n.kind === "fact" && (n.heat >= 5 || n.degree >= 3)) ||
         (this.xrayMode && hasIssues);
       const priority = isHovered || isSelected || Boolean(searchHit);
@@ -3716,7 +3859,9 @@ export class ConstellationGraph {
 
       const sc = this.worldToScreen(n.x, n.y);
       const onScreen = sc.x >= -140 && sc.x <= w + 140 && sc.y >= -70 && sc.y <= h + 70;
-      const displayName = n.kind === "entity" ? String(n.label || "").replace(/^@/, "") : n.label;
+      const segment = paths?.numbers.get(n.id);
+      const displayName = segment ? `第 ${segment} ${paths.raw ? "轮" : "段"}` :
+        n.kind === "entity" ? String(n.label || "").replace(/^@/, "") : n.label;
       const labelTxt = shortLabel(displayName, priority ? 24 : 15);
       const fontSize = priority ? 13 : 12;
       const font = `${priority ? 500 : 400} ${fontSize}px ${FONT_SANS}`;

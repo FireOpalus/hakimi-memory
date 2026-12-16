@@ -1,4 +1,4 @@
-"""Background async supervisor for embedding backfill, 40->20 archival, and Drive export/backup."""
+"""Background async supervisor for embedding backfill, session archives and Drive backups."""
 
 from __future__ import annotations
 
@@ -112,9 +112,7 @@ class BackgroundSupervisor:
     async def _archive_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                res = await self.archiver.archive_once(force=False)
-                if res.get("archived") and res.get("episode"):
-                    await self.fact_extractor.extract_from_episode(res["episode"])
+                await self.archiver.process_once(extractor=self.fact_extractor)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

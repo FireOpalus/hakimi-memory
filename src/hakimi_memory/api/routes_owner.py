@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -12,6 +13,8 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from ..auth import ApiError, Principal, require_owner_zone
+from ..entities import embedding_labels
+from ..storage.conversations import read_turn_window
 from ..vault import decode_b64_vector
 from .schemas import (
     AmendmentCreateRequest,
@@ -369,6 +372,34 @@ async def get_episode(
     return ep
 
 
+@router.get("/events/{event_id}/conversation")
+async def conversation_turns(
+    event_id: str,
+    request: Request,
+    _p: Principal = Depends(require_owner_zone),
+    before: int = Query(2, ge=0, le=10),
+    after: int = Query(2, ge=0, le=10),
+    time_start: float | None = None,
+    time_end: float | None = None,
+) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        read_turn_window,
+        _svc(request).owner,
+        event_id,
+        before=before,
+        after=after,
+        time_start=time_start,
+        time_end=time_end,
+    )
+
+
+@router.post("/events/{event_id}/conversation-review")
+async def conversation_review(
+    event_id: str, request: Request, _p: Principal = Depends(require_owner_zone)
+) -> dict[str, Any]:
+    return await _svc(request).archiver.request_review(event_id)
+
+
 @router.post("/episodes/archive-now")
 async def archive_now(
     request: Request,
@@ -376,11 +407,11 @@ async def archive_now(
     _p: Principal = Depends(require_owner_zone),
 ) -> dict[str, Any]:
     svc = _svc(request)
-    res = await svc.archiver.archive_once(force=bool(body.force) if body else False)
-    if res.get("archived") and res.get("episode"):
-        extracted = await svc.fact_extractor.extract_from_episode(res["episode"])
-        res["facts_extracted"] = len(extracted)
-    return res
+    return await svc.archiver.process_once(
+        force=bool(body.force) if body else False,
+        extractor=svc.fact_extractor,
+        summarize_batch=True,
+    )
 
 
 @router.post("/facts")
@@ -391,8 +422,10 @@ async def record_fact(
 ) -> dict[str, Any]:
     svc = _svc(request)
     emb: bytes | None = None
+    entities, origins = svc.owner.entity_resolver.direct(body.topic, body.text, body.entities)
+    explicit = embedding_labels(entities, origins)
     doc_text = " ".join(
-        p for p in (body.topic, body.text, " ".join(body.tags), " ".join(body.entities)) if p
+        p for p in (body.topic, body.text, " ".join(body.tags), " ".join(explicit)) if p
     )
     if svc.embedder is not None and doc_text.strip():
         emb = await svc.embedder.embed_one(doc_text, task_type="RETRIEVAL_DOCUMENT")
@@ -402,7 +435,8 @@ async def record_fact(
         text=body.text,
         category=body.category,
         tags=body.tags,
-        entities=body.entities,
+        entities=entities,
+        entity_origins=origins,
         links=[lk.model_dump() for lk in body.links],
         evidence_event_ids=body.evidence_event_ids,
         valid_from=body.valid_from,
