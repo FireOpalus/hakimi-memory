@@ -121,6 +121,8 @@ class Settings(BaseSettings):
     embedding_model: str = Field(default="gemini-embedding-001")
     embedding_dim: int = Field(default=768, ge=64, le=3072)
     agy_index_enabled: bool = Field(default=False)
+    # Reserve matching conversation turns in mixed results. Zero keeps ordinary MMR.
+    recall_event_slots: int = Field(default=0, ge=0, le=2)
     # Zone 2 only. Explicit names and their approved alternate spellings.
     owner_entity_aliases: dict[str, list[str]] = Field(default_factory=dict)
 

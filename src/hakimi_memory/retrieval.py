@@ -12,6 +12,7 @@ import weakref
 from collections import defaultdict
 from collections.abc import Sequence
 from contextlib import closing
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -138,6 +139,62 @@ class _IndexSnapshot:
             "doc_key UNINDEXED, layer UNINDEXED, tokens, tokenize='unicode61')"
         )
         self.fts_lock = threading.Lock()
+
+
+@dataclass(slots=True)
+class _ChannelHits:
+    """Query-local signals shared by mixed and event-only fusion, after access checks."""
+
+    bm25: dict[str, float]
+    vectors: dict[str, float]
+    vector_order: list[str]
+    semantic: dict[str, bool]
+    context: dict[str, float]
+    extra: set[str]
+    lexical: dict[str, tuple[float, bool, bool]] = field(default_factory=dict)
+
+
+_Entry = tuple[str, float, int, dict[str, Any]]
+
+
+def _reserve_events(mixed: list[_Entry], events: list[_Entry], *, limit: int) -> list[_Entry]:
+    """Append missing raw hits, preserving stronger graph-only matches at the cutoff."""
+    if not events:
+        return mixed
+    required = {entry[0] for entry in events}
+    room = limit - len(required)
+    result = []
+    displaced_hop = 0.0
+    for entry in mixed:
+        if entry[0] in required:
+            required.remove(entry[0])
+            result.append(entry)
+        elif room > 0:
+            room -= 1
+            result.append(entry)
+        elif entry[2] > 0:
+            displaced_hop = max(displaced_hop, entry[1])
+    # A graph-only result has no direct match to bring it back. Treat slots as
+    # a ceiling when a weaker event would displace it. At most two slots exist.
+    if displaced_hop and any(k in required and sc < displaced_hop for k, sc, _, _ in events):
+        return _reserve_events(mixed, events[:-1], limit=limit)
+    for dk, score, hop, breakdown in events:
+        if dk in required:
+            capped = min(score, result[-1][1]) if result else score
+            result.append(
+                (
+                    dk,
+                    capped,
+                    hop,
+                    {
+                        **breakdown,
+                        "event_reservation": True,
+                        "event_only_score": round(score, 4),
+                        "final_score": round(capped, 4),
+                    },
+                )
+            )
+    return result
 
 
 class HybridRetriever:
@@ -685,157 +742,38 @@ class HybridRetriever:
             selected_out.append((c_dk, best_adj, c_hop, best_pen))
         return selected_out
 
-    async def _run_hybrid_core(
-        self,
-        *,
+    @staticmethod
+    def _score_direct(
+        hits: _ChannelHits,
         snap: _IndexSnapshot,
-        eligible_keys: set[str],
-        allowed_layer_set: set[str],
         q_clean: str,
         q_terms: set[str],
-        fts_query: str,
-        sem_qvec: bytes | None,
         ref_ts: float,
-        bounded: int,
+        *,
         enable_fts: bool,
         enable_vector: bool,
-        enable_graph: bool,
         enable_recency: bool,
-        expand_hops: int,
-        include_superseded: bool,
-        historical_as_of: bool,
-    ) -> dict[str, Any]:
-        """Shared Layer 3 retrieval engine powering both recall() and debug_search()."""
-        # Embed query if vector channel enabled
-        t_emb0 = time.perf_counter()
-        if (
-            enable_vector
-            and sem_qvec is None
-            and snap.sem_matrix is not None
-            and q_clean
-            and self.embedder is not None
-        ):
-            try:
-                sem_qvec = await self.embedder.embed_one(q_clean, task_type="RETRIEVAL_QUERY")
-            except Exception:
-                sem_qvec = None
-        embed_ms = round((time.perf_counter() - t_emb0) * 1000.0, 2)
-        used_sem_query = bool(enable_vector and is_semantic_blob(sem_qvec))
-        # A derived vector/quote is allowed only when ALL contributing turns pass
-        # the same source, time, tag and as-of restrictions as the returned event.
-        allowed_context = {
-            key
-            for key, ctx in snap.contexts.items()
-            if key in eligible_keys
-            and all(f"events:{ref}" in eligible_keys for ref in ctx.event_ids)
-        }
+        events_only: bool,
+    ) -> tuple[dict[str, float], dict[str, dict[str, Any]], dict[str, int], dict[str, int]]:
+        # FTS already has a shared 120-row window. Vector results are collapsed by
+        # parent event first, and the top-120 cut is per layer filter, as in recall.
+        def accept(dk: str) -> bool:
+            return not events_only or snap.docs[dk]["layer"] == "events"
 
-        # Channel 1: SQLite FTS5 BM25
-        t_fts0 = time.perf_counter()
-        fts_ranks: dict[str, int] = {}
-        fts_bm25_pos: dict[str, float] = {}
-        top_bm25_pos = 0.0
-        if enable_fts and fts_query:
-            with snap.fts_lock:
-                try:
-                    rows = snap.fts.execute(
-                        "SELECT doc_key, bm25(fts_docs) AS rank "
-                        "FROM fts_docs WHERE fts_docs MATCH ? "
-                        "ORDER BY rank ASC LIMIT 120",
-                        (fts_query,),
-                    ).fetchall()
-                    rank_idx = 0
-                    for r in rows:
-                        dk = str(r[0])
-                        if dk in eligible_keys:
-                            fts_ranks[dk] = rank_idx
-                            bm25_val = max(0.0, -float(r[1]))
-                            fts_bm25_pos[dk] = bm25_val
-                            if rank_idx == 0:
-                                top_bm25_pos = bm25_val
-                            rank_idx += 1
-                except sqlite3.OperationalError:
-                    pass
-        fts_ms = round((time.perf_counter() - t_fts0) * 1000.0, 2)
-
-        # Channel 2: Vector similarity (E1 float16 matrix + legacy hash fallback)
-        t_vec0 = time.perf_counter()
-        vec_scores: dict[str, float] = {}
-        vec_used_sem: dict[str, bool] = {}
-        winning_spans: dict[str, Span] = {}
-        winning_context: set[str] = set()
-        used_hash_fallback = False
-        if enable_vector:
-            if used_sem_query and snap.sem_matrix is not None:
-                q_arr = semantic_blob_to_numpy(sem_qvec)
-                if q_arr is not None and q_arr.shape[0] == snap.sem_dim:
-                    dots = snap.sem_matrix @ q_arr
-                    for idx, dk in enumerate(snap.sem_keys):
-                        if idx in snap.context_rows and dk not in allowed_context:
-                            continue
-                        if dk in eligible_keys:
-                            sim = max(0.0, min(1.0, float(dots[idx])))
-                            # Collapse by event before the top-120 cut, fusion, and MMR.
-                            if math.isfinite(sim) and sim > vec_scores.get(dk, 0.0):
-                                vec_scores[dk] = sim
-                                vec_used_sem[dk] = True
-                                if idx in snap.child_spans:
-                                    winning_spans[dk] = snap.child_spans[idx]
-                                if idx in snap.context_rows:
-                                    winning_context.add(dk)
-                                    winning_spans.pop(dk, None)
-            leg_qvec = hash_vector_192(q_clean) if q_clean else None
-            if leg_qvec is not None and snap.legacy_vecs:
-                used_hash_fallback = True
-                for dk, raw_lvec in snap.legacy_vecs.items():
-                    if dk in eligible_keys and dk not in vec_scores:
-                        sim = cosine_similarity_blobs(leg_qvec, raw_lvec)
-                        if sim is not None and sim > 0.0:
-                            vec_scores[dk] = sim
-                            vec_used_sem[dk] = False
-
-        vec_ranked = sorted(vec_scores.items(), key=lambda kv: kv[1], reverse=True)
-        vec_ranks = {dk: idx for idx, (dk, _) in enumerate(vec_ranked[:120])}
-        vector_ms = round((time.perf_counter() - t_vec0) * 1000.0, 2)
-
-        if not enable_vector:
-            vector_mode = "none"
-        elif used_sem_query and snap.sem_matrix is not None:
-            vector_mode = "semantic"
-        elif used_hash_fallback:
-            vector_mode = "hash"
-        else:
-            vector_mode = "none"
-
-        # Fusion: Weighted length-aware lexical + Vector + Recency/Heat + RRF + Layer Prior
-        t_fus0 = time.perf_counter()
+        fts_bm25_pos = hits.bm25
+        fts_ranks = {k: i for i, k in enumerate(k for k in hits.bm25 if accept(k))}
+        top_bm25_pos = hits.bm25[next(iter(fts_ranks))] if fts_ranks else 0.0
+        vec_ranks = {}
+        for dk in hits.vector_order:
+            if accept(dk):
+                vec_ranks[dk] = len(vec_ranks)
+                if len(vec_ranks) == 120:
+                    break
+        vec_scores, vec_used_sem = hits.vectors, hits.semantic
+        context_lex = hits.context
         q_lower = q_clean.lower()
         candidates = set(fts_ranks) | set(vec_ranks)
-        context_lex: dict[str, float] = {}
-        if enable_fts and q_terms:
-            for key in allowed_context:
-                terms = snap.context_terms[key]
-                if any(len(term) > 1 for term in terms & q_terms):
-                    # Evidence in the current turn has priority over inherited wording.
-                    context_lex[key] = 0.85 * weighted_lexical_overlap_norm(q_terms, terms)
-                    candidates.add(key)
-        if enable_fts and q_lower:
-            for dk in eligible_keys:
-                doc = snap.docs[dk]
-                topic_l = str(doc["topic"] or "").lower()
-                if (
-                    topic_l
-                    and (
-                        (len(topic_l) >= 2 and topic_l in q_lower)
-                        or (len(q_lower) >= 2 and q_lower in topic_l)
-                    )
-                ) or any(
-                    (len(ent.lower()) >= 2 and ent.lower() in q_lower)
-                    or (len(q_lower) >= 2 and q_lower in ent.lower())
-                    for ent in doc["entities"]
-                ):
-                    candidates.add(dk)
-
+        candidates.update(k for k in hits.extra if accept(k))
         recency_weight = 0.06 if enable_recency else 0.0
         heat_step = 0.005
         direct_raw: dict[str, float] = {}
@@ -844,41 +782,45 @@ class HybridRetriever:
         for dk in candidates:
             doc = snap.docs[dk]
             if enable_fts:
-                doc_terms = snap.terms.get(dk, frozenset())
-                # Length normalization should still damp scattered terms. A contiguous
-                # phrase has the same evidence whether the rest of the turn is 1 or 50 pages.
-                literal = (
-                    dk in snap.event_bodies
-                    and len(q_clean) >= 4
-                    and q_terms.issubset(doc_terms)
-                    and q_lower in snap.event_bodies[dk].lower()
-                )
-                weighted_lex = (
-                    weighted_lexical_overlap_norm(
-                        q_terms,
-                        doc_terms,
-                        doc_term_count=len(q_terms) if literal else len(doc_terms),
+                # Only rank-dependent BM25/RRF terms change between the two views.
+                if dk not in hits.lexical:
+                    doc_terms = snap.terms.get(dk, frozenset())
+                    # Length normalization should still damp scattered terms. A contiguous
+                    # phrase has the same evidence whether the rest of the turn is 1 or 50 pages.
+                    literal = (
+                        dk in snap.event_bodies
+                        and len(q_clean) >= 4
+                        and q_terms.issubset(doc_terms)
+                        and q_lower in snap.event_bodies[dk].lower()
                     )
-                    if q_terms
-                    else 0.0
-                )
-                topic_l = str(doc["topic"] or "").lower()
-                topic_hit = bool(
-                    q_lower
-                    and topic_l
-                    and (
-                        (len(topic_l) >= 2 and topic_l in q_lower)
-                        or (len(q_lower) >= 2 and q_lower in topic_l)
+                    weighted_lex = (
+                        weighted_lexical_overlap_norm(
+                            q_terms,
+                            doc_terms,
+                            doc_term_count=len(q_terms) if literal else len(doc_terms),
+                        )
+                        if q_terms
+                        else 0.0
                     )
-                )
-                entity_hit = any(
-                    q_lower
-                    and (
-                        (len(ent.lower()) >= 2 and ent.lower() in q_lower)
-                        or (len(q_lower) >= 2 and q_lower in ent.lower())
+                    topic_l = str(doc["topic"] or "").lower()
+                    topic_hit = bool(
+                        q_lower
+                        and topic_l
+                        and (
+                            (len(topic_l) >= 2 and topic_l in q_lower)
+                            or (len(q_lower) >= 2 and q_lower in topic_l)
+                        )
                     )
-                    for ent in doc["entities"]
-                )
+                    entity_hit = any(
+                        q_lower
+                        and (
+                            (len(ent.lower()) >= 2 and ent.lower() in q_lower)
+                            or (len(q_lower) >= 2 and q_lower in ent.lower())
+                        )
+                        for ent in doc["entities"]
+                    )
+                    hits.lexical[dk] = (weighted_lex, topic_hit, entity_hit)
+                weighted_lex, topic_hit, entity_hit = hits.lexical[dk]
                 lex_norm = weighted_lex
                 if dk in fts_ranks:
                     r_idx = fts_ranks[dk]
@@ -963,6 +905,173 @@ class HybridRetriever:
                     "mmr_penalty": 0.0,
                     "final_score": round(cal_direct, 4),
                 }
+        return direct_raw, breakdowns, fts_ranks, vec_ranks
+
+    async def _run_hybrid_core(
+        self,
+        *,
+        snap: _IndexSnapshot,
+        eligible_keys: set[str],
+        allowed_layer_set: set[str],
+        q_clean: str,
+        q_terms: set[str],
+        fts_query: str,
+        sem_qvec: bytes | None,
+        ref_ts: float,
+        bounded: int,
+        enable_fts: bool,
+        enable_vector: bool,
+        enable_graph: bool,
+        enable_recency: bool,
+        expand_hops: int,
+        include_superseded: bool,
+        historical_as_of: bool,
+    ) -> dict[str, Any]:
+        """Shared Layer 3 retrieval engine powering both recall() and debug_search()."""
+        # Embed query if vector channel enabled
+        t_emb0 = time.perf_counter()
+        if (
+            enable_vector
+            and sem_qvec is None
+            and snap.sem_matrix is not None
+            and q_clean
+            and self.embedder is not None
+        ):
+            try:
+                sem_qvec = await self.embedder.embed_one(q_clean, task_type="RETRIEVAL_QUERY")
+            except Exception:
+                sem_qvec = None
+        embed_ms = round((time.perf_counter() - t_emb0) * 1000.0, 2)
+        used_sem_query = bool(enable_vector and is_semantic_blob(sem_qvec))
+        # A derived vector/quote is allowed only when ALL contributing turns pass
+        # the same source, time, tag and as-of restrictions as the returned event.
+        allowed_context = {
+            key
+            for key, ctx in snap.contexts.items()
+            if key in eligible_keys
+            and all(f"events:{ref}" in eligible_keys for ref in ctx.event_ids)
+        }
+
+        # Channel 1: SQLite FTS5 BM25
+        t_fts0 = time.perf_counter()
+        fts_bm25_pos: dict[str, float] = {}
+        if enable_fts and fts_query:
+            with snap.fts_lock:
+                try:
+                    rows = snap.fts.execute(
+                        "SELECT doc_key, bm25(fts_docs) AS rank "
+                        "FROM fts_docs WHERE fts_docs MATCH ? "
+                        "ORDER BY rank ASC LIMIT 120",
+                        (fts_query,),
+                    ).fetchall()
+                    for r in rows:
+                        dk = str(r[0])
+                        if dk in eligible_keys:
+                            fts_bm25_pos[dk] = max(0.0, -float(r[1]))
+                except sqlite3.OperationalError:
+                    pass
+        fts_ms = round((time.perf_counter() - t_fts0) * 1000.0, 2)
+
+        # Channel 2: Vector similarity (E1 float16 matrix + legacy hash fallback)
+        t_vec0 = time.perf_counter()
+        vec_scores: dict[str, float] = {}
+        vec_used_sem: dict[str, bool] = {}
+        winning_spans: dict[str, Span] = {}
+        winning_context: set[str] = set()
+        used_hash_fallback = False
+        if enable_vector:
+            if used_sem_query and snap.sem_matrix is not None:
+                q_arr = semantic_blob_to_numpy(sem_qvec)
+                if q_arr is not None and q_arr.shape[0] == snap.sem_dim:
+                    dots = snap.sem_matrix @ q_arr
+                    for idx, dk in enumerate(snap.sem_keys):
+                        if idx in snap.context_rows and dk not in allowed_context:
+                            continue
+                        if dk in eligible_keys:
+                            sim = max(0.0, min(1.0, float(dots[idx])))
+                            # Collapse by event before the top-120 cut, fusion, and MMR.
+                            if math.isfinite(sim) and sim > vec_scores.get(dk, 0.0):
+                                vec_scores[dk] = sim
+                                vec_used_sem[dk] = True
+                                if idx in snap.child_spans:
+                                    winning_spans[dk] = snap.child_spans[idx]
+                                if idx in snap.context_rows:
+                                    winning_context.add(dk)
+                                    winning_spans.pop(dk, None)
+            leg_qvec = hash_vector_192(q_clean) if q_clean else None
+            if leg_qvec is not None and snap.legacy_vecs:
+                used_hash_fallback = True
+                for dk, raw_lvec in snap.legacy_vecs.items():
+                    if dk in eligible_keys and dk not in vec_scores:
+                        sim = cosine_similarity_blobs(leg_qvec, raw_lvec)
+                        if sim is not None and sim > 0.0:
+                            vec_scores[dk] = sim
+                            vec_used_sem[dk] = False
+
+        vector_order = sorted(vec_scores, key=vec_scores.__getitem__, reverse=True)
+        vector_ms = round((time.perf_counter() - t_vec0) * 1000.0, 2)
+
+        if not enable_vector:
+            vector_mode = "none"
+        elif used_sem_query and snap.sem_matrix is not None:
+            vector_mode = "semantic"
+        elif used_hash_fallback:
+            vector_mode = "hash"
+        else:
+            vector_mode = "none"
+
+        # Fusion: Weighted length-aware lexical + Vector + Recency/Heat + RRF + Layer Prior
+        t_fus0 = time.perf_counter()
+        q_lower = q_clean.lower()
+        extra: set[str] = set()
+        context_lex: dict[str, float] = {}
+        if enable_fts and q_terms:
+            for key in allowed_context:
+                terms = snap.context_terms[key]
+                if any(len(term) > 1 for term in terms & q_terms):
+                    # Evidence in the current turn has priority over inherited wording.
+                    context_lex[key] = 0.85 * weighted_lexical_overlap_norm(q_terms, terms)
+                    extra.add(key)
+        if enable_fts and q_lower:
+            for dk in eligible_keys:
+                doc = snap.docs[dk]
+                topic_l = str(doc["topic"] or "").lower()
+                if (
+                    topic_l
+                    and (
+                        (len(topic_l) >= 2 and topic_l in q_lower)
+                        or (len(q_lower) >= 2 and q_lower in topic_l)
+                    )
+                ) or any(
+                    (len(ent.lower()) >= 2 and ent.lower() in q_lower)
+                    or (len(q_lower) >= 2 and q_lower in ent.lower())
+                    for ent in doc["entities"]
+                ):
+                    extra.add(dk)
+
+        hits = _ChannelHits(
+            bm25=fts_bm25_pos,
+            vectors=vec_scores,
+            vector_order=vector_order,
+            semantic=vec_used_sem,
+            context=context_lex,
+            extra=extra,
+        )
+
+        def score(events_only: bool):
+            return self._score_direct(
+                hits,
+                snap,
+                q_clean,
+                q_terms,
+                ref_ts,
+                enable_fts=enable_fts,
+                enable_vector=enable_vector,
+                enable_recency=enable_recency,
+                events_only=events_only,
+            )
+
+        direct_raw, breakdowns, fts_ranks, vec_ranks = score(False)
         fusion_dur = time.perf_counter() - t_fus0
 
         # Channel 3: 1-Hop Entity Graph & Explicit Fact Links (Corroboration + Expansion)
@@ -1110,7 +1219,7 @@ class HybridRetriever:
         ranked_mmr = self._mmr_rerank(cal_pool[:mmr_pool_size], snap, limit=bounded)
         fusion_ms = round((fusion_dur + (time.perf_counter() - t_mmr0)) * 1000.0, 2)
 
-        final_entries: list[tuple[str, float, int, dict[str, Any]]] = []
+        final_entries: list[_Entry] = []
         for dk, mmr_score, via_hop, mmr_pen in ranked_mmr:
             doc = snap.docs[dk]
             paths = sorted(
@@ -1152,6 +1261,35 @@ class HybridRetriever:
                     "mmr_penalty": round(mmr_pen, 4),
                     "final_score": round(max(0.0, min(1.0, mmr_score)), 4),
                 }
+            final_entries.append((dk, mmr_score, via_hop, bd))
+
+        slots = self.s.recall_event_slots
+        reserved = 0
+        if (
+            slots
+            and bounded >= 5
+            and "events" in allowed_layer_set
+            and len(allowed_layer_set) > 1
+            and any(snap.docs[k]["layer"] == "events" for k in eligible_keys)
+        ):
+            # Reuse the filtered evidence and the single query embedding. Rank the
+            # raw layer independently so facts cannot displace its best matches.
+            start = time.perf_counter()
+            raw_scores, raw_breakdowns, _, _ = score(True)
+            raw_pool = [(k, calibrate_score(v), 0) for k, v in raw_scores.items()]
+            raw_pool.sort(key=lambda r: (r[1], snap.docs[r[0]]["updated_at"]), reverse=True)
+            raw_ranked = self._mmr_rerank(raw_pool[:mmr_pool_size], snap, limit=slots)
+            event_entries = [
+                (k, sc, hop, {**raw_breakdowns[k], "mmr_penalty": round(pen, 4)})
+                for k, sc, hop, pen in raw_ranked
+            ]
+            final_entries = _reserve_events(final_entries, event_entries, limit=bounded)
+            reserved = sum(bool(bd.get("event_reservation")) for _, _, _, bd in final_entries)
+            fusion_ms = round(fusion_ms + (time.perf_counter() - start) * 1000, 2)
+
+        # Render excerpts only for the final selection. Inserted events retain the
+        # mixed query's exact eligible set for context, citations and follow-ups.
+        for dk, _, _, bd in final_entries:
             if dk in snap.event_bodies:
                 if dk in allowed_context:
                     bd["context_event_ids"] = list(snap.contexts[dk].event_ids)
@@ -1172,7 +1310,6 @@ class HybridRetriever:
                 if match is not None:
                     span, channel = match
                     bd["passage"] = {"start": span.start, "end": span.end, "channel": channel}
-            final_entries.append((dk, mmr_score, via_hop, bd))
 
         return {
             "entries": final_entries,
@@ -1184,6 +1321,7 @@ class HybridRetriever:
                 "vector_hits": len(vec_ranks),
                 "direct_scored": len(direct_raw),
                 "graph_expanded": graph_added,
+                "events_added_by_reservation": reserved,
             },
             "timing_ms": {
                 "embed": embed_ms,
@@ -1352,6 +1490,7 @@ class HybridRetriever:
                 "enable_vector": bool(enable_vector),
                 "enable_graph": bool(enable_graph),
                 "enable_recency": bool(enable_recency),
+                "recall_event_slots": self.s.recall_event_slots,
             },
             "filters": {
                 "source_filter": sorted(allowed_sources) if allowed_sources else None,
@@ -1364,6 +1503,7 @@ class HybridRetriever:
                 "vector_hits": 0,
                 "direct_scored": 0,
                 "graph_expanded": 0,
+                "events_added_by_reservation": 0,
             },
             "timing_ms": timing_ms,
         }
