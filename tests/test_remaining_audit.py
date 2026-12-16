@@ -358,3 +358,53 @@ async def test_limited_cli_stops_new_batches_but_saves_inflight_results(monkeypa
     assert stopped.is_set()
     assert sorted(assigned) == [0, 1, 2]
     assert sorted(stored) == [1, 2]
+
+
+def test_retry_notices_never_approve_a_receipt_or_hide_tools():
+    from scripts.agy_raw_audit import parse_cli
+
+    def stream(*steps):
+        return "\n".join(
+            map(
+                json.dumps,
+                [
+                    dict(event="init", init=dict(model=AGY, permission_mode="strict")),
+                    *(dict(event="step_update", step_update=step) for step in steps),
+                    dict(event="result", result=dict(status="SUCCESS")),
+                ],
+            )
+        )
+
+    retry = dict(step_type="error", message="503 unavailable")
+    with pytest.raises(ValueError, match="cli_retried"):
+        parse_cli({}, stream(retry))
+    with pytest.raises(RuntimeError, match="cli_limit"):
+        parse_cli({}, stream(dict(step_type="error", message="429 rate limit")))
+    with pytest.raises(ValueError, match="unexpected_cli_tool"):
+        parse_cli({}, stream(retry, dict(step_type="tool_call")))
+
+
+async def test_rejected_case_does_not_drop_remaining_independent_reviews(monkeypatch):
+    from scripts import agy_raw_audit as cli
+
+    saved = []
+
+    def run(job):
+        if job["batch"] == 1:
+            raise ValueError("cli_retried")
+        return dict(result={"results": [1]}, usage={})
+
+    def transport(msg):
+        if msg["action"] == "pending":
+            return dict(
+                items=[dict(task=dict(batch=i), binding=str(i)) for i in range(4)], missing=4
+            )
+        saved.append(msg["batch"])
+        return dict(saved=msg["batch"])
+
+    monkeypatch.setattr(cli, "remote", transport)
+    monkeypatch.setattr(cli, "run_cli", run)
+    with pytest.raises(SystemExit) as outcome:
+        await cli.mac(4, 1, [])
+    assert outcome.value.code == 2
+    assert saved == [0, 2, 3]

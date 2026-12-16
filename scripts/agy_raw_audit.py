@@ -77,6 +77,7 @@ def parse_cli(job: JSON, stdout: str) -> JSON:
     (result,) = [row["result"] for row in events if row["event"] == "result"]
     if init.get("model") != AGY or init.get("permission_mode") != "strict":
         raise ValueError("unexpected_cli_config")
+    retried = False
     for row in events:
         if row["event"] not in {"init", "step_update", "result"}:
             raise ValueError("unexpected_cli_event")
@@ -86,7 +87,18 @@ def parse_cli(job: JSON, stdout: str) -> JSON:
             "agent_response",
             "finish",
         }:
+            step = row["step_update"]
+            # An error notification is not a judgment. Reject the whole batch
+            # even when AGY recovered internally, and check all subsequent steps.
+            if step["step_type"] in {"error", "error_message", "retry"}:
+                note = compact(step).lower()
+                if "quota" in note or "429" in note or "rate limit" in note:
+                    raise RuntimeError("cli_limit")
+                retried = True
+                continue
             raise ValueError("unexpected_cli_tool")
+    if retried and result["status"] == "SUCCESS":
+        raise ValueError("cli_retried")
     if result["status"] != "SUCCESS":
         raise ValueError("unsuccessful_cli")
     answer = json.loads(result["response"])
@@ -229,7 +241,16 @@ async def mac(take: int, jobs: int, skip: list[int]) -> None:
                     usage=receipt["usage"],
                 )
             except Exception as exc:
-                stop.set()
+                # An unverified result stays out of the archive. An isolated
+                # transient notice or bad label does not invalidate other jobs.
+                if not isinstance(exc, ValueError) or str(exc) not in {
+                    "cli_retried",
+                    "mismatched_labels",
+                    "incomplete_verdicts",
+                    "unexpected_case",
+                    "unknown_grade",
+                }:
+                    stop.set()
                 errors.append(index)
                 emit(
                     event="failed",
@@ -244,6 +265,7 @@ async def mac(take: int, jobs: int, skip: list[int]) -> None:
                         "inconsistent_cli_output",
                         "cli_error",
                         "cli_limit",
+                        "cli_retried",
                         "private_reader_failed",
                         "ssh_failed",
                         "mismatched_labels",
@@ -258,7 +280,7 @@ async def mac(take: int, jobs: int, skip: list[int]) -> None:
     # asyncio's default pool can be smaller than the requested CLI concurrency.
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="agy") as pool:
         await asyncio.gather(*(consume(i) for i in range(workers)))
-    if stop.is_set():
+    if stop.is_set() or errors:
         emit(event="drained", failed=len(errors))
     if errors:
         raise SystemExit(2)
