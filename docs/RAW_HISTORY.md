@@ -56,9 +56,10 @@ docker exec -i hakimi-memory python -B -c "$(cat "$rb/retire_episodes.py")" chec
 ### 复核流程
 
 1. 在 NAS 的断网容器里，只读挂载原实验目录到 `/history`，另建仅所有者可读的 `/review` 和 `/review/reviews/agy`。使用隔离数据目录、关闭后台与 Vertex。运行 `python -B -m scripts.audit_remaining_facts prepare`，从已核验的入选范围中减去历次抽样已评分的条目。共 380 批，每批至多 4 条，每条保留完整引用。评审材料仅含已遮蔽的问答、日期、候选陈述、临时编号和当前文字中可见的名称。
-2. Mac 沿用[本机 AGY CLI](#用-mac-的-agy-cli-补评事实)的登录与默认会话目录。评审材料可能留在该账号的会话历史中。`AGY_AUDIT_READER` 使用可信的 NAS 命令执行 `python -B -m scripts.audit_remaining_facts bridge`，只读挂载队列，仅将 `/review/reviews/agy` 挂为可写。运行 `python -B -m scripts.agy_raw_audit mac --take 0` 核对缺失数，按批执行 `--take N --jobs 3`。恢复时不会重新提交已有回执的批次。多进程间要用 `--skip` 分开仍在处理的批号。
-3. 使用 `python -B -m scripts.audit_remaining_facts status` 查看已收到的批数和条数。回执齐全后用 `collect` 逐批验证请求、模型、临时编号和判定，将结果封存为 `grades.enc`。以只读挂载执行 `verify` 独立重算。回执不全、归属变化、混入 Vertex 结果或校验失败均不生成最终统计。
-4. [只读复核](../scripts/screen_remaining_facts.py)用 `python -B -m scripts.screen_remaining_facts /history /review SNAPSHOT.sqlite3` 对照最新的一致只读快照。沿用首轮的评分条件、已有回答冲突记录、数字核对、原话和更正检查，以及主题、正文、向量去重。两条候选含无法向评审模型展示的本地实体别名，完整名称检查会排除这两条。只输出分类计数，既不生成写入计划，也不连接正式库。
+2. Mac 沿用[本机 AGY CLI](#用-mac-的-agy-cli-补评事实)的登录与默认会话目录。评审材料可能留在该账号的会话历史中。`AGY_AUDIT_READER` 使用可信的 NAS 命令执行 `python -B -m scripts.audit_remaining_facts bridge`，只读挂载队列，仅将 `/review/reviews/agy` 挂为可写。运行 `python -B -m scripts.agy_raw_audit mac --take 0` 核对缺失数，按批执行 `--take N --jobs 20`。并发范围 1 到 20，默认 1。本次从 3 路提高到 20 路。一个 Mac 进程统一分派批号，先启动前三路，再每隔 2.5 秒启动一路，同时向 NAS 提交结果的最多两路。恢复时不会重新提交已有回执的批次。旧进程还有任务时，在新进程的 `--skip` 列出未完成的批号。
+3. 需要暂停时，在 NAS 的这次评审目录创建空文件 `pause`，容器中对应 `/review/pause`。Mac 收到暂停信号后停止分配，等待所有在途回复加密保存。确认进程退出，移走该文件后可续跑。遇到接口限流或回执错误也会停止领取新任务，先排查原因，再按剩余数量恢复。
+4. 使用 `python -B -m scripts.audit_remaining_facts status` 查看已收到的批数和条数。回执齐全后用 `collect` 逐批验证请求、模型、临时编号和判定，将结果封存为 `grades.enc`。以只读挂载执行 `verify` 独立重算。回执不全、归属变化、混入 Vertex 结果或校验失败均不生成最终统计。
+5. [只读复核](../scripts/screen_remaining_facts.py)用 `python -B -m scripts.screen_remaining_facts /history /review SNAPSHOT.sqlite3` 对照最新的一致只读快照。沿用首轮的评分条件、已有回答冲突记录、数字核对、原话和更正检查，以及主题、正文、向量去重。两条候选含无法向评审模型展示的本地实体别名，完整名称检查会排除这两条。只输出分类计数，既不生成写入计划，也不连接正式库。
 
 ## 正式上线与分批补写
 
