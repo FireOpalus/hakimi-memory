@@ -62,6 +62,9 @@ def variant_config(s: Settings, folder: Path) -> Settings:
         update={
             "memory_data_dir": folder,
             "agy_index_enabled": True,
+            # Reproduce the frozen trial's unreserved mixed ranking, even if
+            # the live service now retains a turn. The slot probe merges once.
+            "recall_event_slots": 0,
             "background_workers_enabled": False,
             "gdrive_export_enabled": False,
             "inspector_enabled": False,

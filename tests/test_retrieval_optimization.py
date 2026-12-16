@@ -520,8 +520,12 @@ async def test_layer_priors_and_top_matching_event_ranks_first(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_graph_corroboration_boost_pure_1hop_and_ablation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("event_slots", [0, 1, 2])
+async def test_graph_corroboration_boost_pure_1hop_and_ablation(
+    tmp_path: Path, event_slots: int
+) -> None:
     settings, owner = _make_store(tmp_path)
+    settings.recall_event_slots = event_slots
     q_vec = _basis_vec(3)
 
     # Seed fact (top direct hit)

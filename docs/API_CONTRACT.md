@@ -469,6 +469,9 @@ With [AGY indexing](AGY_CONTEXT.md) enabled, an AGY event hit may show the match
 Event reads, unbounded event lists, session context, hot-cache sync and MCP evidence can include an optional `event_context`. For a legacy event this can contain the recovered `conversation_id`, `user_step`, nullable `assistant_step`, `earlier_reply` and `archive_only`. A relation of `previous_archived_turn` means the preceding saved turn in the same conversation. It does not establish that every intermediate step survived. The original top-level conversation and dialogue fields remain unchanged.
 
 - `POST /v1/recall`
+  - For a mixed query that includes `events` and requests at least five items, `HAKIMI_RECALL_EVENT_SLOTS` (0 by default, up to 2) sets how many of the highest ranked matching turns to retain within the requested limit. Empty browsing, smaller requests and single-layer searches keep their usual order. An explicit query vector counts as a query even without text.
+  - The event ranking reuses the eligible turns, query embedding, passage scores and FTS hits. A selected turn already in the mixed result keeps its position. Missing turns follow the retained mixed results in event rank order, with scores capped at the preceding score. The reservation shrinks if it would displace a stronger graph-only fact. It cannot add a turn outside the source, time or layer filters.
+  - Inspector `POST /api/debug/search` exposes `query_analysis.toggles.recall_event_slots`, `query_analysis.candidate_counts.events_added_by_reservation` and, on newly inserted hits, `score_breakdown.event_reservation` and `score_breakdown.event_only_score`. Set `layers` to `["events"]` to search only original turns.
   - Request:
     ```json
     {
