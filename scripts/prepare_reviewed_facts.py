@@ -148,7 +148,22 @@ def screen(
 
 
 async def accepted(root: Path, h: History, digest: str, db: sqlite3.Connection) -> tuple:
-    facts, good, blocked, report = reviewed(root, h, digest)
+    return await screen_approved(root, h, digest, db, *reviewed(root, h, digest))
+
+
+async def screen_approved(
+    root: Path,
+    h: History,
+    digest: str,
+    db: sqlite3.Connection,
+    facts: JSON,
+    good: set[str],
+    blocked: set[str],
+    report: JSON,
+) -> tuple:
+    """Apply the same evidence and duplicate checks to an already verified selection."""
+    if good & blocked or not good <= facts.keys():
+        raise ValueError("invalid_review_set")
     if not good or not all(re.fullmatch(r"trial_\d+_\d+", k) for k in good):
         raise ValueError("no_reviewed_facts")
     # No provider is configured by collect(). Missing checkpoints abort the replay.

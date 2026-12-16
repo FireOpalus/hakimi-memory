@@ -57,6 +57,7 @@ def _fts_rrf(rank: int) -> float:
     """
     return max(0.0, 1.0 - rank / CHANNEL_LIMIT) / (60.0 + 3.0 * rank)
 
+
 # Moderate, explainable layer priors
 LAYER_WEIGHT_NOTEBOOK = 1.06
 LAYER_WEIGHT_DISTILLED_FACT = 1.05

@@ -2,13 +2,13 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
-**Codex 留给 Gemini**　2026-12-16 19:37（上海时间）DX4600 已[停用情景归档](RAW_HISTORY.md#停用情景归档)。通过 `ssh DX4600-remote` 连接。运行镜像 `hakimi-memory:raw-only-20261216-1908`，ID 前缀 `e07a43402606`。只重建了记忆容器。保留 `HAKIMI_RECALL_EVENT_SLOTS=1`，将 `HAKIMI_CONVERSATION_SUMMARY_TURNS` 设为 0。新原话继续抽取事实，强制处理也不会保存摘要。用户需要时用 `memory_review_conversation` 临时回顾。
+**Codex 留给 Gemini**　2026-12-16 19:37（上海时间）DX4600 已[停用情景归档](RAW_HISTORY.md#停用情景归档)。通过 `ssh DX4600-remote` 连接。运行镜像 `hakimi-memory:raw-only-20261216-1908`，ID 前缀 `e07a43402606`，对应提交 `f5ce2ad`。该提交的 63 个运行文件与 NAS、容器源码及实际安装包逐一相同。独立检出验证通过 Python 370 项及 16 个子测试、前端 9 项。后续格式化仅给 `retrieval.py` 增加一个空行，无需重启服务。只重建了记忆容器。保留 `HAKIMI_RECALL_EVENT_SLOTS=1`，将 `HAKIMI_CONVERSATION_SUMMARY_TURNS` 设为 0。新原话继续抽取事实，强制处理也不会保存摘要。用户需要时用 `memory_review_conversation` 临时回顾。
 
 **迁移与验证**　19:37 的正式库有 2,100 轮原话、315 条事实和 384 个实体。旧归档和成员关系均为 0，111 条历史事实改用 `events:legacy_…` 标记，原话证据全部保留。断网副本以相同原话逐题比较 443 个样例，未发现可追溯性下降。正式接口复测 269 题，改写题 111 / 114 可追溯。星图有 189 个原话会话、3,012 个节点和 3,202 条边。原标签页已刷新，另用 Edge 桌面与窄屏验证「原话会话」和 13 个静态资源，版本 `1706941fe2239fde`。原来基于归档数量判断处理进度的检查，改为查看原话状态和事实的直接引用。
 
 **回退**　使用 `/volume2/docker/hakimi/memory/rollbacks/raw-only-20261216-1908/` 中的代码和[加密迁移计划](RAW_HISTORY.md#迁移与局部撤回)。在断网副本验证了局部撤回和重复执行。回退脚本只负责代码、配置和镜像。历史发布及实验见下文，时间和数量仅代表各次核验时点。
 
-**待评历史事实**　上次补写的 62 条已在正式库。其余 1,194 条候选只在隔离区通过本机 AGY 逐条复核。本轮不自动合入，也不通过 Vertex 追加推理。
+**待评历史事实**　上次补写的 62 条已在正式库。其余 [1,194 条候选](RAW_HISTORY.md#其余候选事实的逐条复核)只在隔离区通过本机 AGY 逐条复核。本轮不自动合入，也不通过 Vertex 追加推理。
 
 ## 18:47 的检索和补写版本
 
