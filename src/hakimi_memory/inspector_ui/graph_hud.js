@@ -10,6 +10,8 @@ import { createConversationController } from "./conversations.js";
 import { createDialogueController } from "./dialogues.js";
 import { createEpisodeController } from "./episode_threads.js";
 import {
+  EPISODES,
+  RECALL_LAYERS,
   badge,
   clear,
   createLatestRequest,
@@ -38,11 +40,11 @@ export const KIND_META = {
   session: { label: "群聊会话", color: "var(--kind-session)", desc: "Zone 1 物理隔离" },
 };
 
-const ALL_KINDS = Object.keys(KIND_META);
+const ALL_KINDS = Object.keys(KIND_META).filter(k => EPISODES || k !== "episode");
 const HUD_PREFS_STORAGE_KEY = "hakimi.inspector.hud.v1";
 const VALID_LENSES = ["all", "kg", "issues"];
 const SCALE_KEYS = [
-  "max_facts", "max_events", "max_episodes", "max_notebook", "max_notes", "max_sessions",
+  "max_facts", "max_events", ...(EPISODES ? ["max_episodes"] : []), "max_notebook", "max_notes", "max_sessions",
 ];
 const DEFAULT_GRAPH_SCALE = { mode: "all", include_superseded: true };
 
@@ -967,7 +969,7 @@ export function createGraphHudController({
       const payload = {
         query: q,
         top_k: 10,
-        layers: ["facts", "episodes", "events", "notebook", "notes"],
+        layers: RECALL_LAYERS,
         include_superseded: false,
         enable_fts: true,
         enable_vector: true,

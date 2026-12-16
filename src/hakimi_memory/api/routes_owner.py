@@ -221,7 +221,7 @@ async def get_notebook(
     entries = svc.owner.list_notebook_entries(section=section, tag=tag)
     evergreen_md = svc.owner.render_notebook_markdown(include_index=False)
     full_md = svc.owner.render_notebook_markdown(include_index=True)
-    ep_count = svc.owner.stats()["episodes_count"]
+    ep_count = svc.owner.stats()["episodes_count"] if svc.s.episodes_enabled else 0
     return {
         "entries": entries,
         "evergreen_markdown": evergreen_md,
@@ -569,7 +569,11 @@ async def sync_hot_cache(
     if svc.agy is not None:
         recent_events = [svc.agy.view.annotate(ev) for ev in recent_events]
     since_ts = now - int(episodes_days) * 86400.0
-    recent_episodes = svc.owner.list_episodes(since_ts=since_ts, limit=60)["items"]
+    recent_episodes = (
+        svc.owner.list_episodes(since_ts=since_ts, limit=60)["items"]
+        if svc.s.episodes_enabled
+        else []
+    )
     recent_facts = svc.owner.list_facts(include_superseded=False, limit=50)["items"]
     resonance_hints = svc.owner.list_owner_shares(status="pending", limit=10, now=now)
     return {

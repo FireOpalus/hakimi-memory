@@ -281,7 +281,7 @@ class MemoryExporter:
 
         episodes: list[dict[str, Any]] = []
         offset = 0
-        while True:
+        while self.s.episodes_enabled:
             page = self.owner.list_episodes(limit=200, offset=offset)
             batch = page["items"]
             if not batch:

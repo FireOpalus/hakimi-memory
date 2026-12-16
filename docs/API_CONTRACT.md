@@ -155,7 +155,7 @@ For `session` tokens, returns ONLY `{status, principal, zone, server_time_utc}` 
     "events_active": 71,
     "events_summarized": 0,
     "events_archived": 1540,
-    "episodes_count": 77,
+    "episodes_count": 0,
     "total_entries": 120,
     "active_entries": 108,
     "superseded_entries": 12,
@@ -417,9 +417,10 @@ Non-destructive annotation on an immutable Layer 0 event.
 
 - `GET /v1/episodes` (query: `month` e.g. `2026-12`, `tag`, `limit=50`, `offset=0`) → `{items: [...], total}`
 - `GET /v1/episodes/{episode_id}` (query: `include_events=false`) → `{id, batch_id, period, start_ts, end_ts, tags, overview, bullets, structured_bullets, mode, model_meta, evidence_event_ids, evidence_events?}`
-- `POST /v1/episodes/archive-now` accepts `{"force":false}`. It processes a single [contiguous batch](AGY_CONTEXT.md#按会话归档) and requests a saved `manual` summary for that batch. By default 40 active events trigger selection, the newest 20 stay active and the oldest eligible event selects a single source and conversation. Up to 20 turns form one batch. An unidentified event is processed alone. `force=true` skips the threshold and reserve.
+- `POST /v1/episodes/archive-now` accepts `{"force":false}`. It processes a single [contiguous batch](AGY_CONTEXT.md#按会话归档) and extracts facts directly from original turns. The default configuration skips saved summaries even when forced. By default 40 active events trigger selection, the newest 20 stay active and the oldest eligible event selects a single source and conversation. Up to 20 turns form one batch. An unidentified event is processed alone. `force=true` skips the threshold and reserve.
 - The response separates `archived` (raw batch committed) from `summary_created`. It includes `active_event_count` and `facts_extracted`. A successful batch also returns `batch_id` and `event_count`. Failed or skipped selection can report `reason` as `below_threshold`, `no_active_events`, `batch_changed` or `raw_extraction_failed`. A saved summary adds `episode` and `provider_used`. A `summary_error` leaves committed facts and event state intact.
-- An event with `archive_state="archived"` and `batch_id="raw_…"` has completed direct extraction and may have no episode. Use `evidence_event_ids` to associate episodes with their turns. The worker creates a `long_conversation` summary for each run of 60 consecutive, newly processed, uncovered turns by default. Set `HAKIMI_CONVERSATION_SUMMARY_TURNS=0` to disable automatic summaries. Summary `model_meta` includes `grouping` (`steps`, `time` or `unassigned`), `model_calls`, `context_turns=0` and `previous_episode_id=null`.
+- `archive_state="archived"` records completed processing. Keep `batch_id` for provenance. Neither field guarantees a saved summary. A fact with `source="events:raw_…"` came from raw extraction. A migrated `events:legacy_…` fact was originally generated through a saved summary. Both expose direct `evidence_event_ids`. A source suffix is opaque and cannot be used to read turns.
+- `HAKIMI_CONVERSATION_SUMMARY_TURNS=0` is the default. Existing rows remain readable through the legacy GET routes until [explicit migration](RAW_HISTORY.md#停用情景归档). A positive threshold opts into the legacy retrieval and graph views, periodic `long_conversation` summaries over uncovered contiguous turns and saved `manual` summaries after manual processing. The independent [on-demand review](#reading-original-turns) stays available in either mode.
 
 - `POST /v1/facts` — **Full `OwnerMemoryStore.record()` parity**:
   - Request:
@@ -456,7 +457,7 @@ Fact list and detail responses include the read-only field `entity_origins`, key
 | `alias` | A model proposal maps to a canonical label through the configured spellings or case normalization. |
 | `owner_statement` | An AGY user statement matches the fact's predicate and object. The evidence points to the matching turns only. |
 
-For archived facts, the [resolver](../src/hakimi_memory/entities.py) checks the cited user and assistant fields locally, excluding generated speaker prefixes. Each automatic link requires supporting turns from that fact's own citations. An explicit mention alone does not establish the speaker's identity. The [maintenance command](../src/hakimi_memory/entity_backfill.py) can add missing links without touching existing vectors, heat or validity intervals.
+For facts inferred from dialogue, the [resolver](../src/hakimi_memory/entities.py) checks the cited user and assistant fields locally, excluding generated speaker prefixes. Each automatic link requires supporting turns from that fact's own citations. An explicit mention alone does not establish the speaker's identity. The [maintenance command](../src/hakimi_memory/entity_backfill.py) can add missing links without touching existing vectors, heat or validity intervals.
 
 ### 3.7 Layer 3 — Unified 4-Way Hybrid Recall & Reverse Resonance
 
@@ -469,6 +470,7 @@ With [AGY indexing](AGY_CONTEXT.md) enabled, an AGY event hit may show the match
 Event reads, unbounded event lists, session context, hot-cache sync and MCP evidence can include an optional `event_context`. For a legacy event this can contain the recovered `conversation_id`, `user_step`, nullable `assistant_step`, `earlier_reply` and `archive_only`. A relation of `previous_archived_turn` means the preceding saved turn in the same conversation. It does not establish that every intermediate step survived. The original top-level conversation and dialogue fields remain unchanged.
 
 - `POST /v1/recall`
+  - Default layers are `facts`, `events`, `notebook` and `notes`. With saved summaries disabled, the index excludes episodes before computing BM25 ranks. An explicit `["episodes"]` filter yields zero hits.
   - For a mixed query that includes `events` and requests at least five items, `HAKIMI_RECALL_EVENT_SLOTS` (0 by default, up to 2) sets how many of the highest ranked matching turns to retain within the requested limit. Empty browsing, smaller requests and single-layer searches keep their usual order. An explicit query vector counts as a query even without text.
   - The event ranking reuses the eligible turns, query embedding, passage scores and FTS hits. A selected turn already in the mixed result keeps its position. Missing turns follow the retained mixed results in event rank order, with scores capped at the preceding score. The reservation shrinks if it would displace a stronger graph-only fact. It cannot add a turn outside the source, time or layer filters.
   - Inspector `POST /api/debug/search` exposes `query_analysis.toggles.recall_event_slots`, `query_analysis.candidate_counts.events_added_by_reservation` and, on newly inserted hits, `score_breakdown.event_reservation` and `score_breakdown.event_only_score`. Set `layers` to `["events"]` to search only original turns.
@@ -478,7 +480,7 @@ Event reads, unbounded event lists, session context, hot-cache sync and MCP evid
       "query": "stronghold solver",
       "limit": 8,
       "top_k": 8,
-      "layers": ["facts", "episodes", "events", "notebook", "notes"],
+      "layers": ["facts", "events", "notebook", "notes"],
       "source_clients": null,
       "time_range": {"start": null, "end": null},
       "include_superseded": false,
@@ -525,7 +527,7 @@ Event reads, unbounded event lists, session context, hot-cache sync and MCP evid
     ```
     Standardized strictly on `items`.
 
-- `POST /v1/resonance/probe` — Reverse semantic resonance against Zone 2 (facts + episodes + events + notebook):
+- `POST /v1/resonance/probe` — Reverse semantic resonance against Zone 2 (facts + events + notebook):
   - Request: `{query_text, query_vector_b64?, limit?: 3, min_score?: 0.35, now?}`
   - Response `200`:
     ```json
@@ -547,7 +549,7 @@ Event reads, unbounded event lists, session context, hot-cache sync and MCP evid
 ### 3.8 Mac Thin-Client Hot Cache Sync
 
 - `GET /v1/sync/hot-cache`
-  - Query params: `since_cursor` (int, optional), `recent_limit` (default `50`, max `100`), `episodes_days` (default `90`, max `365`).
+  - Query params: `since_cursor` (int, optional), `recent_limit` (default `50`, max `100`), `episodes_days` (default `90`, max `365`). This legacy parameter only affects saved summaries when enabled. Otherwise `recent_episodes` is always empty.
   - `cursor` advances on Zone 2 mutations, including successful vector backfills.
   - Use only the last fully applied hot-cache snapshot cursor for `since_cursor`. A matching value returns `full_snapshot=false` with no changes. Any mismatch returns a full snapshot.
   - SessionStart may show a newer cursor. Its partial data cannot advance the sync cursor. Keep complete cached records when `context_excerpt_only` or `notebook_truncated` is true. Preserve these flags for offline callers when only a partial copy exists.
@@ -567,7 +569,7 @@ Event reads, unbounded event lists, session context, hot-cache sync and MCP evid
       "server_stats": {
         "events_total": 1612,
         "events_active": 72,
-        "episodes_count": 77,
+        "episodes_count": 0,
         "facts_active": 108
       }
     }
@@ -720,7 +722,7 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
 | `memory_recall` | `query` | `top_k` (8), `time_range`, `source_clients`, `layers`, `include_evidence` (false), `expand_hops` (1) | 4-way RRF hybrid search (FTS5 + `gemini-embedding-001` + 1-hop graph + recency/heat) across Zone 2 |
 | `memory_read_conversation` | `event_id` | `before` (2), `after` (2), `time_range` (`start` and `end` in Unix seconds) | Read a [window of original dialogue](#reading-original-turns) without calling a model |
 | `memory_review_conversation` | `event_id` | *(none)* | Request a [cited review](#reviewing-a-whole-conversation) of all turns in the conversation. Repeat with the same ID while processing |
-| `memory_get_evidence` | `ids` (`list[str]`) | `include_amendments` (true) | Fetch exact immutable verbatim Layer 0 events (`mem_*`) and/or Layer 2 episodes (`archive_*`/`ep_*`) |
+| `memory_get_evidence` | `ids` (`list[str]`) | `include_amendments` (true) | Fetch original turns (`mem_*`) or surviving legacy summaries by ID |
 | `memory_add_note` | `section`, `content` | `title`, `tags`, `slug` | Add evergreen memo (`pinned_contract`/`manual_memo`/`preference`) or categorized `/notes` entry (`note_doc`) |
 | `memory_record_experience` | `summary` | `topic`, `entities`, `tags`, `source` (`hermes`), `visibility` (`owner_private`\|`public`), `dedupe_key` | Record cross-client milestone/discovery into Zone 2 `semantic_facts` (or Zone 0 `world_events` if `public`) |
 | `memory_list_recent` | *(none)* | `limit` (20), `source_filter`, `archive_state` (`active`) | Chronological cross-client interaction timeline with `[AGY]`/`[AGY-Cloud]`/`[QQ]`/`[TG]`/`[Voice]`/`[Hermes]` badges |
@@ -737,7 +739,7 @@ All server-side summarization routes through `pipeline/llm_router.py` with **str
   1. **Priority 1 — Local DX4600 Hermes isolated profile** uses `POST /p/memory-isolated/v1/chat/completions` with `provider="google-ai-ultra"`, `model="gemini-4-neon"`, `model_options={"reasoning_effort": "xhigh"}`, `stream=false`, an ephemeral `X-Hermes-Session-Key: memory-bg:<job_id>` and `trust_env=False`. It requests a JSON object and includes the schema in the system prompt. It rejects tool calls and attempts `DELETE /api/sessions/{X-Hermes-Session-Id}` after a response. The router skips Hermes when unconfigured or in cooldown.
   2. **Priority 2 — Vertex AI `gemini-4-hydrogen`** (`store=False`, zero tools, Flex with Standard fallback, routed via `HAKIMI_MEMORY_PROXY_URL` / `HTTPS_PROXY`).
   3. [The router](../src/hakimi_memory/pipeline/llm_router.py) falls back on provider errors, timeouts, rejected tool calls or failure to parse a JSON object. Evidence validation happens after routing. The [direct extractor](../src/hakimi_memory/pipeline/fact_extractor.py) masks configured secrets and recognized credential patterns before splitting dialogue into parts of up to 20 turns or 32,000 body characters. Up to two preceding excerpts can resolve references. Each fact must cite at least one current turn and can cite preceding turns supplied in that request. Unknown and context-only citations fail the batch. An empty fact list is valid.
-  4. [Batch commit](../src/hakimi_memory/storage/archive_plan.py) rechecks activity and continuity before publishing facts, entity links and event state in one transaction. Failed extraction leaves the batch active. Summaries run separately after commit and do not cause re-extraction. Only explicitly checkpointed pre-upgrade jobs resume through the legacy path. Historical episodes otherwise remain unchanged.
+  4. [Batch commit](../src/hakimi_memory/storage/archive_plan.py) rechecks activity and continuity before publishing facts, entity links and event state in one transaction. Failed extraction leaves the batch active. With a positive summary threshold, saved summaries run separately after commit. Only explicitly checkpointed pre-upgrade jobs resume through the legacy path. Historical episodes otherwise remain unchanged.
 
 - **Zone 1 (`session_compressor.py`, untrusted group chats)**:
   - **NEVER routes through Owner-privileged default Hermes Agent** (prevents prompt injection from untrusted QQ/TG group messages from invoking Zone 2 MCP tools or exfiltrating `USER.md`).
@@ -765,6 +767,6 @@ Each group has a `kind="conversation"` node. A `conversation_start` edge joins i
 
 ### Episode conversation paths
 
-`episode_threads` is available independently of AGY semantic indexing. Each item has an opaque keyed `id`, `source_badge`, `order` (`steps` or `time`) and `segments`. Each segment carries `episode_id`, `turns` (raw event `id`, Unix `created_at`, optional `step`) and the incoming `relation` (`null`, `ordered`, `shared` or `outside`). A single episode may occur in more than one conversation or in multiple non-contiguous segments. The array carries no dialogue text or raw conversation identifiers. Single-episode sessions are available from their episode inspector.
+With saved summaries disabled, `episode_threads` is empty, episode nodes and edges are absent and `max_episodes` cannot re-enable them. With legacy summaries enabled, `episode_threads` works independently of AGY semantic indexing. Each item has an opaque keyed `id`, `source_badge`, `order` (`steps` or `time`) and `segments`. Each segment carries `episode_id`, `turns` (raw event `id`, Unix `created_at`, optional `step`) and the incoming `relation` (`null`, `ordered`, `shared` or `outside`). A single episode may occur in more than one conversation or in multiple non-contiguous segments. The array carries no dialogue text or raw conversation identifiers. Single-episode sessions are available from their episode inspector.
 
 Only adjacent visible segments produce `episode_thread` edges. A directed edge indicates verified relative step order. An undirected edge indicates shared identity with uncertain order. Each `meta.threads` object maps thread IDs to Unix visibility times for the corresponding transition. Multiple sessions can share a link. A pair may have both types through different sessions. An explicit `max_episodes` limit hides omitted segments without joining across a gap. `max_events` limits rendered evidence nodes independently. The timeline filters each individual turn and each edge membership. These paths are derived from private Zone 2 evidence and do not add retrieval neighbors or expose group session content.

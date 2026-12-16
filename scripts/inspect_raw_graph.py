@@ -14,7 +14,7 @@ from typing import Any
 from hakimi_memory.config import Settings
 from hakimi_memory.diagnostics import MemoryDiagnostics
 from hakimi_memory.entities import _DEFAULT_NAMES, OWNER_LABEL, _mentioned
-from scripts.assess_entity_rebuild import LABELS
+from scripts.assess_entity_rebuild import AUTO, LABELS
 from scripts.benchmark_raw_history import checked_variant, rank
 from scripts.compare_raw_history import VARIANTS, copy_service, target_dir
 from scripts.rebuild_owner_entities import atomic_file, emit
@@ -77,7 +77,7 @@ def local_graph(data: JSON, h: History, mentions: Mentions | None = None) -> JSO
 
         def kind(fid):
             source = nodes[fid]["source"]
-            return 2 if source.startswith("events:raw_") else int(source.startswith("episode:"))
+            return 2 if source.startswith("events:raw_") else int(source.startswith(AUTO))
 
         # Temporary numeric IDs are scoped to a single panel. Evidence from
         # multiple facts is a single star. No event ID or timestamp is emitted.

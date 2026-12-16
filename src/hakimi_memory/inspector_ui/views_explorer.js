@@ -1,5 +1,5 @@
 /**
- * Hakimi Memory Inspector — Memory Explorer (5 Sub-tabs) & Global Evidence Slide-Over Drawer
+ * Hakimi Memory Inspector — Memory Explorer & Global Evidence Slide-Over Drawer
  */
 
 import {
@@ -22,7 +22,7 @@ import {
 import { renderEgoGraph } from "./charts.js";
 
 const EXPLORER_PREFS_KEY = "hakimi.inspector.explorer.v1";
-const VALID_SUBTABS = ["events", "facts", "episodes", "notebook_notes", "sessions_world"];
+import { EXPLORER_SUBTABS as VALID_SUBTABS } from "./router.js";
 const VALID_ARCHIVE_STATES = ["all", "active", "summarized", "archived"];
 const VALID_ORDERS = ["desc", "asc"];
 const VALID_PAGE_LIMITS = [10, 20, 25, 50, 100];
@@ -353,7 +353,7 @@ export function createEvidenceDrawer({ api, onJumpToFact, onOpenChange } = {}) {
     );
 
     if (revFacts.length === 0 && revEpisodes.length === 0) {
-      revSection.appendChild(el("div", { className: "text-xs muted", text: "暂无语义事实或情景摘要引用该条原话。" }));
+      revSection.appendChild(el("div", { className: "text-xs muted", text: "暂无其他记忆引用该条原话。" }));
     } else {
       for (const f of revFacts) {
         const statusMeta = temporalBadgeMeta(factTemporalStatus(f));
@@ -586,7 +586,7 @@ export function createExplorerController({
         },
       },
       ...["all", "active", "summarized", "archived"].map((v) =>
-        el("option", { value: v, text: v === "all" ? "全部归档状态" : v, selected: st.archive_state === v })
+        el("option", { value: v, text: v === "all" ? "全部处理状态" : v, selected: st.archive_state === v })
       )
     );
     stateSel.value = st.archive_state;
@@ -641,7 +641,7 @@ export function createExplorerController({
       },
       el("div", { className: "field-group" }, el("span", { id: "exp-events-order-label", className: "field-label", text: "时间排序" }), orderPills),
       el("div", { className: "field-group" }, el("label", { for: "exp-events-source", className: "field-label", text: "来源客户端" }), sourceSel),
-      el("div", { className: "field-group" }, el("label", { for: "exp-events-state", className: "field-label", text: "归档状态" }), stateSel),
+      el("div", { className: "field-group" }, el("label", { for: "exp-events-state", className: "field-label", text: "处理状态" }), stateSel),
       el("div", { className: "field-group" }, el("label", { for: "exp-events-tag", className: "field-label", text: "标签" }), tagInp),
       el("div", { className: "field-group grow" }, el("label", { for: "exp-events-q", className: "field-label", text: "原话全文检索" }), qInp),
       el("button", { type: "submit", className: "btn btn-primary", text: "筛选" })

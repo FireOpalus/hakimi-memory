@@ -371,6 +371,7 @@ async def test_long_event_head_tail_fts_and_non_saturation_ordering(tmp_path: Pa
 @pytest.mark.asyncio
 async def test_layer_priors_and_top_matching_event_ranks_first(tmp_path: Path) -> None:
     settings, owner = _make_store(tmp_path)
+    settings.conversation_summary_turns = 60
 
     # Identical semantic vector & matching text across all 6 layer prior buckets
     shared_text = "PrismCore 量子缓存一致性协议参数校准记录"
@@ -645,6 +646,7 @@ async def test_mmr_deduplicates_near_identical_events_and_runs_submillisecond(
     tmp_path: Path,
 ) -> None:
     settings, owner = _make_store(tmp_path)
+    settings.conversation_summary_turns = 60
     q_vec = _basis_vec(5)
 
     # 4 near-identical events (pairwise cosine > 0.98)

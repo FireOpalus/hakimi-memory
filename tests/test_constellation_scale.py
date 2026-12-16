@@ -19,6 +19,7 @@ def test_all_layers_without_a_sql_parameter_ceiling(
     tmp_path: Path, vault_key: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     s = _make_settings(tmp_path, vault_key)
+    s.conversation_summary_turns = 60
     svc = _make_service(s)
     owner = svc.owner
     for start in range(0, 203, 50):

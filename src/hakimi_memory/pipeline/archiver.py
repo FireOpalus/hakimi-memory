@@ -117,6 +117,10 @@ class EpisodeArchiver:
             else:
                 result["reason"] = "below_threshold" if plan.total else "no_active_events"
 
+            # A forced pass still extracts facts. Neither that pass nor an idle
+            # worker should recreate a saved summary after the layer is retired.
+            if not self.s.episodes_enabled:
+                return result
             target = (
                 plan
                 if summarize_batch

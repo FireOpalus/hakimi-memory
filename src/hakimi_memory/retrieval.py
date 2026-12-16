@@ -44,6 +44,18 @@ from .vault import (
 )
 
 ALL_LAYERS = ("facts", "episodes", "events", "notebook", "notes")
+DEFAULT_LAYERS = tuple(layer for layer in ALL_LAYERS if layer != "episodes")
+CHANNEL_LIMIT = 120
+
+
+def _fts_rrf(rank: int) -> float:
+    """Keep the first lexical hit's credit, then taper it to zero at the FTS cutoff.
+
+    The shared BM25 window shifts when other layers gain or lose documents.
+    At its tail, crossing that boundary should cost almost no rank bonus.
+    Ranks are zero-based. Vector scores retain their original rank curve.
+    """
+    return max(0.0, 1.0 - rank / CHANNEL_LIMIT) / (60.0 + 3.0 * rank)
 
 # Moderate, explainable layer priors
 LAYER_WEIGHT_NOTEBOOK = 1.06
@@ -280,7 +292,9 @@ class HybridRetriever:
                     snap.legacy_vecs[key] = raw_vec
 
         # 2. Layer 2 Episodes
-        for ep, raw_vec in self.owner.load_all_episode_vectors():
+        # Exclude retired documents before BM25 statistics and top-k cutoffs.
+        episodes = self.owner.load_all_episode_vectors() if self.s.episodes_enabled else ()
+        for ep, raw_vec in episodes:
             key = f"episodes:{ep['id']}"
             text_body = ep["overview"] + ("\n" + "\n".join(ep["bullets"]) if ep["bullets"] else "")
             text_for_search = f"{ep['period']} {' '.join(ep['tags'])} {text_body}"
@@ -754,6 +768,7 @@ class HybridRetriever:
         enable_vector: bool,
         enable_recency: bool,
         events_only: bool,
+        legacy_fts: bool = False,
     ) -> tuple[dict[str, float], dict[str, dict[str, Any]], dict[str, int], dict[str, int]]:
         # FTS already has a shared 120-row window. Vector results are collapsed by
         # parent event first, and the top-120 cut is per layer filter, as in recall.
@@ -767,7 +782,7 @@ class HybridRetriever:
         for dk in hits.vector_order:
             if accept(dk):
                 vec_ranks[dk] = len(vec_ranks)
-                if len(vec_ranks) == 120:
+                if len(vec_ranks) == CHANNEL_LIMIT:
                     break
         vec_scores, vec_used_sem = hits.vectors, hits.semantic
         context_lex = hits.context
@@ -852,7 +867,10 @@ class HybridRetriever:
             if not is_hit:
                 continue
 
-            fts_rrf = 1.0 / (60.0 + fts_ranks[dk]) if (enable_fts and dk in fts_ranks) else 0.0
+            fts_rrf = 0.0
+            if enable_fts and dk in fts_ranks:
+                rank = fts_ranks[dk]
+                fts_rrf = 1.0 / (60.0 + rank) if legacy_fts else _fts_rrf(rank)
             vec_rrf = 1.0 / (60.0 + vec_ranks[dk]) if (enable_vector and dk in vec_ranks) else 0.0
             raw_rrf = fts_rrf + vec_rrf
             age_seconds = max(0.0, ref_ts - float(doc["updated_at"]))
@@ -961,8 +979,8 @@ class HybridRetriever:
                     rows = snap.fts.execute(
                         "SELECT doc_key, bm25(fts_docs) AS rank "
                         "FROM fts_docs WHERE fts_docs MATCH ? "
-                        "ORDER BY rank ASC LIMIT 120",
-                        (fts_query,),
+                        "ORDER BY rank ASC LIMIT ?",
+                        (fts_query, CHANNEL_LIMIT),
                     ).fetchall()
                     for r in rows:
                         dk = str(r[0])
@@ -1069,6 +1087,7 @@ class HybridRetriever:
                 enable_vector=enable_vector,
                 enable_recency=enable_recency,
                 events_only=events_only,
+                legacy_fts=self.s.episodes_enabled,
             )
 
         direct_raw, breakdowns, fts_ranks, vec_ranks = score(False)
@@ -1423,9 +1442,8 @@ class HybridRetriever:
 
         eff_limit = limit if limit is not None else top_k
         bounded = max(1, min(int(eff_limit), 50))
-        allowed_layers = (
-            [layer for layer in ALL_LAYERS if layer in set(layers)] if layers else list(ALL_LAYERS)
-        )
+        available = ALL_LAYERS if self.s.episodes_enabled else DEFAULT_LAYERS
+        allowed_layers = [layer for layer in available if not layers or layer in layers]
         allowed_layer_set = set(allowed_layers)
         allowed_sources = self._normalize_filter_set(source_filter, strip_brackets=True, lower=True)
         allowed_tags = self._normalize_filter_set(tag_filter, strip_hash=True, lower=True)
@@ -1674,7 +1692,9 @@ class HybridRetriever:
         t0 = time.perf_counter()
         ts = float(time.time() if now is None else now)
         bounded = max(1, min(int(limit), 50))
-        allowed_layers = set(layers) if layers else set(ALL_LAYERS)
+        allowed_layers = set(ALL_LAYERS if self.s.episodes_enabled else DEFAULT_LAYERS)
+        if layers:
+            allowed_layers.intersection_update(layers)
         allowed_sources = set(source_clients) if source_clients else None
         snap = await self._query_snapshot(ts)
 
@@ -1829,7 +1849,7 @@ class HybridRetriever:
         res = await self.recall(
             query_text,
             limit=max(1, min(int(limit), 10)),
-            layers=("facts", "episodes", "events", "notebook"),
+            layers=("facts", "events", "notebook"),
             include_superseded=False,
             expand_hops=1,
             query_vector=query_vector,

@@ -3,6 +3,7 @@
  */
 
 import {
+  EPISODES,
   el,
   clear,
   badge,
@@ -209,15 +210,15 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
       }),
       kpiCard({
         zoneClass: "zone-2",
-        label: "Zone 2 · 情景 / 小本本 / 笔记",
-        tag: "L1 & L2",
+        label: EPISODES ? "Zone 2 · 情景 / 小本本 / 笔记" : "Zone 2 · 小本本 / 笔记",
+        tag: EPISODES ? "L1 & L2" : "L1",
         value: formatInt(
-          (Number(owner.episodes_count) || 0) +
+          (EPISODES ? Number(owner.episodes_count) || 0 : 0) +
             (Number(owner.notebook_entries) || 0) +
             (Number(owner.notes_docs) || 0)
         ),
         meta: [
-          `Episodes ${formatInt(owner.episodes_count)}`,
+          ...(EPISODES ? [`Episodes ${formatInt(owner.episodes_count)}`] : []),
           `Notebook ${formatInt(owner.notebook_entries)}`,
           `Notes ${formatInt(owner.notes_docs)}`,
         ],
@@ -365,7 +366,7 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
         { className: "flex flex-wrap gap-2 mt-3 text-xs" },
         el("span", { className: "muted", text: "分表 Semantic 覆盖率:" }),
         badge(`Facts ${formatPct(vecCov.facts)}`, (vecCov.facts ?? 1) >= 0.9 ? "badge-ok" : "badge-warn"),
-        badge(`Episodes ${formatPct(vecCov.episodes)}`, (vecCov.episodes ?? 1) >= 0.9 ? "badge-ok" : "badge-warn"),
+        EPISODES && badge(`Episodes ${formatPct(vecCov.episodes)}`, (vecCov.episodes ?? 1) >= 0.9 ? "badge-ok" : "badge-warn"),
         badge(`Events ${formatPct(vecCov.events)}`, (vecCov.events ?? 1) >= 0.9 ? "badge-ok" : "badge-warn")
       )
     );

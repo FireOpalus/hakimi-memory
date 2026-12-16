@@ -50,7 +50,7 @@ def backfill_entities(
             if len(existing) >= 16:
                 continue
             evidence = None
-            if row["source"].startswith("episode:"):
+            if row["source"].startswith(("episode:", "events:raw_", "events:legacy_")):
                 ids = [
                     r[0]
                     for r in conn.execute(

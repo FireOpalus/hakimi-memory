@@ -403,6 +403,8 @@ def create_inspector_app(
         if index_path.is_file() and not index_path.is_symlink():
             # Relative imports inherit the entry module's directory, not its query string.
             html = await asyncio.to_thread(index_path.read_text, encoding="utf-8")
+            if cfg.episodes_enabled:
+                html = html.replace('data-episodes="off"', 'data-episodes="on"', 1)
             return HTMLResponse(html.replace("/static/", f"/static/{asset_prefix}"))
         return HTMLResponse(content=_FALLBACK_SHELL_HTML, status_code=200)
 

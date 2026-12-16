@@ -6,10 +6,12 @@
  * as_of timestamps, or memory content.
  */
 
+import { EPISODES } from "./utils.js";
+
 export const EXPLORER_SUBTABS = Object.freeze([
   "events",
   "facts",
-  "episodes",
+  ...(EPISODES ? ["episodes"] : []),
   "notebook_notes",
   "sessions_world",
 ]);

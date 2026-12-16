@@ -35,26 +35,26 @@ git diff --cached --stat
 | AGY 对话有没有入库 | [Mac 客户端](clients/mac_cli/README.md) · [Cloud 客户端](clients/antigravity_cloud/README.md) · [原话存储](src/hakimi_memory/storage/owner_events.py) | 逐字稿 SHA-256、时间、去重和离线重放 |
 | 长回复和“继续吧”能否找回 | [全文切分](src/hakimi_memory/passages.py) · [上下文](src/hakimi_memory/agy_context.py) · [索引](src/hakimi_memory/storage/agy_index.py) · [检索](src/hakimi_memory/retrieval.py) | 同来源、同会话、步骤顺序和时间过滤 |
 | 如何从原话顺着会话读 | [识别会话与相邻轮次](src/hakimi_memory/storage/conversations.py) · [星图阅读器](src/hakimi_memory/inspector_ui/conversations.js) · [测试](tests/test_raw_conversations.py) | 活跃与历史原话共用一个会话。步骤冲突、筛选缺口和改答会断开 |
-| 如何回顾长会话 | [选择连续原话](src/hakimi_memory/storage/archive_plan.py) · [分段与回顾](src/hakimi_memory/pipeline/review.py) · [旧归档阅读器](src/hakimi_memory/inspector_ui/episode_threads.js) | 自动摘要只覆盖新处理的连续原话。指定某一轮可按需回顾整场会话 |
+| 如何回顾长会话 | [原话窗口](src/hakimi_memory/storage/conversations.py) · [分段与回顾](src/hakimi_memory/pipeline/review.py) · [停用情景归档](docs/RAW_HISTORY.md#停用情景归档) | 以任意一轮为锚点，按需总结整场会话。回顾不写入记忆库 |
 | 新原话怎样变成事实 | [任务调度](src/hakimi_memory/pipeline/workers.py) · [原话分段](src/hakimi_memory/pipeline/raw_dialogue.py) · [批次提交](src/hakimi_memory/storage/archive_plan.py) | 每条事实要引用当前片段。提交前复核会话顺序，失败时整批保留待处理 |
-| 为什么实体或连线缺失 | [归档](src/hakimi_memory/pipeline/archiver.py) · [事实抽取](src/hakimi_memory/pipeline/fact_extractor.py) · [实体识别](src/hakimi_memory/entities.py) · [存储](src/hakimi_memory/storage/owner_knowledge.py) | 对照 `entity_origins` 的证据、`entities` 和 `fact_entities` |
+| 为什么实体或连线缺失 | [批次处理](src/hakimi_memory/pipeline/archiver.py) · [事实抽取](src/hakimi_memory/pipeline/fact_extractor.py) · [实体识别](src/hakimi_memory/entities.py) · [存储](src/hakimi_memory/storage/owner_knowledge.py) | 对照 `entity_origins` 的证据、`entities` 和 `fact_entities` |
 | 历史对话重建后会怎样 | [从原话重建](docs/RAW_HISTORY.md) · [隔离回放](scripts/replay_raw_history.py) · [对照库](scripts/compare_raw_history.py) · [检索对照](scripts/benchmark_raw_history.py) · [旧摘要实验](docs/ENTITY_REBUILD.md) | 检查原话覆盖、归属、事实支持度、实体证据和星图。实验不写入正式库 |
 | 星图为什么看不到某条记录 | [图数据](src/hakimi_memory/diagnostics.py) · [星图](src/hakimi_memory/inspector_ui/constellation.js) · [搜索和详情](src/hakimi_memory/inspector_ui/graph_hud.js) · [对话链](src/hakimi_memory/inspector_ui/dialogues.js) | 按层限量、可见图层和时间轴，刷新后保留位置，普通刷新能加载新资源 |
 | 谁能读写哪些记忆 | [身份与权限](src/hakimi_memory/auth.py) · [REST](src/hakimi_memory/api/) · [MCP](src/hakimi_memory/api/mcp_server.py) | 不同身份的读取范围、跨区拒绝和 Inspector 独立认证 |
 
 ## 从原话到星图
 
-原话是私有记忆的依据。检索和星图可以直接沿会话读取原话，事实与实体直接从原话抽取。摘要用于回顾。上线状态以[交接记录](docs/HANDOFF.md)为准。
+原话是私有记忆的依据。检索和星图可以直接沿会话读取原话，事实与实体直接从原话抽取。需要回顾时临时总结整场会话。上线状态以[交接记录](docs/HANDOFF.md)为准。
 
 **在星图里看原话**
 
 打开「对话链 → 原话会话」，按预览、日期或来源筛选。点击某一轮看完整问答。长会话每页 16 轮，选「全链」查看整场连线。点原话节点也可以用「上一轮」「下一轮」浏览，或用「查看会话」回到它在会话中的位置。分段虚线从会话节点指向片段开头。前后关系未确认时，阅读器会标出断点。
 
-「跨归档」保留旧归档及其会话分段。蓝色实线表示原始步骤能确定先后，橙色虚线只表示同会话。「短句跟进」保留“继续吧”与先前任务的关联。新旧原话的会话识别规则见[会话维护指南](docs/AGY_CONTEXT.md#按会话归档)。
+「短句跟进」保留“继续吧”与先前任务的关联。会话连线直接由原话生成，旧归档入口默认隐藏。新旧原话的会话识别规则见[会话维护指南](docs/AGY_CONTEXT.md#按会话归档)。
 
 **让模型查原话**
 
-1. 调用 `memory_recall`，例如 `{"query":"当初为什么换到 Hermes","layers":["events"]}`。命中的原话会带前后各至多两轮摘录。省略 `layers` 可同时查事实、摘要、小本本和笔记。
+1. 调用 `memory_recall`，例如 `{"query":"当初为什么换到 Hermes","layers":["events"]}`。命中的原话会带前后各至多两轮摘录。省略 `layers` 可同时查事实、小本本和笔记。
 2. 用 `memory_read_conversation` 传入命中轮次的 `event_id`，直接读取连续的完整原话。向后翻时把 `next_event_id` 作为下一次的锚点，并设 `before=0`。需要核对离散证据时用 `memory_get_evidence`。按用户的时间范围查询时，后续读取也带上该范围。
 3. 用户明确需要整场回顾时，用 `memory_review_conversation` 传入任意一轮的 `event_id`。返回 `processing` 时按 `poll_after_seconds` 提示使用相同参数继续查询。回顾会调用模型，结果不写入记忆库。
 
@@ -63,9 +63,9 @@ git diff --cached --stat
 - 检索在内存中融合 SQLite FTS5、向量、实体和显式关系、时间与热度。AGY [全文分段](docs/AGY_PASSAGE_TRIAL.md)和短回复索引在 DX4600 已启用，配置项 `HAKIMI_AGY_INDEX_ENABLED` 在新安装时默认关闭。会话链无需重新生成向量。
 - DX4600 的混合检索启用了 `HAKIMI_RECALL_EVENT_SLOTS=1`。请求至少 5 条结果并允许检索原话和其他层时，系统会尽量保留原话排名第一的匹配。原话已入选时沿用原位置，缺失时补在末尾。得分更高、仅靠图关系召回的事实受到保护。新安装默认关闭，可选 0、1、2。两种排名共用查询向量和过滤条件。参见[上线核验与历史补写](docs/RAW_HISTORY.md#正式上线与分批补写)。
 - 后台默认满 40 轮活跃原话时保留最新 20 轮，按同一会话的连续片段处理较早的原话，每批最多 20 轮。先遮蔽已配置的密钥和已知凭据模式，再把问答分段交给私有区模型。抽取出的事实逐条引用原话，实体在本地按引用核实。处理后的原话标记为 `archived`，即使没有摘要也始终可检索。
-- 每累积 60 轮连续且尚未生成摘要的新处理原话，自动生成一份带原话证据的摘要。可用 `HAKIMI_CONVERSATION_SUMMARY_TURNS=0` 关闭自动摘要，原话检索、事实抽取与按需回顾仍可用。
+- DX4600 与新安装均使用 `HAKIMI_CONVERSATION_SUMMARY_TURNS=0`。后台和手动处理都只抽取事实，检索和星图不再载入情景归档。原有安装更改配置后仍保留旧数据。若需迁移，先阅读[证据校验和撤回步骤](docs/RAW_HISTORY.md#停用情景归档)。
 
-**星图默认不限数量。** 在「图层 → 星图规模」选择「不限」，一次载入事实、原话、原话会话、归档、小本本、笔记和独立会话的全部可用节点。实体来自已载入的事实关联，文本片段不单独画点。星图沿用 Inspector 权限，群聊会话只显示概要。节点再多也不会替缺失的事实自动生成实体。
+**星图默认不限数量。** 在「图层 → 星图规模」选择「不限」，一次载入事实、原话、原话会话、小本本、笔记和独立会话的全部可用节点。实体来自已载入的事实关联，文本片段不单独画点。星图沿用 Inspector 权限，群聊会话只显示概要。节点再多也不会替缺失的事实自动生成实体。
 
 - 「按层设置」接受正整数，留空的图层全部载入。「恢复默认」会清空数量并包含已过时事实。旧版保存的数量不再生效，已选的可见图层和时间轴仍影响可见数量。排查缺失时，切回「全景」和「LIVE」，再核对[接口](docs/API_CONTRACT.md#9-inspector-dialogue-paths-port-12151)的 `truncated`。
 - 原话节点先显示预览，点开时再读取完整对话。「原话会话」遵守原话节点的手动限量。需要完整路径时选择「不限」。「短句跟进」中的实线表示有步骤记录的跟进，虚线表示同会话的前次存档，中间可能缺少对话。
@@ -88,11 +88,11 @@ uv run --frozen python -m hakimi_memory.entity_backfill --dry-run --category tur
 
 | 权限区 | 相对数据目录的 SQLite 文件 | 数据和访问范围 |
 | --- | --- | --- |
-| Zone 2 | `owner.sqlite3` | 原话与追加修订（Layer 0）、小本本和笔记（Layer 1）、归档和双时态事实（Layer 2）、实体关联和私人账本。各 `owner` 客户端共享私有区 |
+| Zone 2 | `owner.sqlite3` | 原话与追加修订（Layer 0）、小本本和笔记（Layer 1）、双时态事实（Layer 2）、实体关联和私人账本。各 `owner` 客户端共享私有区 |
 | Zone 1 | `sessions/<sha256(scope)>.sqlite3` | 每个会话独立保存历史切片、成员资料和纪事，按令牌允许的 scope 访问 |
 | Zone 0 | `world.sqlite3` | 公共事件、互动、分享与账本 |
 
-敏感载荷通过 [Vault](src/hakimi_memory/vault.py) 加密，全文检索索引在内存中构建。原话只能追加，纠错使用修订记录。来源筛选不提供权限隔离。主 Agent 使用 `owner` 权限访问 `/mcp` 的 [9 个工具](docs/API_CONTRACT.md#exposed-mcp-tools)。后台归档、事实提取和群聊压缩使用独立的 `memory-isolated` 配置，关闭工具、MCP、个人记忆和用户画像。模型请求可能发送到配置的云端服务。
+敏感载荷通过 [Vault](src/hakimi_memory/vault.py) 加密，全文检索索引在内存中构建。原话只能追加，纠错使用修订记录。来源筛选不提供权限隔离。主 Agent 使用 `owner` 权限访问 `/mcp` 的 [9 个工具](docs/API_CONTRACT.md#exposed-mcp-tools)。会话回顾、事实提取和群聊压缩使用独立的 `memory-isolated` 配置，关闭工具、MCP、个人记忆和用户画像。模型请求可能发送到配置的云端服务。
 
 - **12150** 提供 REST `/v1/*` 和 MCP `/mcp`。MCP 仅允许 `owner` 和 `admin`。用 `GET /v1/auth/whoami` 确认当前身份，`GET /v1/status` 按权限返回状态。
 - **12151** 提供 Inspector 的星图、体检、检索调试、记忆浏览与评测。使用 `HAKIMI_INSPECTOR_TOKEN`，未配置时回退到 `HAKIMI_TOKEN_ADMIN`，两者都缺失时受保护接口返回 503。登录使用签名的 HttpOnly、SameSite=Strict 会话 Cookie。DX4600 的 [Compose 配置](compose.yaml) 仅绑定 IPv4，Inspector 限局域网或 Tailscale 访问，避免公网转发和 IPv6 通配绑定。
@@ -122,7 +122,7 @@ uv run --frozen python -m hakimi_memory.eval_benchmark
 参照 [.env.example](.env.example) 在本地分别设置测试库的 Fernet 密钥 `HAKIMI_MEMORY_ENCRYPTION_KEY`、控制台令牌 `HAKIMI_INSPECTOR_TOKEN` 和所需客户端令牌。使用新的测试目录，已有数据库需要匹配原密钥。以下两种启动方式选一种。
 
 ```bash
-# 单独运行 Inspector，默认不启动归档和导出任务
+# 单独运行 Inspector，默认不启动事实抽取和导出任务
 uv run --frozen hakimi-memory-inspector --data-dir ./data/dev --host 127.0.0.1 --port 12151
 
 # 同时启动 API 和 Inspector，共享服务实例，关闭后台任务

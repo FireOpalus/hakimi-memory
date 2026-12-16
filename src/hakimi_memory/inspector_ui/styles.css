@@ -4219,3 +4219,8 @@ code, pre, .mono {
   .node-inspector:has(.ct-reader) #node-inspector-badges .badge:nth-child(2) { display: none; }
   .et-reader-head:not(.ct-reader-head) { position: relative; top: auto; }
 }
+
+/* Keep the old controls out of the tab order even with legacy saved preferences. */
+html[data-episodes="off"] :is(#episode-mode, [for="scale-max-episodes"], [data-layer="episodes"], [data-subtab="episodes"]) {
+  display: none !important;
+}

@@ -43,6 +43,9 @@ from scripts.rebuild_owner_entities import (
     validate_facts,
 )
 
+# Both migrated and direct raw extractions keep their original-turn obligation.
+AUTO = ("episode:", "events:raw_", "events:legacy_")
+
 # Only these public project names and the owner's existing handle may leave the experiment.
 LABELS = (
     "BOISER",
@@ -231,7 +234,7 @@ def rescan_prior(db: sqlite3.Connection, owner: OwnerStore, rows: list[JSON]) ->
     """Evaluate even historical, superseded rows without making them current."""
     total = Counter()
     for r in rows:
-        direct = not r["source"].startswith(("episode:", "events:raw_"))
+        direct = not r["source"].startswith(AUTO)
         evidence = None if direct else owner.entity_evidence(r["evidence_event_ids"], conn=db)
         if evidence is not None and set(evidence) != set(r["evidence_event_ids"]):
             raise ValueError("prior_fact_evidence_missing")
@@ -366,7 +369,7 @@ def choose(
     held = {}
     for i, r in enumerate(old):
         covered.update(r["evidence_event_ids"])
-        if conservative or not r["source"].startswith(("episode:", "events:raw_")):
+        if conservative or not r["source"].startswith(AUTO):
             index.add(r)
             kept.add(i)
     for i, p in enumerate(new, len(old)):
@@ -390,7 +393,8 @@ def _keep_direct_facts(owner: OwnerStore) -> None:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             "CREATE TABLE trial_prior_facts AS SELECT * FROM semantic_facts "
-            "WHERE source GLOB 'episode:*' OR source GLOB 'events:raw_*'"
+            "WHERE " + " OR ".join("source GLOB ?" for _ in AUTO),
+            tuple(prefix + "*" for prefix in AUTO),
         )
         ids = "(SELECT id FROM trial_prior_facts)"
         for name, predicate in (
@@ -757,9 +761,7 @@ async def run(root: Path, s: Settings, *, partial: bool, target: str) -> JSON:
             "vectors_ready": len(ready),
             "partial": partial,
             "source_facts": len(old),
-            "direct_facts": sum(
-                not f["source"].startswith(("episode:", "events:raw_")) for f in old
-            ),
+            "direct_facts": sum(not f["source"].startswith(AUTO) for f in old),
             "all_episodes": len({b.parent for b in groups if b.parent}),
             "all_agy": sum(e["source_client"] in AGY for b in groups for e in b.events),
             "all_imported": sum(len(b.events) for b in groups if b.mode == "harness"),

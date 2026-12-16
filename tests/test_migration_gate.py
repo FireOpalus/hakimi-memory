@@ -461,8 +461,8 @@ def test_cli_rejects_missing_source_and_skips_in_both_modes(tmp_path, capsys):
         str(src),
         "--target-data-dir",
         str(dst),
-        "--encryption-key",
-        Vault.generate_key(),
+        # A valid URL-safe key can start with "-", which argparse reads as an option.
+        "--encryption-key=" + Vault.generate_key(),
     ]
     assert main(args) == 2
     assert not dst.exists()
