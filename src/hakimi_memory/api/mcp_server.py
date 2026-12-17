@@ -45,6 +45,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "layers": {"type": "array", "items": {"type": "string"}},
                 "include_evidence": {"type": "boolean", "default": False},
                 "expand_hops": {"type": "integer", "minimum": 0, "maximum": 1, "default": 1},
+                "adaptive_events_fallback": {"type": "boolean", "default": True},
             },
         },
     },
@@ -220,6 +221,7 @@ async def _dispatch_tool(
     if name == "memory_recall":
         query = str(args.get("query") or "")
         tr = args.get("time_range") if isinstance(args.get("time_range"), dict) else {}
+        raw_fb = args.get("adaptive_events_fallback")
         return await svc.retriever.recall(
             query,
             limit=int(args.get("top_k", 8)),
@@ -229,6 +231,7 @@ async def _dispatch_tool(
             time_end=tr.get("end"),
             include_raw_evidence=bool(args.get("include_evidence", False)),
             expand_hops=int(args.get("expand_hops", 1)),
+            adaptive_events_fallback=True if raw_fb is None else bool(raw_fb),
         )
 
     if name == "memory_read_conversation":

@@ -18,6 +18,8 @@ from .config import Settings, ZoneType
 CANONICAL_SCOPE_RE = re.compile(
     r"^[A-Za-z0-9_.-]{1,64}:[a-z][a-z0-9_]{0,47}:[A-Za-z0-9_.-]{1,64}:(group|private):[A-Za-z0-9_.-]{1,128}$"
 )
+WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9._/:-]{2,160}\Z")
+CASE_INSENSITIVE_WORKSPACE_HOSTS: frozenset[str] = frozenset({"github.com", "bitbucket.org"})
 SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9\u3400-\u9fff][A-Za-z0-9_.\u3400-\u9fff-]{0,127}$")
 
 CREDENTIAL_RE = re.compile(
@@ -57,6 +59,19 @@ class Principal:
             return True
         return scope in self.allowed_scopes
 
+    def can_access_workspace(self, workspace_id: str) -> bool:
+        if self.zone in {"admin", "owner"}:
+            return True
+        if self.zone != "workspace":
+            return False
+        if not self.allowed_scopes or "*" in self.allowed_scopes:
+            return False
+        try:
+            clean = validate_workspace_id(workspace_id)
+        except ApiError:
+            return False
+        return clean in self.allowed_scopes
+
 
 class TokenRegistry:
     """Constant-time lookup registry mapping Bearer tokens to scoped Principals."""
@@ -86,6 +101,36 @@ class TokenRegistry:
                 seen_tokens.add(raw)
                 entries.append((raw, Principal(principal=principal_name, zone=zone)))
 
+        raw_ws_allowed = [
+            part.strip()
+            for part in str(settings.workspace_allowed_ids or "").split(",")
+            if part.strip()
+        ]
+        if any(item == "*" for item in raw_ws_allowed):
+            raise ValueError("Wildcard '*' is forbidden in HAKIMI_WORKSPACE_ALLOWED_IDS.")
+        ws_tok = settings.token_workspace.get_secret_value().strip()
+        if ws_tok and ws_tok not in seen_tokens:
+            if not raw_ws_allowed:
+                ws_scopes: frozenset[str] = frozenset()
+            else:
+                try:
+                    ws_scopes = frozenset(validate_workspace_id(item) for item in raw_ws_allowed)
+                except ApiError as exc:
+                    raise ValueError(
+                        f"Invalid workspace ID in HAKIMI_WORKSPACE_ALLOWED_IDS: {exc.error_message}"
+                    ) from exc
+            seen_tokens.add(ws_tok)
+            entries.append(
+                (
+                    ws_tok,
+                    Principal(
+                        principal="workspace",
+                        zone="workspace",
+                        allowed_scopes=ws_scopes,
+                    ),
+                )
+            )
+
         extra_json = settings.memory_tokens_json.get_secret_value().strip()
         if extra_json:
             parsed = json.loads(extra_json)
@@ -97,11 +142,45 @@ class TokenRegistry:
                 tok = str(item.get("token") or "").strip()
                 name = str(item.get("principal") or "").strip()
                 zone = str(item.get("zone") or "").strip()
-                if not tok or not name or zone not in {"owner", "session", "world", "admin"}:
+                if (
+                    not tok
+                    or not name
+                    or zone
+                    not in {
+                        "owner",
+                        "session",
+                        "world",
+                        "workspace",
+                        "admin",
+                    }
+                ):
                     raise ValueError("Invalid entry in HAKIMI_MEMORY_TOKENS_JSON")
                 raw_scopes = item.get("allowed_scopes")
                 scopes: frozenset[str] | None = None
-                if isinstance(raw_scopes, list):
+                if zone == "workspace":
+                    if not isinstance(raw_scopes, list) or not raw_scopes:
+                        raise ValueError(
+                            "zone='workspace' in HAKIMI_MEMORY_TOKENS_JSON requires a non-empty "
+                            "allowed_scopes list."
+                        )
+                    validated_ws: list[str] = []
+                    for raw_ws in raw_scopes:
+                        if not isinstance(raw_ws, str):
+                            raise ValueError(
+                                "zone='workspace' allowed_scopes entries must be strings."
+                            )
+                        if raw_ws.strip() == "*":
+                            raise ValueError(
+                                "Wildcard '*' is forbidden in zone='workspace' allowed_scopes."
+                            )
+                        try:
+                            validated_ws.append(validate_workspace_id(raw_ws))
+                        except ApiError as exc:
+                            raise ValueError(
+                                f"Invalid workspace ID in allowed_scopes: {exc.error_message}"
+                            ) from exc
+                    scopes = frozenset(validated_ws)
+                elif isinstance(raw_scopes, list):
                     scopes = frozenset(str(s).strip() for s in raw_scopes if str(s).strip())
                 entries.append(
                     (
@@ -135,6 +214,61 @@ def validate_session_scope(scope: str) -> str:
 
 def scope_hash(scope: str) -> str:
     return hashlib.sha256(scope.encode("utf-8")).hexdigest()
+
+
+def validate_workspace_id(workspace_id: str) -> str:
+    """Validate and canonicalize a Zone V2 workspace ID (platform-aware case handling).
+
+    Lowercases only the host for `host/path` IDs; lowercases the path ONLY for canonically
+    case-insensitive hosts (`github.com`, `bitbucket.org`). Preserves exact path case for all
+    other hosts and `local:` IDs so distinct repositories never collapse into one permission
+    domain.
+    """
+    if not isinstance(workspace_id, str):
+        raise ApiError(422, "invalid_workspace_id", "Workspace ID must be a string.")
+    if not (2 <= len(workspace_id) <= 160):
+        raise ApiError(
+            422,
+            "invalid_workspace_id",
+            "Workspace ID length must be between 2 and 160 characters.",
+        )
+    if not WORKSPACE_ID_RE.fullmatch(workspace_id):
+        raise ApiError(
+            422,
+            "invalid_workspace_id",
+            "Workspace ID contains forbidden characters.",
+        )
+    if (
+        ".." in workspace_id
+        or "//" in workspace_id
+        or "::" in workspace_id
+        or workspace_id.startswith(("/", ":"))
+        or workspace_id.endswith(("/", ":"))
+        or not any(ch.isalnum() for ch in workspace_id)
+    ):
+        raise ApiError(
+            422,
+            "invalid_workspace_id",
+            "Workspace ID violates canonical path structure.",
+        )
+    if any(seg in {"", ".", ".."} for seg in workspace_id.split("/")):
+        raise ApiError(
+            422,
+            "invalid_workspace_id",
+            "Workspace ID contains forbidden path segments.",
+        )
+    if "/" in workspace_id and not workspace_id.lower().startswith("local:"):
+        host_part, path_part = workspace_id.split("/", 1)
+        host_lower = host_part.lower()
+        bare_host = host_lower.split(":", 1)[0]
+        if bare_host in CASE_INSENSITIVE_WORKSPACE_HOSTS:
+            return f"{host_lower}/{path_part.lower()}"
+        return f"{host_lower}/{path_part}"
+    return workspace_id
+
+
+def workspace_hash(workspace_id: str) -> str:
+    return scope_hash(validate_workspace_id(workspace_id))
 
 
 def extract_bearer(request: Request) -> str:
@@ -206,6 +340,32 @@ def require_session_access(request: Request, scope: str) -> tuple[Principal, str
             "Session token is not authorized for this conversation scope.",
         )
     return principal, clean_scope
+
+
+def require_workspace_access(request: Request) -> tuple[Principal, str]:
+    """Authenticate and authorize Zone V2 workspace calls via single X-Hakimi-Workspace header."""
+    principal = require_zones(request, frozenset({"workspace", "owner", "admin"}))
+    ws_headers = request.headers.getlist("x-hakimi-workspace")
+    if len(ws_headers) != 1 or not ws_headers[0]:
+        raise ApiError(
+            422,
+            "invalid_workspace_id",
+            "Exactly one X-Hakimi-Workspace header is required.",
+        )
+    if "workspace_id" in request.query_params or "workspace" in request.query_params:
+        raise ApiError(
+            422,
+            "workspace_conflict",
+            "Workspace ID must be supplied solely in X-Hakimi-Workspace header.",
+        )
+    clean_ws = validate_workspace_id(ws_headers[0])
+    if not principal.can_access_workspace(clean_ws):
+        raise ApiError(
+            403,
+            "workspace_forbidden",
+            "Token is not authorized to access the requested workspace.",
+        )
+    return principal, clean_ws
 
 
 # ---------------------------------------------------------------------------

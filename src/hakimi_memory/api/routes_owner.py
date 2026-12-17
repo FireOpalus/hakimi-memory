@@ -502,6 +502,7 @@ async def recall(
         include_superseded=body.include_superseded,
         expand_hops=body.expand_hops,
         include_raw_evidence=body.include_raw_evidence,
+        adaptive_events_fallback=body.adaptive_events_fallback,
         query_vector=qvec,
         now=body.now,
     )
