@@ -41,11 +41,11 @@ const OVERLAY_META = {
   },
   checkup: {
     title: "8 维记忆健康体检",
-    subtitle: "重复事实、碎片、证据链、图谱卫生、向量与加密隔离审计",
+    subtitle: "双时态冲突裁决、重复事实、碎片、证据链、图谱卫生、向量与加密隔离审计",
   },
   explorer: {
     title: "三区结构化记忆列表",
-    subtitle: `Layer 0/1/2 原话/事实/${EPISODES ? "情景/" : ""}小本本/笔记 · Zone 1 会话 · Zone 0 公共世界`,
+    subtitle: `Layer 0/1/2 原话/事实/${EPISODES ? "情景/" : ""}小本本/笔记 · Workspaces · 演化时间线 · 候选审阅 · Zone 1/0`,
   },
   benchmark: {
     title: "离线召回基准评测",
@@ -192,6 +192,11 @@ const explorerCtrl = createExplorerController({
     if (activeOverlay === "explorer") {
       syncRoute("replace");
     }
+  },
+  onDataMutated: () => {
+    loadedOverlays.delete("overview");
+    loadedOverlays.delete("checkup");
+    graphHud.load({ preservePositions: true, silent: true });
   },
 });
 

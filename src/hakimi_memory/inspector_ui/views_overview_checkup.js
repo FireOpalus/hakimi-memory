@@ -522,7 +522,7 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
     const makeBackfillAction = () => ({
       id: "backfill",
       label: "触发向量 Backfill",
-      desc: `批量补全最多 ${backfillLimit} 条未完成 768d 语义向量的事实、情景或原话（只补向量，不修改文本）。`,
+      desc: `批量补全各区（Zone 2 Owner / Zone 1 Sessions / Workspaces V2）每区最多 ${backfillLimit} 条未完成 768d 语义向量的记忆卡片（只补向量，不修改文本，严格物理隔离缓存）。`,
       endpoint: "/api/actions/backfill",
       payload: { limit: backfillLimit },
     });
@@ -684,7 +684,11 @@ function backupDeliveryStyle(status) {
 function summarizeActionResult(actionId, res) {
   if (!res) return "OK";
   if (actionId === "backfill") {
-    return `已补全 ${res.updated ?? 0} 条，剩余 ${res.remaining ?? 0} 条`;
+    const bz = res.by_zone && typeof res.by_zone === "object" ? res.by_zone : null;
+    const zoneInfo = bz
+      ? `（Owner ${bz.owner ?? 0} / Sessions ${bz.sessions ?? 0} / Workspaces ${bz.workspaces ?? 0}）`
+      : "";
+    return `已补全 ${res.updated ?? 0} 条${zoneInfo}，剩余 ${res.remaining ?? 0} 条`;
   }
   if (actionId === "invalidate-index") {
     const docs = res.snapshot_stats?.total_docs;
@@ -903,6 +907,7 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
     clear(container);
     const counts = report.summary_counts || {};
     const checks = Array.isArray(report.checks) ? report.checks : [];
+    const contradictions = Array.isArray(report.contradictions) ? report.contradictions : [];
 
     // Hero Card with Circular SVG Gauge
     const heroCard = el(
@@ -926,15 +931,20 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
           badge(`通过 OK: ${formatInt(counts.ok)}`, "badge-ok"),
           badge(`告警 Warn: ${formatInt(counts.warn)}`, (counts.warn || 0) > 0 ? "badge-warn" : ""),
           badge(`严重 Critical: ${formatInt(counts.critical)}`, (counts.critical || 0) > 0 ? "badge-error" : ""),
-          badge(`发现问题数: ${formatInt(counts.total_issues)}`, "badge-accent")
+          badge(`发现问题数: ${formatInt(counts.total_issues)}`, "badge-accent"),
+          contradictions.length > 0
+            ? badge(`双时态冲突: ${formatInt(contradictions.length)}`, "badge-warn")
+            : badge("双时态冲突: 0", "badge-ok")
         ),
         el(
           "p",
           { className: "text-xs secondary", style: { margin: "4px 0 0" } },
-          "体检默认全程只读；针对重复语义事实提供安全的双时态 Dry-Run 预览与标记过时 (Supersede)，严格保证 Layer 0 原话永不删除。"
+          "体检默认全程只读；针对重复与双时态冲突语义事实提供安全的 Dry-Run 预览、方向交换与标记过时 (Supersede)，严格保证 Layer 0 原话永不删除。"
         )
       )
     );
+
+    const contradictionCard = renderContradictionsSection(contradictions);
 
     const listWrap = el("div", { className: "flex-col gap-3" });
     checks.forEach((chk, idx) => {
@@ -942,7 +952,151 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
     });
 
     container.appendChild(heroCard);
+    container.appendChild(contradictionCard);
     container.appendChild(listWrap);
+  }
+
+  function renderContradictionsSection(contradictions) {
+    const count = contradictions.length;
+    const header = el(
+      "div",
+      { className: "section-header" },
+      el(
+        "div",
+        { className: "flex items-center gap-2 flex-wrap" },
+        badge(count > 0 ? "WARN" : "OK", count > 0 ? "badge-warn" : "badge-ok"),
+        el(
+          "h4",
+          { className: "section-title" },
+          "双时态冲突裁决",
+          el("span", { className: "section-subtitle", text: "Contradiction Detector" })
+        ),
+        count > 0 ? badge("1-Click Dry-Run 裁决", "badge-accent") : null
+      ),
+      badge(`活跃冲突对: ${formatInt(count)}`, count > 0 ? "badge-warn badge-mono" : "badge-ok badge-mono")
+    );
+
+    if (count === 0) {
+      return el(
+        "div",
+        { className: "card mb-4", dataset: { section: "contradiction-detector" } },
+        header,
+        el(
+          "div",
+          { className: "alert alert-ok text-sm" },
+          "未检测到活跃语义事实之间的极性翻转或单值属性冲突（已自动排除多级回退路由、不同子组件与历史流水记录）。"
+        )
+      );
+    }
+
+    const pairCards = contradictions.map((pair) => {
+      const older = pair.older_fact || pair.duplicate_fact || {};
+      const newer = pair.newer_fact || pair.canonical_fact || {};
+      const olderId = String(older.id || "");
+      const newerId = String(newer.id || "");
+      const sharedEnts = Array.isArray(pair.shared_entities) ? pair.shared_entities : [];
+      const kindLabel =
+        pair.conflict_kind === "polarity"
+          ? "状态极性冲突 (polarity)"
+          : pair.conflict_kind === "exclusive_value"
+            ? "单值属性冲突 (exclusive_value)"
+            : String(pair.conflict_kind || "conflict");
+      const simText = pair.similarity !== undefined ? formatPct(pair.similarity, 1) : "--";
+      const olderEvs = Array.isArray(older.evidence_event_ids) ? older.evidence_event_ids : [];
+      const newerEvs = Array.isArray(newer.evidence_event_ids) ? newer.evidence_event_ids : [];
+
+      const resolveBtn = el("button", {
+        type: "button",
+        className: "btn btn-primary btn-sm",
+        disabled: !olderId || !newerId,
+        text: "预览裁决 / Supersede 旧事实",
+        onClick: () => openSupersedeDryRun(olderId, newerId),
+      });
+
+      return el(
+        "div",
+        { className: "card card-compact contradiction-pair-card flex-col gap-3" },
+        el(
+          "div",
+          { className: "flex items-center justify-between flex-wrap gap-2" },
+          el(
+            "div",
+            { className: "flex items-center gap-2 flex-wrap" },
+            badge(kindLabel, "badge-warn"),
+            badge(`相关度 ${simText}`, "badge-mono"),
+            ...sharedEnts.map((ent) => badge(`@${ent}`, "badge-accent"))
+          ),
+          resolveBtn
+        ),
+        el(
+          "div",
+          { className: "contradiction-detail-banner text-sm" },
+          el("strong", { text: "冲突信号：" }),
+          el("span", { text: String(pair.conflict_detail || "检测到同一实体主题下存在互斥的活跃事实陈述。") })
+        ),
+        el(
+          "div",
+          { className: "grid-2" },
+          el(
+            "div",
+            { className: "card card-compact contradiction-side contradiction-side--older flex-col gap-1" },
+            el(
+              "div",
+              { className: "flex items-center justify-between gap-2 flex-wrap" },
+              badge("旧活跃事实 · 建议标记 Superseded", "badge-warn"),
+              el("span", { className: "mono text-xs muted", text: olderId || "--" })
+            ),
+            el("div", { style: { fontWeight: "650" }, text: older.topic || "(无主题)" }),
+            el("div", { className: "text-xs secondary", style: { whiteSpace: "pre-wrap" }, text: older.text || "--" }),
+            el(
+              "div",
+              { className: "text-xs muted mono mt-1" },
+              `生效: ${formatTimestamp(older.valid_from)} · 更新: ${formatTimestamp(older.updated_at)}`
+            ),
+            olderEvs.length > 0
+              ? el(
+                  "div",
+                  { className: "flex flex-wrap items-center gap-1 mt-1" },
+                  el("span", { className: "text-xs muted", text: "证据:" }),
+                  ...olderEvs.slice(0, 4).map((eid) => evidenceChip(eid, onOpenEvidence))
+                )
+              : null
+          ),
+          el(
+            "div",
+            { className: "card card-compact contradiction-side contradiction-side--newer flex-col gap-1" },
+            el(
+              "div",
+              { className: "flex items-center justify-between gap-2 flex-wrap" },
+              badge("新活跃事实 · 建议保留 Canonical", "badge-ok"),
+              el("span", { className: "mono text-xs muted", text: newerId || "--" })
+            ),
+            el("div", { style: { fontWeight: "650" }, text: newer.topic || "(无主题)" }),
+            el("div", { className: "text-xs secondary", style: { whiteSpace: "pre-wrap" }, text: newer.text || "--" }),
+            el(
+              "div",
+              { className: "text-xs muted mono mt-1" },
+              `生效: ${formatTimestamp(newer.valid_from)} · 更新: ${formatTimestamp(newer.updated_at)}`
+            ),
+            newerEvs.length > 0
+              ? el(
+                  "div",
+                  { className: "flex flex-wrap items-center gap-1 mt-1" },
+                  el("span", { className: "text-xs muted", text: "证据:" }),
+                  ...newerEvs.slice(0, 4).map((eid) => evidenceChip(eid, onOpenEvidence))
+                )
+              : null
+          )
+        )
+      );
+    });
+
+    return el(
+      "div",
+      { className: "card mb-4 flex-col gap-3", dataset: { section: "contradiction-detector" } },
+      header,
+      ...pairCards
+    );
   }
 
   function renderCheckCard(chk, idx = 0) {
