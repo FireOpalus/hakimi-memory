@@ -38,6 +38,7 @@ from ..vault import (
     resolve_vector_similarity,
     seal_vector_blob,
     tokenize_cjk_terms,
+    try_open_vector_blob,
 )
 from .sqlite_util import check_not_symlink, ensure_private_db_file, open_sqlite
 
@@ -1096,3 +1097,302 @@ class WorkspaceStoreManager:
                 continue
         out.sort(key=lambda item: (-item["updated_at"], item["workspace_id"]))
         return out
+
+    def _workspace_db_bytes(self, path: Path) -> int:
+        total = 0
+        for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+            try:
+                if not candidate.is_symlink() and candidate.is_file():
+                    total += int(candidate.stat().st_size)
+            except OSError:
+                continue
+        return total
+
+    def list_backfill_entries(self, *, limit: int = 32) -> list[dict[str, Any]]:
+        """Select active Zone V2 workspace entries needing E1 semantic vector backfill."""
+        check_not_symlink(self.workspaces_dir, root=self.s.memory_data_dir)
+        if not self.workspaces_dir.exists() or limit <= 0:
+            return []
+
+        cap = max(1, int(limit))
+        secrets = self.s.configured_secrets()
+        jobs: list[dict[str, Any]] = []
+        for path in sorted(self.workspaces_dir.glob("*.sqlite3")):
+            if path.is_symlink():
+                continue
+            whash = path.stem
+            if not _SHA256_HEX_RE.fullmatch(whash):
+                continue
+            try:
+                conn = open_sqlite(
+                    path,
+                    readonly=True,
+                    durable=self.s.sqlite_durable,
+                    root=self.s.memory_data_dir,
+                )
+                try:
+                    conn.execute("BEGIN")
+                    meta = conn.execute(
+                        "SELECT workspace_id_blob FROM workspace_meta WHERE singleton = 1"
+                    ).fetchone()
+                    if meta is None:
+                        continue
+                    ws_id = str(self.vault.open(self._meta_aad(whash), meta["workspace_id_blob"]))
+                    if scope_hash(ws_id) != whash:
+                        continue
+                    rows = conn.execute(
+                        "SELECT id, kind, harness, payload_blob, vector_blob, vector_kind "
+                        "FROM workspace_entries "
+                        "WHERE superseded_by IS NULL "
+                        "ORDER BY updated_at DESC, seq DESC"
+                    ).fetchall()
+                    for row in rows:
+                        eid = str(row["id"])
+                        vkind = str(row["vector_kind"] or "")
+                        vec = try_open_vector_blob(
+                            self.vault, self._vector_aad(whash, eid), row["vector_blob"]
+                        )
+                        if vkind == "semantic" and is_semantic_blob(vec):
+                            continue
+                        payload = self.vault.open(
+                            self._payload_aad(whash, eid), row["payload_blob"]
+                        )
+                        if not isinstance(payload, dict):
+                            continue
+                        redacted_summary = redact_workspace_text(
+                            payload.get("summary") or "", secrets
+                        )
+                        if not redacted_summary:
+                            continue
+                        redacted_body = redact_workspace_text(payload.get("body") or "", secrets)
+                        raw_files = list(payload.get("files") or [])[:32]
+                        raw_tags = list(payload.get("tags") or [])[:32]
+                        redacted_files = " ".join(
+                            fc for f in raw_files if (fc := redact_workspace_text(f, secrets))
+                        )
+                        redacted_tags = " ".join(
+                            tc for t in raw_tags if (tc := redact_workspace_text(t, secrets))
+                        )
+                        doc_text = " ".join(
+                            part
+                            for part in (
+                                redacted_summary,
+                                redacted_body,
+                                redacted_files,
+                                redacted_tags,
+                                str(row["kind"] or ""),
+                                str(row["harness"] or ""),
+                            )
+                            if part
+                        )[:4000].strip()
+                        if not doc_text:
+                            continue
+                        jobs.append({"workspace_id": ws_id, "entry_id": eid, "text": doc_text})
+                        if len(jobs) >= cap:
+                            return jobs
+                finally:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    conn.close()
+            except Exception:
+                continue
+        return jobs
+
+    def apply_backfill_entries(
+        self,
+        updates: Sequence[tuple[str, str, bytes | None]],
+    ) -> int:
+        """Persist freshly embedded E1 semantic vectors into isolated workspace DBs."""
+        by_ws: dict[str, list[tuple[str, bytes]]] = {}
+        for ws_id, entry_id, semantic_blob in updates:
+            clean_eid = str(entry_id or "").strip()
+            if not ws_id or not clean_eid or not is_semantic_blob(semantic_blob):
+                continue
+            by_ws.setdefault(str(ws_id), []).append((clean_eid, bytes(semantic_blob)))  # type: ignore[arg-type]
+
+        updated_total = 0
+        for raw_ws, items in by_ws.items():
+            try:
+                clean_ws, whash, _ = self.db_path(raw_ws)
+            except ApiError:
+                continue
+            with self._workspace_lock(whash):
+                opened = self._open_or_init(clean_ws, create=False, readonly=False)
+                if opened is None:
+                    continue
+                conn, _, _ = opened
+                try:
+                    ts = self._now()
+                    conn.execute("BEGIN IMMEDIATE")
+                    changed = 0
+                    for eid, blob in items:
+                        # Seal using _vector_aad(whash, eid) to match record_entry() & recall().
+                        sealed = seal_vector_blob(self.vault, self._vector_aad(whash, eid), blob)
+                        cur = conn.execute(
+                            "UPDATE workspace_entries "
+                            "SET vector_blob = ?, vector_kind = 'semantic', updated_at = ? "
+                            "WHERE id = ?",
+                            (sealed, ts, eid),
+                        )
+                        changed += max(0, int(cur.rowcount or 0))
+                    if changed > 0:
+                        conn.execute(
+                            "UPDATE workspace_meta "
+                            "SET cursor = cursor + ?, updated_at = MAX(updated_at, ?) "
+                            "WHERE singleton = 1",
+                            (changed, ts),
+                        )
+                    conn.execute("COMMIT")
+                    updated_total += changed
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn.close()
+        return updated_total
+
+    def explore_workspaces(
+        self,
+        *,
+        workspace_id: str | None = None,
+        kind: str | None = None,
+        harness: str | None = None,
+        q: str | None = None,
+        include_superseded: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Owner/Inspector overview & cross-workspace entry explorer (read-only)."""
+        check_not_symlink(self.workspaces_dir, root=self.s.memory_data_dir)
+        target_ws: str | None = None
+        if workspace_id is not None and str(workspace_id).strip():
+            target_ws = validate_workspace_id(str(workspace_id).strip())
+
+        clean_kind = str(kind).strip().lower() if kind is not None else ""
+        if clean_kind == "all":
+            clean_kind = ""
+        if clean_kind and clean_kind not in VALID_KINDS:
+            raise ApiError(422, "validation_error", f"Unsupported workspace entry kind: {kind!r}.")
+
+        clean_harness = str(harness).strip() if harness is not None else ""
+        if clean_harness.lower() == "all":
+            clean_harness = ""
+        harness_cf = clean_harness.casefold()
+
+        q_clean = str(q or "").strip().casefold()
+        q_terms = [part for part in q_clean.split() if part] if q_clean else []
+
+        bounded_limit = max(1, min(int(limit), MAX_LIST_LIMIT))
+        off = max(0, int(offset))
+
+        if not self.workspaces_dir.exists():
+            return {"workspaces": [], "entries": [], "total_entries": 0}
+
+        workspaces: list[dict[str, Any]] = []
+        matched_entries: list[dict[str, Any]] = []
+
+        for path in sorted(self.workspaces_dir.glob("*.sqlite3")):
+            if path.is_symlink():
+                continue
+            whash = path.stem
+            if not _SHA256_HEX_RE.fullmatch(whash):
+                continue
+            try:
+                conn = open_sqlite(
+                    path,
+                    readonly=True,
+                    durable=self.s.sqlite_durable,
+                    root=self.s.memory_data_dir,
+                )
+                try:
+                    conn.execute("BEGIN")
+                    meta = conn.execute(
+                        "SELECT workspace_id_blob, cursor, created_at, updated_at "
+                        "FROM workspace_meta WHERE singleton = 1"
+                    ).fetchone()
+                    if meta is None:
+                        continue
+                    ws_id = str(self.vault.open(self._meta_aad(whash), meta["workspace_id_blob"]))
+                    if scope_hash(ws_id) != whash:
+                        continue
+
+                    counts = conn.execute(
+                        "SELECT "
+                        "COUNT(*) AS total, "
+                        "SUM(CASE WHEN superseded_by IS NULL THEN 1 ELSE 0 END) AS active, "
+                        "SUM(CASE WHEN superseded_by IS NULL AND vector_kind = 'semantic' "
+                        "THEN 1 ELSE 0 END) AS sem_active "
+                        "FROM workspace_entries"
+                    ).fetchone()
+                    kinds_breakdown = {
+                        str(r["kind"]): int(r["cnt"])
+                        for r in conn.execute(
+                            "SELECT kind, COUNT(*) AS cnt FROM workspace_entries "
+                            "WHERE superseded_by IS NULL GROUP BY kind"
+                        ).fetchall()
+                    }
+                    workspaces.append(
+                        {
+                            "workspace_id": ws_id,
+                            "workspace_hash": whash,
+                            "entries_count": int(counts["total"] or 0),
+                            "active_count": int(counts["active"] or 0),
+                            "semantic_vector_count": int(counts["sem_active"] or 0),
+                            "cursor": int(meta["cursor"]),
+                            "updated_at": float(meta["updated_at"]),
+                            "db_bytes": self._workspace_db_bytes(path),
+                            "kinds_breakdown": kinds_breakdown,
+                        }
+                    )
+
+                    if target_ws is not None and ws_id != target_ws:
+                        continue
+
+                    clauses: list[str] = []
+                    params: list[Any] = []
+                    if not include_superseded:
+                        clauses.append("superseded_by IS NULL")
+                    if clean_kind:
+                        clauses.append("kind = ?")
+                        params.append(clean_kind)
+                    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+                    rows = conn.execute(
+                        f"SELECT * FROM workspace_entries {where} "
+                        "ORDER BY updated_at DESC, seq DESC",
+                        params,
+                    ).fetchall()
+                    for r in rows:
+                        if harness_cf and str(r["harness"]).casefold() != harness_cf:
+                            continue
+                        entry = self._decode_row(ws_id, whash, r)
+                        if q_terms:
+                            haystack = " ".join(
+                                (
+                                    entry["workspace_id"],
+                                    entry["summary"],
+                                    entry["body"],
+                                    " ".join(entry["files"]),
+                                    " ".join(entry["tags"]),
+                                )
+                            ).casefold()
+                            if not all(term in haystack for term in q_terms):
+                                continue
+                        matched_entries.append(entry)
+                finally:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    conn.close()
+            except Exception:
+                continue
+
+        workspaces.sort(key=lambda item: (-item["updated_at"], item["workspace_id"]))
+        matched_entries.sort(
+            key=lambda item: (-float(item["updated_at"]), -int(item["seq"]), item["id"])
+        )
+        total_entries = len(matched_entries)
+        return {
+            "workspaces": workspaces,
+            "entries": matched_entries[off : off + bounded_limit],
+            "total_entries": total_entries,
+        }

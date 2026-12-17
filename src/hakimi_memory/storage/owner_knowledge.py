@@ -6,19 +6,36 @@ import hashlib
 import math
 import sqlite3
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from datetime import datetime
 from typing import Any
 
 from ..auth import SAFE_SLUG_RE, ApiError, sanitize_text
-from ..entities import EntityOrigin
-from ..vault import Vault, hash_vector_192, is_semantic_blob, seal_vector_blob, try_open_vector_blob
+from ..entities import EntityOrigin, embedding_labels
+from ..vault import (
+    Vault,
+    decode_b64_vector,
+    hash_vector_192,
+    is_semantic_blob,
+    seal_vector_blob,
+    try_open_vector_blob,
+)
 from .owner_events import _bump_cursor
 
 VALID_NOTEBOOK_SECTIONS = frozenset(
     {"pinned_contract", "manual_memo", "preference", "legacy_index"}
 )
+VALID_CANDIDATE_STATUSES = frozenset({"pending", "approved", "skipped"})
+VALID_CANDIDATE_ACTIONS = frozenset({"approve", "skip", "reset"})
+CANDIDATE_CATEGORY_PRIORITY: dict[str, int] = {
+    "preference": 0,
+    "milestone": 1,
+    "decision": 2,
+    "fact": 3,
+    "event": 4,
+    "other": 5,
+}
 
 
 class OwnerKnowledgeMixin:
@@ -1053,3 +1070,1096 @@ class OwnerKnowledgeMixin:
             )
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------
+    # Layer 2: Entity Bi-Temporal Evolution Timeline
+    # ------------------------------------------------------------------
+
+    def _resolve_entity_query(self, raw_entity: str) -> tuple[str, list[str], bool]:
+        needle_cf = raw_entity.casefold()
+        resolver = getattr(self, "entity_resolver", None)
+        names_map = getattr(resolver, "_names", None)
+        spellings_map = getattr(resolver, "_spellings", None)
+        if isinstance(names_map, dict) and needle_cf in names_map:
+            canonical = str(names_map[needle_cf])
+            spellings = (
+                list(spellings_map.get(canonical, [canonical]))
+                if isinstance(spellings_map, dict)
+                else [canonical]
+            )
+            return canonical, spellings, True
+
+        cfg_aliases = getattr(getattr(self, "s", None), "owner_entity_aliases", None)
+        if isinstance(cfg_aliases, Mapping):
+            for can_raw, aliases_raw in cfg_aliases.items():
+                can = str(can_raw or "").strip()
+                if not can:
+                    continue
+                alias_list = [str(a).strip() for a in (aliases_raw or ()) if str(a).strip()]
+                all_forms = [can, *alias_list]
+                if any(needle_cf == form.casefold() for form in all_forms):
+                    return can, all_forms, True
+
+        return raw_entity, [raw_entity], False
+
+    def get_entity_timeline(
+        self,
+        entity: str,
+        *,
+        include_evidence: bool = False,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Build chronological bi-temporal evolution lineages for an entity and its aliases."""
+        self._ensure_initialized()
+        raw_entity = str(entity or "").strip()
+        if not raw_entity:
+            raise ApiError(422, "validation_error", "Entity name is required.")
+
+        bounded_limit = max(1, min(int(limit), 300))
+        ts = self._now()
+        canonical, known_spellings, is_configured_alias = self._resolve_entity_query(raw_entity)
+
+        candidate_forms: list[str] = []
+        for form in (canonical, raw_entity, *known_spellings):
+            cleaned_form = str(form or "").strip()
+            if cleaned_form and cleaned_form not in candidate_forms:
+                candidate_forms.append(cleaned_form)
+
+        target_cf_set = {f.casefold() for f in candidate_forms}
+        target_norms: set[str] = set()
+        for form in candidate_forms:
+            target_norms.add(self.vault.digest("owner-memory-entity", form.lower().strip()))
+            target_norms.add(self.vault.digest("owner-memory-entity", form.casefold().strip()))
+
+        conn = self._connect(readonly=True)
+        try:
+            frows = conn.execute("SELECT * FROM semantic_facts").fetchall()
+            if not frows:
+                return {
+                    "entity": canonical,
+                    "matched_aliases": list(known_spellings) if is_configured_alias else [],
+                    "active_count": 0,
+                    "historical_count": 0,
+                    "total": 0,
+                    "chains": [],
+                    "items": [],
+                }
+
+            row_by_id: dict[str, sqlite3.Row] = {str(r["id"]): r for r in frows}
+            seed_ids: set[str] = set()
+            observed_spellings: list[str] = []
+
+            def _record_spelling(label: str) -> None:
+                clean_lbl = label.strip()
+                if clean_lbl and clean_lbl not in observed_spellings:
+                    observed_spellings.append(clean_lbl)
+
+            if target_norms:
+                ph = ",".join("?" for _ in target_norms)
+                erows = conn.execute(
+                    f"SELECT fact_id, entity_norm, entity_label FROM fact_entities "
+                    f"WHERE entity_norm IN ({ph})",
+                    tuple(target_norms),
+                ).fetchall()
+                for er in erows:
+                    fid = str(er["fact_id"])
+                    if fid not in row_by_id:
+                        continue
+                    seed_ids.add(fid)
+                    enorm = str(er["entity_norm"])
+                    try:
+                        lbl = str(
+                            self.vault.open(f"owner-memory:ent:{fid}:{enorm}", er["entity_label"])
+                        )
+                        if lbl.strip().casefold() in target_cf_set:
+                            _record_spelling(lbl)
+                    except Exception:
+                        pass
+
+            for fid, r in row_by_id.items():
+                data = self.vault.open(f"owner-memory:e:{fid}", r["payload_blob"])
+                if not isinstance(data, Mapping):
+                    continue
+                for ent_raw in data.get("entities") or ():
+                    ent_str = str(ent_raw or "").strip()
+                    if ent_str and ent_str.casefold() in target_cf_set:
+                        seed_ids.add(fid)
+                        _record_spelling(ent_str)
+
+            if not is_configured_alias and observed_spellings:
+                canonical = observed_spellings[0]
+
+            if not seed_ids:
+                return {
+                    "entity": canonical,
+                    "matched_aliases": list(known_spellings) if is_configured_alias else [],
+                    "active_count": 0,
+                    "historical_count": 0,
+                    "total": 0,
+                    "chains": [],
+                    "items": [],
+                }
+
+            predecessors: dict[str, set[str]] = {}
+            successors: dict[str, set[str]] = {}
+            for fid, r in row_by_id.items():
+                if r["superseded_by"] is not None:
+                    sup_id = str(r["superseded_by"]).strip()
+                    if sup_id and sup_id != fid:
+                        predecessors.setdefault(sup_id, set()).add(fid)
+                        successors.setdefault(fid, set()).add(sup_id)
+
+            lrows = conn.execute(
+                "SELECT src_id, dst_id FROM fact_links WHERE relation = 'supersedes'"
+            ).fetchall()
+            for lr in lrows:
+                new_id = str(lr["src_id"]).strip()
+                old_id = str(lr["dst_id"]).strip()
+                if new_id and old_id and new_id != old_id:
+                    predecessors.setdefault(new_id, set()).add(old_id)
+                    successors.setdefault(old_id, set()).add(new_id)
+
+            lineage_ids: set[str] = set(seed_ids)
+            queue: list[str] = list(seed_ids)
+            while queue:
+                curr = queue.pop()
+                for nxt in predecessors.get(curr, set()) | successors.get(curr, set()):
+                    if nxt in row_by_id and nxt not in lineage_ids:
+                        lineage_ids.add(nxt)
+                        queue.append(nxt)
+
+            all_items: list[dict[str, Any]] = []
+            for fid in lineage_ids:
+                fact_item, _ = self._decode_fact_row(conn, row_by_id[fid], ts=ts)
+                all_items.append(fact_item)
+
+            all_items.sort(
+                key=lambda it: (
+                    float(it["valid_from"]),
+                    float(it["created_at"]),
+                    str(it["id"]),
+                )
+            )
+            all_by_id = {it["id"]: it for it in all_items}
+
+            total = len(all_items)
+            active_count = sum(1 for it in all_items if it["is_active"])
+            historical_count = total - active_count
+            items = (
+                all_items[-bounded_limit:] if len(all_items) > bounded_limit else list(all_items)
+            )
+        finally:
+            conn.close()
+
+        ev_cache: dict[str, dict[str, Any] | None] = {}
+        for it in items:
+            fid = it["id"]
+            preds = predecessors.get(fid, set())
+            it["supersedes_ids"] = sorted(
+                preds,
+                key=lambda pid: (
+                    float(all_by_id[pid]["valid_from"]) if pid in all_by_id else float("inf"),
+                    float(all_by_id[pid]["created_at"]) if pid in all_by_id else float("inf"),
+                    pid,
+                ),
+            )
+            if include_evidence:
+                ev_list: list[dict[str, Any]] = []
+                for ev_id in it["evidence_event_ids"]:
+                    if ev_id not in ev_cache:
+                        ev_cache[ev_id] = self.get_event(ev_id)  # type: ignore[attr-defined]
+                    ev_obj = ev_cache[ev_id]
+                    if ev_obj is not None:
+                        ev_list.append(ev_obj)
+                it["evidence_events"] = ev_list
+            else:
+                it["evidence_events"] = []
+
+        item_ids = {it["id"] for it in items}
+        visited: set[str] = set()
+        chains: list[dict[str, Any]] = []
+        item_order = {it["id"]: idx for idx, it in enumerate(items)}
+        item_by_id = {it["id"]: it for it in items}
+
+        for it in items:
+            start_id = it["id"]
+            if start_id in visited:
+                continue
+            comp_ids: set[str] = {start_id}
+            bfs = [start_id]
+            while bfs:
+                curr = bfs.pop()
+                neighbors = (predecessors.get(curr, set()) | successors.get(curr, set())) & item_ids
+                for nxt in neighbors:
+                    if nxt not in comp_ids:
+                        comp_ids.add(nxt)
+                        bfs.append(nxt)
+            visited |= comp_ids
+            comp_sorted_ids = sorted(comp_ids, key=lambda cid: item_order[cid])
+            comp_items = [item_by_id[cid] for cid in comp_sorted_ids]
+            sinks = [
+                c for c in comp_items if not (successors.get(c["id"], set()) & comp_ids)
+            ] or comp_items
+            head_item = max(
+                sinks,
+                key=lambda c: (
+                    int(bool(c["is_active"])),
+                    float(c["valid_from"]),
+                    float(c["created_at"]),
+                    str(c["id"]),
+                ),
+            )
+            head_fact_id = str(head_item["id"])
+            chain_id = f"chain_{head_fact_id}"
+            for c in comp_items:
+                c["chain_id"] = chain_id
+            chains.append(
+                {
+                    "chain_id": chain_id,
+                    "head_fact_id": head_fact_id,
+                    "is_active": any(bool(c["is_active"]) for c in comp_items),
+                    "step_count": len(comp_sorted_ids),
+                    "fact_ids": comp_sorted_ids,
+                }
+            )
+
+        matched_aliases: list[str] = []
+        base_aliases = (
+            [*known_spellings, *observed_spellings]
+            if is_configured_alias
+            else [
+                canonical,
+                *observed_spellings,
+            ]
+        )
+        for form in base_aliases:
+            clean_f = str(form or "").strip()
+            if clean_f and clean_f not in matched_aliases:
+                matched_aliases.append(clean_f)
+
+        return {
+            "entity": canonical,
+            "matched_aliases": matched_aliases,
+            "active_count": active_count,
+            "historical_count": historical_count,
+            "total": total,
+            "chains": chains,
+            "items": items,
+        }
+
+    # ------------------------------------------------------------------
+    # Layer 2 Staging: Fact Triage Inbox Storage & Promotion
+    # ------------------------------------------------------------------
+
+    def _decode_fact_candidate_row(
+        self,
+        row: sqlite3.Row,
+    ) -> tuple[dict[str, Any], dict[str, Any], bytes | None]:
+        cid = str(row["id"])
+        raw_payload = self.vault.open(f"owner:fact_cand:{cid}", row["payload_blob"])
+        payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+        raw_vec = try_open_vector_blob(self.vault, f"owner:fact_cand_vec:{cid}", row["vector_blob"])
+        has_sem = is_semantic_blob(raw_vec)
+        vkind = "semantic" if has_sem else str(row["vector_kind"] or "none")
+        entities = list(payload.get("entities") or [])
+        entity_origins = dict(payload.get("entity_origins") or {})
+        tags = list(payload.get("tags") or [])
+        topic = str(payload.get("topic") or "")
+        text = str(payload.get("text") or "")
+        explicit_labels = embedding_labels(entities, entity_origins)
+        embed_text = " ".join(
+            p for p in (topic, text, " ".join(tags), " ".join(explicit_labels)) if p
+        ).strip()
+
+        item: dict[str, Any] = {
+            "id": cid,
+            "batch_id": str(row["batch_id"]),
+            "dedupe_key": (
+                str(payload["raw_dedupe_key"])
+                if payload.get("raw_dedupe_key")
+                else (str(row["dedupe_key"]) if row["dedupe_key"] is not None else None)
+            ),
+            "source": str(payload.get("source") or f"triage:{row['batch_id']}"),
+            "category": str(row["category"]),
+            "status": str(row["status"]),
+            "topic": topic,
+            "text": text,
+            "tags": tags,
+            "entities": entities,
+            "entity_origins": entity_origins,
+            "links": list(payload.get("links") or []),
+            "evidence_event_ids": list(payload.get("evidence_event_ids") or []),
+            "valid_from": (
+                float(payload["valid_from"]) if payload.get("valid_from") is not None else None
+            ),
+            "valid_until": (
+                float(payload["valid_until"]) if payload.get("valid_until") is not None else None
+            ),
+            "supersedes_topic": (
+                str(payload["supersedes_topic"]) if payload.get("supersedes_topic") else None
+            ),
+            "supersede_id": (str(payload["supersede_id"]) if payload.get("supersede_id") else None),
+            "vector_kind": vkind,
+            "has_semantic_vector": has_sem,
+            "embed_text": embed_text,
+            "promoted_fact_id": (
+                str(row["promoted_fact_id"]) if row["promoted_fact_id"] is not None else None
+            ),
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+            "decided_at": float(row["decided_at"]) if row["decided_at"] is not None else None,
+        }
+        return item, payload, raw_vec if has_sem else None
+
+    def get_fact_candidate(self, candidate_id: str) -> dict[str, Any] | None:
+        """Return decrypted candidate fields + ``has_semantic_vector`` for on-the-fly embed."""
+        self._ensure_initialized()
+        cid = str(candidate_id or "").strip()
+        if not cid:
+            return None
+        conn = self._connect(readonly=True)
+        try:
+            row = conn.execute("SELECT * FROM fact_candidates WHERE id = ?", (cid,)).fetchone()
+            if row is None:
+                return None
+            item, _, _ = self._decode_fact_candidate_row(row)
+            return item
+        finally:
+            conn.close()
+
+    def get_fact_candidate_raw_for_embed(self, candidate_id: str) -> dict[str, Any] | None:
+        """Alias of ``get_fact_candidate`` exposing ``embed_text`` & ``has_semantic_vector``."""
+        return self.get_fact_candidate(candidate_id)
+
+    def import_fact_candidates(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        batch_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Redact secrets, seal payloads/vectors, and stage candidate facts into triage inbox."""
+        self._ensure_initialized()
+        secrets = self._secrets()
+        ts = float(self._now() if now is None else now)
+        raw_batch = sanitize_text(str(batch_id or "").strip(), secrets, max_chars=80)
+        eff_batch_id = raw_batch or f"triage_{uuid.uuid4().hex[:16]}"
+
+        prepared: list[dict[str, Any]] = []
+        skipped = 0
+
+        for raw_entry in items:
+            if hasattr(raw_entry, "model_dump"):
+                raw_item: Mapping[str, Any] = raw_entry.model_dump()  # type: ignore[union-attr]
+            elif isinstance(raw_entry, Mapping):
+                raw_item = raw_entry
+            else:
+                skipped += 1
+                continue
+
+            clean_topic = sanitize_text(
+                raw_item.get("topic") or "", secrets, max_chars=80, reject_on_secret=False
+            )
+            clean_text = sanitize_text(
+                raw_item.get("text") or "", secrets, max_chars=600, reject_on_secret=False
+            )
+            if not clean_topic or not clean_text:
+                skipped += 1
+                continue
+
+            item_batch = (
+                sanitize_text(str(raw_item.get("batch_id") or "").strip(), secrets, max_chars=80)
+                or eff_batch_id
+            )
+            clean_source = (
+                sanitize_text(
+                    raw_item.get("source") or f"triage:{item_batch}",
+                    secrets,
+                    max_chars=64,
+                    reject_on_secret=False,
+                )
+                or f"triage:{item_batch}"[:64]
+            )
+            clean_cat = (
+                sanitize_text(
+                    raw_item.get("category") or "fact",
+                    secrets,
+                    max_chars=32,
+                    reject_on_secret=False,
+                )
+                or "fact"
+            ).lower()
+
+            raw_tags = raw_item.get("tags") or ()
+            if isinstance(raw_tags, str):
+                raw_tags = [raw_tags]
+            clean_tags = list(
+                dict.fromkeys(
+                    t
+                    for raw_t in list(raw_tags)[:8]
+                    if (t := sanitize_text(str(raw_t), secrets, max_chars=32))
+                )
+            )
+
+            raw_entities = raw_item.get("entities") or ()
+            if isinstance(raw_entities, str):
+                raw_entities = [raw_entities]
+            clean_entities: list[str] = []
+            seen_ent: set[str] = set()
+            for raw_e in list(raw_entities)[:16]:
+                ent = sanitize_text(str(raw_e), secrets, max_chars=48)
+                ent_k = ent.lower().strip()
+                if ent and ent_k and ent_k not in seen_ent:
+                    seen_ent.add(ent_k)
+                    clean_entities.append(ent)
+
+            clean_origins: dict[str, EntityOrigin] = {}
+            raw_origins = raw_item.get("entity_origins")
+            if isinstance(raw_origins, Mapping):
+                for ent_name in clean_entities:
+                    orig = raw_origins.get(ent_name)
+                    if isinstance(orig, Mapping):
+                        orig_ev = [
+                            s
+                            for ev_x in list(orig.get("evidence_event_ids") or ())[:64]
+                            if (s := sanitize_text(str(ev_x), secrets, max_chars=128))
+                        ]
+                        clean_origins[ent_name] = {
+                            "kind": sanitize_text(
+                                str(orig.get("kind") or "mention"), secrets, max_chars=32
+                            )
+                            or "mention",
+                            "evidence_event_ids": orig_ev,
+                        }
+
+            raw_links = raw_item.get("links") or ()
+            clean_links: list[dict[str, Any]] = []
+            if isinstance(raw_links, Sequence) and not isinstance(raw_links, str | bytes):
+                for lk in list(raw_links)[:16]:
+                    lk_map = lk.model_dump() if hasattr(lk, "model_dump") else lk
+                    if not isinstance(lk_map, Mapping):
+                        continue
+                    dst = sanitize_text(
+                        str(lk_map.get("dst_id") or lk_map.get("target_id") or ""),
+                        secrets,
+                        max_chars=64,
+                    )
+                    if not dst:
+                        continue
+                    rel = (
+                        sanitize_text(
+                            str(lk_map.get("relation") or "related"), secrets, max_chars=32
+                        )
+                        or "related"
+                    )
+                    try:
+                        w = float(lk_map.get("weight", 1.0))
+                    except (TypeError, ValueError):
+                        w = 1.0
+                    if not math.isfinite(w):
+                        w = 1.0
+                    clean_links.append(
+                        {"dst_id": dst, "relation": rel, "weight": max(0.05, min(5.0, w))}
+                    )
+
+            raw_ev_ids = raw_item.get("evidence_event_ids") or ()
+            if isinstance(raw_ev_ids, str):
+                raw_ev_ids = [raw_ev_ids]
+            clean_ev_ids = list(
+                dict.fromkeys(
+                    ev_s
+                    for ev_raw in list(raw_ev_ids)[:64]
+                    if (ev_s := sanitize_text(str(ev_raw), secrets, max_chars=128))
+                )
+            )
+
+            v_from: float | None = None
+            if raw_item.get("valid_from") is not None:
+                v_from = float(raw_item["valid_from"])
+                if not math.isfinite(v_from):
+                    raise ApiError(422, "validation_error", "valid_from must be finite.")
+            v_until: float | None = None
+            if raw_item.get("valid_until") is not None:
+                v_until = float(raw_item["valid_until"])
+                if not math.isfinite(v_until):
+                    raise ApiError(422, "validation_error", "valid_until must be finite.")
+
+            sup_topic = (
+                sanitize_text(str(raw_item["supersedes_topic"]), secrets, max_chars=80)
+                if raw_item.get("supersedes_topic")
+                else None
+            ) or None
+            sup_id = (
+                sanitize_text(str(raw_item["supersede_id"]), secrets, max_chars=64)
+                if raw_item.get("supersede_id")
+                else None
+            ) or None
+
+            dk_is_digest = bool(raw_item.get("dedupe_key_is_digest"))
+            provided_dk = str(raw_item.get("dedupe_key") or "").strip()
+            if dk_is_digest and provided_dk:
+                dk_digest = provided_dk[:128]
+                raw_dk: str | None = None
+            else:
+                if provided_dk:
+                    raw_dk = sanitize_text(provided_dk, secrets, max_chars=128)
+                else:
+                    basis = f"{clean_topic.casefold()}\n{clean_text.casefold()}"
+                    raw_dk = f"cand:{hashlib.sha256(basis.encode('utf-8')).hexdigest()[:40]}"
+                dk_digest = self.vault.digest("owner-memory-dedupe", raw_dk[:128])
+
+            raw_emb = raw_item.get("embedding")
+            sem_vec: bytes | None = None
+            if isinstance(raw_emb, bytes | bytearray | memoryview) and is_semantic_blob(
+                bytes(raw_emb)
+            ):
+                sem_vec = bytes(raw_emb)
+            elif isinstance(raw_item.get("embedding_b64"), str):
+                decoded = decode_b64_vector(raw_item.get("embedding_b64"))
+                if is_semantic_blob(decoded):
+                    sem_vec = decoded
+
+            payload_obj: dict[str, Any] = {
+                "source": clean_source,
+                "category": clean_cat,
+                "topic": clean_topic,
+                "text": clean_text,
+                "tags": clean_tags,
+                "entities": clean_entities,
+                "entity_origins": clean_origins,
+                "links": clean_links,
+                "evidence_event_ids": clean_ev_ids,
+                "valid_from": v_from,
+                "valid_until": v_until,
+                "supersedes_topic": sup_topic,
+                "supersede_id": sup_id,
+                "raw_dedupe_key": raw_dk,
+            }
+            prepared.append(
+                {
+                    "batch_id": item_batch,
+                    "dedupe_key": dk_digest,
+                    "category": clean_cat,
+                    "payload": payload_obj,
+                    "sem_vec": sem_vec,
+                }
+            )
+
+        imported = 0
+        duplicates = 0
+        imported_ids: list[str] = []
+
+        if prepared:
+            with self._lock:  # type: ignore[attr-defined]
+                conn = self._connect(readonly=False)
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    for entry in prepared:
+                        existing = conn.execute(
+                            "SELECT id FROM fact_candidates WHERE dedupe_key = ?",
+                            (entry["dedupe_key"],),
+                        ).fetchone()
+                        if existing is not None:
+                            duplicates += 1
+                            continue
+                        cid = f"fc_{uuid.uuid4().hex[:20]}"
+                        pblob = self.vault.seal(f"owner:fact_cand:{cid}", entry["payload"])
+                        if entry["sem_vec"] is not None:
+                            vblob: bytes | None = seal_vector_blob(
+                                self.vault, f"owner:fact_cand_vec:{cid}", entry["sem_vec"]
+                            )
+                            vkind = "semantic"
+                        else:
+                            vblob = None
+                            vkind = "none"
+                        conn.execute(
+                            "INSERT INTO fact_candidates("
+                            "id, batch_id, dedupe_key, category, status, payload_blob, "
+                            "vector_blob, vector_kind, promoted_fact_id, created_at, updated_at, "
+                            "decided_at"
+                            ") VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, NULL, ?, ?, NULL)",
+                            (
+                                cid,
+                                entry["batch_id"],
+                                entry["dedupe_key"],
+                                entry["category"],
+                                pblob,
+                                vblob,
+                                vkind,
+                                ts,
+                                ts,
+                            ),
+                        )
+                        imported += 1
+                        imported_ids.append(cid)
+                    if imported > 0:
+                        _bump_cursor(conn)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn.close()
+            if imported > 0:
+                self._on_mutation("fact_candidates", eff_batch_id)
+
+        return {
+            "batch_id": eff_batch_id,
+            "imported": imported,
+            "duplicates": duplicates,
+            "skipped": skipped,
+            "ids": imported_ids,
+        }
+
+    def list_fact_candidates(
+        self,
+        *,
+        status: str = "pending",
+        category: str | None = None,
+        batch_id: str | None = None,
+        q: str | None = None,
+        include_evidence: bool = True,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """List staged candidate facts with priority sort, duplicate & evidence warnings."""
+        self._ensure_initialized()
+        clean_status = str(status or "").strip().lower()
+        if clean_status and clean_status != "all" and clean_status not in VALID_CANDIDATE_STATUSES:
+            raise ApiError(422, "validation_error", f"Invalid fact candidate status: {status!r}.")
+
+        clean_cat = str(category or "").strip().lower()
+        if clean_cat == "all":
+            clean_cat = ""
+        clean_batch = str(batch_id or "").strip()
+        q_clean = str(q or "").strip().casefold()
+        q_terms = [part for part in q_clean.split() if part] if q_clean else []
+        bounded_limit = max(1, min(int(limit), 200))
+        off = max(0, int(offset))
+        ts = self._now()
+
+        conn = self._connect(readonly=True)
+        try:
+            counts_by_status: dict[str, int] = {"pending": 0, "approved": 0, "skipped": 0}
+            for sr in conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM fact_candidates GROUP BY status"
+            ).fetchall():
+                st = str(sr["status"])
+                counts_by_status[st] = int(sr["cnt"] or 0)
+
+            clauses: list[str] = []
+            params: list[Any] = []
+            if clean_status and clean_status != "all":
+                clauses.append("status = ?")
+                params.append(clean_status)
+            if clean_batch:
+                clauses.append("batch_id = ?")
+                params.append(clean_batch)
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            crows = conn.execute(
+                f"SELECT * FROM fact_candidates {where} ORDER BY created_at DESC", params
+            ).fetchall()
+
+            active_by_dk: dict[str, str] = {}
+            active_by_topic_text: dict[tuple[str, str], str] = {}
+            for fr in conn.execute(
+                "SELECT id, dedupe_key, payload_blob, valid_from, valid_until "
+                "FROM semantic_facts WHERE superseded_by IS NULL"
+            ).fetchall():
+                v_from = float(fr["valid_from"])
+                v_until = float(fr["valid_until"]) if fr["valid_until"] is not None else None
+                if not (v_from <= ts and (v_until is None or v_until > ts)):
+                    continue
+                fid = str(fr["id"])
+                if fr["dedupe_key"] is not None:
+                    active_by_dk.setdefault(str(fr["dedupe_key"]), fid)
+                fdata = self.vault.open(f"owner-memory:e:{fid}", fr["payload_blob"])
+                if isinstance(fdata, Mapping):
+                    ftopic = str(fdata.get("topic") or "").strip().casefold()
+                    ftext = str(fdata.get("text") or "").strip().casefold()
+                    if ftopic and ftext:
+                        active_by_topic_text.setdefault((ftopic, ftext), fid)
+
+            decoded_rows: list[tuple[dict[str, Any], str | None]] = []
+            all_ev_ids: set[str] = set()
+            for cr in crows:
+                item, _, _ = self._decode_fact_candidate_row(cr)
+                row_dk_digest = str(cr["dedupe_key"]) if cr["dedupe_key"] is not None else None
+                if q_terms:
+                    haystack = " ".join(
+                        (
+                            item["id"],
+                            item["batch_id"],
+                            item["category"],
+                            item["source"],
+                            item["topic"],
+                            item["text"],
+                            " ".join(item["tags"]),
+                            " ".join(item["entities"]),
+                        )
+                    ).casefold()
+                    if not all(term in haystack for term in q_terms):
+                        continue
+                decoded_rows.append((item, row_dk_digest))
+                all_ev_ids.update(item["evidence_event_ids"])
+
+            counts_by_category: dict[str, int] = {}
+            filtered: list[tuple[dict[str, Any], str | None]] = []
+            for item, row_dk_digest in decoded_rows:
+                cat_key = item["category"].lower()
+                counts_by_category[cat_key] = counts_by_category.get(cat_key, 0) + 1
+                if clean_cat and cat_key != clean_cat:
+                    continue
+                filtered.append((item, row_dk_digest))
+
+            existing_events: set[str] = set()
+            amendment_kinds_by_ev: dict[str, list[str]] = {}
+            if all_ev_ids:
+                ev_list = list(all_ev_ids)
+                for start in range(0, len(ev_list), 200):
+                    chunk = ev_list[start : start + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    for er in conn.execute(
+                        f"SELECT id FROM events WHERE id IN ({ph})", chunk
+                    ).fetchall():
+                        existing_events.add(str(er["id"]))
+                    for ar in conn.execute(
+                        f"SELECT event_id, kind FROM event_amendments "
+                        f"WHERE event_id IN ({ph}) AND kind IN ('correction', 'retraction_note') "
+                        f"ORDER BY created_at ASC",
+                        chunk,
+                    ).fetchall():
+                        ev_id = str(ar["event_id"])
+                        akind = str(ar["kind"])
+                        kinds_for_ev = amendment_kinds_by_ev.setdefault(ev_id, [])
+                        if akind not in kinds_for_ev:
+                            kinds_for_ev.append(akind)
+
+            annotated: list[dict[str, Any]] = []
+            for item, row_dk_digest in filtered:
+                dup_id: str | None = None
+                if row_dk_digest and row_dk_digest in active_by_dk:
+                    cand_dup = active_by_dk[row_dk_digest]
+                    if cand_dup != item["promoted_fact_id"]:
+                        dup_id = cand_dup
+                if dup_id is None and item["dedupe_key"]:
+                    alt_digest = self.vault.digest(
+                        "owner-memory-dedupe", str(item["dedupe_key"])[:128]
+                    )
+                    if (
+                        alt_digest in active_by_dk
+                        and active_by_dk[alt_digest] != item["promoted_fact_id"]
+                    ):
+                        dup_id = active_by_dk[alt_digest]
+                if dup_id is None:
+                    tt_key = (item["topic"].strip().casefold(), item["text"].strip().casefold())
+                    cand_dup = active_by_topic_text.get(tt_key)
+                    if cand_dup is not None and cand_dup != item["promoted_fact_id"]:
+                        dup_id = cand_dup
+
+                warnings: list[str] = []
+                for ev_id in item["evidence_event_ids"]:
+                    if ev_id not in existing_events:
+                        warnings.append(f"missing_event:{ev_id}")
+                    else:
+                        for akind in amendment_kinds_by_ev.get(ev_id, ()):
+                            warnings.append(f"amendment:{akind}:{ev_id}")
+
+                item["duplicate_fact_id"] = dup_id
+                item["evidence_warnings"] = warnings
+                annotated.append(item)
+        finally:
+            conn.close()
+
+        annotated.sort(
+            key=lambda it: (
+                CANDIDATE_CATEGORY_PRIORITY.get(it["category"].lower(), 5),
+                -float(it["created_at"]),
+                it["id"],
+            )
+        )
+        total = len(annotated)
+        paged = annotated[off : off + bounded_limit]
+
+        ev_obj_cache: dict[str, dict[str, Any] | None] = {}
+        for item in paged:
+            if include_evidence:
+                evs: list[dict[str, Any]] = []
+                for ev_id in item["evidence_event_ids"]:
+                    if ev_id not in existing_events:
+                        continue
+                    if ev_id not in ev_obj_cache:
+                        ev_obj_cache[ev_id] = self.get_event(ev_id)  # type: ignore[attr-defined]
+                    ev_data = ev_obj_cache[ev_id]
+                    if ev_data is not None:
+                        evs.append(ev_data)
+                item["evidence_events"] = evs
+            else:
+                item["evidence_events"] = []
+
+        return {
+            "items": paged,
+            "total": total,
+            "counts_by_status": counts_by_status,
+            "counts_by_category": counts_by_category,
+        }
+
+    def decide_fact_candidate(
+        self,
+        candidate_id: str,
+        *,
+        action: str,
+        embedding: bytes | None = None,
+        supersede_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Approve (promote to ``semantic_facts``), skip, or reset a triage candidate."""
+        self._ensure_initialized()
+        clean_action = str(action or "").strip().lower()
+        if clean_action not in VALID_CANDIDATE_ACTIONS:
+            raise ApiError(
+                422,
+                "validation_error",
+                f"Unsupported candidate action: {action!r}. Must be approve, skip, or reset.",
+            )
+        cid = str(candidate_id or "").strip()
+        if not cid:
+            raise ApiError(404, "candidate_not_found", "Fact candidate not found.")
+
+        ts = float(self._now() if now is None else now)
+        promoted_mutation_id: str | None = None
+
+        with self._lock:  # type: ignore[attr-defined]
+            conn = self._connect(readonly=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM fact_candidates WHERE id = ?", (cid,)).fetchone()
+                if row is None:
+                    raise ApiError(404, "candidate_not_found", f"Fact candidate '{cid}' not found.")
+
+                item, payload, stored_sem_vec = self._decode_fact_candidate_row(row)
+                prev_status = item["status"]
+
+                if clean_action == "approve":
+                    existing_fid = item["promoted_fact_id"]
+                    if prev_status == "approved" and existing_fid:
+                        frow = conn.execute(
+                            "SELECT * FROM semantic_facts WHERE id = ?", (existing_fid,)
+                        ).fetchone()
+                        if frow is not None:
+                            existing_fact, _ = self._decode_fact_row(conn, frow, ts=ts)
+                            conn.execute("COMMIT")
+                            return {
+                                "candidate": item,
+                                "action": "approve",
+                                "status": "approved",
+                                "promoted_fact_id": existing_fid,
+                                "fact": existing_fact,
+                                "superseded_ids": [],
+                                "idempotent": True,
+                            }
+
+                    eff_vec: bytes | None = None
+                    sealed_cand_vec: bytes | None = None
+                    if is_semantic_blob(embedding):
+                        eff_vec = bytes(embedding)  # type: ignore[arg-type]
+                        sealed_cand_vec = seal_vector_blob(
+                            self.vault, f"owner:fact_cand_vec:{cid}", eff_vec
+                        )
+                    elif stored_sem_vec is not None:
+                        eff_vec = stored_sem_vec
+
+                    eff_sup_id = (
+                        (supersede_id or "").strip()
+                        or str(payload.get("supersede_id") or "").strip()
+                        or None
+                    )
+                    raw_dk = payload.get("raw_dedupe_key")
+                    dk_override = (
+                        str(row["dedupe_key"])
+                        if (not raw_dk and row["dedupe_key"] is not None)
+                        else None
+                    )
+                    fact_res = self.record_fact(
+                        source=item["source"],
+                        topic=item["topic"],
+                        text=item["text"],
+                        category=item["category"],
+                        tags=item["tags"],
+                        entities=item["entities"],
+                        entity_origins=item["entity_origins"] or None,
+                        links=item["links"],
+                        evidence_event_ids=item["evidence_event_ids"],
+                        valid_from=item["valid_from"],
+                        valid_until=item["valid_until"],
+                        supersedes_topic=item["supersedes_topic"],
+                        supersede_id=eff_sup_id,
+                        dedupe_key=str(raw_dk) if raw_dk else None,
+                        dedupe_key_digest_override=dk_override,
+                        embedding=eff_vec,
+                        now=ts,
+                        _transaction=conn,
+                    )
+                    promoted_fid = str(fact_res["id"])
+                    if sealed_cand_vec is not None:
+                        conn.execute(
+                            "UPDATE fact_candidates "
+                            "SET status = 'approved', promoted_fact_id = ?, vector_blob = ?, "
+                            "vector_kind = 'semantic', updated_at = ?, decided_at = ? "
+                            "WHERE id = ?",
+                            (promoted_fid, sealed_cand_vec, ts, ts, cid),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE fact_candidates "
+                            "SET status = 'approved', promoted_fact_id = ?, "
+                            "updated_at = ?, decided_at = ? "
+                            "WHERE id = ?",
+                            (promoted_fid, ts, ts, cid),
+                        )
+                    _bump_cursor(conn)
+                    updated_row = conn.execute(
+                        "SELECT * FROM fact_candidates WHERE id = ?", (cid,)
+                    ).fetchone()
+                    assert updated_row is not None
+                    updated_item, _, _ = self._decode_fact_candidate_row(updated_row)
+                    frow = conn.execute(
+                        "SELECT * FROM semantic_facts WHERE id = ?", (promoted_fid,)
+                    ).fetchone()
+                    promoted_fact = (
+                        self._decode_fact_row(conn, frow, ts=ts)[0] if frow is not None else None
+                    )
+                    conn.execute("COMMIT")
+                    promoted_mutation_id = promoted_fid
+                    result = {
+                        "candidate": updated_item,
+                        "action": "approve",
+                        "status": "approved",
+                        "promoted_fact_id": promoted_fid,
+                        "fact": promoted_fact,
+                        "superseded_ids": list(fact_res["superseded_ids"]),
+                        "idempotent": False,
+                    }
+                elif clean_action == "skip":
+                    conn.execute(
+                        "UPDATE fact_candidates "
+                        "SET status = 'skipped', updated_at = ?, decided_at = ? "
+                        "WHERE id = ?",
+                        (ts, ts, cid),
+                    )
+                    _bump_cursor(conn)
+                    updated_row = conn.execute(
+                        "SELECT * FROM fact_candidates WHERE id = ?", (cid,)
+                    ).fetchone()
+                    assert updated_row is not None
+                    updated_item, _, _ = self._decode_fact_candidate_row(updated_row)
+                    conn.execute("COMMIT")
+                    result = {
+                        "candidate": updated_item,
+                        "action": "skip",
+                        "status": "skipped",
+                        "promoted_fact_id": updated_item["promoted_fact_id"],
+                        "idempotent": prev_status == "skipped",
+                    }
+                else:  # reset
+                    conn.execute(
+                        "UPDATE fact_candidates "
+                        "SET status = 'pending', promoted_fact_id = NULL, "
+                        "updated_at = ?, decided_at = NULL "
+                        "WHERE id = ?",
+                        (ts, cid),
+                    )
+                    _bump_cursor(conn)
+                    updated_row = conn.execute(
+                        "SELECT * FROM fact_candidates WHERE id = ?", (cid,)
+                    ).fetchone()
+                    assert updated_row is not None
+                    updated_item, _, _ = self._decode_fact_candidate_row(updated_row)
+                    conn.execute("COMMIT")
+                    result = {
+                        "candidate": updated_item,
+                        "action": "reset",
+                        "status": "pending",
+                        "promoted_fact_id": None,
+                        "idempotent": prev_status == "pending",
+                    }
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        if promoted_mutation_id is not None:
+            self._on_mutation("facts", promoted_mutation_id)
+        else:
+            self._on_mutation("fact_candidates", cid)
+        return result
+
+    def batch_decide_fact_candidates(
+        self,
+        candidate_ids: Sequence[str],
+        *,
+        action: str,
+        embeddings_by_id: Mapping[str, bytes] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Batch-apply approve, skip, or reset across a list of candidate IDs."""
+        self._ensure_initialized()
+        clean_action = str(action or "").strip().lower()
+        if clean_action not in VALID_CANDIDATE_ACTIONS:
+            raise ApiError(
+                422,
+                "validation_error",
+                f"Unsupported candidate action: {action!r}. Must be approve, skip, or reset.",
+            )
+        clean_ids = list(
+            dict.fromkeys(cid for raw in candidate_ids if (cid := str(raw or "").strip()))
+        )
+        if not clean_ids:
+            return {"updated": 0, "approved": 0, "skipped": 0, "reset": 0, "results": []}
+
+        conn = self._connect(readonly=True)
+        try:
+            ph = ",".join("?" for _ in clean_ids)
+            found = {
+                str(r["id"])
+                for r in conn.execute(
+                    f"SELECT id FROM fact_candidates WHERE id IN ({ph})", clean_ids
+                ).fetchall()
+            }
+        finally:
+            conn.close()
+
+        missing = [cid for cid in clean_ids if cid not in found]
+        if missing:
+            raise ApiError(
+                404,
+                "candidate_not_found",
+                f"Fact candidate '{missing[0]}' not found.",
+            )
+
+        ts = float(self._now() if now is None else now)
+        results: list[dict[str, Any]] = []
+        approved = 0
+        skipped = 0
+        reset = 0
+        for cid in clean_ids:
+            emb = embeddings_by_id.get(cid) if embeddings_by_id is not None else None
+            res = self.decide_fact_candidate(cid, action=clean_action, embedding=emb, now=ts)
+            results.append(res)
+            if res["status"] == "approved":
+                approved += 1
+            elif res["status"] == "skipped":
+                skipped += 1
+            elif res["status"] == "pending":
+                reset += 1
+
+        return {
+            "updated": len(results),
+            "approved": approved,
+            "skipped": skipped,
+            "reset": reset,
+            "results": results,
+        }

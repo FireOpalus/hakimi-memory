@@ -88,6 +88,7 @@ class MemoryService:
             self.exporter,
             agy=self.agy,
             session_compressor=self.session_compressor,
+            workspaces=self.workspaces,
         )
 
     def initialize(self) -> None:
