@@ -14,6 +14,7 @@ from ..config import Settings
 from ..exporter import MemoryExporter
 from ..storage.agy_index import AgyIndex
 from ..storage.owner_store import OwnerStore
+from ..storage.workspace_store import WorkspaceStoreManager
 from .archiver import EpisodeArchiver
 from .embedder import EmbeddingService
 from .fact_extractor import FactExtractor
@@ -36,6 +37,7 @@ class BackgroundSupervisor:
         *,
         agy: AgyIndex | None = None,
         session_compressor: SessionCompressor | None = None,
+        workspaces: WorkspaceStoreManager | None = None,
     ) -> None:
         self.s = settings
         self.owner = owner_store
@@ -45,6 +47,7 @@ class BackgroundSupervisor:
         self.exporter = exporter
         self.agy = agy
         self.session_compressor = session_compressor
+        self.workspaces = workspaces
         self._tasks: list[asyncio.Task[None]] = []
         self._stop = asyncio.Event()
         self._embed_wakeup = asyncio.Event()
@@ -114,6 +117,24 @@ class BackgroundSupervisor:
         updates = [(job["scope"], job["cid"], blob) for job, blob in zip(jobs, blobs, strict=True)]
         return self.session_compressor.sessions.apply_backfill_chronicles(updates)
 
+    async def run_workspace_backfill_pass(self, *, limit: int = 32) -> int:
+        if self.workspaces is None:
+            return 0
+        jobs = self.workspaces.list_backfill_entries(limit=limit)
+        if not jobs:
+            return 0
+        # STRICT ZONE ISOLATION: Zone V2 workspace texts MUST NEVER populate Zone 2 owner cache.
+        blobs = await self.embedder.embed_texts(
+            [job["text"] for job in jobs],
+            task_type="RETRIEVAL_DOCUMENT",
+            use_owner_cache=False,
+        )
+        updates = [
+            (job["workspace_id"], job["entry_id"], blob)
+            for job, blob in zip(jobs, blobs, strict=True)
+        ]
+        return self.workspaces.apply_backfill_entries(updates)
+
     async def run_session_compress_pass(self, *, max_scopes: int = 4) -> int:
         if self.session_compressor is None:
             return 0
@@ -161,6 +182,18 @@ class BackgroundSupervisor:
                 raise
             except Exception as exc:
                 log.debug("event=embed_loop_error exc=%s", type(exc).__name__)
+            try:
+                await self.run_session_backfill_pass(limit=16)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("event=session_embed_loop_error exc=%s", type(exc).__name__)
+            try:
+                await self.run_workspace_backfill_pass(limit=16)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("event=workspace_embed_loop_error exc=%s", type(exc).__name__)
             if self.agy is not None:
                 try:
                     await self.agy.backfill(self.embedder, limit=12)
@@ -282,6 +315,11 @@ class BackgroundSupervisor:
 
         return {
             "embed_queue_depth": len(self.owner.select_backfill_candidates(limit=100)),
+            "workspace_embed_queue_depth": (
+                len(self.workspaces.list_backfill_entries(limit=100))
+                if self.workspaces is not None
+                else 0
+            ),
             **(
                 {"agy_index": {**self.agy.view.stats(), "failed_attempts": self.agy.failures}}
                 if self.agy is not None
