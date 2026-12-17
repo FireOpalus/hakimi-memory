@@ -888,9 +888,11 @@ class SessionStartAndOutboxTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 30, "method": "tools/list", "params": {}}
         )
         tool_names = [t["name"] for t in offline_list["result"]["tools"]]
-        self.assertEqual(len(tool_names), 9)
+        self.assertEqual(len(tool_names), 11)
         self.assertIn("memory_read_conversation", tool_names)
         self.assertIn("memory_review_conversation", tool_names)
+        self.assertIn("memory_latest_focus", tool_names)
+        self.assertIn("memory_entity_timeline", tool_names)
 
         rec_resp = bridge.handle_message(
             {

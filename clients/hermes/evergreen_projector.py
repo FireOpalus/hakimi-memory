@@ -82,10 +82,65 @@ def _http_get_json(url: str, token: str, timeout_s: float = 5.0) -> dict[str, An
     return data
 
 
+def _select_active_digest_facts(
+    facts_payload: dict[str, Any] | list[dict[str, Any]] | None,
+    *,
+    excluded_tags: set[str],
+    limit: int = 15,
+) -> list[dict[str, Any]]:
+    if isinstance(facts_payload, list):
+        raw_items = facts_payload
+    elif isinstance(facts_payload, dict):
+        raw_items = (
+            facts_payload.get("items")
+            if isinstance(facts_payload.get("items"), list)
+            else (
+                facts_payload.get("facts") if isinstance(facts_payload.get("facts"), list) else []
+            )
+        )
+    else:
+        return []
+
+    filtered: list[dict[str, Any]] = []
+    for fact in raw_items:
+        if not isinstance(fact, dict):
+            continue
+        if fact.get("is_active") is False or fact.get("superseded_by"):
+            continue
+        status = str(fact.get("status") or "active").strip().lower()
+        if status and status != "active":
+            continue
+        category = str(fact.get("category") or "").strip().lower()
+        if category not in ("preference", "decision"):
+            continue
+        tags = [str(t).strip().lower() for t in (fact.get("tags") or []) if isinstance(t, str)]
+        if any(t in excluded_tags for t in tags):
+            continue
+        text = str(fact.get("text") or "").strip()
+        if not text:
+            continue
+        filtered.append(fact)
+
+    def _sort_key(f: dict[str, Any]) -> tuple[int, float, str]:
+        try:
+            heat = int(f.get("heat") or 1)
+        except (TypeError, ValueError):
+            heat = 1
+        try:
+            upd = float(f.get("updated_at") or f.get("created_at") or 0.0)
+        except (TypeError, ValueError):
+            upd = 0.0
+        return (-heat, -upd, str(f.get("id") or ""))
+
+    filtered.sort(key=_sort_key)
+    return filtered[: max(0, int(limit))]
+
+
 def render_evergreen_digest(
     notebook_payload: dict[str, Any],
     *,
     session_context: dict[str, Any] | None = None,
+    facts_payload: dict[str, Any] | list[dict[str, Any]] | None = None,
     allowed_sections: tuple[str, ...] = DEFAULT_SECTIONS,
     exclude_tags: tuple[str, ...] = DEFAULT_EXCLUDE_TAGS,
     max_chars: int = 12000,
@@ -161,6 +216,25 @@ def render_evergreen_digest(
             body_lines.append("")
     else:
         body_lines.append("*(当前无符合 Hermes 投影条件的常青条目)*")
+        body_lines.append("")
+
+    selected_facts = _select_active_digest_facts(
+        facts_payload,
+        excluded_tags=excluded,
+        limit=15,
+    )
+    if selected_facts:
+        body_lines.append("## 活跃偏好与关键决策（双时态事实）")
+        body_lines.append("")
+        for fact in selected_facts:
+            cat = str(fact.get("category") or "").strip().lower()
+            cat_badge = "[偏好]" if cat == "preference" else "[决策]"
+            topic = str(fact.get("topic") or "").replace("\n", " ").strip()
+            text = str(fact.get("text") or "").replace("\n", " ").strip()[:260]
+            if topic:
+                body_lines.append(f"- {cat_badge} **{topic}**：{text}")
+            else:
+                body_lines.append(f"- {cat_badge} {text}")
         body_lines.append("")
 
     if isinstance(session_context, dict):
@@ -244,6 +318,7 @@ def project_once(
     allowed_sections: tuple[str, ...] = DEFAULT_SECTIONS,
     exclude_tags: tuple[str, ...] = DEFAULT_EXCLUDE_TAGS,
     include_recent: bool = True,
+    include_facts: bool = True,
     max_chars: int = 12000,
     readonly: bool = True,
     dry_run: bool = False,
@@ -251,6 +326,16 @@ def project_once(
 ) -> dict[str, Any]:
     base = api_url.rstrip("/")
     nb_payload = _http_get_json(f"{base}/v1/notebook", token, timeout_s=timeout_s)
+    facts_payload = None
+    if include_facts:
+        try:
+            facts_payload = _http_get_json(
+                f"{base}/v1/facts?status=active&limit=60",
+                token,
+                timeout_s=timeout_s,
+            )
+        except (urllib.error.URLError, OSError, ValueError):
+            facts_payload = None
     ctx_payload = None
     if include_recent:
         try:
@@ -265,6 +350,7 @@ def project_once(
     markdown, content_hash = render_evergreen_digest(
         nb_payload,
         session_context=ctx_payload,
+        facts_payload=facts_payload,
         allowed_sections=allowed_sections,
         exclude_tags=exclude_tags,
         max_chars=max_chars,
@@ -294,6 +380,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exclude-tags", default=",".join(DEFAULT_EXCLUDE_TAGS))
     parser.add_argument("--max-chars", type=int, default=12000)
     parser.add_argument("--no-recent", action="store_true")
+    parser.add_argument("--no-facts", action="store_true")
     parser.add_argument(
         "--writable", action="store_true", help="Write with 0600 instead of read-only 0400"
     )
@@ -322,6 +409,7 @@ def main(argv: list[str] | None = None) -> int:
                 allowed_sections=sections,
                 exclude_tags=exclude,
                 include_recent=not args.no_recent,
+                include_facts=not args.no_facts,
                 max_chars=args.max_chars,
                 readonly=not args.writable,
                 dry_run=bool(args.dry_run),
