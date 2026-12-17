@@ -135,6 +135,7 @@ class RecallRequest(BaseModel):
     include_superseded: bool = False
     expand_hops: int = Field(default=1, ge=0, le=1)
     include_raw_evidence: bool = False
+    adaptive_events_fallback: bool = False
     query_vector_b64: str | None = None
     now: float | None = None
 
@@ -166,6 +167,7 @@ class SessionPrefetchRequest(BaseModel):
     allow_dual_profile: bool = True
     query_vector_b64: str | None = None
     limit: int = Field(default=3, ge=1, le=10)
+    raw_limit: int | None = Field(default=None, ge=0, le=4)
 
 
 class SessionChronicleRequest(BaseModel):
@@ -194,6 +196,8 @@ class SessionCompressRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     force: bool = False
     retry_failed: bool = False
+    include_unconfirmed: bool = False
+    max_batches: int = Field(default=1, ge=1, le=20)
     epoch: int | None = None
     messages: list[dict[str, Any]] | None = None
 
@@ -224,7 +228,7 @@ class SessionClearRequest(BaseModel):
 
 class SessionPruneRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    cold_slice_days: int = Field(default=60, ge=1, le=3650)
+    cold_slice_days: int | None = Field(default=None, ge=0, le=3650)
     soft_delete_days: int = Field(default=30, ge=1, le=3650)
     locked_tombstone_days: int = Field(default=90, ge=1, le=3650)
     now: float | None = None
@@ -325,3 +329,52 @@ class BackfillRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     zone: Literal["owner", "sessions", "all"] = "owner"
     limit: int = Field(default=50, ge=1, le=500)
+
+
+# ---- Zone V2 Workspace Schemas ----
+
+WorkspaceEntryKind = Literal[
+    "dialogue",
+    "decision",
+    "handoff",
+    "review",
+    "architecture",
+    "pitfall",
+    "status",
+    "note",
+]
+
+
+class WorkspaceEntryCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: WorkspaceEntryKind
+    harness: str = Field(min_length=1, max_length=64)
+    summary: str = Field(min_length=1, max_length=4000)
+    body: str = Field(default="", max_length=65536)
+    files: list[str] = Field(default_factory=list, max_length=128)
+    commit_sha: str = Field(default="", max_length=64)
+    tags: list[str] = Field(default_factory=list, max_length=32)
+    conversation_id: str = Field(default="", max_length=128)
+    refs: list[str] = Field(default_factory=list, max_length=64)
+    dedupe_key: str | None = Field(default=None, max_length=256)
+    embedding_b64: str | None = None
+    meta: dict[str, Any] | None = None
+    now: float | None = Field(default=None, allow_inf_nan=False)
+
+
+class WorkspaceRecallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(default="", max_length=2000)
+    query_vector_b64: str | None = None
+    kinds: list[WorkspaceEntryKind] | None = None
+    harness: str | None = Field(default=None, max_length=64)
+    include_superseded: bool = False
+    limit: int = Field(default=10, ge=1, le=50)
+    now: float | None = Field(default=None, allow_inf_nan=False)
+
+
+class WorkspaceSupersedeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    superseded_by: str = Field(min_length=1, max_length=128)
+    harness: str = Field(default="", max_length=64)
+    now: float | None = Field(default=None, allow_inf_nan=False)

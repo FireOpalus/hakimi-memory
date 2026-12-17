@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from .. import __version__
-from ..auth import Principal, authenticate_request, require_admin_zone
+from ..auth import ApiError, Principal, authenticate_request, require_admin_zone
 from .schemas import BackfillRequest
 
 router = APIRouter(prefix="/v1", tags=["system-admin"])
@@ -64,6 +64,12 @@ async def status(
     if p.zone == "world":
         base["world"] = svc.world.stats(now=now)
         return base
+    if p.zone not in {"owner", "admin"}:
+        raise ApiError(
+            403,
+            "zone_forbidden",
+            f"Token zone '{p.zone}' is not permitted on this endpoint.",
+        )
     # owner or admin
     wstat = svc.workers.status(iso_dates=True)
     llm_stat = svc.llm_router.status()
@@ -77,6 +83,8 @@ async def status(
             "summarizer_backend": llm_stat["summarizer_backend"],
             "zone1_backend": llm_stat["zone1_backend"],
             "fallback_backend": llm_stat["fallback_backend"],
+            "zone1_fallback_backend": llm_stat["zone1_fallback_backend"],
+            "agy_cli": llm_stat["agy_cli"],
             "hermes_healthy": llm_stat["hermes_healthy"],
             "zone1_isolated_healthy": llm_stat["zone1_isolated_healthy"],
         },
@@ -126,9 +134,12 @@ async def admin_backfill(
     _p: Principal = Depends(require_admin_zone),
 ) -> dict[str, Any]:
     opts = body or BackfillRequest()
+    svc = _svc(request)
     updated = 0
     if opts.zone in {"owner", "all"}:
-        updated += await _svc(request).workers.run_backfill_pass(limit=opts.limit)
+        updated += await svc.workers.run_backfill_pass(limit=opts.limit)
+    if opts.zone in {"sessions", "all"}:
+        updated += await svc.workers.run_session_backfill_pass(limit=opts.limit)
     return {"zone": opts.zone, "updated": updated}
 
 

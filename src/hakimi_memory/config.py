@@ -7,10 +7,10 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ZoneType = Literal["owner", "session", "world", "admin"]
+ZoneType = Literal["owner", "session", "world", "workspace", "admin"]
 
 LEGACY_FROZEN_DRIVE_FOLDER_ID = "1WctDT2BK3osejwowFcoEuMy6cBD_PhEx"
 LEGACY_FROZEN_DRIVE_FOLDER_NAME = "Antigravity_Memory"
@@ -86,6 +86,8 @@ class Settings(BaseSettings):
     token_surf_owner: SecretStr = Field(default=SecretStr(""))
     token_surf_world: SecretStr = Field(default=SecretStr(""))
     token_surf_session: SecretStr = Field(default=SecretStr(""))
+    token_workspace: SecretStr = Field(default=SecretStr(""))
+    workspace_allowed_ids: str = Field(default="")
     token_admin: SecretStr = Field(default=SecretStr(""))
     memory_tokens_json: SecretStr = Field(default=SecretStr(""))
 
@@ -109,7 +111,16 @@ class Settings(BaseSettings):
     # Best-effort DELETE {base_url}/api/sessions/{X-Hermes-Session-Id} after each background job
     hermes_cleanup_sessions: bool = Field(default=True)
 
-    # Priority 2 LLM & Embeddings: Vertex AI + Developer API fallback
+    # On-demand Mac AGY CLI relay (strictly tool-less, zero-memory sandboxed worker).
+    owner_llm_fallback: Literal["vertex", "agy_cli"] = Field(default="vertex")
+    session_llm_fallback: Literal["vertex", "agy_cli", "vertex_then_agy", "agy_then_vertex"] = (
+        Field(default="vertex")
+    )
+    agy_cli_timeout_seconds: float = Field(default=300.0, ge=15, le=1200)
+    agy_cli_host: str = Field(default="172.27.0.1")
+    agy_cli_port: int = Field(default=12152, ge=1, le=65535)
+    agy_cli_tls_dir: Path = Field(default=Path("/run/secrets/agy-mac"))
+    # Vertex AI + Developer API fallback for embeddings and configured generation paths
     vertex_enabled: bool = Field(default=True)
     vertex_project: str = Field(default="")
     vertex_location: str = Field(default="global")
@@ -118,6 +129,18 @@ class Settings(BaseSettings):
     vertex_api_key: SecretStr = Field(default=SecretStr(""))
     gemini_api_key: SecretStr = Field(default=SecretStr(""))
     llm_fallback_model: str = Field(default="gemini-4-hydrogen")
+    llm_fallback_thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"] = Field(
+        default="LOW"
+    )
+    llm_fallback_timeout_seconds: float = Field(default=180.0, ge=15.0, le=600.0)
+
+    @field_validator("llm_fallback_thinking_level", mode="before")
+    @classmethod
+    def _normalize_thinking_level(cls, v: object) -> object:
+        if isinstance(v, str):
+            return v.strip().upper() or "LOW"
+        return v
+
     embedding_model: str = Field(default="gemini-embedding-001")
     embedding_dim: int = Field(default=768, ge=64, le=3072)
     agy_index_enabled: bool = Field(default=False)
@@ -133,6 +156,13 @@ class Settings(BaseSettings):
     conversation_summary_turns: int = Field(default=0, ge=0, le=1000)
     embed_poll_seconds: float = Field(default=15.0, ge=1.0, le=3600.0)
     archive_poll_seconds: float = Field(default=30.0, ge=2.0, le=3600.0)
+
+    # Zone 1 isolated session memory alignment
+    session_raw_recall_slots: int = Field(default=2, ge=0, le=4)
+    session_cold_slice_retention_days: int = Field(default=0, ge=0, le=3650)
+    session_compress_max_retries: int = Field(default=3, ge=0, le=10)
+    session_compress_retry_base_seconds: float = Field(default=120.0, ge=10.0, le=3600.0)
+    session_compress_poll_seconds: float = Field(default=60.0, ge=5.0, le=3600.0)
 
     # SQLite durability (production MUST stay True; tests can toggle for fast runs)
     sqlite_durable: bool = Field(default=True)
@@ -174,6 +204,10 @@ class Settings(BaseSettings):
         return self.memory_data_dir / "sessions"
 
     @property
+    def workspaces_dir(self) -> Path:
+        return self.memory_data_dir / "workspaces"
+
+    @property
     def effective_encryption_key(self) -> str:
         return (
             self.memory_encryption_key.get_secret_value().strip()
@@ -211,6 +245,7 @@ class Settings(BaseSettings):
             self.token_surf_owner.get_secret_value(),
             self.token_surf_world.get_secret_value(),
             self.token_surf_session.get_secret_value(),
+            self.token_workspace.get_secret_value(),
             self.token_admin.get_secret_value(),
             self.inspector_token.get_secret_value(),
             self.hermes_api_key.get_secret_value(),

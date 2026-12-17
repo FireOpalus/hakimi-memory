@@ -53,6 +53,7 @@ async def session_prefetch(
         allow_dual_profile=body.allow_dual_profile,
         query_vector=qvec,
         limit=body.limit,
+        raw_limit=body.raw_limit,
     )
 
 
@@ -136,6 +137,8 @@ async def session_compress(
         clean_scope,
         force=opts.force,
         retry_failed=opts.retry_failed,
+        include_unconfirmed=opts.include_unconfirmed,
+        max_batches=opts.max_batches,
         epoch=opts.epoch,
         messages=opts.messages,
     )
@@ -167,10 +170,35 @@ async def session_edit_entries(
     body: SessionEntriesEditRequest,
 ) -> dict[str, Any]:
     _p, clean_scope = require_session_access(request, scope)
-    return _svc(request).sessions.edit_many(
+    svc = _svc(request)
+    edit_dicts = [e.model_dump() for e in body.edits]
+    chron_embeddings: dict[str, bytes] = {}
+    chron_edits = [
+        e for e in edit_dicts if e.get("action") == "edit" and str(e.get("id", "")).startswith("e:")
+    ]
+    if chron_edits and svc.embedder is not None:
+        existing_view = svc.sessions.view(clean_scope)
+        tags_by_id = {
+            str(entry["id"]): list(entry.get("tags") or [])
+            for entry in existing_view.get("entries") or []
+            if entry.get("kind") == "chronicle"
+        }
+        doc_texts = [
+            f"{str(e.get('text') or '').strip()} "
+            f"{' '.join(str(t) for t in tags_by_id.get(str(e['id']), []))}".strip()
+            for e in chron_edits
+        ]
+        vecs = await svc.embedder.embed_texts(
+            doc_texts, task_type="RETRIEVAL_DOCUMENT", use_owner_cache=False
+        )
+        for e, vec in zip(chron_edits, vecs, strict=True):
+            if vec is not None:
+                chron_embeddings[str(e["id"])] = vec
+    return svc.sessions.edit_many(
         clean_scope,
         version=body.version,
-        edits=[e.model_dump() for e in body.edits],
+        edits=edit_dicts,
+        chronicle_embeddings=chron_embeddings or None,
     )
 
 
