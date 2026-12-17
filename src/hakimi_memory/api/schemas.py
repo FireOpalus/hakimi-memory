@@ -127,7 +127,7 @@ class CandidateFactImportItem(BaseModel):
     category: str = Field(default="fact", max_length=32)
     tags: list[str] = Field(default_factory=list, max_length=16)
     entities: list[str] = Field(default_factory=list, max_length=32)
-    entity_origins: dict[str, str] | None = None
+    entity_origins: dict[str, Any] | None = None
     links: list[FactLinkInput] = Field(default_factory=list, max_length=16)
     evidence_event_ids: list[str] = Field(default_factory=list, max_length=64)
     valid_from: float | None = None

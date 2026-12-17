@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import sqlite3
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -1635,8 +1636,15 @@ class OwnerKnowledgeMixin:
                 "supersede_id": sup_id,
                 "raw_dedupe_key": raw_dk,
             }
+            raw_req_id = str(raw_item.get("id") or raw_item.get("candidate_id") or "").strip()
+            requested_id = (
+                raw_req_id
+                if raw_req_id and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", raw_req_id)
+                else None
+            )
             prepared.append(
                 {
+                    "requested_id": requested_id,
                     "batch_id": item_batch,
                     "dedupe_key": dk_digest,
                     "category": clean_cat,
@@ -1655,14 +1663,21 @@ class OwnerKnowledgeMixin:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     for entry in prepared:
-                        existing = conn.execute(
-                            "SELECT id FROM fact_candidates WHERE dedupe_key = ?",
-                            (entry["dedupe_key"],),
-                        ).fetchone()
+                        req_cid = entry["requested_id"]
+                        if req_cid:
+                            existing = conn.execute(
+                                "SELECT id FROM fact_candidates WHERE dedupe_key = ? OR id = ?",
+                                (entry["dedupe_key"], req_cid),
+                            ).fetchone()
+                        else:
+                            existing = conn.execute(
+                                "SELECT id FROM fact_candidates WHERE dedupe_key = ?",
+                                (entry["dedupe_key"],),
+                            ).fetchone()
                         if existing is not None:
                             duplicates += 1
                             continue
-                        cid = f"fc_{uuid.uuid4().hex[:20]}"
+                        cid = req_cid or f"fc_{uuid.uuid4().hex[:20]}"
                         pblob = self.vault.seal(f"owner:fact_cand:{cid}", entry["payload"])
                         if entry["sem_vec"] is not None:
                             vblob: bytes | None = seal_vector_blob(
