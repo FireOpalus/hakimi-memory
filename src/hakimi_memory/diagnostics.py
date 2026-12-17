@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import time
 import unicodedata
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from .config import (
     LEGACY_FROZEN_DRIVE_FOLDER_NAME,
     source_badge_for,
 )
+from .entities import EntityResolver, _mentioned
 from .storage.archive_plan import _active_turn_ids
 from .storage.episode_threads import EpisodeThreads
 from .storage.owner_events import _bump_cursor
@@ -60,6 +61,183 @@ _LOW_VALUE_TEXTS = frozenset(
 )
 _OWNER_LEAK_MARKERS = ("owner_private", "owner:event:", "owner-memory:e:", "owner:notebook:")
 _FERNET_PREFIX = b"gAAAAA"
+
+_ULTRA_GENERIC_ENTITIES = frozenset({"boiser", "哈基米", "hakimi", "主人", "owner", "user"})
+_TOPIC_META_SUFFIX_RE = re.compile(
+    r"(?:配置|状态|开关|策略|设置|参数|设定|方案|选型|选择|规范|说明|详情|情况|模式)+$"
+)
+_CONDITIONAL_QUALIFIER_RE = re.compile(
+    r"(?:备用|回退|降级|兜底|离线时|断网时|故障时|超时时|超时后|旧版|历史版本|兼容模式"
+    r"|\bfallback\b|\bwhen\s+offline\b|\blegacy\b)",
+    re.IGNORECASE,
+)
+_TIER_MARKER_RE = re.compile(
+    r"(?:\btier\s*[-#]?\s*(\d+(?:\.\d+)?)\b|第\s*([一二三四五1-5])\s*(?:层|级|梯队))",
+    re.IGNORECASE,
+)
+_ZONE_MARKER_RE = re.compile(r"\b(?:zone|z)\s*[-_]?\s*(v?\d+)\b", re.IGNORECASE)
+_LAYER_MARKER_RE = re.compile(r"\b(?:layer|l)\s*[-_]?\s*([012])\b", re.IGNORECASE)
+_SUBCOMPONENT_ROLES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("inspector", re.compile(r"(?:\binspector\b|体检控制台|星图控制台)", re.IGNORECASE)),
+    (
+        "client_api",
+        re.compile(r"(?:\bclient\s+api\b|客户端\s*api|客户端监听|客户端端口)", re.IGNORECASE),
+    ),
+    ("mcp", re.compile(r"(?:\bmcp\b|stdio\s*bridge)", re.IGNORECASE)),
+    ("telegram", re.compile(r"(?:\btelegram\b|\bsurf_tg\b|\btg\b)", re.IGNORECASE)),
+    ("qq_onebot", re.compile(r"(?:\bonebot\b|\bsurf_qq\b|\bqq\b)", re.IGNORECASE)),
+    ("voice", re.compile(r"(?:\bsurf_voice\b|语音端)", re.IGNORECASE)),
+    ("backup", re.compile(r"(?:冷备|\bbackup\b)", re.IGNORECASE)),
+    ("export", re.compile(r"(?:可读导出|markdown\s*导出|\bexport\b)", re.IGNORECASE)),
+)
+
+_NEG_PREFIX_RE = re.compile(
+    r"(?:未|不|非|勿|禁止|严禁|不再|尚未|没有|never\s+|not\s+)$",
+    re.IGNORECASE,
+)
+_POS_STATUS_RE = re.compile(
+    r"(?:已启用|已开启|默认开启|默认启用|保持开启|保持启用|全面启用|正式启用|重新启用|开启了|启用了"
+    r"|\benabled\b|\bdefault\s+on\b|\bturned\s+on\b)",
+    re.IGNORECASE,
+)
+_NEG_STATUS_RE = re.compile(
+    r"(?:已停用|已关闭|已禁用|默认关闭|默认禁用|默认停用|保持关闭|已弃用|彻底停用|全面停用|全面关闭"
+    r"|不再启用|不再开启|停止使用|不再使用|已废弃|弃用了|停用了|禁用了|关闭了"
+    r"|\bdisabled\b|\bdeprecated\b|\bdefault\s+off\b|\bturned\s+off\b)",
+    re.IGNORECASE,
+)
+_POS_TARGET_RE = re.compile(
+    r"(?:已启用|默认开启|默认启用|保持开启|保持启用|正式启用|改用|切换为|采用|使用"
+    r"|\benabled\b|\buses?\b)\s*([A-Za-z][A-Za-z0-9_.-]{1,31}|[\u4e00-\u9fff]{2,10})",
+    re.IGNORECASE,
+)
+_NEG_TARGET_RE = re.compile(
+    r"(?:已停用|默认关闭|默认禁用|已禁用|已弃用|弃用|停用|禁用|关闭|废弃|不再使用|停止使用"
+    r"|\bdisabled\b|\bdeprecated\b)\s*([A-Za-z][A-Za-z0-9_.-]{1,31}|[\u4e00-\u9fff]{2,10})",
+    re.IGNORECASE,
+)
+_GENERIC_TARGET_STOPWORDS = frozenset(
+    {"功能", "模式", "机制", "策略", "开关", "配置", "服务", "系统", "状态", "该", "此", "了"}
+)
+
+_EXCLUSIVE_ATTR_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "默认大小",
+        re.compile(
+            r"(默认大小|盘大小|缓存大小|内存上限|容量上限|\bdefault\s+size\b)"
+            r"\s*(?:=|为|是|设为|设置为|配置为|定为|调整为|改为|:|：)\s*"
+            r"([A-Za-z0-9_./:-]+(?:\s*(?:KB|MB|GB|TB|B))?)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "端口",
+        re.compile(
+            r"(监听端口|服务端口|默认端口|端口|\bport\b)"
+            r"\s*(?:=|为|是|设为|设置为|配置为|监听|绑定|定为|改为|:|：)\s*"
+            r"(\d{2,5})\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "阈值",
+        re.compile(
+            r"(归档阈值|触发阈值|告警阈值|阈值|\bthreshold\b)"
+            r"\s*(?:=|为|是|设为|设置为|配置为|定为|调整为|改为|:|：)\s*"
+            r"(\d+(?:\.\d+)?(?:\s*(?:%|ms|s|秒|分钟|小时|天|条|次|个))?)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "批大小",
+        re.compile(
+            r"(批次大小|批大小|\bbatch[_\s-]?size\b)"
+            r"\s*(?:=|为|是|设为|设置为|配置为|定为|调整为|改为|:|：)\s*"
+            r"(\d+(?:\s*(?:条|个))?)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "超时",
+        re.compile(
+            r"(超时时间|探测超时|默认超时|超时|\btimeout\b)"
+            r"\s*(?:=|为|是|设为|设置为|配置为|定为|调整为|改为|:|：)\s*"
+            r"(\d+(?:\.\d+)?(?:\s*(?:ms|s|秒|分钟))?)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "唯一主场",
+        re.compile(
+            r"(唯一主场|部署宿主机|唯一宿主机|唯一入口)"
+            r"\s*(?:=|为|是|设为|定为|位于|部署在|迁至|切换为|改为|:|：)\s*"
+            r"([A-Za-z0-9][A-Za-z0-9_.-]{1,39}|[\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff.-]{1,18})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "主力终端",
+        re.compile(
+            r"(默认主力终端|主力终端(?:软件)?|默认终端)"
+            r"(?:[\u4e00-\u9fff]{0,4})?\s*"
+            r"(?:=|为|是|使用|采用|设为|已全面切换为|已切换为|切换为|改用|改为|:|：)\s*"
+            r"([A-Za-z0-9][A-Za-z0-9_.-]{1,31})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "主力编辑器",
+        re.compile(
+            r"(主力代码编辑器|主力编辑器|默认编辑器)"
+            r"(?:[\u4e00-\u9fff]{0,4})?\s*"
+            r"(?:=|为|是|使用|采用|设为|已全面切换为|已切换为|切换为|改用|改为|:|：)\s*"
+            r"([A-Za-z0-9][A-Za-z0-9_.-]{1,31})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "默认模型",
+        re.compile(
+            r"(默认主力模型|主力推理模型|主力模型|默认模型)"
+            r"(?:[\u4e00-\u9fff]{0,4})?\s*"
+            r"(?:=|为|是|使用|采用|设为|已切换为|切换为|改用|改为|:|：)\s*"
+            r"([A-Za-z0-9][A-Za-z0-9_./:-]{1,47})",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_MULTI_VALUE_JOIN_RE = re.compile(r"^\s*(?:与|和|及|或|/|、|,|\band\b|\bor\b)\s*[A-Za-z0-9]", re.I)
+
+
+def _normalize_subject_key(topic: str) -> str:
+    cleaned = unicodedata.normalize("NFKC", str(topic or "")).strip().casefold()
+    cleaned = _PUNCT_SPACE_RE.sub("", cleaned)
+    stripped = _TOPIC_META_SUFFIX_RE.sub("", cleaned)
+    return stripped or cleaned
+
+
+def _normalize_exclusive_value(raw_val: str) -> str:
+    v = unicodedata.normalize("NFKC", str(raw_val or "")).strip().casefold()
+    v = re.sub(r"\s+", "", v).rstrip("。，、；.,;!！")
+    m_mem = re.fullmatch(r"(\d+(?:\.\d+)?)(tb|gb|mb|kb|b)", v)
+    if m_mem:
+        num = float(m_mem.group(1))
+        unit = m_mem.group(2)
+        mult = {
+            "b": 1.0,
+            "kb": 1024.0,
+            "mb": 1024.0**2,
+            "gb": 1024.0**3,
+            "tb": 1024.0**4,
+        }[unit]
+        return f"bytes:{int(round(num * mult))}"
+    m_cnt = re.fullmatch(r"(\d+(?:\.\d+)?)(?:条|个|次)", v)
+    if m_cnt:
+        return m_cnt.group(1)
+    m_sec = re.fullmatch(r"(\d+(?:\.\d+)?)(?:s|秒)", v)
+    if m_sec:
+        return f"sec:{float(m_sec.group(1)):g}"
+    return v
 
 
 def _iso_utc(ts: float | None = None) -> str:
@@ -245,12 +423,25 @@ class MemoryDiagnostics:
             facts_by_id = {f["id"]: f for f, _, _ in facts_raw}
             active_facts = [(f, v, td) for f, v, td in facts_raw if f["is_active"]]
 
+            dup_check, all_dup_pairs = self._check_duplicate_facts_with_pairs(active_facts)
+            contradictions = self._detect_contradictions_from_active(
+                active_facts,
+                duplicate_pairs=all_dup_pairs,
+                limit=30,
+            )
+            dup_check["metrics"]["contradiction_candidates"] = len(contradictions)
+            bt_check = self._check_bitemporal_hygiene(
+                facts_raw,
+                facts_by_id,
+                contradictions=contradictions,
+            )
+
             checks = [
-                self._check_duplicate_facts(active_facts),
+                dup_check,
                 self._check_fragmented_facts(active_facts),
                 self._check_orphan_evidence(conn, facts_by_id),
                 self._check_graph_hygiene(conn, facts_by_id),
-                self._check_bitemporal_hygiene(facts_raw, facts_by_id),
+                bt_check,
                 self._check_embedding_coverage(conn),
                 self._check_archive_backlog(ts, owner_conn=conn),
                 self._check_storage_security(conn),
@@ -283,6 +474,10 @@ class MemoryDiagnostics:
                 "critical": n_crit,
                 "total_issues": total_issues,
             },
+            "metrics": {
+                "contradiction_candidates": len(contradictions),
+            },
+            "contradictions": contradictions,
             "checks": checks,
         }
 
@@ -341,22 +536,468 @@ class MemoryDiagnostics:
 
         return False
 
+    @staticmethod
+    def _has_distinct_subcomponents(full1: str, full2: str) -> bool:
+        tiers1 = {m[0] or m[1] for m in _TIER_MARKER_RE.findall(full1)}
+        tiers2 = {m[0] or m[1] for m in _TIER_MARKER_RE.findall(full2)}
+        if tiers1 and tiers2 and tiers1.isdisjoint(tiers2):
+            return True
+
+        zones1 = {z.lower() for z in _ZONE_MARKER_RE.findall(full1)}
+        zones2 = {z.lower() for z in _ZONE_MARKER_RE.findall(full2)}
+        if zones1 and zones2 and zones1.isdisjoint(zones2):
+            return True
+
+        layers1 = set(_LAYER_MARKER_RE.findall(full1))
+        layers2 = set(_LAYER_MARKER_RE.findall(full2))
+        if layers1 and layers2 and layers1.isdisjoint(layers2):
+            return True
+
+        roles1 = {name for name, rx in _SUBCOMPONENT_ROLES if rx.search(full1)}
+        roles2 = {name for name, rx in _SUBCOMPONENT_ROLES if rx.search(full2)}
+        if roles1 and roles2 and roles1.isdisjoint(roles2):
+            return True
+        return False
+
+    @staticmethod
+    def _extract_polarity_features(
+        topic: str, text: str
+    ) -> tuple[bool, bool, set[str], set[str], set[str], str, str]:
+        full = f"{topic} {text}".strip()
+        pos_cues: list[str] = []
+        neg_cues: list[str] = []
+        cue_clauses: list[str] = []
+
+        for m in _NEG_STATUS_RE.finditer(full):
+            neg_cues.append(m.group(0))
+            start = max(0, full.rfind("。", 0, m.start()) + 1, full.rfind("，", 0, m.start()) + 1)
+            end_cands = [
+                idx for idx in (full.find("。", m.end()), full.find("，", m.end())) if idx != -1
+            ]
+            end = min(end_cands) if end_cands else len(full)
+            clause = (full[start : m.start()] + " " + full[m.end() : end]).strip()
+            cue_clauses.append(clause)
+
+        for m in _POS_STATUS_RE.finditer(full):
+            prefix = full[max(0, m.start() - 8) : m.start()]
+            start = max(0, full.rfind("。", 0, m.start()) + 1, full.rfind("，", 0, m.start()) + 1)
+            end_cands = [
+                idx for idx in (full.find("。", m.end()), full.find("，", m.end())) if idx != -1
+            ]
+            end = min(end_cands) if end_cands else len(full)
+            clause = (full[start : m.start()] + " " + full[m.end() : end]).strip()
+            if _NEG_PREFIX_RE.search(prefix):
+                neg_cues.append(prefix.strip()[-2:] + m.group(0))
+                cue_clauses.append(clause)
+            else:
+                pos_cues.append(m.group(0))
+                cue_clauses.append(clause)
+
+        pos_targets: set[str] = set()
+        neg_targets: set[str] = set()
+        for m in _NEG_TARGET_RE.finditer(full):
+            tgt = m.group(1).strip().casefold()
+            if len(tgt) >= 2 and tgt not in _GENERIC_TARGET_STOPWORDS:
+                neg_targets.add(tgt)
+        for m in _POS_TARGET_RE.finditer(full):
+            prefix = full[max(0, m.start() - 6) : m.start()]
+            tgt = m.group(1).strip().casefold()
+            if len(tgt) < 2 or tgt in _GENERIC_TARGET_STOPWORDS:
+                continue
+            if _NEG_PREFIX_RE.search(prefix):
+                neg_targets.add(tgt)
+            else:
+                pos_targets.add(tgt)
+
+        clause_tokens = tokenize_cjk_terms(" ".join(cue_clauses)) if cue_clauses else set()
+        return (
+            bool(pos_cues) and not bool(neg_cues),
+            bool(neg_cues) and not bool(pos_cues),
+            pos_targets - neg_targets,
+            neg_targets - pos_targets,
+            clause_tokens,
+            pos_cues[0] if pos_cues else "",
+            neg_cues[0] if neg_cues else "",
+        )
+
+    @staticmethod
+    def _extract_exclusive_assignments(topic: str, text: str) -> dict[str, tuple[str, str]]:
+        full = f"{topic} ： {text}"
+        out: dict[str, tuple[str, str]] = {}
+        for attr_key, rx in _EXCLUSIVE_ATTR_SPECS:
+            for m in rx.finditer(full):
+                tail = full[m.end() : m.end() + 24]
+                if _MULTI_VALUE_JOIN_RE.match(tail):
+                    continue
+                raw_val = m.group(2).strip().rstrip("。，、；.,;!！")
+                norm_val = _normalize_exclusive_value(raw_val)
+                if norm_val and len(norm_val) >= 1:
+                    out.setdefault(attr_key, (norm_val, raw_val))
+
+        generic_eq_re = re.compile(
+            r"(?P<attr>(?:默认|唯一|最大|最小|主|当前)?"
+            r"[\u4e00-\u9fffA-Za-z][A-Za-z0-9_\u4e00-\u9fff-]{1,18})"
+            r"\s*(?:=|:|：|设为|设置为|配置为|定为)\s*"
+            r"(?P<val>[A-Za-z0-9][A-Za-z0-9_./:-]{0,39}"
+            r"|[\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff.-]{0,18})",
+            re.IGNORECASE,
+        )
+        skip_generic_attrs = {
+            "时间",
+            "日期",
+            "见闻",
+            "序号",
+            "编号",
+            "来源",
+            "标签",
+            "主题",
+            "摘要",
+            "备注",
+            "id",
+            "seq",
+            "batch",
+            "step",
+            "boiser",
+            "哈基米",
+        }
+        for m in generic_eq_re.finditer(text):
+            tail = text[m.end() : m.end() + 24]
+            if _MULTI_VALUE_JOIN_RE.match(tail):
+                continue
+            raw_attr = unicodedata.normalize("NFKC", m.group("attr")).strip()
+            attr_norm = _PUNCT_SPACE_RE.sub("", raw_attr.casefold())
+            if len(attr_norm) < 2 or attr_norm in skip_generic_attrs:
+                continue
+            if any(attr_norm.endswith(_PUNCT_SPACE_RE.sub("", k.casefold())) for k in out):
+                continue
+            raw_val = m.group("val").strip().rstrip("。，、；.,;!！")
+            norm_val = _normalize_exclusive_value(raw_val)
+            if norm_val:
+                out.setdefault(raw_attr, (norm_val, raw_val))
+        return out
+
+    @classmethod
+    def _extract_contradiction_signal(
+        cls,
+        older: dict[str, Any],
+        newer: dict[str, Any],
+        *,
+        shared_entities: Sequence[str] = (),
+    ) -> tuple[str, str] | None:
+        t1 = str(older.get("topic") or "").strip()
+        x1 = str(older.get("text") or "").strip()
+        t2 = str(newer.get("topic") or "").strip()
+        x2 = str(newer.get("text") or "").strip()
+        full1 = f"{t1} {x1}"
+        full2 = f"{t2} {x2}"
+
+        if cls._has_distinct_subcomponents(full1, full2):
+            return None
+
+        has_cond1 = bool(_CONDITIONAL_QUALIFIER_RE.search(full1))
+        has_cond2 = bool(_CONDITIONAL_QUALIFIER_RE.search(full2))
+
+        # (b) Mutually exclusive single-valued assignment on identical subject+attribute cue
+        if not (has_cond1 ^ has_cond2):
+            assigns1 = cls._extract_exclusive_assignments(t1, x1)
+            assigns2 = cls._extract_exclusive_assignments(t2, x2)
+            full1_fold = unicodedata.normalize("NFKC", full1).casefold()
+            full2_fold = unicodedata.normalize("NFKC", full2).casefold()
+            for attr_key in assigns1:
+                if attr_key not in assigns2:
+                    continue
+                nval1, rval1 = assigns1[attr_key]
+                nval2, rval2 = assigns2[attr_key]
+                if nval1 == nval2:
+                    continue
+                r1_fold = unicodedata.normalize("NFKC", rval1).strip().casefold()
+                r2_fold = unicodedata.normalize("NFKC", rval2).strip().casefold()
+                # Neither fact may list both A and B
+                if (r2_fold and r2_fold in full1_fold) or (r1_fold and r1_fold in full2_fold):
+                    continue
+                return (
+                    "exclusive_value",
+                    f"单值属性冲突 [{attr_key}]: 旧值 '{rval1}' → 新值 '{rval2}'",
+                )
+
+        # (a) Opposing status/polarity without conditional/fallback qualifiers
+        if not has_cond1 and not has_cond2:
+            p1, n1, pt1, nt1, ct1, pcue1, ncue1 = cls._extract_polarity_features(t1, x1)
+            p2, n2, pt2, nt2, ct2, pcue2, ncue2 = cls._extract_polarity_features(t2, x2)
+
+            # Target-bound opposing polarity (e.g. "使用 X" vs "弃用/停用 X")
+            pos_to_neg = sorted(pt1 & nt2)
+            neg_to_pos = sorted(nt1 & pt2)
+            if pos_to_neg and not (pt1 & pt2):
+                tgt = pos_to_neg[0]
+                return (
+                    "polarity",
+                    f"状态极性冲突 [{tgt}]: 旧事实启用/使用 '{tgt}' vs 新事实停用/弃用 '{tgt}'",
+                )
+            if neg_to_pos and not (pt1 & pt2):
+                tgt = neg_to_pos[0]
+                return (
+                    "polarity",
+                    f"状态极性冲突 [{tgt}]: 旧事实停用/弃用 '{tgt}' vs 新事实重新启用/使用 '{tgt}'",
+                )
+
+            # Clause/subject-level opposing status (e.g. "已启用 / 默认开启" vs "已停用 / 默认关闭")
+            if (p1 and n2) or (n1 and p2):
+                ent_tokens = {tok for ent in shared_entities for tok in tokenize_cjk_terms(ent)}
+                core1 = ct1 - ent_tokens
+                core2 = ct2 - ent_tokens
+                same_norm_subj = bool(
+                    _normalize_subject_key(t1)
+                    and _normalize_subject_key(t1) == _normalize_subject_key(t2)
+                )
+                if core1 and core2:
+                    overlap = len(core1 & core2) / max(1, min(len(core1), len(core2)))
+                    target_aligned = overlap >= 0.30
+                else:
+                    target_aligned = same_norm_subj
+                if target_aligned:
+                    old_cue = pcue1 if p1 else ncue1
+                    new_cue = ncue2 if n2 else pcue2
+                    subj_lbl = t2 or t1 or (shared_entities[0] if shared_entities else "同主题")
+                    return (
+                        "polarity",
+                        f"状态极性冲突 [{subj_lbl}]: '{old_cue}' → '{new_cue}'",
+                    )
+
+        return None
+
+    def _resolve_fact_entity_map(
+        self, fact: dict[str, Any], resolver: EntityResolver
+    ) -> dict[str, str]:
+        """Return {canonical_casefold: canonical_display} for a fact's entities."""
+        out: dict[str, str] = {}
+        raw_ents = list(fact.get("entities") or ())
+        for raw in raw_ents:
+            clean = str(raw or "").strip()
+            if not clean:
+                continue
+            canon = resolver._names.get(clean.casefold(), clean)
+            out.setdefault(canon.casefold(), canon)
+        if not out:
+            doc = f"{fact.get('topic') or ''}\n{fact.get('text') or ''}"
+            for canon, spellings in resolver._spellings.items():
+                if any(_mentioned(sp, doc) for sp in spellings):
+                    out.setdefault(canon.casefold(), canon)
+        return out
+
+    @staticmethod
+    def _orient_chronological_pair(
+        f1: dict[str, Any], f2: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        k1 = (
+            float(f1.get("valid_from") or 0.0),
+            float(f1.get("updated_at") or 0.0),
+            float(f1.get("created_at") or 0.0),
+            str(f1.get("id") or ""),
+        )
+        k2 = (
+            float(f2.get("valid_from") or 0.0),
+            float(f2.get("updated_at") or 0.0),
+            float(f2.get("created_at") or 0.0),
+            str(f2.get("id") or ""),
+        )
+        if k2 >= k1:
+            return (f1, f2)
+        return (f2, f1)
+
+    def detect_fact_contradictions(
+        self, *, limit: int = 30, now: float | None = None
+    ) -> list[dict[str, Any]]:
+        """Detect active, non-duplicate bi-temporal distilled fact contradictions."""
+        ts = float(self.owner._now() if now is None else now)
+        self.owner.initialize()
+        conn = self.owner._connect(readonly=True)
+        try:
+            active_facts: list[tuple[dict[str, Any], bytes | None, str]] = []
+            for row in conn.execute(
+                "SELECT * FROM semantic_facts WHERE superseded_by IS NULL ORDER BY updated_at DESC"
+            ).fetchall():
+                item, vec = self.owner._decode_fact_row(conn, row, ts=ts)
+                if item["is_active"]:
+                    active_facts.append((item, vec, str(row["topic_digest"])))
+        finally:
+            conn.close()
+
+        _, all_dup_pairs = self._check_duplicate_facts_with_pairs(active_facts)
+        return self._detect_contradictions_from_active(
+            active_facts,
+            duplicate_pairs=all_dup_pairs,
+            limit=limit,
+        )
+
+    def _detect_contradictions_from_active(
+        self,
+        active_facts: list[tuple[dict[str, Any], bytes | None, str]],
+        *,
+        duplicate_pairs: set[tuple[str, str]] | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        bounded = max(1, int(limit))
+        dup_set = duplicate_pairs or set()
+        candidates = [
+            (fact, vec)
+            for fact, vec, _ in active_facts
+            if fact.get("is_active") and not _is_log_or_recap_fact(fact)
+        ]
+        n = len(candidates)
+        if n < 2:
+            return []
+
+        resolver = EntityResolver(self.s)
+        ent_maps: list[dict[str, str]] = [
+            self._resolve_fact_entity_map(f, resolver) for f, _ in candidates
+        ]
+        subj_keys: list[str] = [
+            _normalize_subject_key(str(f.get("topic") or "")) for f, _ in candidates
+        ]
+        topic_tokens: list[frozenset[str]] = [
+            frozenset(tokenize_cjk_terms(str(f.get("topic") or ""))) for f, _ in candidates
+        ]
+        doc_tokens: list[frozenset[str]] = [
+            frozenset(tokenize_cjk_terms(f"{f.get('topic') or ''} {f.get('text') or ''}"))
+            for f, _ in candidates
+        ]
+        norm_texts: list[str] = [
+            _normalize_dedupe_text(str(f.get("topic") or ""), str(f.get("text") or ""))
+            for f, _ in candidates
+        ]
+
+        vecs: list[np.ndarray | None] = []
+        for _, vec in candidates:
+            arr = semantic_blob_to_numpy(vec) if is_semantic_blob(vec) else None
+            vecs.append(arr)
+
+        results: list[dict[str, Any]] = []
+        for i in range(n):
+            fi = candidates[i][0]
+            emi = ent_maps[i]
+            if not emi:
+                continue
+            for j in range(i + 1, n):
+                fj = candidates[j][0]
+                pair_key = (fi["id"], fj["id"]) if fi["id"] <= fj["id"] else (fj["id"], fi["id"])
+                if pair_key in dup_set:
+                    continue
+                if norm_texts[i] and norm_texts[i] == norm_texts[j]:
+                    continue
+
+                emj = ent_maps[j]
+                shared_keys = sorted(set(emi) & set(emj))
+                if not shared_keys:
+                    continue
+                shared_entities = [emi[k] for k in shared_keys]
+                has_specific_entity = any(k not in _ULTRA_GENERIC_ENTITIES for k in shared_keys)
+
+                t_i, t_j = topic_tokens[i], topic_tokens[j]
+                t_union = len(t_i | t_j)
+                topic_jaccard = (len(t_i & t_j) / t_union) if t_union else 0.0
+                same_subj = bool(subj_keys[i] and subj_keys[i] == subj_keys[j])
+                topic_sim = 1.0 if same_subj else topic_jaccard
+
+                if not has_specific_entity and topic_sim < 0.50:
+                    continue
+
+                d_i, d_j = doc_tokens[i], doc_tokens[j]
+                d_union = len(d_i | d_j)
+                d_min = min(len(d_i), len(d_j))
+                lex_jaccard = (len(d_i & d_j) / d_union) if d_union else 0.0
+                lex_overlap = max(
+                    lex_jaccard,
+                    (len(d_i & d_j) / d_min) if d_min else 0.0,
+                )
+
+                vi, vj = vecs[i], vecs[j]
+                if vi is not None and vj is not None and vi.shape == vj.shape:
+                    vec_sim = max(0.0, min(1.0, float(np.dot(vi, vj))))
+                else:
+                    vec_sim = 0.0
+
+                older, newer = self._orient_chronological_pair(fi, fj)
+                assigns_old = self._extract_exclusive_assignments(
+                    str(older.get("topic") or ""), str(older.get("text") or "")
+                )
+                assigns_new = self._extract_exclusive_assignments(
+                    str(newer.get("topic") or ""), str(newer.get("text") or "")
+                )
+                same_attr = bool(set(assigns_old) & set(assigns_new)) and (
+                    same_subj or topic_sim >= 0.35 or lex_overlap >= 0.35
+                )
+
+                if not (
+                    same_subj
+                    or same_attr
+                    or (vec_sim >= 0.72 and lex_overlap >= 0.35)
+                    or (topic_sim >= 0.50 and lex_overlap >= 0.35)
+                ):
+                    continue
+
+                signal = self._extract_contradiction_signal(
+                    older, newer, shared_entities=shared_entities
+                )
+                if signal is None:
+                    continue
+
+                conflict_kind, conflict_detail = signal
+                combined_sim = round(
+                    float(min(1.0, max(vec_sim, lex_jaccard, topic_sim * 0.85))), 4
+                )
+                results.append(
+                    {
+                        "older_fact": older,
+                        "newer_fact": newer,
+                        "canonical_fact": newer,
+                        "duplicate_fact": older,
+                        "shared_entities": shared_entities,
+                        "conflict_kind": conflict_kind,
+                        "conflict_detail": conflict_detail,
+                        "similarity": combined_sim,
+                    }
+                )
+
+        results.sort(
+            key=lambda item: (
+                -float(item["similarity"]),
+                -float(item["newer_fact"].get("valid_from") or 0.0),
+                str(item["newer_fact"].get("id") or ""),
+                str(item["older_fact"].get("id") or ""),
+            )
+        )
+        return results[:bounded]
+
     def _check_duplicate_facts(
         self, active_facts: list[tuple[dict[str, Any], bytes | None, str]]
     ) -> dict[str, Any]:
+        report, _ = self._check_duplicate_facts_with_pairs(active_facts)
+        return report
+
+    def _check_duplicate_facts_with_pairs(
+        self, active_facts: list[tuple[dict[str, Any], bytes | None, str]]
+    ) -> tuple[dict[str, Any], set[tuple[str, str]]]:
         candidate_facts = [entry for entry in active_facts if not _is_log_or_recap_fact(entry[0])]
         skipped_log_recap = len(active_facts) - len(candidate_facts)
         n = len(candidate_facts)
         # Track best duplicate match per duplicate_fact_id so each dup appears at most once
         best_match: dict[str, tuple[float, str, dict[str, Any], dict[str, Any]]] = {}
+        all_dup_pairs: set[tuple[str, str]] = set()
 
         def _record_pair(
             f1: dict[str, Any], f2: dict[str, Any], sim: float, match_type: str
         ) -> None:
+            pair_key = (f1["id"], f2["id"]) if f1["id"] <= f2["id"] else (f2["id"], f1["id"])
+            all_dup_pairs.add(pair_key)
             canon, dup = self._orient_duplicate_pair(f1, f2)
             prev = best_match.get(dup["id"])
             if prev is None or sim > prev[0]:
                 best_match[dup["id"]] = (sim, match_type, canon, dup)
+
+        def _is_contradicting_pair(f1: dict[str, Any], f2: dict[str, Any]) -> bool:
+            older, newer = self._orient_chronological_pair(f1, f2)
+            return self._extract_contradiction_signal(older, newer) is not None
 
         # 1. Exact normalized duplicates (O(N))
         by_norm: dict[str, list[dict[str, Any]]] = {}
@@ -397,6 +1038,8 @@ class MemoryDiagnostics:
                         if sim >= 0.90 or (same_topic and sim >= 0.86):
                             if self._has_distinct_facet_conflict(fi, fj, sim):
                                 continue
+                            if _is_contradicting_pair(fi, fj):
+                                continue
                             _record_pair(fi, fj, min(1.0, sim), "semantic")
 
         # 3. Lexical Jaccard overlap using inverted index for speed
@@ -434,6 +1077,8 @@ class MemoryDiagnostics:
                     fi_lex = candidate_facts[idx][0]
                     fj_lex = candidate_facts[j][0]
                     if self._has_distinct_facet_conflict(fi_lex, fj_lex, jaccard):
+                        continue
+                    if _is_contradicting_pair(fi_lex, fj_lex):
                         continue
                     _record_pair(fi_lex, fj_lex, jaccard, "lexical")
 
@@ -488,7 +1133,7 @@ class MemoryDiagnostics:
             },
             "items": items[:100],
             "can_autofix": cnt > 0,
-        }
+        }, all_dup_pairs
 
     def _check_fragmented_facts(
         self, active_facts: list[tuple[dict[str, Any], bytes | None, str]]
@@ -761,6 +1406,8 @@ class MemoryDiagnostics:
         self,
         facts_raw: list[tuple[dict[str, Any], bytes | None, str]],
         facts_by_id: dict[str, dict[str, Any]],
+        *,
+        contradictions: Sequence[dict[str, Any]] = (),
     ) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
         broken_refs = 0
@@ -867,6 +1514,25 @@ class MemoryDiagnostics:
                     }
                 )
 
+        cross_topic_contradictions = 0
+        for c_item in contradictions:
+            older_f = c_item.get("older_fact") or {}
+            newer_f = c_item.get("newer_fact") or {}
+            t_old = str(older_f.get("topic") or "").strip().casefold()
+            t_new = str(newer_f.get("topic") or "").strip().casefold()
+            if t_old and t_old == t_new:
+                continue
+            cross_topic_contradictions += 1
+            items.append(
+                {
+                    "kind": "fact_contradiction",
+                    "fact_id": str(older_f.get("id") or ""),
+                    "related_fact_ids": [str(newer_f.get("id") or "")],
+                    "topic": str(newer_f.get("topic") or older_f.get("topic") or ""),
+                    "detail": str(c_item.get("conflict_detail") or "检测到双时态事实冲突"),
+                }
+            )
+
         cnt = len(items)
         if cycles > 0 or broken_refs > 0 or inverted_windows > 0:
             status = "critical" if (cycles > 0 or broken_refs >= 3) else "warn"
@@ -884,7 +1550,8 @@ class MemoryDiagnostics:
             + broken_refs * 5
             + inverted_windows * 4
             + missing_valid_until * 2
-            + conflicting_topics * 2,
+            + conflicting_topics * 2
+            + min(6, cross_topic_contradictions * 2),
         )
         skipped_note = (
             f"（已忽略 {skipped_log_recap} 条日志/会话流水记录的同主题冲突分组）"
@@ -904,7 +1571,8 @@ class MemoryDiagnostics:
                 if cnt == 0
                 else (
                     f"发现 {cnt} 项双时态异常（环路 {cycles}、断链引用 {broken_refs}、"
-                    f"窗口倒置 {inverted_windows}、同主题潜在冲突 {conflicting_topics}）。"
+                    f"窗口倒置 {inverted_windows}、同主题潜在冲突 {conflicting_topics}、"
+                    f"跨主题事实冲突 {cross_topic_contradictions}）。"
                     f"{skipped_note}"
                 )
             ),
@@ -914,6 +1582,7 @@ class MemoryDiagnostics:
                 "inverted_windows": inverted_windows,
                 "superseded_missing_valid_until": missing_valid_until,
                 "conflicting_active_topics": conflicting_topics,
+                "contradiction_candidates": len(contradictions),
                 "skipped_log_recap_facts": skipped_log_recap,
             },
             "items": items[:100],
@@ -2445,6 +3114,284 @@ class MemoryDiagnostics:
             ),
             "shares": self.world.list_group_shares(status="all", limit=bounded, now=now),
             "world_events": self.world.list_world_events(limit=bounded, now=now),
+        }
+
+    def explore_workspaces(
+        self,
+        *,
+        workspace_id: str | None = None,
+        kind: str | None = None,
+        harness: str | None = None,
+        q: str | None = None,
+        include_superseded: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        ws_mgr = getattr(self.svc, "workspaces", None)
+        if ws_mgr is None:
+            return {"workspaces": [], "entries": [], "total_entries": 0}
+        if hasattr(ws_mgr, "explore_workspaces"):
+            return ws_mgr.explore_workspaces(
+                workspace_id=workspace_id,
+                kind=kind,
+                harness=harness,
+                q=q,
+                include_superseded=include_superseded,
+                limit=limit,
+                offset=offset,
+            )
+
+        bounded = max(1, min(int(limit), 200))
+        off = max(0, int(offset))
+        clean_ws = str(workspace_id).strip() if workspace_id else ""
+        if clean_ws:
+            clean_ws, _, _ = ws_mgr.db_path(clean_ws)
+        clean_kind = str(kind).strip().lower() if kind else ""
+        clean_harness = str(harness).strip() if harness else ""
+        q_needle = str(q).strip().casefold() if q else ""
+
+        raw_workspaces = ws_mgr.list_workspaces()
+        workspaces_out: list[dict[str, Any]] = []
+        matched_entries: list[dict[str, Any]] = []
+
+        for ws in raw_workspaces:
+            ws_id = str(ws["workspace_id"])
+            whash = str(ws.get("workspace_hash") or "")
+            db_file = ws_mgr.workspaces_dir / f"{whash}.sqlite3"
+            db_bytes = _file_size(db_file)
+
+            all_entries = ws_mgr.list_entries(ws_id, include_superseded=True, limit=200).get(
+                "items", []
+            )
+            active_entries = [e for e in all_entries if e.get("superseded_by") is None]
+            sem_cnt = sum(1 for e in active_entries if e.get("vector_kind") == "semantic")
+            kinds_breakdown: dict[str, int] = {}
+            for e in active_entries:
+                ek = str(e.get("kind") or "note")
+                kinds_breakdown[ek] = kinds_breakdown.get(ek, 0) + 1
+
+            workspaces_out.append(
+                {
+                    "workspace_id": ws_id,
+                    "workspace_hash": whash,
+                    "entries_count": int(
+                        ws.get("entries_count", ws.get("entry_count", len(all_entries)))
+                    ),
+                    "active_count": int(
+                        ws.get("active_count", ws.get("active_entry_count", len(active_entries)))
+                    ),
+                    "semantic_vector_count": sem_cnt,
+                    "cursor": int(ws.get("cursor", 0)),
+                    "updated_at": float(ws.get("updated_at", 0.0)),
+                    "db_bytes": db_bytes,
+                    "kinds_breakdown": kinds_breakdown,
+                }
+            )
+
+            if clean_ws and ws_id != clean_ws:
+                continue
+
+            for entry in all_entries:
+                if not include_superseded and entry.get("superseded_by") is not None:
+                    continue
+                if clean_kind and str(entry.get("kind") or "").lower() != clean_kind:
+                    continue
+                if clean_harness and str(entry.get("harness") or "") != clean_harness:
+                    continue
+                if q_needle:
+                    hay = " ".join(
+                        [
+                            ws_id,
+                            str(entry.get("summary") or ""),
+                            str(entry.get("body") or ""),
+                            " ".join(str(f) for f in (entry.get("files") or ())),
+                            " ".join(str(t) for t in (entry.get("tags") or ())),
+                            str(entry.get("commit_sha") or ""),
+                            str(entry.get("harness") or ""),
+                            str(entry.get("kind") or ""),
+                        ]
+                    ).casefold()
+                    if q_needle not in hay:
+                        continue
+                matched_entries.append(entry)
+
+        matched_entries.sort(
+            key=lambda e: (-float(e.get("updated_at") or 0.0), -int(e.get("seq") or 0))
+        )
+        return {
+            "workspaces": workspaces_out,
+            "entries": matched_entries[off : off + bounded],
+            "total_entries": len(matched_entries),
+        }
+
+    def explore_entity_timeline(
+        self,
+        entity: str,
+        *,
+        include_evidence: bool = True,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        raw_entity = str(entity or "").strip()
+        if not raw_entity:
+            raise ApiError(422, "validation_error", "Entity query must be non-empty.")
+
+        self.owner.initialize()
+        if hasattr(self.owner, "get_entity_timeline"):
+            return self.owner.get_entity_timeline(
+                raw_entity,
+                include_evidence=include_evidence,
+                limit=limit,
+            )
+
+        bounded = max(1, min(int(limit), 300))
+        resolver = EntityResolver(self.s)
+        canonical_label = resolver._names.get(raw_entity.casefold(), raw_entity)
+        spellings = list(
+            dict.fromkeys(
+                s
+                for s in (
+                    canonical_label,
+                    raw_entity,
+                    *resolver._spellings.get(canonical_label, ()),
+                )
+                if str(s).strip()
+            )
+        )
+        alias_folds = {s.casefold() for s in spellings}
+
+        all_facts: list[dict[str, Any]] = []
+        off = 0
+        while True:
+            page = self.owner.list_facts(include_superseded=True, limit=200, offset=off)
+            batch = list(page.get("items") or ())
+            if not batch:
+                break
+            all_facts.extend(batch)
+            off += len(batch)
+            if off >= int(page.get("total") or 0):
+                break
+
+        facts_by_id = {str(f["id"]): dict(f) for f in all_facts}
+        # Predecessors & successors along superseded_by and fact_links(relation='supersedes')
+        preds_by_id: dict[str, set[str]] = {fid: set() for fid in facts_by_id}
+        succs_by_id: dict[str, set[str]] = {fid: set() for fid in facts_by_id}
+        for fid, f in facts_by_id.items():
+            sup = f.get("superseded_by")
+            if sup and str(sup) in facts_by_id and str(sup) != fid:
+                succs_by_id[fid].add(str(sup))
+                preds_by_id[str(sup)].add(fid)
+
+        conn = self.owner._connect(readonly=True)
+        try:
+            for lr in conn.execute(
+                "SELECT src_id, dst_id FROM fact_links WHERE relation='supersedes'"
+            ).fetchall():
+                newer_id = str(lr["src_id"])
+                older_id = str(lr["dst_id"])
+                if newer_id in facts_by_id and older_id in facts_by_id and newer_id != older_id:
+                    preds_by_id[newer_id].add(older_id)
+                    succs_by_id[older_id].add(newer_id)
+        finally:
+            conn.close()
+
+        seed_ids: set[str] = set()
+        matched_aliases_set: set[str] = set()
+        for fid, f in facts_by_id.items():
+            for ent in f.get("entities") or ():
+                ent_clean = str(ent or "").strip()
+                if ent_clean and ent_clean.casefold() in alias_folds:
+                    seed_ids.add(fid)
+                    matched_aliases_set.add(ent_clean)
+
+        # Traverse lineage both backward and forward from seed facts
+        included_ids: set[str] = set(seed_ids)
+        queue: list[str] = list(seed_ids)
+        while queue:
+            cur = queue.pop()
+            for nb in (*preds_by_id.get(cur, ()), *succs_by_id.get(cur, ())):
+                if nb not in included_ids:
+                    included_ids.add(nb)
+                    queue.append(nb)
+
+        ordered_all = sorted(
+            (facts_by_id[fid] for fid in included_ids),
+            key=lambda f: (
+                float(f.get("valid_from") or 0.0),
+                float(f.get("created_at") or 0.0),
+                str(f.get("id") or ""),
+            ),
+        )
+        total_matched = len(ordered_all)
+        capped_facts = ordered_all[-bounded:] if len(ordered_all) > bounded else ordered_all
+        capped_id_set = {str(f["id"]) for f in capped_facts}
+
+        ev_cache: dict[str, dict[str, Any] | None] = {}
+        timeline_items: list[dict[str, Any]] = []
+        for f in capped_facts:
+            fid = str(f["id"])
+            item = dict(f)
+            item["supersedes_ids"] = sorted(
+                pid for pid in preds_by_id.get(fid, ()) if pid in facts_by_id
+            )
+            if include_evidence:
+                ev_list: list[dict[str, Any]] = []
+                for eid in item.get("evidence_event_ids") or ():
+                    eid_str = str(eid).strip()
+                    if not eid_str:
+                        continue
+                    if eid_str not in ev_cache:
+                        ev_cache[eid_str] = self.owner.get_event(eid_str)
+                    ev_obj = ev_cache[eid_str]
+                    if ev_obj is not None:
+                        ev_list.append(ev_obj)
+                item["evidence_events"] = ev_list
+            timeline_items.append(item)
+
+        # Group connected lineages into chains
+        visited_chain: set[str] = set()
+        chains: list[dict[str, Any]] = []
+        items_by_id = {str(it["id"]): it for it in timeline_items}
+        for it in timeline_items:
+            start_id = str(it["id"])
+            if start_id in visited_chain:
+                continue
+            comp: set[str] = {start_id}
+            c_queue = [start_id]
+            while c_queue:
+                cid = c_queue.pop()
+                neighbors = (
+                    preds_by_id.get(cid, set()) | succs_by_id.get(cid, set())
+                ) & capped_id_set
+                for nb in neighbors:
+                    if nb not in comp:
+                        comp.add(nb)
+                        c_queue.append(nb)
+            visited_chain.update(comp)
+            comp_steps = [
+                items_by_id[fid] for fid in [str(x["id"]) for x in timeline_items] if fid in comp
+            ]
+            active_heads = [s for s in comp_steps if s.get("is_active")]
+            head = active_heads[-1] if active_heads else comp_steps[-1]
+            chains.append(
+                {
+                    "chain_id": f"chain_{len(chains) + 1}",
+                    "head_fact_id": str(head["id"]),
+                    "is_active": bool(active_heads),
+                    "step_count": len(comp_steps),
+                    "fact_ids": [str(s["id"]) for s in comp_steps],
+                }
+            )
+
+        active_count = sum(1 for it in timeline_items if it.get("is_active"))
+        historical_count = len(timeline_items) - active_count
+        return {
+            "entity": canonical_label,
+            "matched_aliases": sorted(matched_aliases_set),
+            "active_count": active_count,
+            "historical_count": historical_count,
+            "total": total_matched,
+            "chains": chains,
+            "items": timeline_items,
         }
 
     # ------------------------------------------------------------------

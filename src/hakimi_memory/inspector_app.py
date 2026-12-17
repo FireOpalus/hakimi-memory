@@ -29,13 +29,14 @@ from typing import Any, Literal
 from fastapi import Depends, FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
 from .app import MemoryService
 from .auth import ApiError, new_request_id
 from .config import Settings
 from .diagnostics import MemoryDiagnostics
+from .entities import embedding_labels
 
 SESSION_COOKIE_NAME = "hakimi_inspector_session"
 SESSION_TTL_SECONDS = 12 * 3600
@@ -120,6 +121,42 @@ class BenchmarkRunRequest(BaseModel):
 
 class InspectorBackfillRequest(BaseModel):
     limit: int = Field(default=32, ge=1, le=200)
+
+
+class InspectorCandidateImportItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str | None = Field(default=None, max_length=128)
+    source: str = Field(default="triage_inbox", max_length=64)
+    topic: str = Field(min_length=1, max_length=120)
+    text: str = Field(min_length=1, max_length=1200)
+    category: str = Field(default="fact", max_length=32)
+    tags: list[str] = Field(default_factory=list, max_length=16)
+    entities: list[str] = Field(default_factory=list, max_length=32)
+    entity_origins: dict[str, Any] | None = None
+    evidence_event_ids: list[str] = Field(default_factory=list, max_length=64)
+    valid_from: float | None = None
+    valid_until: float | None = None
+    supersede_id: str | None = Field(default=None, max_length=128)
+    supersedes_topic: str | None = Field(default=None, max_length=120)
+    dedupe_key: str | None = Field(default=None, max_length=256)
+
+
+class InspectorCandidateImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[InspectorCandidateImportItem] = Field(min_length=1, max_length=500)
+    batch_id: str | None = Field(default=None, max_length=128)
+
+
+class InspectorCandidateDecideRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["approve", "skip", "reset"]
+    supersede_id: str | None = Field(default=None, max_length=128)
+
+
+class InspectorCandidateBatchDecideRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    candidate_ids: list[str] = Field(min_length=1, max_length=200)
+    action: Literal["approve", "skip", "reset"]
 
 
 # ---------------------------------------------------------------------------
@@ -766,6 +803,180 @@ def create_inspector_app(
     ) -> dict[str, Any]:
         return diag.explore_world(include_settled=include_settled, limit=limit)
 
+    @app.get("/api/explore/workspaces")
+    async def api_explore_workspaces(
+        _auth: str = Depends(require_inspector_auth),
+        workspace_id: str | None = Query(default=None),
+        kind: str | None = Query(default=None),
+        harness: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        include_superseded: bool = Query(default=False),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            diag.explore_workspaces,
+            workspace_id=workspace_id,
+            kind=kind,
+            harness=harness,
+            q=q,
+            include_superseded=include_superseded,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/api/explore/entities/timeline")
+    async def api_explore_entity_timeline(
+        _auth: str = Depends(require_inspector_auth),
+        entity: str = Query(..., min_length=1, max_length=200),
+        include_evidence: bool = Query(default=True),
+        limit: int = Query(default=100, ge=1, le=300),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            diag.explore_entity_timeline,
+            entity,
+            include_evidence=include_evidence,
+            limit=limit,
+        )
+
+    # ------------------------------------------------------------------
+    # Protected Fact Triage Inbox Routes
+    # ------------------------------------------------------------------
+
+    def _require_triage_owner() -> Any:
+        if not hasattr(svc.owner, "list_fact_candidates"):
+            raise ApiError(
+                503,
+                "triage_unavailable",
+                "Fact triage storage is not available on this OwnerStore instance.",
+            )
+        return svc.owner
+
+    def _get_candidate_for_embed(owner_store: Any, candidate_id: str) -> dict[str, Any] | None:
+        getter = getattr(owner_store, "get_fact_candidate", None) or getattr(
+            owner_store, "get_fact_candidate_raw_for_embed", None
+        )
+        if callable(getter):
+            return getter(candidate_id)
+        return None
+
+    def _candidate_embed_text(cand: dict[str, Any]) -> str:
+        topic = str(cand.get("topic") or "").strip()
+        text = str(cand.get("text") or "").strip()
+        tags = [str(t).strip() for t in (cand.get("tags") or ()) if str(t).strip()]
+        raw_entities = [str(e).strip() for e in (cand.get("entities") or ()) if str(e).strip()]
+        origins = cand.get("entity_origins")
+        if isinstance(origins, dict) and origins:
+            explicit = embedding_labels(raw_entities, origins)
+        else:
+            explicit = raw_entities
+        return " ".join(p for p in (topic, text, " ".join(tags), " ".join(explicit)) if p).strip()
+
+    def _candidate_has_semantic_vector(cand: dict[str, Any]) -> bool:
+        if "has_semantic_vector" in cand:
+            return bool(cand["has_semantic_vector"])
+        return str(cand.get("vector_kind") or "") == "semantic"
+
+    @app.get("/api/triage/candidates")
+    async def api_triage_list_candidates(
+        _auth: str = Depends(require_inspector_auth),
+        status: str = Query(default="pending"),
+        category: str | None = Query(default=None),
+        batch_id: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        include_evidence: bool = Query(default=True),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        owner_store = _require_triage_owner()
+        return await asyncio.to_thread(
+            owner_store.list_fact_candidates,
+            status=status,
+            category=category,
+            batch_id=batch_id,
+            q=q,
+            include_evidence=include_evidence,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.post("/api/triage/candidates/import")
+    async def api_triage_import_candidates(
+        body: InspectorCandidateImportRequest,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        owner_store = _require_triage_owner()
+        raw_items = [item.model_dump(exclude_none=True) for item in body.items]
+        return await asyncio.to_thread(
+            owner_store.import_fact_candidates,
+            raw_items,
+            batch_id=body.batch_id,
+        )
+
+    @app.post("/api/triage/candidates/batch-decide")
+    async def api_triage_batch_decide(
+        body: InspectorCandidateBatchDecideRequest,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        owner_store = _require_triage_owner()
+        embeddings_by_id: dict[str, bytes] = {}
+        if body.action == "approve" and svc.embedder is not None:
+            seen_ids: set[str] = set()
+            for raw_cid in body.candidate_ids:
+                cid = str(raw_cid or "").strip()
+                if not cid or cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                cand = await asyncio.to_thread(_get_candidate_for_embed, owner_store, cid)
+                if (
+                    cand is not None
+                    and not _candidate_has_semantic_vector(cand)
+                    and cand.get("status") != "approved"
+                ):
+                    doc_text = _candidate_embed_text(cand)
+                    if doc_text:
+                        emb = await svc.embedder.embed_one(doc_text, task_type="RETRIEVAL_DOCUMENT")
+                        if emb:
+                            embeddings_by_id[cid] = emb
+
+        result = await asyncio.to_thread(
+            owner_store.batch_decide_fact_candidates,
+            body.candidate_ids,
+            action=body.action,
+            embeddings_by_id=embeddings_by_id or None,
+        )
+        svc.retriever.invalidate()
+        return result
+
+    @app.post("/api/triage/candidates/{candidate_id}/decide")
+    async def api_triage_decide_candidate(
+        candidate_id: str,
+        body: InspectorCandidateDecideRequest,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        owner_store = _require_triage_owner()
+        emb: bytes | None = None
+        if body.action == "approve" and svc.embedder is not None:
+            cand = await asyncio.to_thread(_get_candidate_for_embed, owner_store, candidate_id)
+            if (
+                cand is not None
+                and not _candidate_has_semantic_vector(cand)
+                and cand.get("status") != "approved"
+            ):
+                doc_text = _candidate_embed_text(cand)
+                if doc_text:
+                    emb = await svc.embedder.embed_one(doc_text, task_type="RETRIEVAL_DOCUMENT")
+
+        result = await asyncio.to_thread(
+            owner_store.decide_fact_candidate,
+            candidate_id,
+            action=body.action,
+            embedding=emb,
+            supersede_id=body.supersede_id,
+        )
+        svc.retriever.invalidate()
+        return result
+
     # ------------------------------------------------------------------
     # Benchmark & Safe Admin Operations
     # ------------------------------------------------------------------
@@ -797,9 +1008,48 @@ def create_inspector_app(
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
         limit = body.limit if body is not None else 32
-        updated = await svc.workers.run_backfill_pass(limit=limit)
-        remaining = len(svc.owner.select_backfill_candidates(limit=100))
-        return {"action": "backfill", "updated": updated, "remaining": remaining}
+        owner_updated = int(await svc.workers.run_backfill_pass(limit=limit))
+        sessions_updated = 0
+        if hasattr(svc.workers, "run_session_backfill_pass"):
+            sessions_updated = int(await svc.workers.run_session_backfill_pass(limit=limit))
+        workspaces_updated = 0
+        if hasattr(svc.workers, "run_workspace_backfill_pass"):
+            workspaces_updated = int(await svc.workers.run_workspace_backfill_pass(limit=limit))
+
+        if owner_updated > 0:
+            svc.retriever.invalidate()
+
+        owner_remaining = len(svc.owner.select_backfill_candidates(limit=100))
+        sessions_remaining = (
+            len(svc.sessions.list_backfill_chronicles(limit=100))
+            if hasattr(svc.sessions, "list_backfill_chronicles")
+            else 0
+        )
+        workspaces_remaining = (
+            len(svc.workspaces.list_backfill_entries(limit=100))
+            if hasattr(svc.workspaces, "list_backfill_entries")
+            else 0
+        )
+        total_updated = owner_updated + sessions_updated + workspaces_updated
+        total_remaining = owner_remaining + sessions_remaining + workspaces_remaining
+        return {
+            "action": "backfill",
+            "updated": total_updated,
+            "by_zone": {
+                "owner": owner_updated,
+                "sessions": sessions_updated,
+                "workspaces": workspaces_updated,
+            },
+            "owner_updated": owner_updated,
+            "sessions_updated": sessions_updated,
+            "workspaces_updated": workspaces_updated,
+            "remaining": total_remaining,
+            "remaining_by_zone": {
+                "owner": owner_remaining,
+                "sessions": sessions_remaining,
+                "workspaces": workspaces_remaining,
+            },
+        }
 
     @app.post("/api/actions/export")
     async def api_action_export(
