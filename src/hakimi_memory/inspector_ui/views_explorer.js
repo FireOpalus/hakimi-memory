@@ -26,13 +26,7 @@ import {
 import { renderEgoGraph } from "./charts.js";
 
 const EXPLORER_PREFS_KEY = "hakimi.inspector.explorer.v1";
-import { EXPLORER_SUBTABS as ROUTER_SUBTABS } from "./router.js";
-const VALID_SUBTABS = Object.freeze([
-  ...ROUTER_SUBTABS.filter((t) => EPISODES || t !== "episodes"),
-  "workspaces",
-  "timeline",
-  "triage",
-]);
+import { EXPLORER_SUBTABS as VALID_SUBTABS } from "./router.js";
 const VALID_WORKSPACE_KINDS = [
   "",
   "decision",

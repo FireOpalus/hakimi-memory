@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import subprocess
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -913,9 +914,93 @@ def test_inspector_ui_shell_episodes_hide_and_zero_xss_audit(
         r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\s*=|"
         r"\binsertAdjacentHTML\s*\(|\bdocument\.write\s*\(|\beval\s*\("
     )
-    for js_name in ("app.js", "views_overview_checkup.js", "views_explorer.js"):
+    for js_name in ("app.js", "router.js", "views_overview_checkup.js", "views_explorer.js"):
         src = (ui_dir / js_name).read_text(encoding="utf-8")
         assert not forbidden_dom_sinks.search(src), f"Unsafe HTML/eval sink found in {js_name}!"
+
+
+def test_router_js_hash_and_evidence_drawer_roundtrip_for_v2_subtabs() -> None:
+    router_url = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "hakimi_memory"
+        / "inspector_ui"
+        / "router.js"
+    ).as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+
+const listeners = new Map();
+globalThis.window = {{
+  location: {{ hash: "#/explorer/triage?ev=mem_ev_42" }},
+  history: {{
+    replaceState(_state, _title, url) {{
+      globalThis.window.location.hash = url;
+    }},
+  }},
+  addEventListener(type, fn) {{
+    listeners.set(type, fn);
+  }},
+  removeEventListener(type) {{
+    listeners.delete(type);
+  }},
+}};
+globalThis.document = {{ documentElement: {{ dataset: {{ episodes: "off" }} }} }};
+
+const mod = await import({router_url!r});
+const {{ EXPLORER_SUBTABS, parseHash, serializeRoute, createRouter }} = mod;
+
+assert.equal(EXPLORER_SUBTABS.includes("episodes"), false);
+for (const subtab of ["workspaces", "timeline", "triage"]) {{
+  assert.equal(EXPLORER_SUBTABS.includes(subtab), true);
+  const plainHash = `#/explorer/${{subtab}}`;
+  assert.deepEqual(parseHash(plainHash), {{ view: "explorer", subtab }});
+  assert.equal(serializeRoute({{ view: "explorer", subtab }}), plainHash);
+
+  const evHash = `#/explorer/${{subtab}}?ev=mem_ev_99`;
+  assert.deepEqual(parseHash(evHash), {{ view: "explorer", subtab, ev: "mem_ev_99" }});
+  assert.equal(serializeRoute({{ view: "explorer", subtab, ev: "mem_ev_99" }}), evHash);
+}}
+
+// Legacy episodes hash falls back safely when episodes are off
+assert.deepEqual(parseHash("#/explorer/episodes"), {{ view: "graph" }});
+
+// Router lifecycle: deep-link -> close evidence drawer -> stays on triage/timeline/workspaces
+const seenRoutes = [];
+const router = createRouter({{
+  onRoute: (r) => seenRoutes.push(r),
+}});
+const initial = router.start();
+assert.deepEqual(initial, {{ view: "explorer", subtab: "triage", ev: "mem_ev_42" }});
+
+// Closing Evidence Drawer replaces route without ev, keeping subtab === "triage"
+const afterDrawerClose = router.replace({{ view: "explorer", subtab: "triage" }});
+assert.equal(afterDrawerClose, "#/explorer/triage");
+assert.deepEqual(router.current(), {{ view: "explorer", subtab: "triage" }});
+
+// Navigating to timeline + opening Evidence Drawer + closing Evidence Drawer
+router.push({{ view: "explorer", subtab: "timeline" }});
+assert.equal(globalThis.window.location.hash, "#/explorer/timeline");
+listeners.get("hashchange")?.();
+router.replace({{ view: "explorer", subtab: "timeline", ev: "mem_ev_77" }});
+assert.equal(globalThis.window.location.hash, "#/explorer/timeline?ev=mem_ev_77");
+router.replace({{ view: "explorer", subtab: "timeline" }});
+assert.equal(globalThis.window.location.hash, "#/explorer/timeline");
+assert.deepEqual(router.current(), {{ view: "explorer", subtab: "timeline" }});
+
+// Navigating via external hashchange to workspaces
+globalThis.window.location.hash = "#/explorer/workspaces?ev=mem_ev_88";
+listeners.get("hashchange")?.();
+assert.deepEqual(seenRoutes.at(-1), {{ view: "explorer", subtab: "workspaces", ev: "mem_ev_88" }});
+router.stop();
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node router test failed:\\n{proc.stderr}\\n{proc.stdout}"
 
 
 def test_diagnostics_delegation_contracts_and_fail_closed_503(
