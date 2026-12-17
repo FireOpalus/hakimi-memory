@@ -17,9 +17,13 @@ from typing import Any
 
 CLIENT_VERSION = "2.0.0"
 DEFAULT_LAN_URL = "http://192.168.50.116:12150"
+DEFAULT_MESH_URL = "http://100.64.0.1:12150"
 DEFAULT_HTTPS_URL = "https://memory.boiser-tech.cloud"
+DEFAULT_SSH_REMOTE_HOST = "DX4600-remote"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 DEFAULT_IGNORE_EXACT = ("test", "测试", "ping", "test connection")
+RAMDISK_MNT_REL = Path(".gemini/antigravity/.ramdisk_mnt")
+RAMDISK_SUBDIR_NAME = "hakimi_memory"
 
 SOURCE_BADGES: dict[str, str] = {
     "antigravity_mac": "[AGY]",
@@ -126,12 +130,20 @@ def _normalize_mode(value: Any) -> str | None:
     return None
 
 
+def _resolve_home_dir(env: Mapping[str, str] | None = None) -> Path:
+    if env is not None:
+        raw_home = (env.get("HOME") or "").strip()
+        if raw_home:
+            return Path(raw_home).expanduser().resolve()
+    return Path.home().expanduser().resolve()
+
+
 def default_cache_dir(env: Mapping[str, str] | None = None) -> Path:
     active_env = os.environ if env is None else env
     raw = (active_env.get("HAKIMI_MEMORY_CACHE_DIR") or "").strip()
     if raw:
         return Path(raw).expanduser().resolve()
-    return (Path.home() / ".hakimi-memory").expanduser().resolve()
+    return (_resolve_home_dir(env) / ".hakimi-memory").resolve()
 
 
 def default_unified_config_path(env: Mapping[str, str] | None = None) -> Path:
@@ -229,10 +241,12 @@ class ClientConfig:
     lan_url: str = DEFAULT_LAN_URL
     mesh_url: str = ""
     https_url: str = DEFAULT_HTTPS_URL
+    ssh_remote_host: str = ""
     token: str = ""
     token_env: str = "HAKIMI_MEMORY_TOKEN"
     token_file: str = ""
     cache_dir: Path = field(default_factory=default_cache_dir)
+    ramdisk_dir: Path | None = None
     probe_timeout_ms: int = 150
     https_probe_timeout_ms: int = 2000
     route_cache_ttl_seconds: float = 60.0
@@ -276,6 +290,8 @@ class ClientConfig:
 
     def endpoints_fingerprint(self) -> str:
         raw = f"{self.lan_url.rstrip('/')}|{self.mesh_url.rstrip('/')}|{self.https_url.rstrip('/')}"
+        if self.ssh_remote_host.strip():
+            raw = f"{raw}|{self.ssh_remote_host.strip()}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     def to_safe_dict(self) -> dict[str, Any]:
@@ -287,9 +303,11 @@ class ClientConfig:
                 "lan": self.lan_url,
                 "mesh": self.mesh_url,
                 "https": self.https_url,
+                "ssh_remote": self.ssh_remote_host,
             },
             "token_configured": bool(self.resolve_token()),
             "cache_dir": str(self.cache_dir),
+            "ramdisk_dir": str(self.ramdisk_dir) if self.ramdisk_dir is not None else None,
             "probe_timeout_ms": self.probe_timeout_ms,
             "https_probe_timeout_ms": self.https_probe_timeout_ms,
             "route_cache_ttl_seconds": self.route_cache_ttl_seconds,
@@ -309,6 +327,8 @@ class ClientConfig:
         env: Mapping[str, str] | None = None,
     ) -> ClientConfig:
         active_env = os.environ if env is None else env
+        home_dir = _resolve_home_dir(env)
+        live_default_cache_dir = (home_dir / ".hakimi-memory").resolve()
         path = (
             Path(config_path).expanduser().resolve()
             if config_path is not None
@@ -326,12 +346,29 @@ class ClientConfig:
             else (path.parent if config_path is not None else default_cache_dir(active_env))
         )
 
+        mode = (
+            _normalize_mode(active_env.get("MEMORY_KEEPER_MODE"))
+            or _normalize_mode(data.get("mode"))
+            or "legacy"
+        )
+
+        is_default_live_config = (
+            config_path is None
+            and not (active_env.get("HAKIMI_MEMORY_CONFIG") or "").strip()
+            and cache_dir == live_default_cache_dir
+        )
+
         # Single-URL override (e.g. cloud sandbox or test mock server).
         single_url = (active_env.get("HAKIMI_MEMORY_URL") or "").strip()
         if single_url:
             lan_url = ""
             mesh_url = ""
             https_url = single_url.rstrip("/")
+            ssh_remote_host = (
+                str(active_env.get("HAKIMI_MEMORY_SSH_REMOTE") or "").strip()
+                if "HAKIMI_MEMORY_SSH_REMOTE" in active_env
+                else ""
+            )
         else:
             lan_url = (
                 (
@@ -342,15 +379,21 @@ class ClientConfig:
                 .strip()
                 .rstrip("/")
             )
-            mesh_url = (
-                (
-                    active_env.get("HAKIMI_MEMORY_MESH_URL")
-                    if "HAKIMI_MEMORY_MESH_URL" in active_env
-                    else str(endpoints.get("mesh", data.get("mesh_url", "")))
-                )
-                .strip()
-                .rstrip("/")
-            )
+            if "HAKIMI_MEMORY_MESH_URL" in active_env:
+                mesh_url = str(active_env.get("HAKIMI_MEMORY_MESH_URL") or "").strip().rstrip("/")
+            elif "mesh" in endpoints or "mesh_url" in data:
+                raw_mesh = endpoints.get("mesh") if "mesh" in endpoints else data.get("mesh_url")
+                if raw_mesh is None:
+                    mesh_url = (
+                        DEFAULT_MESH_URL if (mode == "unified" or is_default_live_config) else ""
+                    )
+                else:
+                    mesh_url = str(raw_mesh).strip().rstrip("/")
+            elif mode == "unified":
+                mesh_url = DEFAULT_MESH_URL
+            else:
+                mesh_url = ""
+
             https_url = (
                 (
                     active_env.get("HAKIMI_MEMORY_HTTPS_URL")
@@ -360,6 +403,29 @@ class ClientConfig:
                 .strip()
                 .rstrip("/")
             )
+            if "HAKIMI_MEMORY_SSH_REMOTE" in active_env:
+                ssh_remote_host = str(active_env.get("HAKIMI_MEMORY_SSH_REMOTE") or "").strip()
+            else:
+                ssh_remote_host = str(
+                    endpoints.get("ssh_remote", data.get("ssh_remote_host", "")) or ""
+                ).strip()
+
+        ramdisk_dir: Path | None = None
+        if "HAKIMI_RAMDISK_DIR" in active_env:
+            raw_rd = str(active_env.get("HAKIMI_RAMDISK_DIR") or "").strip()
+            if raw_rd:
+                ramdisk_dir = Path(raw_rd).expanduser().resolve()
+        elif "ramdisk_dir" in data and data.get("ramdisk_dir") is not None:
+            raw_rd = str(data.get("ramdisk_dir") or "").strip()
+            if raw_rd:
+                ramdisk_dir = Path(raw_rd).expanduser().resolve()
+        elif (
+            cache_dir == live_default_cache_dir
+            and not (active_env.get("HAKIMI_MEMORY_CACHE_DIR") or "").strip()
+        ):
+            ramdisk_mnt = home_dir / RAMDISK_MNT_REL
+            if ramdisk_mnt.exists() and ramdisk_mnt.is_dir() and not ramdisk_mnt.is_symlink():
+                ramdisk_dir = (ramdisk_mnt / RAMDISK_SUBDIR_NAME).resolve()
 
         probe_ms = _as_int(data.get("probe_timeout_ms"), 150, 20, 5000)
         if active_env.get("HAKIMI_MEMORY_PROBE_TIMEOUT_MS"):
@@ -396,12 +462,6 @@ class ClientConfig:
             else list(DEFAULT_IGNORE_EXACT)
         )
 
-        mode = (
-            _normalize_mode(active_env.get("MEMORY_KEEPER_MODE"))
-            or _normalize_mode(data.get("mode"))
-            or "legacy"
-        )
-
         client_name = (
             (active_env.get("HAKIMI_MEMORY_CLIENT") or "").strip()
             or str(data.get("client_name") or "antigravity_mac").strip()
@@ -418,14 +478,16 @@ class ClientConfig:
             lan_url=lan_url,
             mesh_url=mesh_url,
             https_url=https_url,
+            ssh_remote_host=ssh_remote_host,
             token=token_raw,
             token_env=token_env,
             token_file=token_file,
             cache_dir=cache_dir,
+            ramdisk_dir=ramdisk_dir,
             probe_timeout_ms=probe_ms,
             https_probe_timeout_ms=https_probe_ms,
             route_cache_ttl_seconds=_as_float(
-                data.get("route_cache_ttl_seconds"), 60.0, 1.0, 3600.0
+                data.get("route_cache_ttl_seconds"), 300.0, 1.0, 3600.0
             ),
             offline_cache_ttl_seconds=_as_float(
                 data.get("offline_cache_ttl_seconds"), 15.0, 1.0, 600.0
