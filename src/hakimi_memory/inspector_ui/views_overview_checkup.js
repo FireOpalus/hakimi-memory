@@ -87,6 +87,8 @@ function extractEncryptionAudit(report) {
   if (!Number.isFinite(verified) && !Number.isFinite(nonFernet)) return null;
   const sessChecked = Number(m.session_dbs_checked);
   const sessFailed = Number(m.session_dbs_failed);
+  const wsChecked = Number(m.workspace_dbs_checked);
+  const wsFailed = Number(m.workspace_dbs_failed);
   return {
     generated_at: report.generated_at || null,
     status: sec.status || null,
@@ -94,6 +96,8 @@ function extractEncryptionAudit(report) {
     non_fernet_blobs: Number.isFinite(nonFernet) ? nonFernet : null,
     session_dbs_checked: Number.isFinite(sessChecked) ? sessChecked : null,
     session_dbs_failed: Number.isFinite(sessFailed) ? sessFailed : null,
+    workspace_dbs_checked: Number.isFinite(wsChecked) ? wsChecked : null,
+    workspace_dbs_failed: Number.isFinite(wsFailed) ? wsFailed : null,
   };
 }
 
@@ -374,6 +378,8 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
     const ownerDb = storage.owner || {};
     const worldDb = storage.world || {};
     const sessDb = storage.sessions || {};
+    const wsDb =
+      storage.workspaces && typeof storage.workspaces === "object" ? storage.workspaces : null;
 
     auditSummarySlot = el("div", { className: "storage-audit-strip mt-3" });
     renderEncryptionAuditStrip(auditSummarySlot, latestEncryptionAudit);
@@ -417,7 +423,17 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
               el("td", { className: "mono", text: formatBytes(sessDb.db_bytes) }),
               el("td", { className: "mono text-xs muted", text: `${formatBytes(sessDb.wal_bytes)} / ${formatBytes(sessDb.shm_bytes)}` }),
               el("td", null, sessionsEncryptionBadge(sessDb))
-            )
+            ),
+            wsDb
+              ? el(
+                  "tr",
+                  null,
+                  el("td", null, el("span", { className: "mono", text: `Workspaces (V2) · workspaces (${formatInt(wsDb.count)} 库)` })),
+                  el("td", { className: "mono", text: formatBytes(wsDb.db_bytes) }),
+                  el("td", { className: "mono text-xs muted", text: `${formatBytes(wsDb.wal_bytes)} / ${formatBytes(wsDb.shm_bytes)}` }),
+                  el("td", null, sessionsEncryptionBadge(wsDb))
+                )
+              : null
           )
         )
       ),
@@ -432,7 +448,7 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
       el(
         "div",
         { className: "section-header" },
-        el("h4", { className: "section-title" }, "后台管道 & LLM 路由实时状态", el("span", { className: "section-subtitle", text: "Workers, Hermes & Vertex AI" })),
+        el("h4", { className: "section-title" }, "后台管道 & LLM 路由实时状态", el("span", { className: "section-subtitle", text: "Workers & model routing" })),
         badge(
           pipeline.background_workers_enabled ? "Background Workers 运行中" : "Workers 未启用 (Standalone)",
           pipeline.background_workers_enabled ? "badge-ok" : "badge-info"
@@ -445,26 +461,33 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
         miniStat("Archive 队列深度", formatInt(pipeline.archive_queue_depth), `待归档批次: ${formatInt(owner.archive_pending_count)}`),
         miniStat(
           router.hermes_configured ? "Hermes 主路由" : "Hermes 可选主路由",
-          router.hermes_configured ? (router.hermes_healthy ? "Healthy" : "Degraded") : "未启用 (直连 Vertex)",
+          router.hermes_configured ? (router.hermes_healthy ? "Healthy" : "Degraded") : "未启用",
           router.hermes_configured
             ? `${router.hermes_model || "hermes"}${router.hermes_reasoning_effort ? `/${router.hermes_reasoning_effort}` : ""} · Z2 ${formatInt(router.primary_calls)} / Z1 ${formatInt(router.isolated_calls)} / Failover ${formatInt(router.failover_count)}`
             : `Primary ${formatInt(router.primary_calls)} / Failover ${formatInt(router.failover_count)}`
         ),
         miniStat(
-          router.hermes_configured ? "Vertex 回退路由" : "Vertex 主力路由",
-          router.fallback_backend || "vertex",
-          `Fallback ${formatInt(router.fallback_calls)} · Z1隔离=${
-            router.zone1_isolated_hermes
-              ? router.zone1_isolated_healthy
-                ? `ON (${router.zone1_isolated_model || "hermes"}${router.zone1_isolated_reasoning_effort ? `/${router.zone1_isolated_reasoning_effort}` : ""})`
-                : "Degraded"
-              : "OFF"
-          }`
+          router.hermes_configured ? "私人区备用生成" : "私人区生成",
+          router.agy_cli
+            ? (router.agy_cli.busy ? "AGY CLI 处理中" : "AGY CLI 按需唤醒")
+            : router.fallback_backend || "Vertex",
+          router.agy_cli
+            ? `${formatInt(router.agy_cli.busy)} 忙 · ${formatInt(router.agy_cli.pending)} 等待 · 成功 ${formatInt(router.agy_cli.successes)} · 失败 ${formatInt(router.agy_cli.failures)}`
+            : `私人区备用调用 ${formatInt(router.owner_fallback_calls ?? router.fallback_calls)} 次`
         )
       ),
       el(
         "div",
         { className: "flex flex-wrap items-center gap-3 text-xs secondary mb-3" },
+        el("span", { text: `私人区备用 ${router.fallback_backend || "Vertex"}` }),
+        el("span", { text: `群聊备用 ${router.zone1_fallback_backend || "Vertex"} · ${formatInt(router.session_fallback_calls || 0)} 次` }),
+        el("span", { text: router.zone1_isolated_hermes
+          ? `群聊隔离主路由 ${router.zone1_isolated_model} · ${router.zone1_isolated_healthy ? "可用" : "冷却中"}`
+          : "群聊使用备用路由" }),
+        router.last_primary_error ? el("span", { text: router.last_primary_error === "hermes_monthly_allowance"
+          ? "上次私人区主路由错误 · 第三方应用月度额度已用尽"
+          : `上次私人区主路由错误 · ${router.last_primary_error}` }) : null,
+        router.agy_cli?.last_error ? el("span", { text: `上次 AGY 错误 · ${router.agy_cli.last_error}` }) : null,
         el("span", { text: `最近导出 Markdown: ${formatTimestamp(pipeline.last_export_at)}` }),
         el("span", { text: `最近本地备份校验 ${formatTimestamp(pipeline.last_backup_at)}` }),
         el("span", { text: `最近 Drive 备份上传 ${formatTimestamp(pipeline.last_backup_upload_at)}` }),
@@ -765,6 +788,15 @@ function renderEncryptionAuditStrip(slot, audit) {
       badge(
         `会话库完整性: ${formatInt(audit.session_dbs_checked)} 库 (${failed > 0 ? `${formatInt(failed)} 异常` : "正常"})`,
         failed > 0 ? "badge-error badge-mono" : "badge-mono"
+      )
+    );
+  }
+  if (audit.workspace_dbs_checked !== null && audit.workspace_dbs_checked !== undefined) {
+    const wsFailed = audit.workspace_dbs_failed ?? 0;
+    slot.appendChild(
+      badge(
+        `工作区库完整性: ${formatInt(audit.workspace_dbs_checked)} 库 (${wsFailed > 0 ? `${formatInt(wsFailed)} 异常` : "正常"})`,
+        wsFailed > 0 ? "badge-error badge-mono" : "badge-mono"
       )
     );
   }

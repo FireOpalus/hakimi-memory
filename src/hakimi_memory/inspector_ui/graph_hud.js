@@ -9,6 +9,7 @@ import { renderScoreBreakdownBar } from "./charts.js";
 import { createConversationController } from "./conversations.js";
 import { createDialogueController } from "./dialogues.js";
 import { createEpisodeController } from "./episode_threads.js";
+import { createTopicHud } from "./topic_hud.js";
 import {
   EPISODES,
   RECALL_LAYERS,
@@ -139,6 +140,10 @@ export function createGraphHudController({
   let activeLens = "all"; // "all" | "kg" | "issues"
   let xrayActive = false;
   let graphScale = { ...DEFAULT_GRAPH_SCALE };
+  let useTopics = false;
+  let loadingTopics = false;
+  let orbitLoading = false;
+  const topicHud = createTopicHud(graph, chooseTopics);
   let scaleReloadTimer = null;
   const constellationReq = createLatestRequest();
   let lastSearchQuery = "";
@@ -237,7 +242,7 @@ export function createGraphHudController({
       const xray = Boolean(parsed.xray);
       const scale = sanitizeGraphScale(parsed.scale);
 
-      return { visibleKinds: kinds, lens, railCollapsed, xray, scale };
+      return { visibleKinds: kinds, lens, railCollapsed, xray, scale, topics: parsed.topics === true };
     } catch {
       return null;
     }
@@ -249,6 +254,7 @@ export function createGraphHudController({
       const storedLens = VALID_LENSES.includes(activeLens) ? activeLens : "all";
       const payload = {
         conversationLayer: true,
+        topics: useTopics,
         visibleKinds: ALL_KINDS.filter((k) => visibleKinds.has(k)),
         lens: storedLens,
         railCollapsed: Boolean(leftRail && leftRail.classList.contains("collapsed")),
@@ -285,6 +291,8 @@ export function createGraphHudController({
       graphScale = sanitizeGraphScale(prefs.scale);
     }
 
+    const layout = new URLSearchParams(window.location.search).get("layout");
+    useTopics = layout === "topics" || (layout !== "orbit" && Boolean(prefs?.topics));
     setRailCollapsed(prefs?.railCollapsed ?? true);
     syncScaleControls();
     syncLensButtons();
@@ -437,8 +445,9 @@ export function createGraphHudController({
       }
     }
     left = dialogues.layout({ top, right, bottom, left });
-    graph.setViewportInsets({ top, right, bottom, left });
-    return { top, right, bottom, left };
+    const mapTop = topicHud.inset({ top, left, right }, xrayBanner);
+    graph.setViewportInsets({ top: mapTop, right, bottom, left });
+    return { top: mapTop, right, bottom, left };
   }
 
   function syncLayout() {
@@ -456,6 +465,7 @@ export function createGraphHudController({
     if (inspectorEl) hudResizeObserver.observe(inspectorEl);
     if (hudTopbar) hudResizeObserver.observe(hudTopbar);
     if (leftRail) hudResizeObserver.observe(leftRail);
+    if (xrayBanner) hudResizeObserver.observe(xrayBanner);
   }
   window.addEventListener("resize", () => {
     syncViewportInsets();
@@ -470,6 +480,7 @@ export function createGraphHudController({
 
   graph.callbacks.onNodeSelect = (node) => {
     eventReq.cancel();
+    if (graph.atlas.focus) updateGraphStats();
     openNodeInspector(node);
   };
 
@@ -508,6 +519,60 @@ export function createGraphHudController({
 
   /* ---------- Loading Constellation Data ---------- */
 
+  function rememberLayout() {
+    saveHudPrefs();
+    const url = new URL(window.location.href);
+    const layout = useTopics ? "topics" : "orbit";
+    // Preserve hash routing and keep an explicit deep link in sync on refresh.
+    if (url.searchParams.has("layout") && url.searchParams.get("layout") !== layout) {
+      url.searchParams.set("layout", layout);
+      window.history.replaceState(window.history.state, "", url);
+    }
+  }
+
+  function showScaleStatus(data) {
+    if (!scaleStatus) return;
+    const count = data.nodes?.length || 0;
+    const limited = Object.values(data.truncated || {}).some(Boolean);
+    scaleStatus.textContent = `已载入 ${count.toLocaleString()} 个节点${limited ? " · 部分图层限量" : ""}`;
+  }
+
+  function chooseTopics(enabled, key = null) {
+    if (enabled && loadingTopics) return;
+    if (loadingTopics) {
+      constellationReq.cancel();
+      loadingTopics = false;
+      topicHud.busy(false);
+      if (!constellationData) {
+        useTopics = false;
+        load({ preservePositions: false });
+        return;
+      }
+      showScaleStatus(constellationData);
+    }
+    useTopics = enabled;
+    if (enabled && (!constellationData?.topic_map || orbitLoading)) {
+      load({ preservePositions: true, silent: true });
+      return;
+    }
+    if (enabled && !graph.atlas.index) {
+      useTopics = false;
+      showToast("当前窗口没有可用于分组的有效事实向量", "info");
+      return;
+    }
+    if (graph.atlas.enabled === enabled && (graph.atlas.focus?.key || null) === key) return;
+    graph.clearSelection();
+    closeNodeInspector();
+    hideTooltip();
+    if (key) clearSpotlight();
+    graph.setTopicView(enabled, key);
+    updateGraphStats();
+    renderTimelineDensity();
+    syncViewportInsets();
+    graph.fitToView(false);
+    rememberLayout();
+  }
+
   async function load({ preservePositions = true, silent = false } = {}) {
     const req = constellationReq.begin();
     const scaleParams = sanitizeGraphScale(graphScale);
@@ -515,6 +580,10 @@ export function createGraphHudController({
       include_superseded: String(scaleParams.include_superseded),
       compact_events: "true",
     };
+    loadingTopics = useTopics && !graph.atlas.enabled;
+    orbitLoading = !useTopics;
+    if (useTopics) query.include_topics = "true";
+    topicHud.busy(loadingTopics);
     if (scaleParams.mode === "custom") {
       for (const key of SCALE_KEYS) {
         if (scaleParams[key]) query[key] = scaleParams[key];
@@ -529,15 +598,20 @@ export function createGraphHudController({
       if (req.isStale()) return null;
       constellationData = data;
       syncViewportInsets();
-      graph.setData(data, { preservePositions });
+      graph.setData(data, { preservePositions, topics: useTopics });
+      if (useTopics && !graph.atlas.enabled) {
+        useTopics = false;
+        showToast("当前窗口没有可用于分组的有效事实向量，已显示星轨", "info");
+      }
+      loadingTopics = false;
+      orbitLoading = false;
+      topicHud.busy(false);
+      rememberLayout();
       conversations.update(data.conversations, asOfTs);
       episodes.update(data.episode_threads, asOfTs);
       dialogues.update(data.dialogue_turns, asOfTs);
       const totalNodes = Array.isArray(data?.nodes) ? data.nodes.length : 0;
-      if (scaleStatus) {
-        const limited = Object.values(data.truncated || {}).some(Boolean);
-        scaleStatus.textContent = `已载入 ${totalNodes.toLocaleString()} 个节点${limited ? " · 部分图层限量" : ""}`;
-      }
+      showScaleStatus(data);
       if (totalNodes === 0) {
         showGraphEmptyCard();
       } else {
@@ -577,6 +651,10 @@ export function createGraphHudController({
       return data;
     } catch (err) {
       if (req.isStale() || isAbortError(err)) return null;
+      loadingTopics = false;
+      orbitLoading = false;
+      useTopics = graph.atlas.enabled;
+      topicHud.busy(false);
       if (scaleStatus) scaleStatus.textContent = "加载失败，请刷新重试";
       showToast(`星图加载失败：${err.message}`, "error");
       showGraphErrorCard(err?.message);
@@ -586,6 +664,7 @@ export function createGraphHudController({
 
   function updateGraphStats() {
     if (!constellationData) return;
+    topicHud.update();
     const vis = graph.getVisibleCounts();
     if (graphStatPill) {
       graphStatPill.textContent = `${vis.nodes} 节点 · ${vis.edges} 连线`;
@@ -960,6 +1039,7 @@ export function createGraphHudController({
       clearSpotlight();
       return;
     }
+    if (graph.atlas.focus) chooseTopics(true);
     if (spotlightClearBtn) spotlightClearBtn.hidden = false;
 
     const mySeq = ++searchSeq;
@@ -1295,6 +1375,7 @@ export function createGraphHudController({
     if (inspectorTitle) inspectorTitle.textContent = "";
     if (inspectorBadges) clear(inspectorBadges);
     clear(inspectorBody);
+    if (graph.atlas.focus) updateGraphStats();
     syncViewportInsets();
     if (typeof onNodeSelectionChange === "function") {
       onNodeSelectionChange(null);
@@ -1379,6 +1460,8 @@ export function createGraphHudController({
 
     inspectorEl.hidden = false;
     const reading = episodes.render(node) || conversations.render(node);
+    topicHud.badges(node, inspectorBadges);
+    if (graph.atlas.focus) updateGraphStats();
     if (reading || partialEpisode(node)) {
       if (!reading) {
         inspectorBody.append(el("p", { className: "et-note",
@@ -1770,7 +1853,11 @@ export function createGraphHudController({
       if (!peer || !graph.isNodeVisible(peer)) continue;
       seen.add(peerId);
       let relation = e.relation || e.kind;
-      if (e.kind === "next_turn") relation = e.target === nodeId ? "上一轮" : "下一轮";
+      if (e.kind === "next_turn") {
+        const prev = e.target === nodeId;
+        relation = e.meta?.archived ? (prev ? "前次存档" : "后续存档") : (prev ? "上一轮" : "下一轮");
+      }
+      if (e.kind === "reply_version") relation = e.target === nodeId ? "同轮最新回复" : "同轮较早回复";
       if (e.kind === "followup") {
         const prev = e.target === nodeId;
         relation = e.meta?.archived ? (prev ? "前次存档" : "后续存档") : (prev ? "上轮对话" : "后续对话");
@@ -1848,6 +1935,7 @@ export function createGraphHudController({
       renderLayerFilters();
       updateGraphStats();
     }
+    if (graph.atlas.focus && !graph.atlas.contains(nodeId)) chooseTopics(true);
     graph.selectNode(nodeId, { fly: true });
   }
 
@@ -1890,6 +1978,11 @@ export function createGraphHudController({
     // transcript is cancelled by changing or closing the node inspector.
     cancelPendingEvent: () => eventReq.cancel(),
     closeDialogueBrowser: () => dialogues.closeBrowser(true),
+    closeTopic() {
+      if (currentNode || !graph.atlas.focus) return false;
+      chooseTopics(true);
+      return true;
+    },
     focusFactById,
     closeNodeInspector,
     clearSpotlight,
@@ -1917,6 +2010,9 @@ export function createGraphHudController({
       clearSpotlight();
       clear(spotlightTrayBody);
       graph.setData({ nodes: [], edges: [] }, { preservePositions: false });
+      loadingTopics = false;
+      orbitLoading = false;
+      topicHud.reset();
       graph.setAsOfTimestamp(null);
       xrayActive = false;
       asOfTs = null;

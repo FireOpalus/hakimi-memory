@@ -9,22 +9,34 @@ const PAGE = 16;
 
 export function conversationIndex(paths, cutoff = null) {
   const all = new Map(), byTurn = new Map();
+  let turnCount = 0;
   for (const path of paths || []) {
     const turns = [];
     let previous = false, latest = -Infinity;
     for (const t of path.turns) {
-      if (cutoff !== null && t.created_at > cutoff) { previous = false; continue; }
-      turns.push({ ...t, linked: previous && t.linked });
-      latest = Math.max(latest, t.created_at);
-      previous = true;
+      const earlier = (t.earlier_replies || []).filter(r => cutoff === null || r.created_at <= cutoff);
+      const visible = cutoff === null || t.created_at <= cutoff;
+      const current = visible ? t : earlier.pop();
+      if (!current) { previous = false; continue; }
+      const partial = !visible || Boolean(t.partial);
+      turns.push({ id: current.id, created_at: current.created_at, step: t.step, partial,
+        segment_start: t.segment_start, archive_only: Boolean(t.archive_only),
+        earlier_replies: earlier, linked: !partial && previous && t.linked });
+      latest = Math.max(latest, current.created_at);
+      previous = !partial;
     }
     if (!turns.length) continue;
     const item = { ...path, turns, latest };
     all.set(path.id, item);
-    turns.forEach((t, i) => byTurn.set(t.id, { path: item, i }));
+    turnCount += turns.length;
+    turns.forEach((t, i) => {
+      const position = { path: item, i };
+      byTurn.set(t.id, position);
+      for (const reply of t.earlier_replies) byTurn.set(reply.id, position);
+    });
   }
   const sorted = [...all.values()].sort((a, b) => b.latest - a.latest || b.turns.length - a.turns.length);
-  return { all, byTurn, sorted };
+  return { all, byTurn, sorted, turnCount };
 }
 
 export function createConversationController({ graph, select, api, detailReq, body, title, badges }) {
@@ -34,6 +46,7 @@ export function createConversationController({ graph, select, api, detailReq, bo
   const heading = path => snippet(path.turns[0]) || path.source_badge + " · " + stamp(path.turns[0].created_at);
 
   function reset() {
+    if (expanded && graph.episodeFocus?.raw) detailReq.cancel();
     anchor = expanded = null;
     whole = false;
     if (graph.episodeFocus?.raw) graph.setEpisodeFocus(null);
@@ -41,14 +54,21 @@ export function createConversationController({ graph, select, api, detailReq, bo
 
   function update(paths, cutoff) {
     index = conversationIndex(paths, cutoff);
-    if (!index.byTurn.has(anchor)) reset();
-    if (!index.byTurn.has(expanded)) expanded = null;
+    if (expanded && index.byTurn.has(expanded)) {
+      const { path, i } = index.byTurn.get(expanded);
+      anchor = path.turns[i].id;
+    } else if (!index.byTurn.has(anchor)) {
+      reset();
+    } else if (expanded) {
+      if (graph.episodeFocus?.raw) detailReq.cancel();
+      expanded = null;
+    }
   }
 
-  function open(path, i = 0, expand = false) {
+  function open(path, i = 0, expand = false, replyId = null) {
     if (index.byTurn.get(anchor)?.path !== path) whole = false;
     anchor = path.turns[i].id;
-    expanded = expand ? anchor : null;
+    expanded = expand ? replyId || anchor : null;
     select(hub(path.id));
     const target = body.querySelector(".ct-reader [aria-expanded=true]") || body.querySelector(".ct-reader .et-turn");
     target?.focus({ preventScroll: true });
@@ -83,7 +103,7 @@ export function createConversationController({ graph, select, api, detailReq, bo
       ));
       n++;
     }
-    count.textContent = needle ? `${n} / ${index.all.size} 个会话` : `${n} 个会话 · ${index.byTurn.size} 轮`;
+    count.textContent = needle ? `${n} / ${index.all.size} 个会话` : `${n} 个会话 · ${index.turnCount} 轮`;
     list.replaceChildren(n ? rows : el("div", { className: "dialogue-empty", text: "没有匹配的会话" }));
     list.scrollTop = 0;
   }
@@ -97,16 +117,28 @@ export function createConversationController({ graph, select, api, detailReq, bo
 
   function navigation(node) {
     const found = index.byTurn.get(node.raw_id);
-    if (!found) return;
+    if (!found) {
+      if (!node.meta?.conversation_key) {
+        body.append(el("p", { className: "et-note",
+          text: "这条原话还没有可核实的会话归属，仍可单独检索和引用。" }));
+      }
+      return;
+    }
     const { path, i } = found;
     const { turns } = path;
     const bar = el("div", { className: "ct-nav" },
       el("div", { className: "et-head" },
-        nav(`查看会话 · ${i+1}/${turns.length}`, true, () => open(path, i, true), "ct-open"),
-        nav("上一轮", turns[i].linked, () => select(eventNode(turns[i-1].id)), "ct-prev"),
-        nav("下一轮", turns[i+1]?.linked, () => select(eventNode(turns[i+1].id)), "ct-next")
+        nav(`查看会话 · ${i+1}/${turns.length}`, true, () => open(path, i, true, node.raw_id), "ct-open"),
+        nav(turns[i].archive_only ? "前次存档" : "上一轮", turns[i].linked,
+          () => select(eventNode(turns[i-1].id)), "ct-prev"),
+        nav(turns[i].archive_only ? "后续存档" : "下一轮", turns[i+1]?.linked,
+          () => select(eventNode(turns[i+1].id)), "ct-next")
       )
     );
+    if (turns[i].id !== node.raw_id) {
+      bar.append(nav("同一轮的较早回复 · 查看最新回复", true,
+        () => select(eventNode(turns[i].id)), "ct-latest"));
+    }
     if ((i && !turns[i].linked) || (turns[i+1] && !turns[i+1].linked)) {
       bar.append(el("p", { className: "et-note", text: "这里的前后关系不确定，可在会话中分段查看。" }));
     }
@@ -116,6 +148,7 @@ export function createConversationController({ graph, select, api, detailReq, bo
   function reader(path) {
     const turns = path.turns;
     const pos = index.byTurn.get(anchor);
+    if (pos?.path !== path) whole = false;
     const i = pos?.path === path ? pos.i : 0;
     const start = Math.floor(i / PAGE) * PAGE;
     const end = Math.min(turns.length, start + PAGE);
@@ -152,6 +185,10 @@ export function createConversationController({ graph, select, api, detailReq, bo
     if (graph.truncatedEvents) {
       reader.append(el("p", { className: "et-note", text: "这里只显示已加载的原话。将星图规模设为「不限」可查看全部。" }));
     }
+    if (turns.slice(start, end).some(t => t.archive_only)) {
+      reader.append(el("p", { className: "et-note",
+        text: "这页含旧存档，按已保存的用户步骤排列，中间可能有未保存的对话。" }));
+    }
     const timeline = el("ol", { className: "et-timeline", "aria-label": "按顺序阅读原话" });
     reader.append(timeline);
     body.append(reader);
@@ -166,6 +203,9 @@ export function createConversationController({ graph, select, api, detailReq, bo
         const id = eventNode(turns[k].id);
         if (!whole || (k >= start && k < end)) numbers.set(id, String(k+1));
         nodes.add(id);
+        if (turns[k].earlier_replies.some(reply => reply.id === expanded)) {
+          nodes.add(eventNode(expanded));
+        }
       }
       graph.setEpisodeFocus({ raw: true, ids: new Set([path.id]), exclusive: true,
         nodes, numbers, current: expanded ? eventNode(expanded) : null });
@@ -178,8 +218,9 @@ export function createConversationController({ graph, select, api, detailReq, bo
       const split = k > 0 && !t.linked;
       const row = el("li", { className: split ? "ct-break" : "" });
       if (day !== date || split) {
+        const reason = t.segment_start ? "同会话的独立片段" : "前后关系未确认";
         row.append(el("div", { className: "ct-date",
-          text: [day !== date ? date : "", split ? "前后关系未确认" : ""].filter(Boolean).join(" · ") }));
+          text: [day !== date ? date : "", split ? reason : ""].filter(Boolean).join(" · ") }));
         day = date;
       }
       const target = el("div", { className: "et-raw", hidden: true });
@@ -189,13 +230,15 @@ export function createConversationController({ graph, select, api, detailReq, bo
         el("span", { className: "et-meta" },
           el("span", { text: `第 ${k+1} 轮` }),
           el("time", { text: formatTimestamp(t.created_at).slice(11, 16) }),
-          t.step != null ? el("span", { text: `步骤 ${t.step}` }) : null
+          t.step != null ? el("span", { text: `步骤 ${t.step}` }) : null,
+          t.earlier_replies.length ? el("span", { className: "ct-replies",
+            text: `${t.earlier_replies.length + 1} 条回复` }) : null
         ),
         el("span", { className: "et-preview", text: snippet(t) || "读取这轮原话" })
       );
       row.append(button, target);
       timeline.append(row);
-      const toggle = () => {
+      const toggle = (replyId = t.id) => {
         detailReq.cancel();
         const old = timeline.querySelector('[aria-expanded="true"]');
         if (old) {
@@ -204,17 +247,36 @@ export function createConversationController({ graph, select, api, detailReq, bo
           clear(old.nextElementSibling);
         }
         anchor = t.id;
-        expanded = old === button ? null : t.id;
+        expanded = old === button ? null : replyId;
         focus();
         if (expanded === null) return;
         button.setAttribute("aria-expanded", "true");
         target.hidden = false;
-        loadVerbatim(t, target, { api, detailReq, select, current: () => expanded === t.id });
+        const content = el("div", { className: "ct-content" });
+        const show = reply => {
+          expanded = reply.id;
+          focus();
+          loadVerbatim(reply, content, { api, detailReq, select, current: () => expanded === reply.id });
+        };
+        const options = [t, ...t.earlier_replies.slice().reverse()];
+        if (options.length > 1) {
+          const picker = el("select", { className: "ct-picker", "aria-label": `第 ${k+1} 轮的回复` },
+            ...options.map((reply, j) => el("option", {
+              value: String(j), selected: reply.id === replyId,
+              text: j ? `较早回复 ${options.length - j} · 步骤 ${reply.reply_step}` :
+                (t.partial ? "当前可见回复" : "最新回复"),
+            }))
+          );
+          picker.addEventListener("change", () => show(options[picker.selectedIndex]));
+          target.append(picker);
+        }
+        target.append(content);
+        show(options.find(r => r.id === replyId) || t);
         const top = Math.max(body.getBoundingClientRect().top, head.getBoundingClientRect().bottom);
         body.scrollTop += button.getBoundingClientRect().top - top - 6;
       };
-      button.addEventListener("click", toggle);
-      if (expanded === t.id) reveal = toggle;
+      button.addEventListener("click", () => toggle());
+      if (expanded && index.byTurn.get(expanded)?.i === k) reveal = () => toggle(expanded);
     }
     // Wait until later rows contribute their height before scrolling a search hit.
     if (reveal) reveal();
@@ -225,7 +287,10 @@ export function createConversationController({ graph, select, api, detailReq, bo
     if (node.kind === "conversation") {
       const path = index.all.get(node.raw_id);
       if (path) reader(path);
-      else body.append(el("p", { className: "et-note", text: "此时没有可显示的原话。" }));
+      else {
+        reset();
+        body.append(el("p", { className: "et-note", text: "此时没有可显示的原话。" }));
+      }
       return true;
     }
     reset();
@@ -235,7 +300,7 @@ export function createConversationController({ graph, select, api, detailReq, bo
 
   function openEdge(edge) {
     const pair = index.byTurn.get(edge.dstNode.raw_id);
-    if (pair && pair.path.id === edge.meta.conversation_key) open(pair.path, pair.i, true);
+    if (pair && pair.path.id === edge.meta.conversation_key) open(pair.path, pair.i, true, edge.dstNode.raw_id);
   }
 
   return { update, directory, render, reset, openEdge, count: () => index.all.size,

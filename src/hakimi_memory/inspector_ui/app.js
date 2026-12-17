@@ -747,7 +747,7 @@ document.addEventListener("keydown", (ev) => {
     } else if (isMobileLeftRailOpen()) {
       closeMobileLeftRail();
       camLayersBtn?.focus();
-    } else if (graphHud.closeDialogueBrowser()) {
+    } else if (graphHud.closeDialogueBrowser() || graphHud.closeTopic()) {
       ev.preventDefault();
     } else {
       graph.clearSelection();

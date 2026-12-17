@@ -10,6 +10,8 @@
  * ignition with meteor streaks, Checkup X-Ray duplicate arcs, and bi-temporal playback.
  */
 
+import { TopicAtlas } from "./topic_map.js";
+
 const KIND_ORDER = ["entity", "fact", "conversation", "episode", "notebook", "note", "event", "session"];
 
 const FONT_SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif';
@@ -384,7 +386,7 @@ function spatialOrder(x, y, radius) {
 }
 
 function placeConversations(layer, previous, outer) {
-  if (!layer.some(n => n.kind === "conversation")) return;
+  if (!layer.some(n => n.kind === "conversation" || n.meta?.conversation_key)) return;
   const slots = layer.map(n => ({ x: n.homeX, y: n.homeY, orbit: n.orbit,
     order: spatialOrder(n.homeX, n.homeY, outer) })).sort((a, b) => a.order - b.order);
   const key = n => n.kind === "conversation" ? n.raw_id : n.meta?.conversation_key || n.id;
@@ -430,7 +432,7 @@ function seedStarChart(nodes, previous, adjacency, nodeById) {
         let hub;
         for (const id of adjacency.get(n.id) || []) {
           const peer = nodeById.get(id);
-          if (peer.kind === "entity" && (!hub || peer.degree < hub.degree)) hub = peer;
+          if (peer?.kind === "entity" && (!hub || peer.degree < hub.degree)) hub = peer;
         }
         // Prefer the most specific entity. A very common one has no natural
         // direction, so distribute its facts around the whole circle.
@@ -1599,6 +1601,7 @@ export class ConstellationGraph {
 
     this.chartRadius = 0;
     this.fitScale = 1;
+    this.atlas = new TopicAtlas();
 
     // Graph data
     this.nodes = [];
@@ -1966,22 +1969,54 @@ export class ConstellationGraph {
 
   /* ---------- Data Loading & Initial Layout ---------- */
 
-  setData(payload, { preservePositions = true } = {}) {
-    const prevPos = new Map();
-    if (preservePositions) {
-      for (const n of this.nodes) {
-        prevPos.set(n.id, {
-          x: n.x,
-          y: n.y,
-          pinnedPos: n.pinnedPos,
-          fx: n.fx,
-          fy: n.fy,
-          renderAlpha: n.renderAlpha,
-          renderScale: n.renderScale,
-          labelAlpha: n.labelAlpha,
-        });
-      }
+  _positions() {
+    const result = new Map();
+    for (const n of this.nodes) {
+      if (this.atlas.focus && !this.atlas.focus.members.has(n.id)) continue;
+      const { x, y, homeX, homeY, topicHome, pinnedPos, fx, fy, renderAlpha, renderScale, labelAlpha } = n;
+      result.set(n.id, { x, y, homeX, homeY, topicHome, pinnedPos, fx, fy, renderAlpha, renderScale, labelAlpha });
     }
+    return result;
+  }
+
+  _seedLayout(previous) {
+    if (this.atlas.enabled) {
+      this.atlas.place(this, previous, seedStarChart);
+      this.atlas.reveal(this);
+    } else {
+      this.chartRadius = seedStarChart(this.nodes, previous, this.adjacency, this.nodeById);
+    }
+  }
+
+  setTopicView(enabled, key = null) {
+    const atlas = this.atlas;
+    const old = atlas.key;
+    const positions = this._positions();
+    atlas.change(enabled, key);
+    if (atlas.key === old) return;
+    // Pins, the manual arrangement and the physical coordinates are local to
+    // a layout. Switching back restores the other layout, including its pins.
+    atlas.saved.set(old, positions);
+    const previous = atlas.saved.get(atlas.key) || new Map();
+    for (const n of this.nodes) {
+      const pos = previous.get(n.id);
+      n.x = pos?.x ?? 0;
+      n.y = pos?.y ?? 0;
+      n.vx = n.vy = 0;
+      n.pinnedPos = Boolean(pos?.pinnedPos);
+      n.fx = pos?.fx ?? null;
+      n.fy = pos?.fy ?? null;
+    }
+    this._setHovered(null, null, 0, 0);
+    this._seedLayout(previous);
+    this.alpha = previous.size ? 0.03 : 0.35;
+    this.bloomActive = false;
+    if (this.reducedMotion) this._settlePhysicsSync();
+    this.fitToView(false);
+  }
+
+  setData(payload, { preservePositions = true, topics = this.atlas.enabled } = {}) {
+    const prevPos = preservePositions ? this._positions() : new Map();
 
     this.timeRange = payload.time_range || { min_ts: 0, max_ts: 0, now_ts: Date.now() / 1000 };
     if (payload.truncated) this.truncatedEvents = Boolean(payload.truncated.events);
@@ -1992,6 +2027,10 @@ export class ConstellationGraph {
 
     this.nodes = [];
     this.nodeById.clear();
+    if (!preservePositions) {
+      this._setHovered(null, null, 0, 0);
+      this.atlasLabels = [];
+    }
 
     for (const rn of rawNodes) {
       const old = prevPos.get(rn.id);
@@ -2027,6 +2066,7 @@ export class ConstellationGraph {
 
     this.edges = [];
     this.adjacency.clear();
+    this.duplicateNodes = new Set();
     for (const re of rawEdges) {
       const src = this.nodeById.get(re.source);
       const dst = this.nodeById.get(re.target);
@@ -2040,6 +2080,10 @@ export class ConstellationGraph {
         curveSign: edgeSeed > 0.5 ? 1 : -1,
       };
       this.edges.push(edge);
+      if (edge.kind === "duplicate") {
+        this.duplicateNodes.add(edge.source);
+        this.duplicateNodes.add(edge.target);
+      }
       // Session links are a projection, not additional springs or retrieval neighbors.
       if (!edge.xray_only && edge.kind !== "episode_thread") {
         if (!this.adjacency.has(src.id)) this.adjacency.set(src.id, new Set());
@@ -2049,7 +2093,17 @@ export class ConstellationGraph {
       }
     }
 
-    this.chartRadius = seedStarChart(this.nodes, prevPos, this.adjacency, this.nodeById);
+    const oldLayout = this.atlas.key;
+    this.atlas.update(payload.topic_map, this.nodes, topics, preservePositions);
+    if (this.atlas.key !== oldLayout) {
+      if (preservePositions && oldLayout === "orbit") this.atlas.saved.set(oldLayout, new Map(prevPos));
+      prevPos.clear();
+      for (const n of this.nodes) {
+        n.fx = n.fy = null;
+        n.pinnedPos = false;
+      }
+    }
+    this._seedLayout(prevPos);
 
     // Re-sync selected node reference
     if (this.selectedId && !this.nodeById.has(this.selectedId)) {
@@ -2156,6 +2210,11 @@ export class ConstellationGraph {
   }
 
   isNodeInLayer(node) {
+    if (this.atlas?.focus && !this.atlas.contains(node.id)) return false;
+    return this.inBaseLayer(node);
+  }
+
+  inBaseLayer(node) {
     if (!this.visibleKinds.has(node.kind)) return false;
     if (this.onlyIssues) {
       if (node.issues && node.issues.length > 0) return true;
@@ -2167,10 +2226,7 @@ export class ConstellationGraph {
           if (peer?.issues?.length > 0) return true;
         }
       }
-      for (const e of this.edges) {
-        if (e.kind === "duplicate" && (e.source === node.id || e.target === node.id)) return true;
-      }
-      return false;
+      return this.duplicateNodes?.has(node.id) || false;
     }
     return true;
   }
@@ -2190,6 +2246,7 @@ export class ConstellationGraph {
 
   setEpisodeFocus(focus) {
     this.episodeFocus = focus;
+    this.atlas?.reveal(this);
     this._requestRender();
   }
 
@@ -2197,6 +2254,7 @@ export class ConstellationGraph {
 
   setVisibleKinds(kindsSet) {
     this.visibleKinds = new Set(kindsSet);
+    this.atlas?.reveal(this);
     this.reheat(0.32);
   }
 
@@ -2213,6 +2271,7 @@ export class ConstellationGraph {
 
   setAsOfTimestamp(tsOrNull) {
     this.asOfTs = tsOrNull === null || tsOrNull === undefined ? null : Number(tsOrNull);
+    this.atlas?.reveal(this);
     this._requestRender();
   }
 
@@ -2235,11 +2294,18 @@ export class ConstellationGraph {
       n.fx = null;
       n.fy = null;
     }
+    if (this.atlas.enabled) {
+      this._seedLayout(new Map());
+      this.reheat();
+      this.fitToView(false);
+      return;
+    }
     this.setData(
       {
         nodes: this.nodes,
         edges: this.edges,
         time_range: this.timeRange,
+        topic_map: this.atlas.data,
       },
       { preservePositions: false }
     );
@@ -2254,6 +2320,7 @@ export class ConstellationGraph {
     }
     this._setHovered(null, null, 0, 0);
     this.selectedId = nodeId;
+    this.atlas.reveal(this);
     // Show the inspector first so the camera can use its actual dimensions.
     this.callbacks.onNodeSelect?.(node);
     if (fly) this.flyToNode(nodeId);
@@ -2263,6 +2330,7 @@ export class ConstellationGraph {
   clearSelection() {
     this.selectedId = null;
     this.episodeFocus = null;
+    this.atlas?.reveal(this);
     const view = this.returnView;
     this.returnView = null;
     if (view) {
@@ -2457,6 +2525,11 @@ export class ConstellationGraph {
     const safeCenterX = safeLeft + safeW / 2;
     const safeCenterY = safeTop + safeH / 2;
 
+    if (this.atlas?.measure(this)) {
+      this.atlas.place(this, this._positions(), seedStarChart, true);
+      this.alpha = 0.24;
+    }
+
     const visible = this.nodes.filter((n) => this.isNodeVisible(n));
     if (!visible.length) {
       this.cam = { x: safeCenterX, y: safeCenterY, scale: 1 };
@@ -2477,15 +2550,25 @@ export class ConstellationGraph {
     }
     // Keep a complete map exactly concentric with the declination circles.
     // Subsets and user-pinned outliers still fit to their individual bounds.
-    if (visible.length === this.nodes.length && !visible.some(n => n.pinnedPos)) {
+    if (this.atlas?.overview) {
+      const seen = new Set(visible.map(n => n.topicHome));
+      for (const g of this.atlas.index.groups) {
+        if (!seen.has(g.key)) continue;
+        const { x, y, r } = g.place;
+        minX = Math.min(minX, x - r);
+        maxX = Math.max(maxX, x + r);
+        minY = Math.min(minY, y - r);
+        maxY = Math.max(maxY, y + r);
+      }
+    } else if (!this.atlas?.enabled && visible.length === this.nodes.length && !visible.some(n => n.pinnedPos)) {
       const extent = Math.max(this.chartRadius * 1.07, -minX, maxX, -minY, maxY);
       minX = minY = -extent;
       maxX = maxY = extent;
     }
     const spanX = Math.max(120, maxX - minX);
     const spanY = Math.max(120, maxY - minY);
-    const marginX = Math.min(24, Math.floor(safeW * 0.06));
-    const marginY = Math.min(24, Math.floor(safeH * 0.06));
+    const marginX = this.atlas?.overview ? Math.min(44, safeW * 0.09) : Math.min(24, Math.floor(safeW * 0.06));
+    const marginY = this.atlas?.overview ? 30 : Math.min(24, Math.floor(safeH * 0.06));
     const availW = Math.max(60, safeW - marginX * 2);
     const availH = Math.max(60, safeH - marginY * 2);
     const scale = Math.min(availW / spanX, availH / spanY, 1.45);
@@ -2589,7 +2672,7 @@ export class ConstellationGraph {
       fact_link: 155,
       supersedes: 130,
       evidence: 142,
-      next_turn: 70, conversation_start: 84,
+      next_turn: 70, conversation_start: 84, reply_version: 44,
       tag_affinity: 175,
     };
     const stiffByKind = {
@@ -2597,7 +2680,7 @@ export class ConstellationGraph {
       fact_link: 0.032,
       supersedes: 0.038,
       evidence: 0.026,
-      next_turn: 0.05, conversation_start: 0.035,
+      next_turn: 0.05, conversation_start: 0.035, reply_version: 0.028,
       tag_affinity: 0.015,
     };
 
@@ -2607,6 +2690,7 @@ export class ConstellationGraph {
       const src = e.srcNode;
       const dst = e.dstNode;
       if (!activeSet.has(src) || !activeSet.has(dst)) continue;
+      if (this.atlas.enabled && src.topicHome !== dst.topicHome) continue;
       const dx = dst.x - src.x;
       const dy = dst.y - src.y;
       const dist = Math.hypot(dx, dy) || 1;
@@ -3352,12 +3436,15 @@ export class ConstellationGraph {
     drawParallaxStars(ctx, this._parallaxStars, theme, w, h, this.cam.x, this.cam.y, t, reduced);
 
     // 3. World-locked RA/Dec celestial graticule
-    this._drawCelestialGraticule(ctx, pal, theme, w, h);
+    if (this.atlas.overview) this.atlas.draw(ctx, this, isDark);
+    else this._drawCelestialGraticule(ctx, pal, theme, w, h);
 
     // Determine focus set (hover takes preview precedence; otherwise selected; otherwise search)
     const paths = this.episodeFocus;
     const focusId = paths ? this.selectedId : this.hoveredId || this.selectedId;
     const focusNeighbors = paths?.nodes || (focusId ? this.adjacency.get(focusId) : null);
+    const trace = this.selectedId === focusId ? this.atlas.trace : null;
+    const evidence = paths?.raw && paths.current ? this.adjacency.get(paths.current) : null;
     const hasSearch = this.searchHits.size > 0;
     const scaleSqrt = Math.sqrt(clamp(this.cam.scale, 0.55, 1.5));
     const overview = !focusId && !hasSearch && !this.xrayMode;
@@ -3367,7 +3454,8 @@ export class ConstellationGraph {
     const area = Math.max(0, bounds.right - bounds.left) * Math.max(0, bounds.bottom - bounds.top);
     // The fitted view is a quiet map, even for small data sets that fit at high scale.
     const detail = smoothstep(1.1, 2.8, zoom);
-    const labelBudget = overview
+    const focusLabels = this.atlas.focus && overview && this.autoFit;
+    const labelBudget = focusLabels ? clamp(Math.round(area / 95000), 2, 7) : overview
       ? Math.round(area / 52000 * detail)
       : clamp(Math.round(area / 90000), 3, 12);
     // Keep even the smallest evidence dots legible in a phone-sized overview.
@@ -3386,17 +3474,22 @@ export class ConstellationGraph {
       const dst = e.dstNode;
       const isSearchPath = this.searchPathEdges.has(e.id);
       const isThread = e.kind === "episode_thread";
-      const isTurn = e.kind === "next_turn" || e.kind === "conversation_start";
+      const isVersion = e.kind === "reply_version";
+      const isTurn = e.kind === "next_turn" || e.kind === "conversation_start" || isVersion;
       const isFocusEdge = paths
         ? paths.raw
-          ? isTurn && paths.nodes.has(e.source) && paths.nodes.has(e.target)
+          ? (isTurn && paths.nodes.has(e.source) && paths.nodes.has(e.target)) ||
+            (this.atlas.enabled && e.kind === "evidence" && paths.current === e.target)
           : isThread && this.visibleThreadIds(e).some(id => paths.ids.has(id))
-        : focusId !== null && (e.source === focusId || e.target === focusId);
+        : (focusId !== null && (e.source === focusId || e.target === focusId)) ||
+          (isTurn && trace?.has(e.source) && trace.has(e.target));
       if (paths?.exclusive && (isThread || isTurn) && !isFocusEdge) continue;
       if (paths?.raw && e.kind === "followup") continue;
       const isDup = e.kind === "duplicate";
       const isSupersede = e.kind === "supersedes";
       const isFollowup = e.kind === "followup";
+      if (this.atlas.overview && src.topicHome !== dst.topicHome &&
+          !isFocusEdge && !isSearchPath && !isDup) continue;
 
       // LOD: when zoomed out (< 0.5), hide unfocused tag_affinity and evidence base edges
       if (
@@ -3472,8 +3565,8 @@ export class ConstellationGraph {
 
       if (isTurn && !isSearchPath) {
         const hovered = e.id === this.hoveredEdge?.id;
-        stroke = arrowColor = isDark ? "#76dfce" : "#09695e";
-        if (!e.directed) dash = [3 / this.cam.scale, 3 / this.cam.scale];
+        stroke = arrowColor = isVersion ? pal.edgeEvidence : isDark ? "#76dfce" : "#09695e";
+        if (!e.directed) dash = [(isVersion ? 1.5 : 3) / this.cam.scale, 3 / this.cam.scale];
         if (hovered) alpha = 1;
         else if (isFocusEdge) alpha = 0.95;
         else alpha *= overview ? 0.48 : 0.68;
@@ -3655,7 +3748,8 @@ export class ConstellationGraph {
       const searchHit = this.searchHits.get(n.id);
       const isHovered = this.hoveredId === n.id;
       const isSelected = this.selectedId === n.id || paths?.current === n.id;
-      const isNeighbor = focusNeighbors ? focusNeighbors.has(n.id) : false;
+      const isNeighbor = Boolean(focusNeighbors?.has(n.id) || trace?.has(n.id) ||
+        (this.atlas.enabled && n.kind === "fact" && evidence?.has(n.id)));
       const hasIssues = Boolean(n.issues && n.issues.length > 0);
 
       let targetAlpha = 1.0;
@@ -3833,7 +3927,7 @@ export class ConstellationGraph {
 
       // Reserve the bright points before deciding which names fit around them.
       const sr = vr * this.cam.scale;
-      if (alpha > 0.5 && labelBudget > 0) {
+      if (alpha > 0.5 && labelBudget > 0 && (!focusLabels || (n.isHub && n.magBucket <= 1))) {
         const pos = this.worldToScreen(n.x, n.y);
         if (pos.x >= 0 && pos.x <= w && pos.y >= 0 && pos.y <= h) {
           starBounds.push({ x: pos.x, y: pos.y, r: sr + 3 });
@@ -3850,6 +3944,8 @@ export class ConstellationGraph {
         priority ||
         (isNeighbor && this.selectedId === focusId) ||
         (this.xrayMode && hasIssues) ||
+        (focusLabels && n.kind === "entity" && n.degree > 1 &&
+          this.atlas.focus.highlights?.has(String(n.text || "").normalize("NFKC").trim().toLowerCase())) ||
         (overview && !this.autoFit && labelBudget > 0 && (isImportant || detail > 0.5))
       );
       if (!wantsLabel && n.labelAlpha <= 0.015) {
@@ -3881,7 +3977,7 @@ export class ConstellationGraph {
       // Leave space for the open details panel.
       let lx = sc.x + gapX;
       let textAlign = "left";
-      if (lx + tw > bounds.right && sc.x - gapX - tw > bounds.left) {
+      if ((lx + tw > bounds.right || (focusLabels && n.x < 0)) && sc.x - gapX - tw > bounds.left) {
         lx = sc.x - gapX;
         textAlign = "right";
       }

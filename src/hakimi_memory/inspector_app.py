@@ -569,6 +569,7 @@ def create_inspector_app(
         max_notes: int | None = Query(default=None, ge=1),
         max_sessions: int | None = Query(default=None, ge=1),
         compact_events: bool = Query(default=False),
+        include_topics: bool = Query(default=False),
     ) -> Response:
         graph = await asyncio.to_thread(
             diag.build_constellation_graph,
@@ -580,6 +581,7 @@ def create_inspector_app(
             max_notes=max_notes,
             max_sessions=max_sessions,
             compact_events=compact_events,
+            include_topics=include_topics,
         )
         return await asyncio.to_thread(
             _graph_response, graph, request.headers.get("accept-encoding", "")
