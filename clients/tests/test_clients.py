@@ -244,6 +244,20 @@ class _MockMemoryServer:
                                     "evidence_event_ids": ["mem_1"],
                                 }
                             ],
+                            "recent_facts": [
+                                {
+                                    "id": "om_dx4600",
+                                    "source": "antigravity_mac",
+                                    "category": "decision",
+                                    "topic": "DX4600 主节点",
+                                    "text": "确定 DX4600 作为统一记忆中枢主节点。",
+                                    "tags": ["architecture"],
+                                    "entities": ["DX4600"],
+                                    "evidence_event_ids": ["mem_1"],
+                                    "heat": 5,
+                                    "updated_at": 1796600100.0,
+                                }
+                            ],
                             "resonance_hints": [],
                             "server_stats": {
                                 "events_total": len(recent),
@@ -272,6 +286,30 @@ class _MockMemoryServer:
                         items = [parent.events_by_dedupe[k] for k in reversed(parent.events_order)]
                         cur = parent.cursor
                     self._send_json(200, {"items": items, "total": len(items), "cursor": cur})
+                    return
+
+                if path.startswith("/v1/events/") and path.endswith("/conversation"):
+                    ev_id = path[len("/v1/events/") : -len("/conversation")]
+                    with parent.lock:
+                        matched = [
+                            ev for ev in parent.events_by_dedupe.values() if ev["id"] == ev_id
+                        ]
+                    if matched:
+                        self._send_json(
+                            200,
+                            {
+                                "conversation_key": "conv_key_1",
+                                "order": "steps",
+                                "items": matched,
+                                "anchor_index": 0,
+                                "previous_event_id": None,
+                                "next_event_id": None,
+                            },
+                        )
+                        return
+                    self._send_json(
+                        404, {"error": {"code": "event_not_found", "message": "not found"}}
+                    )
                     return
 
                 if path.startswith("/v1/events/"):
@@ -376,6 +414,28 @@ class _MockMemoryServer:
                         single["active_event_count"] = active_n
                         single["cursor"] = cur
                         self._send_json(200, single)
+                    return
+
+                if path.startswith("/v1/events/") and path.endswith("/conversation-review"):
+                    ev_id = path[len("/v1/events/") : -len("/conversation-review")]
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ready",
+                            "conversation_key": "conv_key_1",
+                            "turn_count": 1,
+                            "break_count": 0,
+                            "model_calls": 1,
+                            "overview": f"按需回顾 {ev_id}",
+                            "overview_evidence_ids": [ev_id],
+                            "bullets": [f"核对 {ev_id}"],
+                            "structured_bullets": [
+                                {"text": f"核对 {ev_id}", "evidence_ids": [ev_id]}
+                            ],
+                            "tags": ["review"],
+                            "persisted": False,
+                        },
+                    )
                     return
 
                 if path.startswith("/v1/events/") and path.endswith("/amendments"):
@@ -824,6 +884,14 @@ class SessionStartAndOutboxTests(unittest.TestCase):
         srv.close()
         self.servers.remove(srv)
         client.router.invalidate_cache()
+        offline_list = bridge.handle_message(
+            {"jsonrpc": "2.0", "id": 30, "method": "tools/list", "params": {}}
+        )
+        tool_names = [t["name"] for t in offline_list["result"]["tools"]]
+        self.assertEqual(len(tool_names), 9)
+        self.assertIn("memory_read_conversation", tool_names)
+        self.assertIn("memory_review_conversation", tool_names)
+
         rec_resp = bridge.handle_message(
             {
                 "jsonrpc": "2.0",
@@ -839,6 +907,68 @@ class SessionStartAndOutboxTests(unittest.TestCase):
         self.assertTrue(payload["offline"])
         self.assertGreaterEqual(len(payload["items"]), 1)
 
+        # Offline recall finds cached semantic facts and excludes legacy episodic summaries.
+        fact_resp = bridge.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "DX4600", "top_k": 5, "layers": ["facts"]},
+                },
+            }
+        )
+        fact_payload = json.loads(fact_resp["result"]["content"][0]["text"])
+        self.assertEqual([it["id"] for it in fact_payload["items"]], ["om_dx4600"])
+        ep_resp = bridge.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "大一统记忆架构设计", "top_k": 5},
+                },
+            }
+        )
+        ep_payload = json.loads(ep_resp["result"]["content"][0]["text"])
+        self.assertEqual(ep_payload["items"], [])
+
+        conv_resp = bridge.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_read_conversation",
+                    "arguments": {"event_id": "mem_1"},
+                },
+            }
+        )
+        self.assertTrue(conv_resp["result"]["isError"])
+        self.assertEqual(
+            json.loads(conv_resp["result"]["content"][0]["text"])["error"],
+            "server_unreachable_for_conversation_read",
+        )
+
+        review_resp = bridge.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 44,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_review_conversation",
+                    "arguments": {"event_id": "mem_1"},
+                },
+            }
+        )
+        self.assertTrue(review_resp["result"]["isError"])
+        self.assertEqual(
+            json.loads(review_resp["result"]["content"][0]["text"])["error"],
+            "server_unreachable_for_review",
+        )
+
         write_resp = bridge.handle_message(
             {
                 "jsonrpc": "2.0",
@@ -851,6 +981,38 @@ class SessionStartAndOutboxTests(unittest.TestCase):
             }
         )
         self.assertTrue(write_resp["result"]["isError"])
+
+    def test_conversation_read_and_on_demand_review_clients(self) -> None:
+        srv = self._spawn()
+        cfg = ClientConfig(
+            mode="unified",
+            lan_url=srv.url,
+            mesh_url="",
+            https_url="",
+            token="tok-test-owner",
+            cache_dir=self.cache_dir,
+        )
+        mac_client = HakimiMemoryClient(cfg)
+        rec = mac_client.record_turn("展开会话测试", "收到原话", source="conv:read:1")
+        ev_id = rec["id"]
+
+        win = mac_client.read_conversation(ev_id, before=1, after=3, time_range={"start": 100.0})
+        self.assertEqual(win["conversation_key"], "conv_key_1")
+        self.assertEqual(win["items"][0]["id"], ev_id)
+        self.assertFalse(win["offline"])
+
+        rev = mac_client.review_conversation(ev_id)
+        self.assertEqual(rev["status"], "ready")
+        self.assertFalse(rev["persisted"])
+        self.assertEqual(rev["overview_evidence_ids"], [ev_id])
+
+        cloud = CloudMemoryClient(
+            base_url=srv.url,
+            token="tok-test-owner",
+            cache_dir=self.cache_dir / "cloud",
+        )
+        self.assertEqual(cloud.read_conversation(ev_id)["items"][0]["id"], ev_id)
+        self.assertEqual(cloud.review_conversation(ev_id)["status"], "ready")
 
 
 class CloudAndHermesClientTests(unittest.TestCase):

@@ -29,22 +29,66 @@ OFFLINE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "memory_recall",
         "description": (
-            "4-way hybrid recall across Zone 2 memory (falls back to local hot cache when offline)."
+            "4-way hybrid semantic + lexical (FTS5 CJK) + 1-hop entity graph + recency "
+            "recall across Zone 2 Owner memory (falls back to local hot cache when offline). "
+            'For original words use layers ["events"]. Fetch surrounding turns with '
+            "memory_read_conversation or exact turns by ID with memory_get_evidence."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
-                "top_k": {"type": "integer", "default": 8},
+                "top_k": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
+                "time_range": {
+                    "type": "object",
+                    "properties": {"start": {"type": "number"}, "end": {"type": "number"}},
+                },
+                "source_clients": {"type": "array", "items": {"type": "string"}},
+                "layers": {"type": "array", "items": {"type": "string"}},
                 "include_evidence": {"type": "boolean", "default": False},
-                "expand_hops": {"type": "integer", "default": 1},
+                "expand_hops": {"type": "integer", "minimum": 0, "maximum": 1, "default": 1},
             },
             "required": ["query"],
         },
     },
     {
+        "name": "memory_read_conversation",
+        "description": (
+            "Read full, unmodified owner turns around a recalled event, in order. Stops "
+            "at ambiguous links. No model call. To continue forward, pass next_event_id as "
+            "event_id with before=0 and preserve any time_range used in recall."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "event_id": {"type": "string", "minLength": 1},
+                "before": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
+                "after": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
+                "time_range": {
+                    "type": "object",
+                    "properties": {"start": {"type": "number"}, "end": {"type": "number"}},
+                },
+            },
+            "required": ["event_id"],
+        },
+    },
+    {
+        "name": "memory_review_conversation",
+        "description": (
+            "Only on explicit request for a whole conversation review, generate a cited "
+            "summary from all turns sharing the given event's private session. Calls the "
+            "configured owner model. Does not save a summary or change facts. If status is "
+            "processing, retry with the same event_id after poll_after_seconds."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"event_id": {"type": "string", "minLength": 1}},
+            "required": ["event_id"],
+        },
+    },
+    {
         "name": "memory_get_evidence",
-        "description": "Fetch exact immutable Layer 0 events or Layer 2 episodes by ID.",
+        "description": "Fetch exact immutable Layer 0 verbatim dialogue events (mem_*) by ID.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -103,7 +147,8 @@ OFFLINE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "memory_status",
         "description": (
-            "Inspect hakimi-memory health, routing tier, cache freshness, and outbox depth."
+            "Inspect hakimi-memory health, routing tier, vector coverage, "
+            "cache freshness, and outbox depth."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -211,9 +256,42 @@ class McpStdioBridge:
         if name == "memory_recall":
             query = str(args.get("query") or "")
             top_k = int(args.get("top_k") or 8)
-            items = self.client.cache.search(query, limit=top_k)
+            layers = args.get("layers") if isinstance(args.get("layers"), list) else None
+            source_clients = (
+                args.get("source_clients") if isinstance(args.get("source_clients"), list) else None
+            )
+            items = self.client.cache.search(
+                query,
+                limit=top_k,
+                layers=layers,
+                source_clients=source_clients,
+            )
             return _tool_result(
                 {"query": query, "offline": True, "fallback_reason": reason, "items": items}
+            )
+        if name == "memory_read_conversation":
+            return _tool_result(
+                {
+                    "offline": True,
+                    "error": "server_unreachable_for_conversation_read",
+                    "tool": name,
+                    "fallback_reason": reason,
+                    "hint": (
+                        "Use memory_get_evidence or memory_list_recent "
+                        "to read cached events while offline."
+                    ),
+                },
+                is_error=True,
+            )
+        if name == "memory_review_conversation":
+            return _tool_result(
+                {
+                    "offline": True,
+                    "error": "server_unreachable_for_review",
+                    "tool": name,
+                    "fallback_reason": reason,
+                },
+                is_error=True,
             )
         if name == "memory_list_recent":
             limit = int(args.get("limit") or 20)

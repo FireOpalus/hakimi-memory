@@ -119,6 +119,11 @@ class Turn:
         }
 
 
+def _is_worker_input(text: str) -> bool:
+    """Check the original envelope before parsing nested user-supplied XML."""
+    return bool(re.match(r"(?:<USER_REQUEST>\s*)?\[HAKIMI_INDEPENDENT_TASK_V1\]\r?\n", text))
+
+
 def read_turns(path: Path, conversation: str, ignore: list[str]) -> list[Turn]:
     """Keep user boundaries even when a user or answer is invalid.
 
@@ -143,9 +148,15 @@ def read_turns(path: Path, conversation: str, ignore: list[str]) -> list[Turn]:
             step = event.get("step_index", event.get("stepIdx", event.get("id")))
             if kind == "USER_INPUT" or role == "user":
                 text = _text(msg.get("content", event.get("userInput", ""))).strip()
+                # Live hooks are suppressed. Exclude complete independent
+                # sessions, including schema repairs, from offline reconciliation.
+                if not turns and _is_worker_input(text):
+                    return []
                 wrapped = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", text, re.S)
                 if wrapped:
                     text = wrapped[1].strip()
+                if not turns and _is_worker_input(text):
+                    return []
                 if (
                     not _done(event)
                     or text.casefold() in ignored

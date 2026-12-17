@@ -123,11 +123,187 @@ def _excerpt(entry: dict, budget: int) -> dict:
     }
 
 
-def _hint_terms(text: str) -> set[str]:
-    terms = set(re.findall(r"[a-z0-9][a-z0-9_-]{2,}", text.lower()))
-    for run in re.findall(r"[\u3400-\u9fff]{2,}", text):
-        terms.update(run[i : i + 2] for i in range(len(run) - 1))
-    return terms
+_HINT_ASCII_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+_HINT_SUBWORD_RE = re.compile(r"[a-z0-9]{3,}")
+_HINT_CJK_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_HINT_ASCII_STOPWORDS = frozenset(
+    {
+        "http",
+        "https",
+        "ssh",
+        "git",
+        "www",
+        "com",
+        "org",
+        "net",
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "this",
+        "that",
+        "into",
+        "have",
+        "will",
+        "what",
+        "when",
+        "where",
+        "which",
+        "github",
+        "gitlab",
+        "bitbucket",
+    }
+)
+_HINT_CJK_STOP_BIGRAMS = frozenset(
+    {
+        "帮我",
+        "一下",
+        "可以",
+        "怎么",
+        "什么",
+        "这个",
+        "那个",
+        "一个",
+        "我们",
+        "你们",
+        "现在",
+        "请问",
+        "如果",
+        "因为",
+        "所以",
+        "然后",
+        "但是",
+        "已经",
+        "需要",
+        "看看",
+    }
+)
+
+
+def _extract_hint_terms(clean_hint: str) -> tuple[str, list[str], list[str]]:
+    phrase = clean_hint.casefold()
+    primary: list[str] = []
+    seen_primary: set[str] = set()
+
+    def _add_primary(tok: str) -> None:
+        if tok and tok not in seen_primary:
+            seen_primary.add(tok)
+            primary.append(tok)
+
+    for raw_tok in _HINT_ASCII_RE.findall(phrase):
+        tok = raw_tok.strip("._-")
+        if len(tok) >= 2 and tok not in _HINT_ASCII_STOPWORDS:
+            _add_primary(tok)
+        if any(sep in tok for sep in (".", "-", "_")):
+            for sub in _HINT_SUBWORD_RE.findall(tok):
+                if sub not in _HINT_ASCII_STOPWORDS:
+                    _add_primary(sub)
+
+    bigrams: list[str] = []
+    seen_bigrams: set[str] = set()
+    for run in _HINT_CJK_RE.findall(phrase):
+        if 2 <= len(run) <= 4 and run not in _HINT_CJK_STOP_BIGRAMS:
+            _add_primary(run)
+        if len(run) >= 3:
+            for idx in range(len(run) - 1):
+                bg = run[idx : idx + 2]
+                if bg not in _HINT_CJK_STOP_BIGRAMS and bg not in seen_bigrams:
+                    seen_bigrams.add(bg)
+                    bigrams.append(bg)
+    return phrase, primary, bigrams
+
+
+def _score_hint_candidate(
+    phrase: str,
+    primary_terms: list[str],
+    cjk_bigrams: list[str],
+    *,
+    title_text: str,
+    body_text: str,
+) -> float:
+    title_low = title_text.casefold()
+    body_low = body_text.casefold()
+    phrase_title = bool(phrase and phrase in title_low)
+    phrase_body = bool(phrase and phrase in body_low)
+    prim_title = sum(1 for t in primary_terms if t in title_low)
+    prim_body = sum(1 for t in primary_terms if t not in title_low and t in body_low)
+    bg_title = sum(1 for b in cjk_bigrams if b in title_low)
+    bg_body = sum(1 for b in cjk_bigrams if b not in title_low and b in body_low)
+
+    min_body_bigrams = 1 if len(cjk_bigrams) <= 4 else 2
+    if not (
+        phrase_title
+        or phrase_body
+        or (prim_title + prim_body) >= 1
+        or bg_title >= 1
+        or bg_body >= min_body_bigrams
+    ):
+        return 0.0
+
+    raw = 0.0
+    if phrase_title:
+        raw += 0.55
+    elif phrase_body:
+        raw += 0.42
+    raw += min(0.45, prim_title * 0.25 + prim_body * 0.16)
+    raw += min(0.30, bg_title * 0.14 + bg_body * 0.09)
+    denom = max(1, len(primary_terms) + (1 if cjk_bigrams and not primary_terms else 0))
+    matched = (
+        prim_title
+        + prim_body
+        + (1 if (bg_title + bg_body) >= min_body_bigrams and not primary_terms else 0)
+    )
+    raw += 0.12 * min(1.0, matched / denom)
+    return raw
+
+
+def _normalize_recalled_fact(item: Any) -> dict[str, Any] | None:
+    if not isinstance(item, dict) or not item.get("id"):
+        return None
+    raw_score = item.get("score")
+    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+        score_val = 0.0
+    else:
+        score_val = float(raw_score)
+    return {
+        "id": str(item["id"]),
+        "topic": str(item.get("topic") or ""),
+        "text": str(item.get("text") or "")[:300],
+        "score": score_val,
+    }
+
+
+def _normalize_recalled_event(item: Any) -> dict[str, Any] | None:
+    if not isinstance(item, dict) or not item.get("id"):
+        return None
+    if "text" in item and item.get("text") is not None:
+        ev_text = str(item["text"])
+    elif isinstance(item.get("dialogue"), dict):
+        dlg = item["dialogue"]
+        ev_text = f"BOISER: {dlg.get('user') or ''}\n哈基米: {dlg.get('assistant') or ''}"
+    else:
+        ev_text = ""
+    compact: dict[str, Any] = {
+        "id": str(item["id"]),
+        "text": ev_text[:500],
+    }
+    context = item.get("conversation_context")
+    if isinstance(context, dict) and context:
+        if context.get("archive_only") or item.get("archive_only"):
+            compact["archive_only"] = True
+        if isinstance(context.get("before"), list):
+            compact["before"] = copy.deepcopy(list(context["before"][-1:]))
+        if isinstance(context.get("after"), list):
+            compact["after"] = copy.deepcopy(list(context["after"][:1]))
+    else:
+        if item.get("archive_only"):
+            compact["archive_only"] = True
+        if isinstance(item.get("before"), list):
+            compact["before"] = copy.deepcopy(list(item["before"][-1:]))
+        if isinstance(item.get("after"), list):
+            compact["after"] = copy.deepcopy(list(item["after"][:1]))
+    return compact
 
 
 def render_session_context(
@@ -159,6 +335,14 @@ def render_session_context(
     pending_ledger = (
         data.get("pending_ledger") if isinstance(data.get("pending_ledger"), list) else []
     )
+    raw_facts = data.get("recalled_facts") if isinstance(data.get("recalled_facts"), list) else []
+    compact_facts = [norm for f in raw_facts if (norm := _normalize_recalled_fact(f)) is not None]
+    raw_events = (
+        data.get("recalled_events") if isinstance(data.get("recalled_events"), list) else []
+    )
+    compact_events = [
+        norm for ev in raw_events if (norm := _normalize_recalled_event(ev)) is not None
+    ]
 
     payload: dict[str, Any] = {
         "storage": "hakimi-memory:offline-cache"
@@ -176,15 +360,13 @@ def render_session_context(
         payload["resonance"] = resonance[:5]
     if pending_ledger:
         payload["pending_ledger"] = pending_ledger[:5]
-    if compact_history and data.get("archive_hints"):
-        payload["archive_hints"] = data["archive_hints"][:3]
+    if compact_facts:
+        payload["recalled_facts"] = compact_facts
 
     def _encode() -> str:
         body = json.dumps(payload, ensure_ascii=False)
         return CONTEXT_SAFETY_HEADER + body.replace("<", "\\u003c").replace(">", "\\u003e")
 
-    if len(_encode()) > limit * 0.6:
-        payload.pop("archive_hints", None)
     # Drop optional extras first if even empty recent exceeds limit.
     if len(_encode()) > limit:
         payload.pop("resonance", None)
@@ -192,6 +374,44 @@ def render_session_context(
     if len(_encode()) > limit:
         payload["notebook"] = notebook_raw[: max(256, notebook_limit // 2)]
         payload["notebook_truncated"] = True
+    while payload.get("recalled_facts") and len(_encode()) > limit:
+        payload["recalled_facts"].pop()
+    if "recalled_facts" in payload and not payload["recalled_facts"]:
+        payload.pop("recalled_facts", None)
+    while payload["notebook"] and len(_encode()) > limit:
+        payload["notebook"] = payload["notebook"][: len(payload["notebook"]) // 2]
+        payload["notebook_truncated"] = True
+
+    if compact_events:
+        kept_events: list[dict[str, Any]] = []
+        payload["recalled_events"] = kept_events
+        for ev_item in compact_events:
+            cand_ev = copy.deepcopy(ev_item)
+            kept_events.append(cand_ev)
+            if len(_encode()) > limit:
+                cand_ev.pop("before", None)
+                cand_ev.pop("after", None)
+                if len(_encode()) > limit:
+                    saved_neighbors = [
+                        (prev, prev.get("before"), prev.get("after"))
+                        for prev in kept_events[:-1]
+                        if "before" in prev or "after" in prev
+                    ]
+                    for prev, _, _ in saved_neighbors:
+                        prev.pop("before", None)
+                        prev.pop("after", None)
+                        if len(_encode()) <= limit:
+                            break
+                    if len(_encode()) > limit:
+                        for prev, bef, aft in saved_neighbors:
+                            if bef is not None:
+                                prev["before"] = bef
+                            if aft is not None:
+                                prev["after"] = aft
+                        kept_events.pop()
+                        break
+        if not kept_events:
+            payload.pop("recalled_events", None)
 
     selected: list[dict[str, Any]] = []
     window = normalized_recent[-inject_recent:] if inject_recent > 0 else []
@@ -201,8 +421,10 @@ def render_session_context(
         # Fit a broad window before spending remaining space on longer excerpts.
         # Measure the serialized payload including escaped tags, not just the text.
         payload["history_notice"] = (
-            "近期对话包括已归档的记录。标记 context_excerpt_only 的内容是节选。"
-            "更早的对话可用 memory_recall 检索，原文可按 ID 用 memory_get_evidence 核对。"
+            "近期对话包含已处理的早期原话。标记 context_excerpt_only 的内容是节选。"
+            '更早的对话可用 memory_recall 检索（查原话设 layers=["events"]），'
+            "按 ID 用 memory_read_conversation 展开同会话上下文或用 memory_get_evidence 核对原话；"
+            "仅在明确需要回顾整场会话时使用 memory_review_conversation。"
         )
         payload["total_active"] = total_active
         active_ids = {e.get("id") for e in raw_recent if e.get("archive_state") != "archived"}
@@ -230,7 +452,6 @@ def render_session_context(
                 return best
             window = window[1:]
         payload.pop("history_notice", None)
-        payload.pop("archive_hints", None)
         payload["recent"] = []
         payload["omitted"] = total_count
         window = normalized_recent[-inject_recent:]
@@ -290,6 +511,18 @@ class HotCacheStore:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            had_facts_table = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recent_facts'"
+                ).fetchone()
+                is not None
+            )
+            had_events_table = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recent_events'"
+                ).fetchone()
+                is not None
+            )
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS cache_meta (
@@ -334,6 +567,20 @@ class HotCacheStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_recent_events_sort
                     ON recent_events(sort_ts DESC);
+                CREATE TABLE IF NOT EXISTS recent_facts (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT 'fact',
+                    topic TEXT NOT NULL DEFAULT '',
+                    text TEXT NOT NULL DEFAULT '',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    entities_json TEXT NOT NULL DEFAULT '[]',
+                    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+                    heat INTEGER NOT NULL DEFAULT 1,
+                    updated_at REAL NOT NULL DEFAULT 0.0
+                );
+                CREATE INDEX IF NOT EXISTS idx_recent_facts_updated
+                    ON recent_facts(updated_at DESC);
                 CREATE TABLE IF NOT EXISTS recent_episodes (
                     id TEXT PRIMARY KEY,
                     batch_id TEXT NOT NULL DEFAULT '',
@@ -384,6 +631,12 @@ class HotCacheStore:
                 self._fts_available = True
             except sqlite3.OperationalError:
                 self._fts_available = False
+            # Upgrading from an older episodic-cache DB: clear retired episode rows
+            # and reset sync_cursor so the next hot-cache sync populates recent_facts.
+            if had_events_table and not had_facts_table:
+                conn.execute("DELETE FROM recent_episodes")
+                conn.execute("DELETE FROM cache_meta WHERE key = 'sync_cursor'")
+                self._rebuild_fts(conn)
 
     def _set_meta(self, conn: sqlite3.Connection, key: str, value: Any) -> None:
         encoded = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
@@ -406,10 +659,16 @@ class HotCacheStore:
                 "INSERT INTO cache_fts(doc_id, layer, title, body) VALUES(?, 'events', ?, ?)",
                 (row["id"], row["tag"], f"{row['user_text']}\n{row['assistant_text']}"),
             )
-        for row in conn.execute("SELECT id, period, overview, bullets_json FROM recent_episodes"):
+        for row in conn.execute(
+            "SELECT id, topic, text, tags_json, entities_json FROM recent_facts"
+        ):
             conn.execute(
-                "INSERT INTO cache_fts(doc_id, layer, title, body) VALUES(?, 'episodes', ?, ?)",
-                (row["id"], row["period"], f"{row['overview']}\n{row['bullets_json']}"),
+                "INSERT INTO cache_fts(doc_id, layer, title, body) VALUES(?, 'facts', ?, ?)",
+                (
+                    row["id"],
+                    row["topic"],
+                    f"{row['text']}\n{row['tags_json']}\n{row['entities_json']}",
+                ),
             )
         for row in conn.execute("SELECT id, title, content FROM notebook_entries"):
             conn.execute(
@@ -526,6 +785,7 @@ class HotCacheStore:
                 conn.execute("DELETE FROM notebook_entries")
                 conn.execute("DELETE FROM notes_docs")
                 conn.execute("DELETE FROM recent_events")
+                conn.execute("DELETE FROM recent_facts")
                 conn.execute("DELETE FROM recent_episodes")
                 conn.execute("DELETE FROM resonance_hints")
 
@@ -583,32 +843,33 @@ class HotCacheStore:
                 if isinstance(ev, dict):
                     self._upsert_event_row(conn, ev)
 
-            for ep in data.get("recent_episodes") or []:
-                if not isinstance(ep, dict) or not ep.get("id"):
+            for fact in data.get("recent_facts") or []:
+                if not isinstance(fact, dict) or not fact.get("id"):
                     continue
                 conn.execute(
                     """
-                    INSERT INTO recent_episodes (
-                        id, batch_id, period, start_ts, end_ts, tags_json,
-                        overview, bullets_json, evidence_ids_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO recent_facts (
+                        id, source, category, topic, text, tags_json,
+                        entities_json, evidence_ids_json, heat, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
-                        batch_id=excluded.batch_id, period=excluded.period,
-                        start_ts=excluded.start_ts, end_ts=excluded.end_ts,
-                        tags_json=excluded.tags_json, overview=excluded.overview,
-                        bullets_json=excluded.bullets_json,
-                        evidence_ids_json=excluded.evidence_ids_json
+                        source=excluded.source, category=excluded.category,
+                        topic=excluded.topic, text=excluded.text,
+                        tags_json=excluded.tags_json, entities_json=excluded.entities_json,
+                        evidence_ids_json=excluded.evidence_ids_json,
+                        heat=excluded.heat, updated_at=excluded.updated_at
                     """,
                     (
-                        str(ep["id"]),
-                        str(ep.get("batch_id") or ""),
-                        str(ep.get("period") or ""),
-                        str(ep.get("start_ts") or ""),
-                        str(ep.get("end_ts") or ""),
-                        json.dumps(ep.get("tags") or [], ensure_ascii=False),
-                        str(ep.get("overview") or ""),
-                        json.dumps(ep.get("bullets") or [], ensure_ascii=False),
-                        json.dumps(ep.get("evidence_event_ids") or [], ensure_ascii=False),
+                        str(fact["id"]),
+                        str(fact.get("source") or ""),
+                        str(fact.get("category") or "fact"),
+                        str(fact.get("topic") or ""),
+                        str(fact.get("text") or ""),
+                        json.dumps(fact.get("tags") or [], ensure_ascii=False),
+                        json.dumps(fact.get("entities") or [], ensure_ascii=False),
+                        json.dumps(fact.get("evidence_event_ids") or [], ensure_ascii=False),
+                        int(fact.get("heat") or 1),
+                        float(fact.get("updated_at") or fact.get("created_at") or 0.0),
                     ),
                 )
 
@@ -817,13 +1078,161 @@ class HotCacheStore:
         ordered = [item for _, item in sorted(by_slot.values(), key=lambda pair: pair[0])]
         return ordered[-limit:] if limit > 0 else []
 
+    def _recall_for_hint(
+        self,
+        conn: sqlite3.Connection,
+        clean_hint: str,
+        *,
+        pending_outbox_events: list[dict[str, Any]] | None = None,
+        fact_limit: int = 4,
+        event_limit: int = 3,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        phrase, primary_terms, cjk_bigrams = _extract_hint_terms(clean_hint)
+        if not phrase:
+            return [], []
+
+        scored_facts: list[tuple[float, int, float, dict[str, Any]]] = []
+        fact_rows = conn.execute(
+            """
+            SELECT id, source, category, topic, text, tags_json, entities_json,
+                   evidence_ids_json, heat, updated_at
+            FROM recent_facts
+            ORDER BY heat DESC, updated_at DESC
+            LIMIT 500
+            """
+        ).fetchall()
+        for row in fact_rows:
+            topic = str(row["topic"] or "")
+            text = str(row["text"] or "")
+            tags_raw = str(row["tags_json"] or "[]")
+            entities_raw = str(row["entities_json"] or "[]")
+            raw_score = _score_hint_candidate(
+                phrase,
+                primary_terms,
+                cjk_bigrams,
+                title_text=f"{topic}\n{tags_raw}\n{entities_raw}",
+                body_text=text,
+            )
+            if raw_score <= 0.0:
+                continue
+            heat = int(row["heat"] or 1)
+            updated_at = float(row["updated_at"] or 0.0)
+            cal_score = round(min(0.99, raw_score + min(0.06, max(0, heat - 1) * 0.01)), 4)
+            scored_facts.append(
+                (
+                    cal_score,
+                    heat,
+                    updated_at,
+                    {
+                        "id": str(row["id"]),
+                        "layer": "facts",
+                        "source": str(row["source"] or ""),
+                        "category": str(row["category"] or "fact"),
+                        "topic": topic,
+                        "text": text,
+                        "tags": json.loads(tags_raw),
+                        "entities": json.loads(entities_raw),
+                        "evidence_event_ids": json.loads(row["evidence_ids_json"] or "[]"),
+                        "heat": heat,
+                        "score": cal_score,
+                        "offline": True,
+                    },
+                )
+            )
+        scored_facts.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        recalled_facts = [item[3] for item in scored_facts[: max(0, fact_limit)]]
+
+        merged_events = self.list_recent(
+            limit=100,
+            pending_outbox_events=pending_outbox_events,
+        )
+        by_conversation: dict[str, list[dict[str, Any]]] = {}
+        for ev in merged_events:
+            cid = str(ev.get("conversation_id") or "").strip()
+            if cid:
+                by_conversation.setdefault(cid, []).append(ev)
+
+        scored_events: list[tuple[float, int, dict[str, Any]]] = []
+        for idx, ev in enumerate(merged_events):
+            dlg = ev.get("dialogue") if isinstance(ev.get("dialogue"), dict) else {}
+            user_text = str(dlg.get("user") or "")
+            asst_text = str(dlg.get("assistant") or "")
+            tag = str(ev.get("tag") or "")
+            raw_score = _score_hint_candidate(
+                phrase,
+                primary_terms,
+                cjk_bigrams,
+                title_text=tag,
+                body_text=f"{user_text}\n{asst_text}",
+            )
+            if raw_score <= 0.0:
+                continue
+            cal_score = round(min(0.99, raw_score), 4)
+            hit: dict[str, Any] = {
+                "id": str(ev.get("id") or ""),
+                "layer": "events",
+                "source": str(ev.get("source_client") or "antigravity_mac"),
+                "source_badge": str(ev.get("source_badge") or "[AGY]"),
+                "topic": tag,
+                "text": f"BOISER: {user_text[:500]}\n哈基米: {asst_text[:500]}",
+                "date": str(ev.get("local_date") or ""),
+                "score": cal_score,
+                "offline": True,
+            }
+            if ev.get("context_excerpt_only"):
+                hit["context_excerpt_only"] = True
+            cid = str(ev.get("conversation_id") or "").strip()
+            if cid and len(by_conversation.get(cid, ())) > 1:
+                siblings = by_conversation[cid]
+                pos = next(
+                    (i for i, item in enumerate(siblings) if item.get("id") == ev.get("id")),
+                    -1,
+                )
+                if pos >= 0:
+                    before_turns = [
+                        {
+                            "id": str(nb.get("id") or ""),
+                            "user": str((nb.get("dialogue") or {}).get("user") or "")[:140],
+                            "assistant": str((nb.get("dialogue") or {}).get("assistant") or "")[
+                                :220
+                            ],
+                        }
+                        for nb in siblings[max(0, pos - 1) : pos]
+                    ]
+                    after_turns = [
+                        {
+                            "id": str(nb.get("id") or ""),
+                            "user": str((nb.get("dialogue") or {}).get("user") or "")[:140],
+                            "assistant": str((nb.get("dialogue") or {}).get("assistant") or "")[
+                                :220
+                            ],
+                        }
+                        for nb in siblings[pos + 1 : pos + 2]
+                    ]
+                    if before_turns or after_turns:
+                        hit["conversation_context"] = {
+                            "id": cid,
+                            "order": "time",
+                            "before": before_turns,
+                            "after": after_turns,
+                        }
+            scored_events.append((cal_score, idx, hit))
+
+        scored_events.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        recalled_events = [item[2] for item in scored_events[: max(0, event_limit)]]
+        return recalled_facts, recalled_events
+
     def build_session_context_data(
         self,
         *,
         recent_limit: int = 20,
         pending_outbox_events: list[dict[str, Any]] | None = None,
+        context_hint: str = "",
     ) -> dict[str, Any]:
         """Build offline SessionStart context payload from local SQLite hot cache + outbox."""
+        clean_hint = " ".join(str(context_hint or "").split())[:500]
+        recalled_facts: list[dict[str, Any]] = []
+        recalled_events: list[dict[str, Any]] = []
         with self._connect() as conn:
             notebook = self._get_meta(conn, "notebook_evergreen_md", "")
             if not notebook:
@@ -853,6 +1262,14 @@ class HotCacheStore:
             ]
             cursor_val = self._get_meta(conn, "cursor", "")
             notebook_truncated = self._get_meta(conn, "notebook_truncated") == "1"
+            if clean_hint:
+                recalled_facts, recalled_events = self._recall_for_hint(
+                    conn,
+                    clean_hint,
+                    pending_outbox_events=pending_outbox_events,
+                    fact_limit=4,
+                    event_limit=3,
+                )
 
         recent = self.list_recent(
             limit=recent_limit,
@@ -865,92 +1282,98 @@ class HotCacheStore:
             "notebook_truncated": notebook_truncated,
             "recent": recent,
             "resonance": hints,
+            "recalled_facts": recalled_facts,
+            "recalled_events": recalled_events,
             "total_active": len(recent),
             "omitted": 0,
         }
 
-    def archive_hints(self, query: str, recent: list[dict]) -> list[dict]:
-        """Rank cached episode summaries locally. Skip episodes already in the window."""
-        present = {e.get("id") for e in recent}
-        terms = _hint_terms(query[:500])
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, period, overview, tags_json, evidence_ids_json FROM recent_episodes "
-                "ORDER BY CAST(end_ts AS REAL) DESC LIMIT 60"
-            ).fetchall()
-        ranked = []
-        for row in rows:
-            evidence = set(json.loads(row["evidence_ids_json"]))
-            if not row["overview"] or (evidence and evidence <= present):
-                continue
-            tags = " ".join(json.loads(row["tags_json"]))
-            score = len(terms & _hint_terms(tags + " " + row["overview"]))
-            ranked.append(
-                (
-                    score,
-                    {"id": row["id"], "period": row["period"], "overview": row["overview"][:480]},
-                )
-            )
-        ranked.sort(key=lambda pair: pair[0], reverse=True)
-        return [item for _, item in ranked[:3]]
-
-    def search(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
-        """Offline lexical search across cached events, episodes, notebook, and notes."""
+    def search(
+        self,
+        query: str,
+        limit: int = 20,
+        *,
+        layers: list[str] | None = None,
+        source_clients: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Offline lexical search across cached events, facts, notebook, and notes."""
         needle = query.strip()
         if not needle:
             return []
+        allowed_layers = (
+            {str(x).strip().lower() for x in layers if str(x).strip()}
+            if layers
+            else {"events", "facts", "notebook", "notes"}
+        )
+        allowed_sources = (
+            {str(x).strip() for x in source_clients if str(x).strip()} if source_clients else None
+        )
         results: list[dict[str, Any]] = []
         like = f"%{needle}%"
         with self._connect() as conn:
             # Prefer substring match (always accurate for CJK without external tokenizers).
-            for row in conn.execute(
-                """
-                SELECT id, source_client, source_badge, local_date, tag, user_text, assistant_text,
-                       context_excerpt_only, event_context_json
-                FROM recent_events
-                WHERE user_text LIKE ? OR assistant_text LIKE ? OR tag LIKE ?
-                    OR (event_context_json != '{}' AND event_context_json LIKE ?)
-                ORDER BY sort_ts DESC LIMIT ?
-                """,
-                (like, like, like, like, limit),
-            ).fetchall():
-                results.append(
-                    {
-                        "id": row["id"],
-                        "layer": "events",
-                        "source": row["source_client"],
-                        "source_badge": row["source_badge"],
-                        "topic": row["tag"],
-                        "text": f"BOISER: {row['user_text']}\n哈基米: {row['assistant_text']}",
-                        "date": row["local_date"],
-                        "event_context": json.loads(row["event_context_json"] or "{}"),
-                        "context_excerpt_only": bool(row["context_excerpt_only"]),
-                        "offline": True,
-                    }
-                )
-            if len(results) < limit:
-                rem = limit - len(results)
+            if "events" in allowed_layers and len(results) < limit:
                 for row in conn.execute(
                     """
-                    SELECT id, period, overview, bullets_json, evidence_ids_json
-                    FROM recent_episodes
-                    WHERE overview LIKE ? OR bullets_json LIKE ? OR tags_json LIKE ?
-                    ORDER BY end_ts DESC LIMIT ?
+                    SELECT id, source_client, source_badge, local_date, tag, user_text,
+                           assistant_text, context_excerpt_only, event_context_json
+                    FROM recent_events
+                    WHERE user_text LIKE ? OR assistant_text LIKE ? OR tag LIKE ?
+                        OR (event_context_json != '{}' AND event_context_json LIKE ?)
+                    ORDER BY sort_ts DESC LIMIT ?
                     """,
-                    (like, like, like, rem),
+                    (like, like, like, like, max(limit * 2, limit)),
                 ).fetchall():
+                    if allowed_sources and str(row["source_client"]) not in allowed_sources:
+                        continue
                     results.append(
                         {
                             "id": row["id"],
-                            "layer": "episodes",
-                            "source": "archive",
-                            "topic": row["period"],
-                            "text": row["overview"],
-                            "evidence_event_ids": json.loads(row["evidence_ids_json"] or "[]"),
+                            "layer": "events",
+                            "source": row["source_client"],
+                            "source_badge": row["source_badge"],
+                            "topic": row["tag"],
+                            "text": f"BOISER: {row['user_text']}\n哈基米: {row['assistant_text']}",
+                            "date": row["local_date"],
+                            "event_context": json.loads(row["event_context_json"] or "{}"),
+                            "context_excerpt_only": bool(row["context_excerpt_only"]),
                             "offline": True,
                         }
                     )
-            if len(results) < limit:
+                    if len(results) >= limit:
+                        break
+            if "facts" in allowed_layers and len(results) < limit:
+                rem = limit - len(results)
+                for row in conn.execute(
+                    """
+                    SELECT id, source, category, topic, text, tags_json, entities_json,
+                           evidence_ids_json, heat, updated_at
+                    FROM recent_facts
+                    WHERE topic LIKE ? OR text LIKE ? OR tags_json LIKE ? OR entities_json LIKE ?
+                    ORDER BY heat DESC, updated_at DESC LIMIT ?
+                    """,
+                    (like, like, like, like, max(rem * 2, rem)),
+                ).fetchall():
+                    if allowed_sources and str(row["source"]) not in allowed_sources:
+                        continue
+                    results.append(
+                        {
+                            "id": row["id"],
+                            "layer": "facts",
+                            "source": row["source"],
+                            "category": row["category"],
+                            "topic": row["topic"],
+                            "text": row["text"],
+                            "tags": json.loads(row["tags_json"] or "[]"),
+                            "entities": json.loads(row["entities_json"] or "[]"),
+                            "evidence_event_ids": json.loads(row["evidence_ids_json"] or "[]"),
+                            "heat": int(row["heat"]),
+                            "offline": True,
+                        }
+                    )
+                    if len(results) >= limit:
+                        break
+            if "notebook" in allowed_layers and len(results) < limit:
                 rem = limit - len(results)
                 for row in conn.execute(
                     """
@@ -969,7 +1392,7 @@ class HotCacheStore:
                             "offline": True,
                         }
                     )
-            if len(results) < limit:
+            if "notes" in allowed_layers and len(results) < limit:
                 rem = limit - len(results)
                 for row in conn.execute(
                     """
@@ -1040,6 +1463,7 @@ class HotCacheStore:
     def stats(self) -> dict[str, Any]:
         with self._connect() as conn:
             events_n = conn.execute("SELECT COUNT(*) FROM recent_events").fetchone()[0]
+            facts_n = conn.execute("SELECT COUNT(*) FROM recent_facts").fetchone()[0]
             episodes_n = conn.execute("SELECT COUNT(*) FROM recent_episodes").fetchone()[0]
             notebook_n = conn.execute("SELECT COUNT(*) FROM notebook_entries").fetchone()[0]
             notes_n = conn.execute("SELECT COUNT(*) FROM notes_docs").fetchone()[0]
@@ -1053,6 +1477,7 @@ class HotCacheStore:
             "seen_cursor": int(seen_raw) if seen_raw.isdigit() else None,
             "synced_at": float(synced_raw) if synced_raw else 0.0,
             "recent_events": int(events_n),
+            "recent_facts": int(facts_n),
             "recent_episodes": int(episodes_n),
             "notebook_entries": int(notebook_n),
             "notebook_chars": len(nb_md),
