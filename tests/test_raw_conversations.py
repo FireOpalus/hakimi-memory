@@ -12,6 +12,7 @@ from hakimi_memory.diagnostics import MemoryDiagnostics
 from hakimi_memory.pipeline.llm_router import LLMProviderError, LLMResponse
 from hakimi_memory.pipeline.raw_dialogue import dialogue_parts
 from hakimi_memory.storage.archive_plan import plan_archive
+from hakimi_memory.storage.conversations import read_conversation, read_turn_window
 
 from .conftest import OWNER_TOKEN, SESSION_TOKEN, WORLD_TOKEN, auth_header
 from .test_episode_threads import CLOUD, add, save
@@ -268,6 +269,213 @@ def fact(refs, topic="工作设备", text="用户决定采用 DX4600"):
 
 def run(service, **kw):
     return service.archiver.process_once(extractor=service.fact_extractor, **kw)
+
+
+def _reply(owner, eid, step, reply, old=None, *, text=None, previous=None, ts=None):
+    meta = {"user_step": step, "assistant_step": reply}
+    if old is not None:
+        meta["previous_event_id"] = old
+    if previous is not None:
+        meta["previous_user_step"] = previous
+    owner.ingest_event(
+        event_id=eid,
+        user_text=text or f"用户请求 {step}",
+        assistant_text=f"消息 {eid}",
+        source_client="antigravity_mac",
+        conversation_id="private-token-for-thread",
+        timestamp_utc=ts or 100 + step,
+        metadata=meta,
+    )
+
+
+async def test_stop_replies_share_one_turn_and_preserve_evidence_everywhere(service, model):
+    owner = service.owner
+    starts = (0, 198, 218, 320)
+    for i, answers in enumerate(
+        ((156, 172, 176, 182, 193, 197), (215, 217), (242, 246, 252, 280, 286, 315, 319), (327,))
+    ):
+        # Late arrivals must not select a winner by insertion order.
+        for j in reversed(range(len(answers))):
+            _reply(
+                owner,
+                str(answers[j]),
+                starts[i],
+                answers[j],
+                str(answers[j - 1]) if j else None,
+                previous=starts[i - 1] if i else -1,
+            )
+    owner.record_fact(
+        topic="既有证据", text="只引用过程回复", source="facts", evidence_event_ids=["172"], now=500
+    )
+    before = rows(owner)
+    view = graph(service)
+    turns = view["conversations"][0]["turns"]
+    assert [t["id"] for t in turns] == ["197", "217", "319", "327"]
+    assert [t["linked"] for t in turns] == [False, True, True, True]
+    assert [len(t.get("earlier_replies", [])) for t in turns] == [5, 1, 6, 0]
+    assert [t["id"] for t in turns[0]["earlier_replies"]] == ["156", "172", "176", "182", "193"]
+    assert view["counts"]["by_kind"]["event"] == 16
+    edges = view["edges"]
+    assert sum(e["kind"] == "next_turn" for e in edges) == 3
+    assert sum(e["kind"] == "conversation_start" for e in edges) == 1
+    assert sum(e["kind"] == "reply_version" for e in edges) == 12
+    assert [e["target"] for e in edges if e["kind"] == "evidence"] == ["event:172"]
+    assert "private-token-for-thread" not in json.dumps(view)
+    win = read_turn_window(owner, "215")
+    assert [e["id"] for e in win["items"]] == ["197", "215", "319", "327"]
+    assert win["latest_reply_id"] == "217" and win["earlier_reply_ids"] == ["215"]
+    _, originals = read_conversation(owner, "156")
+    assert [x["id"] for x in originals] == ["197", "217", "319", "327"]
+    assert rows(owner) == before
+    hits = await service.retriever.recall("", layers=["events"], limit=20)
+    ctx = next(h["conversation_context"] for h in hits["items"] if h["id"] == "215")
+    assert ctx["latest_reply_id"] == "217"
+    assert [x["id"] for x in ctx["before"]] == ["197"]
+    assert [x["id"] for x in ctx["after"]] == ["319", "327"]
+    assert (await service.archiver.review("172"))["turn_count"] == 4
+    model.inputs.clear()
+    results = [await run(service, force=True) for _ in range(2)]
+    assert sum(r["event_count"] for r in results) == 16
+    assert sum(r["earlier_reply_count"] for r in results) == 12
+    assert [e["assistant"] for p in model.inputs for e in p["events"]] == [
+        "消息 197",
+        "消息 217",
+        "消息 319",
+        "消息 327",
+    ]
+    assert [e["assistant"] for e in model.inputs[1]["previous_context"]] == ["消息 197", "消息 217"]
+    assert owner.stats()["events_active"] == 0
+    assert owner.get_event("172")["dialogue"]["assistant"] == "消息 172"
+
+
+@pytest.mark.parametrize("case", ["fork", "cycle", "missing", "question", "reverse", "foreign"])
+def test_unproven_reply_chain_never_hides_or_links_steps(service, case):
+    o = service.owner
+    _reply(o, "start", 0, 1)
+    _reply(o, "v1", 4, 5, "v2" if case == "cycle" else None)
+    _reply(
+        o,
+        "v2",
+        4,
+        7,
+        {"foreign": "start", "missing": "unknown"}.get(case, "v1"),
+        text="另一个问题" if case == "question" else None,
+        ts=102 if case == "reverse" else 104,
+    )
+    if case == "fork":
+        _reply(o, "v3", 4, 8, "v1")
+    _reply(o, "end", 10, 11)
+    data = graph(service)
+    assert len(data["conversations"][0]["turns"]) == (5 if case == "fork" else 4)
+    assert not any(e["kind"] in {"next_turn", "reply_version"} for e in data["edges"])
+    assert len(read_turn_window(o, "v2")["items"]) == 1
+
+
+async def test_protected_current_reply_and_delayed_arrival_do_not_stall_queue(service, model):
+    o = service.owner
+    for i in range(4):
+        _reply(o, f"v{i}", 0, 1 + i, f"v{i - 1}" if i else None)
+    result = await run(service)
+    assert not result["archived"] and result["reason"] == "below_threshold"
+    assert not model.inputs and o.get_event("v3")["archive_state"] == "active"
+    model.hook = lambda: _reply(o, "v4", 0, 5, "v3")
+    assert (await run(service, force=True))["reason"] == "batch_changed"
+    assert o.get_event("v3")["archive_state"] == "active"
+    model.hook = None
+    retry = await run(service, force=True)
+    assert retry["event_count"] == 5 and retry["earlier_reply_count"] == 4
+    assert o.stats()["events_active"] == 0
+
+
+async def test_preserve_recent_turns_and_retire_a_late_predecessor_without_extraction(
+    service, model
+):
+    owner = service.owner
+    for i in range(3):
+        _reply(owner, str(i), i * 3, 1 + i * 3)
+    _reply(owner, "latest", 9, 12, "pending")
+    _reply(owner, "pending", 9, 11, "old")
+    _reply(owner, "old", 9, 10)
+    assert (await run(service))["event_count"] == 2
+    assert [e["assistant"] for e in model.inputs[0]["events"]] == ["消息 0", "消息 1"]
+    assert owner.stats()["events_active"] == 4
+    assert not (await run(service))["archived"]
+    assert (await run(service, force=True))["earlier_reply_count"] == 2
+    _reply(owner, "current", 13, 16, "not-yet-imported")
+    assert (await run(service, force=True))["event_count"] == 1
+    count = len(model.inputs)
+    _reply(owner, "not-yet-imported", 13, 14)
+    result = await run(service, force=True)
+    assert result["earlier_reply_count"] == 1 and len(model.inputs) == count
+    assert owner.stats()["events_active"] == 0
+
+
+def test_hub_birth_includes_earlier_versions_of_the_first_visible_turn(service):
+    _reply(service.owner, "early", 0, 1, ts=100)
+    _reply(service.owner, "current", 0, 2, "early", ts=120)
+    data = graph(service)
+    hub = next(n for n in data["nodes"] if n["kind"] == "conversation")
+    assert hub["created_at"] == hub["valid_from"] == 100
+    assert hub["updated_at"] == 120
+    assert data["conversations"][0]["turns"][0]["id"] == "current"
+    # An event-count cap must not reveal the hidden version's existence.
+    capped = graph(service, max_events=1)
+    visible = next(n for n in capped["nodes"] if n["kind"] == "conversation")
+    assert visible["created_at"] == visible["valid_from"] == 120
+
+
+@pytest.mark.parametrize("other_turns", [0, 4])
+async def test_late_intermediate_version_retires_without_reprompting(service, model, other_turns):
+    o = service.owner
+    _reply(o, "first", 0, 1, ts=100)
+    _reply(o, "last", 0, 3, "middle", ts=120)
+    for _ in range(2):
+        assert (await run(service, force=True))["event_count"] == 1
+    _reply(o, "middle", 0, 2, "first", ts=110)
+    for i in range(other_turns):
+        _reply(o, f"next{i}", i * 5 + 10, i * 5 + 11, ts=140 + i)
+    calls = len(model.inputs)
+    result = await run(service)
+    assert result["archived"] and result["earlier_reply_count"] == result["event_count"] == 1
+    assert o.get_event("middle")["archive_state"] == "archived"
+    assert len(model.inputs) == calls and o.stats()["events_active"] == other_turns
+    if other_turns:
+        assert (await run(service))["event_count"] == 2
+        assert o.get_event("next3")["archive_state"] == "active"
+
+
+async def test_late_reply_must_still_belong_to_archived_successor_at_commit(service, model):
+    from hakimi_memory.storage.archive_plan import commit_raw_batch
+
+    o = service.owner
+    _reply(o, "finished", 0, 3, "late", ts=120)
+    await run(service, force=True)
+    _reply(o, "late", 0, 1, ts=100)
+    plan = plan_archive(o, threshold=4, size=2, force=False, raw=True)
+    assert plan.earlier_reply_ids == ("late",) and not plan.events
+    _reply(o, "fork", 0, 2, "late", ts=110)
+    assert commit_raw_batch(o, plan, "raw_race", []) is None
+    assert not (await run(service))["archived"]
+    assert o.get_event("late")["archive_state"] == "active"
+
+
+def test_hidden_latest_reply_cannot_create_shortcut_or_leak_later_version(service):
+    o = service.owner
+    _reply(o, "a", 0, 1, ts=100)
+    _reply(o, "old", 3, 4, ts=110)
+    _reply(o, "new", 3, 5, "old", ts=115)
+    _reply(o, "b", 6, 7, ts=120)
+    win = read_turn_window(o, "old", time_end=111)
+    assert "latest_reply_id" not in win
+    assert [e["id"] for e in win["items"]] == ["old"]
+    early = graph(service, now=111)
+    assert [t["id"] for t in early["conversations"][0]["turns"]] == ["a", "old"]
+    assert not any(e["kind"] == "reply_version" for e in early["edges"])
+    service.s.conversation_summary_turns = 60
+    save(o, "arch", ["old", "b"])
+    data = graph(service, max_events=2)
+    assert not any(e["kind"] == "next_turn" for e in data["edges"])
+    assert data["conversations"][0]["turns"][0]["partial"]
 
 
 @pytest.mark.asyncio

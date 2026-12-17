@@ -54,17 +54,33 @@ class EpisodeThreads:
             members = []
             visible_prior = False
             for i, turn in enumerate(convo.turns):
-                visible = f"event:{turn.id}" in nodes
-                if visible:
-                    members.append(
-                        {
-                            "id": turn.id,
-                            "created_at": turn.timestamp,
-                            "linked": visible_prior and convo.linked[i],
-                            **({"step": turn.position.step} if convo.by_step else {}),
-                        }
-                    )
-                visible_prior = visible
+                visible = [t for t in convo.members(i) if f"event:{t.id}" in nodes]
+                if not visible:
+                    visible_prior = False
+                    continue
+                current = visible[-1]
+                complete = current.id == turn.id
+                member = {
+                    "id": current.id,
+                    "created_at": current.timestamp,
+                    "linked": complete and visible_prior and convo.linked[i],
+                    **({"step": current.position.step} if convo.by_step else {}),
+                }
+                if not complete:
+                    member["partial"] = True
+                if current.archive_only:
+                    member["archive_only"] = True
+                if i and visible_prior:
+                    prev = convo.turns[i - 1].position
+                    if (prev and prev.segment) != (turn.position and turn.position.segment):
+                        member["segment_start"] = True
+                if len(visible) > 1:
+                    member["earlier_replies"] = [
+                        {"id": t.id, "created_at": t.timestamp, "reply_step": t.position.reply}
+                        for t in visible[:-1]
+                    ]
+                members.append(member)
+                visible_prior = complete
             if members:
                 result.append(
                     {

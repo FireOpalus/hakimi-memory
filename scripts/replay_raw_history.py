@@ -111,7 +111,9 @@ class History:
                 "dialogue": safe,
             }
         for group in groups.values():
-            chain = Conversation.build(owner, group)
+            # A historical audit partitions every immutable event, including
+            # earlier answer versions. Keep the original replay batches stable.
+            chain = Conversation.build(owner, group, group_replies=False)
             for turn, linked in zip(chain.turns, chain.linked, strict=True):
                 self.sessions[turn.id] = chain.id
                 if not linked:

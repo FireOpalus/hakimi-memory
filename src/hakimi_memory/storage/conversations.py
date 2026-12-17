@@ -3,23 +3,23 @@
 from __future__ import annotations
 
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from ..agy_context import LEGACY_CONVERSATIONS, Position
+from ..agy_context import LEGACY_CONVERSATIONS, Position, ReplyVersion, reply_order
 from ..auth import ApiError
 from ..passages import AGY_SOURCES
 from .agy_index import _stored_position
 from .owner_store import OwnerStore
 
-# Native AGY step data lives in the encrypted event. A bound origin is sufficient
-# to resolve an imported turn, even if its original dialogue is very large.
+# Bound positions supply steps. Explicit reply references live in the original
+# encrypted event, even when a later import has also verified its position.
 TURN_QUERY = (
     "SELECT e.id,e.source_client,e.conversation_id,e.timestamp_utc,e.seq,e.archive_state,"
     "e.verbatim_sha256,a.position_blob,"
-    "CASE WHEN a.position_blob IS NULL THEN e.payload_blob END AS native_blob "
+    "e.payload_blob AS native_blob "
     "FROM events e LEFT JOIN agy_origins a ON a.event_id=e.id "
 )
 
@@ -33,6 +33,7 @@ class Turn:
     seq: int
     position: Position | None
     has_hints: bool
+    version: ReplyVersion | None = None
 
     @property
     def key(self) -> tuple[str, str] | None:
@@ -41,6 +42,11 @@ class Turn:
         if self.conversation.strip() in LEGACY_CONVERSATIONS:
             return None
         return self.source, self.conversation
+
+    @property
+    def archive_only(self) -> bool:
+        """A source key establishes the order of saved inputs, not consecutive replies."""
+        return self.position is not None and self.position.reply is None
 
     @classmethod
     def resolve(cls, owner: OwnerStore, ev: dict, blob: bytes | None) -> Turn:
@@ -68,27 +74,40 @@ class Turn:
                     )
                 )
             ),
+            ReplyVersion.from_event(ev, position) if position else None,
         )
 
     @classmethod
-    def from_row(cls, owner: OwnerStore, row: sqlite3.Row) -> Turn:
-        metadata = {}
+    def from_row(
+        cls, owner: OwnerStore, row: sqlite3.Row, *, for_key: tuple[str, str] | None = None
+    ) -> Turn:
+        data = {}
         if row["source_client"] in AGY_SOURCES and row["position_blob"] is None:
             data = owner.vault.open(f"owner:event:{row['id']}", row["native_blob"])
-            metadata = data.get("metadata") or {}
-        return cls.resolve(
-            owner,
-            {
-                "id": row["id"],
-                "source_client": row["source_client"],
-                "conversation_id": row["conversation_id"],
-                "timestamp_epoch": float(row["timestamp_utc"]),
-                "seq": row["seq"],
-                "metadata": metadata,
-                "verbatim_sha256": row["verbatim_sha256"],
-            },
-            row["position_blob"],
-        )
+        event = {
+            "id": row["id"],
+            "source_client": row["source_client"],
+            "conversation_id": row["conversation_id"],
+            "timestamp_epoch": float(row["timestamp_utc"]),
+            "seq": row["seq"],
+            "metadata": data.get("metadata") or {},
+            "dialogue": data.get("dialogue"),
+            "verbatim_sha256": row["verbatim_sha256"],
+        }
+        turn = cls.resolve(owner, event, row["position_blob"])
+        if (
+            row["position_blob"] is not None
+            and turn.position
+            and turn.position.reply is not None
+            and (for_key is None or turn.key == for_key)
+            and "native_blob" in row.keys()
+        ):
+            data = owner.vault.open(f"owner:event:{turn.id}", row["native_blob"])
+            version = ReplyVersion.from_event(
+                {**data, "id": turn.id, "timestamp_epoch": turn.timestamp}, turn.position
+            )
+            return replace(turn, version=version)
+        return turn
 
     def follows(self, prior: Turn) -> bool:
         """An explicit break, revision or ambiguous reply must not supply context."""
@@ -98,6 +117,7 @@ class Turn:
             and self.key == prior.key
             and a
             and b
+            and a.segment == b.segment
             and not a.earlier_reply
             and not b.earlier_reply
             and self.timestamp >= prior.timestamp
@@ -110,7 +130,7 @@ class Turn:
 def ordered_turns(turns: list[Turn]) -> tuple[list[Turn], bool]:
     """Use steps only if they define an unambiguous ordering for this session."""
     steps = {t.position.step for t in turns if t.position and not t.position.earlier_reply}
-    if len(steps) == len(turns):
+    if len(steps) == len(turns) and len({t.position.segment for t in turns}) <= 1:
         return sorted(turns, key=lambda t: t.position.step), True
     return sorted(turns, key=lambda t: (t.timestamp, t.seq)), False
 
@@ -122,14 +142,51 @@ class Conversation:
     by_step: bool
     # linked[i] means the immediately preceding turn can provide context for turn i.
     linked: list[bool]
+    # Earlier replies stay addressable as evidence, but do not consume a turn.
+    earlier: dict[str, tuple[Turn, ...]]
 
     @classmethod
-    def build(cls, owner: OwnerStore, turns: list[Turn]) -> Conversation:
+    def build(
+        cls, owner: OwnerStore, turns: list[Turn], *, group_replies: bool = True
+    ) -> Conversation:
         key = turns[0].key
         if key is None or any(t.key != key for t in turns):
             raise ValueError("mixed_or_unknown_conversation")
-        # Keep unambiguous runs on both sides of a revision. One old reply in a
-        # long conversation must not turn every unrelated step into a gap.
+        streams = defaultdict(list)
+        for t in turns:
+            streams[t.position.segment if t.position else None].append(t)
+        if len(streams) > 1:
+            # A backup is part of the same conversation, but it can overlap a
+            # resumed branch. Interleaving the steps would invent predecessors.
+            parts = [
+                cls.build(owner, group, group_replies=group_replies) for group in streams.values()
+            ]
+            parts.sort(key=lambda p: (p.turns[0].timestamp, p.turns[0].seq))
+            return cls(
+                parts[0].id,
+                [t for part in parts for t in part.turns],
+                all(part.by_step for part in parts),
+                [link for part in parts for link in part.linked],
+                {eid: old for part in parts for eid, old in part.earlier.items()},
+            )
+        earlier: dict[str, tuple[Turn, ...]] = {}
+        if group_replies:
+            versions = defaultdict(list)
+            for t in turns:
+                if t.position:
+                    versions[t.position.step].append(t)
+            hidden = set()
+            for group in versions.values():
+                if len(group) < 2:
+                    continue
+                order = reply_order([t.version for t in group])
+                if order:
+                    by_id = {t.id: t for t in group}
+                    earlier[order[-1]] = tuple(by_id[eid] for eid in order[:-1])
+                    hidden.update(order[:-1])
+            if hidden:
+                turns = [t for t in turns if t.id not in hidden]
+        # A fork, missing reference or unrelated repeat stays a local break.
         steps = Counter(t.position.step for t in turns if t.position)
         by_step = sum(steps.values()) == len(turns)
         if by_step:
@@ -152,7 +209,21 @@ class Conversation:
                 )
             )
         return cls(
-            owner.vault.digest("owner:episode-thread:v1", *key)[:24], ordered, by_step, linked
+            owner.vault.digest("owner:episode-thread:v1", *key)[:24],
+            ordered,
+            by_step,
+            linked,
+            earlier,
+        )
+
+    def members(self, index: int) -> tuple[Turn, ...]:
+        turn = self.turns[index]
+        return (*self.earlier.get(turn.id, ()), turn)
+
+    def index_of(self, event_id: str) -> int | None:
+        return next(
+            (i for i in range(len(self.turns)) if any(t.id == event_id for t in self.members(i))),
+            None,
         )
 
     def window(
@@ -186,7 +257,7 @@ def session_rows(
         (*anchor.key, *sorted(LEGACY_CONVERSATIONS)),
     )
     for row in rows:
-        turn = Turn.from_row(owner, row)
+        turn = Turn.from_row(owner, row, for_key=anchor.key)
         if turn.key == anchor.key:
             yield turn, row["archive_state"]
 
@@ -240,16 +311,24 @@ def read_turn_window(
             raise ApiError(404, "event_not_found", "No matching turn in this time range.")
         key, order = None, "unassigned"
         prev, following = [], []
+        replies = {}
         if anchor.key:
             chain = Conversation.build(owner, [t for t, _ in session_rows(owner, db, anchor)])
-            pos = next(i for i, t in enumerate(chain.turns) if t.id == event_id)
-            prev, following = chain.window(pos, eligible, max(before, after) + 1)
+            pos = chain.index_of(event_id)
+            if pos is not None and eligible(chain.turns[pos]):
+                prev, following = chain.window(pos, eligible, max(before, after) + 1)
+                current = chain.turns[pos]
+                old = [t.id for t in chain.earlier.get(current.id, ()) if eligible(t)]
+                if old:
+                    replies = {"latest_reply_id": current.id, "earlier_reply_ids": old}
             key, order = chain.id, "steps" if chain.by_step else "time"
         earlier = prev[-before:] if before else []
         ids = [*earlier, event_id, *following[:after]]
         return {
             "conversation_key": key,
             "order": order,
+            **({"archive_only": True} if anchor.archive_only else {}),
+            **replies,
             "anchor_index": len(earlier),
             "previous_event_id": prev[-before - 1] if len(prev) > before else None,
             "next_event_id": following[after] if len(following) > after else None,

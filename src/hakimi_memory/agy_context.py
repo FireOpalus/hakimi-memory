@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -78,6 +79,9 @@ class Position:
     # -1 is the start or a known interruption. None means older capture data without a hint.
     previous: int | None = None
     earlier_reply: bool = False
+    # AGY backup segments can reuse step numbers from the parent trajectory.
+    # Only a verified, encrypted import can supply this physical segment ID.
+    segment: str | None = None
 
     @classmethod
     def parse(
@@ -106,6 +110,66 @@ class Position:
         elif type(reply) is not int or reply <= step:
             return None
         return cls(conversation, step, reply, previous, bool(data.get("earlier_reply")))
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyVersion:
+    """Small, in-memory proof for a reply to one user step. Never a preceding turn."""
+
+    id: str
+    previous_id: str | None
+    user_digest: bytes
+    timestamp: float
+    position: Position
+
+    @classmethod
+    def from_event(cls, event: dict, position: Position) -> ReplyVersion | None:
+        user = (event.get("dialogue") or {}).get("user")
+        previous = (event.get("metadata") or {}).get("previous_event_id")
+        if not isinstance(user, str) or not user.strip() or position.reply is None:
+            return None
+        if previous is not None and (not isinstance(previous, str) or not previous):
+            return None
+        return cls(
+            event["id"],
+            previous,
+            hashlib.sha256(user.encode()).digest(),
+            event["timestamp_epoch"],
+            position,
+        )
+
+
+def reply_order(versions: list[ReplyVersion | None]) -> list[str]:
+    """Order one source/session/step only if every revision belongs to a single path.
+
+    AGY Stop can save progress, then continue without a new user input. Do not
+    elect a winner by insertion order, reply length or the largest step number.
+    """
+    rows = {v.id: v for v in versions if v is not None}
+    if len(rows) != len(versions) or len(rows) < 2:
+        return []
+    if len({(v.position.conversation, v.position.step, v.user_digest) for v in rows.values()}) != 1:
+        return []
+    tails = rows.keys() - {v.previous_id for v in rows.values()}
+    if len(tails) != 1:
+        return []
+    current = rows[tails.pop()]
+    if current.position.earlier_reply:
+        return []
+    reverse = []
+    while True:
+        reverse.append(current.id)
+        del rows[current.id]
+        if current.previous_id is None:
+            return [] if rows else reverse[::-1]
+        prior = rows.get(current.previous_id)
+        if (
+            prior is None
+            or prior.timestamp > current.timestamp
+            or prior.position.reply > current.position.reply
+        ):
+            return []
+        current = prior
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,32 +240,31 @@ def link_turns(
     events: list[dict], positions: dict[str, Position], secrets: list[str]
 ) -> dict[str, TurnContext]:
     """Do not infer chronology from ingestion order, revision links or migration buckets."""
-    groups: dict[tuple[str, str], dict[int, list[dict]]] = defaultdict(lambda: defaultdict(list))
+    groups: dict[tuple[str, str, str | None], dict[int, list[dict]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     for ev in events:
         pos = positions.get(ev["id"])
         if pos and ev["source_client"] in AGY_SOURCES:
-            groups[ev["source_client"], pos.conversation][pos.step].append(ev)
+            groups[ev["source_client"], pos.conversation, pos.segment][pos.step].append(ev)
 
     contexts = {}
     for steps in groups.values():
         chain: list[dict] = []
         for _, versions in sorted(steps.items()):
-            # previous_event_id means an older answer to THIS turn. Never follow it as history.
-            replaced = {
-                ref
-                for e in versions
-                if isinstance(ref := (e.get("metadata") or {}).get("previous_event_id"), str)
-            }
-            live = [
-                e
-                for e in versions
-                if e["id"] not in replaced and not positions[e["id"]].earlier_reply
-            ]
-            if len(live) != 1:
+            ev = versions[0]
+            if len(versions) > 1:
+                order = reply_order(
+                    [ReplyVersion.from_event(e, positions[e["id"]]) for e in versions]
+                )
+                if not order:
+                    chain = []
+                    continue
+                ev = next(e for e in versions if e["id"] == order[-1])
+            pos = positions[ev["id"]]
+            if pos.earlier_reply:
                 chain = []
                 continue
-            ev = live[0]
-            pos = positions[ev["id"]]
             if chain:
                 prev = chain[-1]
                 predecessor = positions[prev["id"]]
