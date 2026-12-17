@@ -1,0 +1,4 @@
+interface:
+  display_name: "AGY 子代理"
+  short_description: "通过本机 AGY CLI 分配并行查找、证据核对和独立复核任务"
+  default_prompt: "请用 $agy-subagent 把独立核对任务交给本机 AGY CLI，核验结果并标明证据。"
