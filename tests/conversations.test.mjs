@@ -37,6 +37,37 @@ test("a real break is retained on both sides of paging boundaries", () => {
   assert.equal(byTurn.get("s16").path.turns[16].linked, false);
 });
 
+test("archived neighbors are labeled as saved inputs even when replaying", () => {
+  const raw = path("old", 1, 2, 3);
+  for (const t of raw.turns) t.archive_only = true;
+  const view = conversationIndex([raw], 2);
+  assert.deepEqual(view.all.get("old").turns.map(t => [t.linked, t.archive_only]),
+    [[false, true], [true, true]]);
+});
+
+test("a reply history stays accessible without consuming more turns or leaking across time", () => {
+  const raw = path("m", 1, 4, 5);
+  raw.turns[1].earlier_replies = [
+    { id: "p1", created_at: 2, reply_step: 8 },
+    { id: "p2", created_at: 3, reply_step: 9 },
+  ];
+  const current = conversationIndex([raw]);
+  assert.equal(current.turnCount, 3);
+  assert.equal(current.byTurn.size, 5);
+  assert.equal(current.byTurn.get("p1"), current.byTurn.get("m1"));
+  assert.equal(current.byTurn.get("p2").i, 1);
+  const past = conversationIndex([raw], 3);
+  assert.equal(past.turnCount, 2);
+  assert.equal(past.byTurn.has("m1"), false);
+  assert.equal(past.byTurn.has("m2"), false);
+  const visible = past.all.get("m").turns[1];
+  assert.equal(visible.id, "p2");
+  assert.equal(visible.partial, true);
+  assert.equal(visible.linked, false);
+  assert.deepEqual(visible.earlier_replies.map(r => r.id), ["p1"]);
+  assert.equal(raw.turns[1].earlier_replies.length, 2);
+});
+
 test("hiding the conversation layer hides its links and leaves evidence intact", () => {
   const nodes = ["conversation:a","event:1","event:2"].map((id, i) => ({
     id, kind: id.split(":")[0], valid_from: i === 2 ? 2 : 1,

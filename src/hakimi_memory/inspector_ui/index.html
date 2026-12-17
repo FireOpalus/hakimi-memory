@@ -90,6 +90,28 @@
   <div id="app-shell" class="constellation-shell" hidden>
     <!-- Full-Viewport Interactive Force-Directed Canvas -->
     <canvas id="constellation-canvas" class="constellation-canvas" aria-label="可交互记忆星图画布"></canvas>
+    <div id="topic-labels" aria-label="展开话题" role="group" hidden></div>
+    <div id="map-layout" class="hud-island map-layout" role="group" aria-label="星图布局">
+      <button id="layout-orbit" type="button" aria-pressed="true" title="按节点类型排列星轨">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+          <circle cx="10" cy="10" r="6.6"/><ellipse cx="10" cy="10" rx="10" ry="2.8" transform="rotate(-38 10 10)"/>
+        </svg>星轨
+      </button>
+      <button id="layout-topics" type="button" aria-pressed="false" title="按已有向量聚类，查看跨话题的引用">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <circle cx="6.5" cy="7" r="4.5"/><circle cx="15.5" cy="5" r="2"/><circle cx="13.5" cy="14" r="3.5"/><circle cx="5" cy="15" r="1.4" fill="currentColor"/>
+        </svg>话题
+      </button>
+      <div id="topic-tools" hidden>
+        <button id="topic-back" type="button" title="返回全部话题 (Esc)" aria-label="返回全部话题" hidden>
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16 10H4m5-5-5 5 5 5"/>
+          </svg>
+        </button>
+        <select id="topic-picker" aria-label="选择话题"></select>
+      </div>
+    </div>
+    <div id="topic-info" role="status" aria-live="polite" hidden></div>
 
     <!-- Floating Hover Tooltip -->
     <div id="graph-tooltip" class="graph-tooltip" hidden role="tooltip"></div>

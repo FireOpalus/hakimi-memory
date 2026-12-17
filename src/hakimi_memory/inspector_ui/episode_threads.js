@@ -60,7 +60,7 @@ export async function loadVerbatim(turn, target, options) {
     target.append(el("button", { type: "button", className: "et-link", text: "定位原话节点 →",
       onClick: () => select("event:" + turn.id) }));
   } catch (err) {
-    if (req.isStale() || isAbortError(err)) return;
+    if (req.isStale() || !target.isConnected || !current() || isAbortError(err)) return;
     target.replaceChildren("读取失败 ", el("button", { type: "button", className: "et-link",
       text: "重试", onClick: () => loadVerbatim(turn, target, options) }));
   }
