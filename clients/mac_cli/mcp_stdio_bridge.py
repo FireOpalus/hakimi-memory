@@ -165,7 +165,59 @@ OFFLINE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["event_id", "content"],
         },
     },
+    {
+        "name": "memory_latest_focus",
+        "description": (
+            "Return top distinct active conversation threads across clients "
+            "([AGY]/[QQ]/[TG]/[Hermes]) with chronological tail turns."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit_threads": {"type": "integer", "minimum": 1, "maximum": 10, "default": 4},
+                "turns_per_thread": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2},
+                "source_clients": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "name": "memory_entity_timeline",
+        "description": (
+            "Trace the chronological bi-temporal evolution timeline and supersession chains "
+            "for an entity across semantic facts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "entity": {"type": "string", "minLength": 1},
+                "include_evidence": {"type": "boolean", "default": False},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            },
+            "required": ["entity"],
+        },
+    },
 ]
+
+_RAMDISK_QUERY_TOOLS = frozenset({"memory_recall", "memory_latest_focus", "memory_entity_timeline"})
+_WRITE_MUTATION_TOOLS = frozenset(
+    {"memory_add_note", "memory_record_experience", "memory_amend_event"}
+)
+
+
+def _extract_mcp_result_payload(result_obj: Any) -> dict[str, Any] | None:
+    if not isinstance(result_obj, dict) or result_obj.get("isError"):
+        return None
+    content = result_obj.get("content")
+    if isinstance(content, list) and content and isinstance(content[0], dict):
+        raw_text = content[0].get("text")
+        if isinstance(raw_text, str) and raw_text.strip():
+            try:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                return None
+    return None
 
 
 def _tool_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
@@ -218,6 +270,23 @@ class McpStdioBridge:
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
             tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            cursor_token = ""
+            if tool_name in _RAMDISK_QUERY_TOOLS and self.client.ramdisk.enabled:
+                cursor_token = self.client.known_cursor_token()
+                cached_payload = self.client.ramdisk.get_query(
+                    f"mcp_{tool_name}",
+                    tool_args,
+                    cursor_token=cursor_token,
+                )
+                if cached_payload is not None:
+                    cached_payload["from_ramdisk_cache"] = True
+                    if tool_name == "memory_recall":
+                        self.client.ramdisk.write_latest_recall(cached_payload)
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": _tool_result(cached_payload),
+                    }
             try:
                 remote = self.client.mcp_call(
                     {
@@ -228,7 +297,24 @@ class McpStdioBridge:
                     }
                 )
                 if "result" in remote:
-                    return {"jsonrpc": "2.0", "id": req_id, "result": remote["result"]}
+                    res_obj = remote["result"]
+                    if tool_name in _RAMDISK_QUERY_TOOLS and self.client.ramdisk.enabled:
+                        extracted = _extract_mcp_result_payload(res_obj)
+                        if extracted is not None:
+                            self.client.ramdisk.put_query(
+                                f"mcp_{tool_name}",
+                                tool_args,
+                                extracted,
+                                cursor_token=cursor_token or self.client.known_cursor_token(),
+                                is_recall=(tool_name == "memory_recall"),
+                            )
+                    elif (
+                        tool_name in _WRITE_MUTATION_TOOLS
+                        and isinstance(res_obj, dict)
+                        and not res_obj.get("isError")
+                    ):
+                        self.client.ramdisk.bump_write_generation()
+                    return {"jsonrpc": "2.0", "id": req_id, "result": res_obj}
                 if "error" in remote:
                     return {"jsonrpc": "2.0", "id": req_id, "error": remote["error"]}
             except HttpError as exc:
@@ -266,9 +352,40 @@ class McpStdioBridge:
                 layers=layers,
                 source_clients=source_clients,
             )
-            return _tool_result(
-                {"query": query, "offline": True, "fallback_reason": reason, "items": items}
+            offline_payload = {
+                "query": query,
+                "offline": True,
+                "fallback_reason": reason,
+                "items": items,
+            }
+            self.client.ramdisk.write_latest_recall(offline_payload)
+            return _tool_result(offline_payload)
+        if name == "memory_latest_focus":
+            limit_threads = int(args.get("limit_threads") or 4)
+            turns_per_thread = int(args.get("turns_per_thread") or 2)
+            source_clients = (
+                [str(x) for x in args["source_clients"] if str(x).strip()]
+                if isinstance(args.get("source_clients"), list)
+                else None
             )
+            focus = self.client.cache.latest_focus(
+                limit_threads=limit_threads,
+                turns_per_thread=turns_per_thread,
+                source_clients=source_clients,
+                pending_outbox_events=self.client.outbox.pending_events(limit=50),
+                ramdisk_dir=self.client.config.ramdisk_dir,
+            )
+            return _tool_result({"offline": True, "fallback_reason": reason, **focus})
+        if name == "memory_entity_timeline":
+            entity = str(args.get("entity") or "")
+            include_ev = bool(args.get("include_evidence", False))
+            limit_tl = int(args.get("limit") or 50)
+            tl = self.client.cache.entity_timeline(
+                entity,
+                include_evidence=include_ev,
+                limit=limit_tl,
+            )
+            return _tool_result({"offline": True, "fallback_reason": reason, **tl})
         if name == "memory_read_conversation":
             return _tool_result(
                 {
