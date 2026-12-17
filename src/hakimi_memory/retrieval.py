@@ -19,8 +19,8 @@ from typing import Any
 
 import numpy as np
 
-from .agy_context import TurnContext, _sample, masked
-from .auth import escape_host_tags
+from .agy_context import LEGACY_CONVERSATIONS, TurnContext, _sample, masked
+from .auth import ApiError, escape_host_tags
 from .config import Settings, source_badge_for
 from .passages import AGY_SOURCES, PassageIndex, Span, event_body, match_span
 from .storage.agy_index import AgyIndex
@@ -2011,6 +2011,7 @@ class HybridRetriever:
         expand_hops: int = 1,
         include_raw_evidence: bool = False,
         adaptive_events_fallback: bool = False,
+        enable_vector: bool = True,
         query_vector: bytes | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
@@ -2042,7 +2043,7 @@ class HybridRetriever:
 
         eligible_keys = {k for k, d in snap.docs.items() if _eligible(d)}
         q_clean = str(query or "").strip()
-        sem_qvec = query_vector if is_semantic_blob(query_vector) else None
+        sem_qvec = query_vector if (enable_vector and is_semantic_blob(query_vector)) else None
 
         if not eligible_keys:
             return {"query": q_clean, "used_semantic_vector": False, "timing_ms": 0.0, "items": []}
@@ -2085,7 +2086,7 @@ class HybridRetriever:
             ref_ts=ts,
             bounded=bounded,
             enable_fts=True,
-            enable_vector=True,
+            enable_vector=bool(enable_vector),
             enable_graph=(expand_hops >= 1),
             enable_recency=True,
             expand_hops=expand_hops,
@@ -2195,6 +2196,170 @@ class HybridRetriever:
             if it["score"] >= min_score
         ]
 
+    @staticmethod
+    def _event_epoch(ev: dict[str, Any]) -> float:
+        raw = ev.get("timestamp_epoch")
+        if isinstance(raw, int | float) and not isinstance(raw, bool):
+            return float(raw)
+        ts_utc = ev.get("timestamp_utc")
+        if isinstance(ts_utc, int | float) and not isinstance(ts_utc, bool):
+            return float(ts_utc)
+        if isinstance(ts_utc, str) and ts_utc.strip():
+            try:
+                dt = datetime.fromisoformat(ts_utc.strip().replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+                return dt.timestamp()
+            except ValueError:
+                pass
+        created = ev.get("created_at")
+        if isinstance(created, int | float) and not isinstance(created, bool):
+            return float(created)
+        return 0.0
+
+    async def latest_focus(
+        self,
+        *,
+        limit_threads: int = 4,
+        turns_per_thread: int = 2,
+        source_clients: Sequence[str] | None = None,
+        lookback_events: int = 120,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Group recent cross-client turns into distinct logical threads ordered by recency."""
+        eff_limit = max(1, min(10, int(limit_threads)))
+        eff_turns = max(1, min(10, int(turns_per_thread)))
+        eff_lookback = max(20, min(200, int(lookback_events)))
+        current_ts = float(time.time() if now is None else now)
+
+        listed = self.owner.list_events(
+            archive_state="all",
+            limit=eff_lookback,
+            order="desc",
+        )
+        raw_items = list(listed.get("items") or [])
+        allowed_sources = self._normalize_filter_set(
+            source_clients, strip_brackets=True, lower=True
+        )
+        if allowed_sources is not None:
+            filtered: list[dict[str, Any]] = []
+            for ev in raw_items:
+                src_raw = str(ev.get("source_client") or "").strip()
+                src_norm = src_raw.casefold()
+                badge_norm = source_badge_for(src_raw).strip("[]").casefold()
+                if src_norm in allowed_sources or badge_norm in allowed_sources:
+                    filtered.append(ev)
+            raw_items = filtered
+
+        if not raw_items:
+            return {
+                "threads": [],
+                "total_threads_in_window": 0,
+                "lookback_events": eff_lookback,
+            }
+
+        snap = await self._query_snapshot(current_ts)
+        secrets = self.s.configured_secrets()
+
+        buckets: dict[tuple[str, ...], dict[str, Any]] = {}
+        for pos_idx, ev in enumerate(raw_items):
+            eid = str(ev.get("id") or f"idx_{pos_idx}")
+            src_client = str(ev.get("source_client") or "").strip() or "unknown"
+            conv_id = str(ev.get("conversation_id") or "").strip()
+            eff_tag = str(ev.get("tag") or "").strip() or "default"
+            local_date = str(ev.get("local_date") or "").strip()
+            epoch = self._event_epoch(ev)
+            seq = int(ev.get("seq") or 0)
+
+            pair = snap.conversations.get(eid)
+            if pair is not None:
+                convo, turn_idx = pair
+                t_key: tuple[str, ...] = ("convo", convo.id)
+                thread_id = convo.id
+                slot_key: tuple[Any, ...] = ("turn", turn_idx)
+                is_canonical = convo.turns[turn_idx].id == eid
+                turn_order: tuple[float, int, int] = (float(turn_idx), seq, -pos_idx)
+            elif conv_id and conv_id not in LEGACY_CONVERSATIONS:
+                t_key = ("conv", src_client, conv_id)
+                thread_id = f"{src_client}:{conv_id}"
+                slot_key = ("ev", eid)
+                is_canonical = True
+                turn_order = (epoch, seq, -pos_idx)
+            else:
+                t_key = ("tag_date", src_client, eff_tag, local_date)
+                thread_id = (
+                    f"{src_client}:{eff_tag}:{local_date}"
+                    if local_date
+                    else f"{src_client}:{eff_tag}"
+                )
+                slot_key = ("ev", eid)
+                is_canonical = True
+                turn_order = (epoch, seq, -pos_idx)
+
+            bucket = buckets.get(t_key)
+            if bucket is None:
+                bucket = {"thread_id": thread_id, "turns": {}}
+                buckets[t_key] = bucket
+
+            prev_entry = bucket["turns"].get(slot_key)
+            cand_rank = (1 if is_canonical else 0, epoch, seq)
+            if prev_entry is None or cand_rank > prev_entry[0]:
+                bucket["turns"][slot_key] = (cand_rank, turn_order, ev)
+
+        all_threads: list[tuple[tuple[float, int], dict[str, Any]]] = []
+        for bucket in buckets.values():
+            entries = list(bucket["turns"].values())
+            entries.sort(key=lambda item: item[1])
+            ordered_evs = [item[2] for item in entries]
+            first_ev = ordered_evs[0]
+            latest_ev = max(
+                ordered_evs,
+                key=lambda item: (self._event_epoch(item), int(item.get("seq") or 0)),
+            )
+            latest_epoch = self._event_epoch(latest_ev)
+            latest_seq = int(latest_ev.get("seq") or 0)
+            src_client = str(latest_ev.get("source_client") or "").strip() or "unknown"
+            conv_id_out = str(latest_ev.get("conversation_id") or "")
+            eff_tag = str(latest_ev.get("tag") or "").strip() or "default"
+
+            tail_turns = []
+            for tev in ordered_evs[-eff_turns:]:
+                dlg = tev.get("dialogue") if isinstance(tev.get("dialogue"), dict) else {}
+                user_raw = str(dlg.get("user") or "")
+                asst_raw = str(dlg.get("assistant") or "")
+                tail_turns.append(
+                    {
+                        "id": str(tev.get("id") or ""),
+                        "timestamp": str(tev.get("timestamp") or tev.get("timestamp_utc") or ""),
+                        "user": _sample(masked(user_raw, secrets), 220),
+                        "assistant": _sample(masked(asst_raw, secrets), 260),
+                    }
+                )
+
+            thread_obj = {
+                "thread_id": bucket["thread_id"],
+                "conversation_id": conv_id_out,
+                "source_client": src_client,
+                "source_badge": source_badge_for(src_client),
+                "tag": eff_tag,
+                "turn_count_in_window": len(ordered_evs),
+                "started_at": str(first_ev.get("timestamp") or first_ev.get("timestamp_utc") or ""),
+                "updated_at": str(
+                    latest_ev.get("timestamp") or latest_ev.get("timestamp_utc") or ""
+                ),
+                "updated_at_epoch": latest_epoch,
+                "latest_event_id": str(latest_ev.get("id") or ""),
+                "tail_turns": tail_turns,
+            }
+            all_threads.append(((latest_epoch, latest_seq), thread_obj))
+
+        all_threads.sort(key=lambda item: item[0], reverse=True)
+        return {
+            "threads": [item[1] for item in all_threads[:eff_limit]],
+            "total_threads_in_window": len(all_threads),
+            "lookback_events": eff_lookback,
+        }
+
     async def build_session_context(
         self,
         *,
@@ -2202,28 +2367,47 @@ class HybridRetriever:
         max_chars: int = 32000,
         max_notebook_chars: int = 6000,
         recent_limit: int = 20,
+        recent_archive_state: str = "active",
         include_resonance: bool = True,
         include_world_highlights: bool = True,
+        include_thread_focus: bool = True,
         query: str | None = None,
+        query_embed_timeout_ms: int = 450,
+        now: float | None = None,
     ) -> dict[str, Any]:
-        now = time.time()
+        if recent_archive_state not in {"active", "all"}:
+            raise ApiError(
+                422,
+                "validation_error",
+                "recent_archive_state must be 'active' or 'all'.",
+            )
+        ts = float(time.time() if now is None else now)
         notebook_full = self.owner.render_notebook_markdown(include_index=False)
         nb_limit = min(int(max_notebook_chars), max(256, int(max_chars) // 3))
         nb_truncated = len(notebook_full) > nb_limit
         notebook_text = notebook_full[:nb_limit]
 
         listed = self.owner.list_events(
-            archive_state="active",
+            archive_state=recent_archive_state,
             limit=max(1, int(recent_limit)) if recent_limit > 0 else 1,
             order="desc",
         )
-        total_active = listed["total"]
+        if recent_archive_state == "active":
+            total_active = int(listed["total"])
+        else:
+            stats_fn = getattr(self.owner, "stats", None)
+            if callable(stats_fn):
+                total_active = int(stats_fn(now=ts)["events_active"])
+            else:
+                total_active = int(
+                    self.owner.list_events(archive_state="active", limit=1, order="desc")["total"]
+                )
         cursor = listed["cursor"]
         raw_recent = list(reversed(listed["items"])) if recent_limit > 0 else []
 
         resonance: list[dict[str, Any]] = []
         if include_resonance:
-            for sh in self.owner.list_owner_shares(status="pending", limit=5, now=now):
+            for sh in self.owner.list_owner_shares(status="pending", limit=5, now=ts):
                 resonance.append(
                     {
                         "id": sh["id"],
@@ -2240,29 +2424,69 @@ class HybridRetriever:
                 "id": it["id"],
                 "key": it["dedupe_key"] or it["id"],
                 "summary": it["summary"],
-                "is_due": it["due_at"] <= now,
+                "is_due": it["due_at"] <= ts,
                 "visibility": it["visibility"],
             }
-            for it in self.owner.read_owner_ledger(limit=6, now=now)
+            for it in self.owner.read_owner_ledger(limit=6, now=ts)
         ]
         if include_world_highlights and self.world is not None:
-            for it in self.world.read_ledger(limit=4, now=now):
+            for it in self.world.read_ledger(limit=4, now=ts):
                 pending_ledger.append(
                     {
                         "id": it["id"],
                         "key": it["dedupe_key"] or it["id"],
                         "summary": it["summary"],
-                        "is_due": it["due_at"] <= now,
+                        "is_due": it["due_at"] <= ts,
                         "visibility": "public",
                     }
                 )
 
         recalled_facts: list[dict[str, Any]] = []
         recalled_events: list[dict[str, Any]] = []
-        if query and query.strip():
-            rec = await self.recall(query.strip(), limit=12, layers=("events", "facts"), now=now)
+        recall_mode = "none"
+        q_clean = str(query or "").strip()
+        if q_clean:
+            qvec: bytes | None = None
+            if self.embedder is not None:
+                timeout_s = max(0.05, float(query_embed_timeout_ms) / 1000.0)
+                try:
+                    qvec = await asyncio.wait_for(
+                        self.embedder.embed_one(q_clean, task_type="RETRIEVAL_QUERY"),
+                        timeout=timeout_s,
+                    )
+                except Exception:
+                    qvec = None
+            if is_semantic_blob(qvec):
+                rec = await self.recall(
+                    q_clean,
+                    limit=12,
+                    layers=("events", "facts"),
+                    query_vector=qvec,
+                    adaptive_events_fallback=True,
+                    now=ts,
+                )
+                recall_mode = "hybrid_semantic"
+            else:
+                rec = await self.recall(
+                    q_clean,
+                    limit=12,
+                    layers=("events", "facts"),
+                    enable_vector=False,
+                    adaptive_events_fallback=True,
+                    now=ts,
+                )
+                recall_mode = "lexical_fast_fallback"
             recalled_facts = [h for h in rec["items"] if h["layer"] == "facts"][:4]
             recalled_events = [h for h in rec["items"] if h["layer"] == "events"][:3]
+
+        thread_focus: list[dict[str, Any]] = []
+        if include_thread_focus:
+            focus_res = await self.latest_focus(
+                limit_threads=4,
+                turns_per_thread=2,
+                now=ts,
+            )
+            thread_focus = list(focus_res["threads"])
 
         heading = (
             "【哈基米记忆中枢已连接】\n"
@@ -2281,6 +2505,8 @@ class HybridRetriever:
             "total_active": total_active,
             "omitted": total_active,
         }
+        if recall_mode != "none":
+            render_payload["recall_mode"] = recall_mode
         if recalled_facts:
             render_payload["recalled_facts"] = [
                 {"id": f["id"], "topic": f["topic"], "text": f["text"][:300], "score": f["score"]}
@@ -2290,10 +2516,24 @@ class HybridRetriever:
         def _render() -> str:
             return heading + escape_host_tags(json.dumps(render_payload, ensure_ascii=False))
 
+        if len(_render()) > max_chars:
+            render_payload["resonance"] = []
+            render_payload["pending_ledger"] = []
+        while render_payload.get("recalled_facts") and len(_render()) > max_chars:
+            render_payload["recalled_facts"].pop()
+        if "recalled_facts" in render_payload and not render_payload["recalled_facts"]:
+            render_payload.pop("recalled_facts", None)
+        while render_payload["notebook"] and len(_render()) > max_chars:
+            render_payload["notebook"] = render_payload["notebook"][
+                : len(render_payload["notebook"]) // 2
+            ]
+            render_payload["notebook_truncated"] = True
+
         # Prefer a matching turn over its neighbors if the caller has a tight
         # prompt budget. Keep the structured response available to owner clients.
         if recalled_events:
-            render_payload["recalled_events"] = []
+            kept_rec_events: list[dict[str, Any]] = []
+            render_payload["recalled_events"] = kept_rec_events
             for hit in recalled_events:
                 compact = {"id": hit["id"], "text": hit["text"][:500]}
                 context = hit.get("conversation_context")
@@ -2302,17 +2542,46 @@ class HybridRetriever:
                         compact["archive_only"] = True
                     compact["before"] = context["before"][-1:]
                     compact["after"] = context["after"][:1]
-                render_payload["recalled_events"].append(compact)
+                kept_rec_events.append(compact)
                 if len(_render()) > max_chars:
                     compact.pop("before", None)
                     compact.pop("after", None)
                     if len(_render()) > max_chars:
-                        render_payload["recalled_events"].pop()
+                        kept_rec_events.pop()
                         break
+            if not kept_rec_events:
+                render_payload.pop("recalled_events", None)
 
-        selected_recent: list[dict[str, Any]] = []
-        for ev in reversed(raw_recent):
-            entry_view = {
+        if thread_focus:
+            kept_focus: list[dict[str, Any]] = []
+            render_payload["thread_focus"] = kept_focus
+            for th in thread_focus:
+                compact_th: dict[str, Any] = {
+                    "thread_id": th["thread_id"],
+                    "source_client": th["source_client"],
+                    "source_badge": th["source_badge"],
+                    "tag": th["tag"],
+                    "turn_count_in_window": th["turn_count_in_window"],
+                    "updated_at": th["updated_at"],
+                    "tail_turns": list(th["tail_turns"]),
+                }
+                if th.get("conversation_id"):
+                    compact_th["conversation_id"] = th["conversation_id"]
+                kept_focus.append(compact_th)
+                if len(_render()) > max_chars:
+                    compact_th["tail_turns"] = list(th["tail_turns"][-1:])
+                    if len(_render()) > max_chars:
+                        kept_focus.pop()
+                        break
+            if not kept_focus:
+                render_payload.pop("thread_focus", None)
+
+        def _active_count(items: Sequence[dict[str, Any]]) -> int:
+            return sum(1 for it in items if it.get("archive_state", "active") == "active")
+
+        full_recent_views: list[dict[str, Any]] = []
+        for ev in raw_recent:
+            entry_view: dict[str, Any] = {
                 "id": ev["id"],
                 "dedupe_key": ev["dedupe_key"],
                 "timestamp": ev["timestamp"],
@@ -2322,17 +2591,22 @@ class HybridRetriever:
                 "source_badge": source_badge_for(ev["source_client"]),
                 "conversation_id": ev["conversation_id"],
                 "tag": ev["tag"],
+                "archive_state": ev.get("archive_state", "active"),
                 "dialogue": ev["dialogue"],
                 "amendments": ev["amendments"],
             }
             if self.agy is not None:
                 entry_view = self.agy.view.annotate(entry_view)
+            full_recent_views.append(entry_view)
+
+        selected_recent: list[dict[str, Any]] = []
+        for entry_view in reversed(full_recent_views):
             cand = [entry_view, *selected_recent]
             render_payload["recent"] = cand
-            render_payload["omitted"] = max(0, total_active - len(cand))
+            render_payload["omitted"] = max(0, total_active - _active_count(cand))
             if len(_render()) > max_chars:
                 render_payload["recent"] = selected_recent
-                render_payload["omitted"] = max(0, total_active - len(selected_recent))
+                render_payload["omitted"] = max(0, total_active - _active_count(selected_recent))
                 if not selected_recent:
                     excerpt = {
                         **entry_view,
@@ -2345,7 +2619,7 @@ class HybridRetriever:
                         },
                     }
                     render_payload["recent"] = [excerpt]
-                    render_payload["omitted"] = max(0, total_active - 1)
+                    render_payload["omitted"] = max(0, total_active - _active_count([excerpt]))
                     if len(_render()) <= max_chars:
                         selected_recent = [excerpt]
                     else:
@@ -2355,20 +2629,24 @@ class HybridRetriever:
             selected_recent = cand
 
         rendered_context = _render()
+        returned_recent = full_recent_views if recent_archive_state == "all" else selected_recent
         return {
             "storage": "hakimi-memory",
             "client": client,
             "cursor": cursor,
-            "server_time_utc": datetime.fromtimestamp(now, UTC).isoformat().replace("+00:00", "Z"),
+            "server_time_utc": datetime.fromtimestamp(ts, UTC).isoformat().replace("+00:00", "Z"),
             "notebook": notebook_text,
             "notebook_truncated": nb_truncated,
-            "recent": selected_recent,
+            "recent": returned_recent,
+            "recent_archive_state": recent_archive_state,
             "resonance": resonance,
             "pending_ledger": pending_ledger,
             "recalled_facts": recalled_facts,
             "recalled_events": recalled_events,
+            "recall_mode": recall_mode,
+            "thread_focus": thread_focus,
             "client_activity": self.owner.client_activity(),
             "total_active": total_active,
-            "omitted": max(0, total_active - len(selected_recent)),
+            "omitted": max(0, total_active - _active_count(returned_recent)),
             "rendered_context": rendered_context,
         }
