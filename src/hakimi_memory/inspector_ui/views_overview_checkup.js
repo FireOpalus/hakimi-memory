@@ -1262,12 +1262,20 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
       onClick: closeSupersedeModal,
     });
 
+    const swapBtn = el("button", {
+      type: "button",
+      className: "btn",
+      text: "⇄ 交换保留方向",
+      onClick: () => openSupersedeDryRun(canonicalFactId, duplicateFactId),
+    });
+
     const confirmBtn = el("button", {
       type: "button",
       className: "btn btn-primary",
       text: "确认标记过时 (Supersede Duplicate)",
       onClick: async () => {
         confirmBtn.disabled = true;
+        swapBtn.disabled = true;
         confirmBtn.textContent = "正在提交...";
         try {
           const applied = await api.post("/api/checkup/supersede-fact", {
@@ -1286,12 +1294,14 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
         } catch (err) {
           showToast(`合并提交失败：${err.message}`, "error", 5500);
           confirmBtn.disabled = false;
+          swapBtn.disabled = false;
           confirmBtn.textContent = "确认标记过时 (Supersede Duplicate)";
         }
       },
     });
 
     modalFooter.appendChild(cancelBtn);
+    modalFooter.appendChild(swapBtn);
     modalFooter.appendChild(confirmBtn);
   }
 

@@ -2,6 +2,17 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-17 23:15 DX4600 上线记忆体检校准增强与历史重复事实双时态治理（`100 / 100 HEALTHY`）
+
+**发布范围**　在 `mem-evolve-20261217-2230`（`2521dd3b487e`）基础上更新 2 个运行文件（`src/hakimi_memory/diagnostics.py`、`src/hakimi_memory/inspector_ui/views_overview_checkup.js`）及单测 `tests/test_diagnostics_workspaces_zone1.py`，并在切换后对线上 16 条历史重复/过时事实执行双时态 `supersede_fact` 无损合流（`layer0_untouched=true`，100% 合并保留原话证据 ID）。
+
+**核心变更**
+- **体检 `archive_backlog` 对齐逻辑轮次口径**：停用 `episodes` 时按 `_active_turn_ids` 统计未归档逻辑轮次（同轮多条进度修订不重复计入触发阈值），并在 `metrics` 同时输出 `logical_active_turns` 与 `events_active`，消除未满 40 逻辑轮次时的误报扣分。
+- **体检 `duplicate_facts` 消除版本/PR/同批切面误报并修复新旧方向**：非精确重复对存在互斥版本号（如 `2.40.0` vs `2.40.1`/`2.41.1`）、互斥 `#PR/Issue` 编号（如 `#2067` vs `#1757`）或同次 `events:raw_*` 抽取的互补不同主题切面时不再误判重复；非精确重复对间隔 ≥5 分钟时按时间保留较新事实为 `canonical`（全序一致，防旧状态反向覆盖新进展）；Inspector 预览合并弹窗新增「`⇄ 交换保留方向`」按钮。
+- **线上历史重复事实双时态治理**：将 3 条局部 MacBook Air 硬件片段合流为完整主事实 `om_f49e503b08604d4496a5`（含 E1 语义向量与全部 5 条原话证据），并对 6 条重复的 Hermes 路由偏好、2 条早期进度拆分的 `decision 1 -> 2`、2 条 OpenClaw/Hermes 接入重复、1 条月额度耗尽重复及 2 条已过时的 384MB/CLI 未接入内存盘旧状态共 **16 条**记录执行 `supersede_fact(dry_run=False)`，随后重新导出上传 8 份可读 Markdown 至 Google Drive。
+
+**验证与回退**　上线镜像 `hakimi-memory:checkup-hygiene-20261217-2308`（ID 前缀 `3277dd1e95dc`），静态资源版本 `9096b9b560670c58`。三端 69 个运行文件 SHA-256 100% 一致；代码上线后、数据去重前体检先由 `80` 升至 `85`（6 对误报与积压误报消除，仅余 15 对真实重复），完成 16 条双时态合流后全景体检达 **`100 / 100`（`healthy`，`8/8 OK`，`total_issues=0`，`2,687 + 2` 条文档语义向量覆盖率 `100%`）**。本地 `ruff`、16 项前端单测与 35 项体检/校准 Python 单测全绿。回退目录 `/volume2/docker/hakimi/memory/rollbacks/checkup-hygiene-20261217-2308/`（含去重前加密快照 `pre-dedup.vault`、`backup.sha256`、`dedup_report.json`、`old.id` `2521dd3b487e` 与 `rollback.sh`）。
+
 ## 2026-12-17 22:45 DX4600 上线双时态事实演进、可读事实导出、自适应检索、Workspace 体检与本机 `SessionStart` 预召回
 
 **发布范围**　将 DX4600 运行镜像对齐至 `main` 分支 `7a31965`（全量 69 个运行文件中 60 个保持不变，更新 9 个文件：`api/{mcp_server,routes_owner,schemas}.py`、`diagnostics.py`、`exporter.py`、`inspector_ui/views_overview_checkup.js`、`pipeline/fact_extractor.py`、`retrieval.py`、`storage/archive_plan.py`）。仅重建 `hakimi-memory` 容器，不触碰 `hermes-agent`、`dx4600-tailscale` 及数据库结构。同步将本机 `~/.gemini/config/plugins/memory-keeper` 的 `scripts/hakimi_thin/{client,local_store}.py` 对齐至 `clients/mac_cli`，并在 `on_session_start.py` 接通工作区项目名 + 首句输入的 `context_hint` 预召回及 `~/.local/bin/hakimi-mem` 软链。

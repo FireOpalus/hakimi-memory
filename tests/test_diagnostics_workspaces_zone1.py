@@ -558,3 +558,180 @@ def test_archive_backlog_zone1_pending_and_failed_slices_and_missing_table_safet
     kinds = {it["kind"] for it in arch_failed["items"]}
     assert "session_failed_slices" in kinds
     assert "zone1_pending_slices_backlog" in kinds
+
+
+def test_archive_backlog_counts_logical_turns_when_episodes_disabled(
+    tmp_path: Path, vault_key: str
+) -> None:
+    svc = _make_service(tmp_path, vault_key, archive_threshold=4)
+    svc.s.conversation_summary_turns = 0
+    diag = MemoryDiagnostics(svc)
+
+    # 3 logical turns; turn #1 produced 3 chained Stop replies (5 raw events < 4 threshold)
+    prev_id: str | None = None
+    for idx, reply in enumerate(("进度 1", "进度 2", "最终回复")):
+        meta: dict[str, Any] = {
+            "source_raw": '["antigravity","conv-logical-1","step:0"]',
+            "user_step": 0,
+            "assistant_step": 2 + idx,
+            "previous_user_step": -1,
+        }
+        if prev_id is not None:
+            meta["previous_event_id"] = prev_id
+        ev = svc.owner.ingest_event(
+            source_client="antigravity_mac",
+            conversation_id="conv-logical-1",
+            user_text="第一轮问题",
+            assistant_text=reply,
+            timestamp_utc=BASE_TS + idx,
+            metadata=meta,
+        )
+        prev_id = ev["id"]
+
+    for turn_no in (1, 2):
+        svc.owner.ingest_event(
+            source_client="antigravity_mac",
+            conversation_id="conv-logical-1",
+            user_text=f"第 {turn_no + 1} 轮问题",
+            assistant_text=f"第 {turn_no + 1} 轮回复",
+            timestamp_utc=BASE_TS + 10 + turn_no,
+            metadata={
+                "source_raw": f'["antigravity","conv-logical-1","step:{turn_no * 10}"]',
+                "user_step": turn_no * 10,
+                "assistant_step": turn_no * 10 + 1,
+                "previous_user_step": (turn_no - 1) * 10,
+            },
+        )
+
+    rep_below = diag.run_checkup(now=BASE_TS + 100)
+    arch_below = next(c for c in rep_below["checks"] if c["id"] == "archive_backlog")
+    assert arch_below["metrics"]["events_active"] == 5
+    assert arch_below["metrics"]["logical_active_turns"] == 3
+    assert arch_below["status"] == "ok"
+    assert arch_below["score_penalty"] == 0
+
+    # Adding 4th logical turn reaches threshold=4 -> now warns
+    svc.owner.ingest_event(
+        source_client="antigravity_mac",
+        conversation_id="conv-logical-1",
+        user_text="第 4 轮问题",
+        assistant_text="第 4 轮回复",
+        timestamp_utc=BASE_TS + 30,
+        metadata={
+            "source_raw": '["antigravity","conv-logical-1","step:30"]',
+            "user_step": 30,
+            "assistant_step": 31,
+            "previous_user_step": 20,
+        },
+    )
+    rep_at = diag.run_checkup(now=BASE_TS + 100)
+    arch_at = next(c for c in rep_at["checks"] if c["id"] == "archive_backlog")
+    assert arch_at["metrics"]["logical_active_turns"] == 4
+    assert arch_at["status"] == "warn"
+    assert arch_at["score_penalty"] == 5
+
+
+def test_duplicate_facts_temporal_orientation_and_distinct_facet_guards(
+    tmp_path: Path, vault_key: str
+) -> None:
+    import numpy as np
+
+    from hakimi_memory.vault import pack_semantic_vector
+
+    svc = _make_service(tmp_path, vault_key)
+    diag = MemoryDiagnostics(svc)
+
+    def _near_blob(angle_deg: float, axis: int = 0) -> bytes:
+        rad = np.deg2rad(angle_deg)
+        v = np.zeros(EMBEDDING_DIM, dtype=np.float32)
+        v[axis] = float(np.cos(rad))
+        v[axis + 1] = float(np.sin(rad))
+        return pack_semantic_vector(v.tolist())
+
+    ev1 = svc.owner.ingest_event(
+        source_client="antigravity_mac", user_text="q1", assistant_text="a1", timestamp_utc=BASE_TS
+    )
+    ev2 = svc.owner.ingest_event(
+        source_client="antigravity_mac",
+        user_text="q2",
+        assistant_text="a2",
+        timestamp_utc=BASE_TS + 10,
+    )
+    ev3 = svc.owner.ingest_event(
+        source_client="antigravity_mac",
+        user_text="q3",
+        assistant_text="a3",
+        timestamp_utc=BASE_TS + 1800,
+    )
+
+    # 1. Newer fact (1 evidence) vs older outdated status (2 evidences) -> newer is canonical
+    old_status = svc.owner.record_fact(
+        source="events:raw_old1",
+        topic="agy CLI 内存盘",
+        text="agy CLI 的会话目前尚未接入 agy-ramdisk 内存盘，用户决定稍后再处理。",
+        category="decision",
+        evidence_event_ids=[ev1["id"], ev2["id"]],
+        embedding=_near_blob(0.0),
+        valid_from=BASE_TS,
+        now=BASE_TS,
+    )
+    new_status = svc.owner.record_fact(
+        source="events:raw_new2",
+        topic="agy CLI 内存盘热接入",
+        text="已通过升级 agy-ramdisk 将 agy CLI 会话热接入共享内存盘并设置 60 MB 软上限。",
+        category="milestone",
+        evidence_event_ids=[ev3["id"]],
+        embedding=_near_blob(24.0),  # cos(24 deg) ~= 0.9135
+        valid_from=BASE_TS + 1800,
+        now=BASE_TS + 1800,
+    )
+
+    # 2. Distinct semver / PR numbers / same-batch facets at cos ~= 0.92 MUST NOT false-positive
+    svc.owner.record_fact(
+        source="events:legacy_v1",
+        topic="Antigravity写盘Bug排查",
+        text="Antigravity v2.40.0 与 agy CLI v1.5.30 存在高频写盘问题。",
+        category="fact",
+        evidence_event_ids=[ev1["id"]],
+        embedding=_near_blob(0.0, axis=10),
+        valid_from=BASE_TS,
+        now=BASE_TS,
+    )
+    svc.owner.record_fact(
+        source="events:raw_v2",
+        topic="Antigravity写盘实测",
+        text="Antigravity 2.40.1 实测仍存在高频写盘，agy CLI 仍停留在 v1.5.30。",
+        category="fact",
+        evidence_event_ids=[ev2["id"]],
+        embedding=_near_blob(22.0, axis=10),  # ~0.927
+        valid_from=BASE_TS + 600,
+        now=BASE_TS + 600,
+    )
+
+    svc.owner.record_fact(
+        source="events:raw_samebatch",
+        topic="Token Monitor 无法抓取桌面端",
+        text="上游已合并 PR #2067 修复桌面端用量抓取。",
+        category="fact",
+        evidence_event_ids=[ev1["id"]],
+        embedding=_near_blob(0.0, axis=20),
+        valid_from=BASE_TS,
+        now=BASE_TS,
+    )
+    svc.owner.record_fact(
+        source="events:raw_samebatch",
+        topic="Token Monitor 无法抓取 CLI",
+        text="上游已合并 PR #1757 修复 CLI 用量抓取。",
+        category="fact",
+        evidence_event_ids=[ev1["id"]],
+        embedding=_near_blob(23.0, axis=20),  # ~0.920
+        valid_from=BASE_TS,
+        now=BASE_TS,
+    )
+
+    rep = diag.run_checkup(now=BASE_TS + 3600)
+    dup_chk = next(c for c in rep["checks"] if c["id"] == "duplicate_facts")
+    assert dup_chk["count"] == 1
+    pair = dup_chk["items"][0]
+    assert pair["canonical_fact_id"] == new_status["id"]
+    assert pair["duplicate_fact_id"] == old_status["id"]
