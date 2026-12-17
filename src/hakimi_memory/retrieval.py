@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -40,6 +41,7 @@ from .vault import (
     is_semantic_blob,
     semantic_blob_to_numpy,
     tokenize_cjk_terms,
+    try_open_vector_blob,
     weighted_lexical_overlap_norm,
 )
 
@@ -142,6 +144,7 @@ class _IndexSnapshot:
         self.norm_to_label: dict[str, str] = {}
         self.links_by_node: dict[str, tuple[tuple[str, str, float], ...]] = {}
         self.raw_link_count: int = 0
+        self.event_cache_stats: dict[str, int] = {}
         self.fts = sqlite3.connect(":memory:", check_same_thread=False)
         self.fts.execute("PRAGMA temp_store=MEMORY")
         # A query retains its snapshot across embedding awaits. Only the last reference
@@ -152,6 +155,55 @@ class _IndexSnapshot:
             "doc_key UNINDEXED, layer UNINDEXED, tokens, tokenize='unicode61')"
         )
         self.fts_lock = threading.Lock()
+
+
+class _EventFtsSeed:
+    """Persistent in-memory FTS5 seed holding only immutable Layer-0 event tokens."""
+
+    def __init__(self, db_key: tuple[str, int, int]) -> None:
+        self.db_key = db_key
+        self.indexed_events: dict[str, tuple[str, int, str, float, str, bool]] = {}
+        self.fts = sqlite3.connect(":memory:", check_same_thread=False)
+        self.fts.execute("PRAGMA temp_store=MEMORY")
+        weakref.finalize(self, self.fts.close)
+        self.fts.execute(
+            "CREATE VIRTUAL TABLE fts_docs USING fts5("
+            "doc_key UNINDEXED, layer UNINDEXED, tokens, tokenize='unicode61')"
+        )
+        self.fts_lock = threading.Lock()
+
+
+@dataclass(slots=True)
+class _CachedEvent:
+    """Immutable decoded Layer-0 event payload + incrementally refreshed vector/turn cache."""
+
+    event_id: str
+    seq: int
+    source_client: str
+    conversation_id: str
+    timestamp_epoch: float
+    created_at: float
+    tag_digest: str
+    verbatim_sha256: str
+    dialogue: dict[str, str]
+    verbatim: str
+    tag: str
+    metadata: dict[str, Any]
+    summary_txt: str
+    full_body: str | None = None
+    full_terms: frozenset[str] | None = None
+    full_fts_tokens: str | None = None
+    sampled_terms: frozenset[str] | None = None
+    sampled_fts_tokens: str | None = None
+    secrets_sig: tuple[str, ...] | None = None
+    excerpt: dict[str, Any] | None = None
+    vector_blob: bytes | None = None
+    vector_loaded: bool = False
+    sem_vec: np.ndarray | None = None
+    legacy_vec: bytes | None = None
+    origin_blob: bytes | None = None
+    origin_loaded: bool = False
+    turn: Turn | None = None
 
 
 @dataclass(slots=True)
@@ -235,28 +287,41 @@ class HybridRetriever:
         self.agy = agy
         self._lock = threading.RLock()
         self._snap: _IndexSnapshot | None = None
+        self._fts_seed_snap: _EventFtsSeed | None = None
+        self._event_cache: dict[tuple[tuple[str, int, int], str, str], _CachedEvent] = {}
+        self._event_cache_db_key: tuple[str, int, int] | None = None
+        self._total_event_cache_hits = 0
+        self._total_event_payload_decrypts = 0
+        self._total_event_vector_decrypts = 0
 
     def invalidate(self) -> None:
         with self._lock:
             self._snap = None
 
+    def _resolve_db_key(self) -> tuple[str, int, int]:
+        raw_path = getattr(self.owner, "db_path", None)
+        if raw_path is None:
+            return (f"owner:{id(self.owner)}", 0, 0)
+        path_str = str(raw_path)
+        try:
+            st = os.stat(raw_path)
+            return (path_str, int(st.st_dev), int(st.st_ino))
+        except OSError:
+            return (path_str, 0, 0)
+
     def _build_snapshot(self, cursor: int, now: float) -> _IndexSnapshot:
+        with self._lock:
+            return self._build_snapshot_locked(cursor, now)
+
+    def _build_snapshot_locked(self, cursor: int, now: float) -> _IndexSnapshot:
         snap = _IndexSnapshot(cursor)
         sem_rows: list[tuple[str, np.ndarray]] = []
         child_rows: list[tuple[str, Span | None, np.ndarray]] = []
         event_terms: dict[str, str] = {}
         fts_batch: list[tuple[str, str, str]] = []
         view = self.agy.refresh() if self.agy is not None else None
-        previous = self._snap if view is not None else None
-        stale_events: set[str] = set()
         if view is not None:
             snap.agy_generation = view.generation
-        if previous is not None:
-            # Copy on write. An in-flight query can keep reading the prior snapshot.
-            with previous.fts_lock:
-                previous.fts.backup(snap.fts)
-            snap.fts.execute("DELETE FROM fts_docs WHERE layer!='events'")
-            stale_events = {k for k, d in previous.docs.items() if d["layer"] == "events"}
 
         # 1. Layer 2 Semantic Facts + 1-hop graph
         facts, norm_to_facts, links_by_node = self.owner.load_fact_graph_snapshot(ts=now)
@@ -331,48 +396,170 @@ class HybridRetriever:
         # 3. Layer 0 Events. Positions are independent of embedding availability.
         groups: dict[tuple[str, str], list[Turn]] = defaultdict(list)
         secrets = self.s.configured_secrets()
+        secrets_sig = tuple(secrets)
+        ensure_init = getattr(self.owner, "_ensure_initialized", None)
+        if callable(ensure_init):
+            ensure_init()
+        db_key = self._resolve_db_key()
+        if self._event_cache_db_key != db_key:
+            self._event_cache.clear()
+            self._event_cache_db_key = db_key
+        if self._fts_seed_snap is None or self._fts_seed_snap.db_key != db_key:
+            self._fts_seed_snap = _EventFtsSeed(db_key)
+        seed = self._fts_seed_snap
+
+        cache_hits = 0
+        payload_decrypts = 0
+        vector_decrypts = 0
+
         with closing(self.owner._connect(readonly=True)) as conn:
-            origins = dict(conn.execute("SELECT event_id,position_blob FROM agy_origins"))
-        for ev, raw_vec in self.owner.load_all_event_vectors():
-            key = f"events:{ev['id']}"
-            dlg = ev["dialogue"]
-            user_raw = str(dlg.get("user") or "")
-            asst_raw = str(dlg.get("assistant") or "")
-            member = Turn.resolve(self.owner, ev, origins.get(ev["id"]))
+            origins: dict[str, bytes | None] = dict(
+                conn.execute("SELECT event_id,position_blob FROM agy_origins")
+            )
+            meta_rows = conn.execute(
+                "SELECT id, seq, dedupe_key, source_client, conversation_id, timestamp_utc, "
+                "local_date, tag_digest, archive_state, batch_id, verbatim_sha256, "
+                "vector_blob, vector_kind, created_at "
+                "FROM events ORDER BY timestamp_utc ASC, seq ASC"
+            ).fetchall()
+
+            missing_ids: list[str] = []
+            for row in meta_rows:
+                eid = str(row["id"])
+                vsha = str(row["verbatim_sha256"])
+                cached = self._event_cache.get((db_key, eid, vsha))
+                if (
+                    cached is None
+                    or cached.seq != int(row["seq"])
+                    or cached.source_client != str(row["source_client"])
+                    or cached.conversation_id != str(row["conversation_id"])
+                    or cached.timestamp_epoch != float(row["timestamp_utc"])
+                    or cached.created_at != float(row["created_at"])
+                    or cached.tag_digest != str(row["tag_digest"])
+                ):
+                    missing_ids.append(eid)
+
+            payload_blobs: dict[str, bytes] = {}
+            for start_idx in range(0, len(missing_ids), 500):
+                chunk = missing_ids[start_idx : start_idx + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for prow in conn.execute(
+                    f"SELECT id, payload_blob FROM events WHERE id IN ({placeholders})",
+                    tuple(chunk),
+                ):
+                    payload_blobs[str(prow["id"])] = bytes(prow["payload_blob"])
+
+        live_cache_keys: set[tuple[tuple[str, int, int], str, str]] = set()
+        live_event_doc_keys: set[str] = set()
+        seed_deletes: list[tuple[str]] = []
+        seed_inserts: list[tuple[str, str, str]] = []
+        use_agy_or_passages = view is not None or self.passages is not None
+
+        for row in meta_rows:
+            eid = str(row["id"])
+            seq = int(row["seq"])
+            src_client = str(row["source_client"])
+            conv_id = str(row["conversation_id"])
+            ts_epoch = float(row["timestamp_utc"])
+            created_at = float(row["created_at"])
+            tag_digest = str(row["tag_digest"])
+            vsha = str(row["verbatim_sha256"])
+            archive_state = str(row["archive_state"])
+            raw_vblob = bytes(row["vector_blob"]) if row["vector_blob"] is not None else None
+
+            ckey = (db_key, eid, vsha)
+            cached = self._event_cache.get(ckey)
+            if (
+                cached is not None
+                and cached.seq == seq
+                and cached.source_client == src_client
+                and cached.conversation_id == conv_id
+                and cached.timestamp_epoch == ts_epoch
+                and cached.created_at == created_at
+                and cached.tag_digest == tag_digest
+            ):
+                cache_hits += 1
+            else:
+                pblob = payload_blobs.get(eid)
+                if pblob is None:
+                    continue
+                data = self.owner.vault.open(f"owner:event:{eid}", pblob)
+                payload_decrypts += 1
+                raw_dlg = data.get("dialogue") or {}
+                user_s = str(raw_dlg.get("user") or "")
+                asst_s = str(raw_dlg.get("assistant") or "")
+                cached = _CachedEvent(
+                    event_id=eid,
+                    seq=seq,
+                    source_client=src_client,
+                    conversation_id=conv_id,
+                    timestamp_epoch=ts_epoch,
+                    created_at=created_at,
+                    tag_digest=tag_digest,
+                    verbatim_sha256=vsha,
+                    dialogue={"user": user_s, "assistant": asst_s},
+                    verbatim=str(data.get("verbatim") or ""),
+                    tag=str(data.get("tag") or "dialogue"),
+                    metadata=dict(data.get("metadata") or {}),
+                    summary_txt=f"BOISER: {user_s[:500]}\n哈基米: {asst_s[:500]}",
+                )
+                self._event_cache[ckey] = cached
+
+            live_cache_keys.add(ckey)
+            key = f"events:{eid}"
+            live_event_doc_keys.add(key)
+
+            origin_raw = origins.get(eid)
+            origin_blob = bytes(origin_raw) if origin_raw is not None else None
+            if not cached.origin_loaded or cached.origin_blob != origin_blob or cached.turn is None:
+                ev_for_turn = {
+                    "id": eid,
+                    "seq": seq,
+                    "source_client": src_client,
+                    "conversation_id": conv_id,
+                    "timestamp_epoch": ts_epoch,
+                    "verbatim_sha256": vsha,
+                    "metadata": cached.metadata,
+                    "dialogue": cached.dialogue,
+                }
+                cached.turn = Turn.resolve(self.owner, ev_for_turn, origin_blob)
+                cached.origin_blob = origin_blob
+                cached.origin_loaded = True
+
+            member = cached.turn
             if member.key:
                 groups[member.key].append(member)
                 # Never truncate across a credential before masking it. Immutable
                 # event excerpts can be reused across index generations.
-                if previous is not None and member.id in previous.excerpts:
-                    snap.excerpts[member.id] = previous.excerpts[member.id]
-                else:
-                    snap.excerpts[member.id] = {
+                if cached.excerpt is None or cached.secrets_sig != secrets_sig:
+                    cached.excerpt = {
                         "id": member.id,
                         "created_at": member.timestamp,
-                        "user": _sample(masked(user_raw, secrets), 140),
-                        "assistant": _sample(masked(asst_raw, secrets), 220),
+                        "user": _sample(masked(cached.dialogue["user"], secrets), 140),
+                        "assistant": _sample(masked(cached.dialogue["assistant"], secrets), 220),
                     }
-            summary_txt = f"BOISER: {user_raw[:500]}\n哈基米: {asst_raw[:500]}"
-            if (view is not None or self.passages is not None) and ev[
-                "source_client"
-            ] in AGY_SOURCES:
-                body = event_body(ev)
-                snap.event_bodies[key] = body
+                    cached.secrets_sig = secrets_sig
+                snap.excerpts[member.id] = cached.excerpt
+
+            use_full_body = use_agy_or_passages and src_client in AGY_SOURCES
+            if use_full_body:
                 if (
-                    previous is not None
-                    and previous.event_bodies.get(key) == body
-                    and previous.docs[key]["topic"] == ev["tag"]
-                    and previous.docs[key]["source"] == ev["source_client"]
+                    cached.full_body is None
+                    or cached.full_terms is None
+                    or cached.full_fts_tokens is None
                 ):
-                    stale_events.discard(key)
-                    snap.terms[key] = previous.terms[key]
-                else:
-                    text_for_search = f"{ev['tag']} {ev['source_client']} {body}"
-                    snap.terms[key] = frozenset(
+                    body = event_body({"dialogue": cached.dialogue, "verbatim": cached.verbatim})
+                    text_for_search = f"{cached.tag} {src_client} {body}"
+                    cached.full_body = body
+                    cached.full_terms = frozenset(
                         event_terms.setdefault(t, t) for t in tokenize_cjk_terms(text_for_search)
                     )
-                    fts_batch.append((key, "events", cjk_fts_text(text_for_search)))
-                turn = view.turns.get(ev["id"]) if view is not None else None
+                    cached.full_fts_tokens = cjk_fts_text(text_for_search)
+                body = cached.full_body
+                snap.event_bodies[key] = body
+                snap.terms[key] = cached.full_terms
+                fts_tokens = cached.full_fts_tokens
+                turn = view.turns.get(eid) if view is not None else None
                 if view is not None and turn is not None and turn.body == body:
                     for span, digest in turn.passages:
                         if digest in view.vectors:
@@ -387,48 +574,114 @@ class HybridRetriever:
                         if turn.context_key in view.vectors:
                             child_rows.append((key, None, view.vectors[turn.context_key]))
                 elif self.passages is not None:
-                    for span, vector in self.passages.rows(ev["id"], body):
+                    for span, vector in self.passages.rows(eid, body):
                         child_rows.append((key, span, vector))
             else:
-                search_user = sample_head_tail_text(user_raw)
-                search_asst = sample_head_tail_text(asst_raw)
-                text_for_search = (
-                    f"{ev['tag']} {ev['source_client']} BOISER: {search_user}\n"
-                    f"哈基米: {search_asst}"
-                )
-                snap.terms[key] = frozenset(tokenize_cjk_terms(text_for_search))
-                fts_batch.append((key, "events", cjk_fts_text(text_for_search)))
+                if cached.sampled_terms is None or cached.sampled_fts_tokens is None:
+                    search_user = sample_head_tail_text(cached.dialogue["user"])
+                    search_asst = sample_head_tail_text(cached.dialogue["assistant"])
+                    text_for_search = (
+                        f"{cached.tag} {src_client} BOISER: {search_user}\n哈基米: {search_asst}"
+                    )
+                    cached.sampled_terms = frozenset(
+                        event_terms.setdefault(t, t) for t in tokenize_cjk_terms(text_for_search)
+                    )
+                    cached.sampled_fts_tokens = cjk_fts_text(text_for_search)
+                snap.terms[key] = cached.sampled_terms
+                fts_tokens = cached.sampled_fts_tokens
+
+            seed_sig = (vsha, seq, src_client, created_at, tag_digest, use_full_body)
+            if seed.indexed_events.get(key) != seed_sig:
+                if key in seed.indexed_events:
+                    seed_deletes.append((key,))
+                seed_inserts.append((key, "events", fts_tokens))
+                seed.indexed_events[key] = seed_sig
+
             snap.docs[key] = {
-                "id": ev["id"],
+                "id": eid,
                 "layer": "events",
                 "doc_key": key,
-                "source": ev["source_client"],
-                "category": ev["archive_state"],
-                "topic": ev["tag"],
-                "text": summary_txt,
-                "tags": [ev["tag"]] if ev["tag"] else [],
+                "source": src_client,
+                "category": archive_state,
+                "topic": cached.tag,
+                "text": cached.summary_txt,
+                "tags": [cached.tag] if cached.tag else [],
                 "entities": [],
-                "heat": 2 if ev["archive_state"] == "active" else 1,
-                "created_at": ev["timestamp_epoch"],
-                "updated_at": ev["timestamp_epoch"],
-                "valid_from": ev["timestamp_epoch"],
+                "heat": 2 if archive_state == "active" else 1,
+                "created_at": ts_epoch,
+                "updated_at": ts_epoch,
+                "valid_from": ts_epoch,
                 "valid_until": None,
                 "superseded_by": None,
                 "is_active": True,
-                "evidence_event_ids": [ev["id"]],
+                "evidence_event_ids": [eid],
             }
-            if raw_vec is not None:
-                if is_semantic_blob(raw_vec):
-                    arr = semantic_blob_to_numpy(raw_vec)
-                    if arr is not None:
-                        sem_rows.append((key, arr))
-                else:
-                    snap.legacy_vecs[key] = raw_vec
+
+            if not cached.vector_loaded or cached.vector_blob != raw_vblob:
+                opened_vec = try_open_vector_blob(
+                    self.owner.vault, f"owner:event_vec:{eid}", raw_vblob
+                )
+                if raw_vblob is not None:
+                    vector_decrypts += 1
+                cached.vector_blob = raw_vblob
+                cached.vector_loaded = True
+                cached.sem_vec = None
+                cached.legacy_vec = None
+                if opened_vec is not None:
+                    if is_semantic_blob(opened_vec):
+                        cached.sem_vec = semantic_blob_to_numpy(opened_vec)
+                    else:
+                        cached.legacy_vec = opened_vec
+
+            if cached.sem_vec is not None:
+                sem_rows.append((key, cached.sem_vec))
+            elif cached.legacy_vec is not None:
+                snap.legacy_vecs[key] = cached.legacy_vec
+
+        evicted_count = 0
+        if len(self._event_cache) != len(live_cache_keys):
+            for ck in [ck for ck in self._event_cache if ck not in live_cache_keys]:
+                del self._event_cache[ck]
+                evicted_count += 1
+        if len(seed.indexed_events) != len(live_event_doc_keys):
+            for fk in [fk for fk in seed.indexed_events if fk not in live_event_doc_keys]:
+                del seed.indexed_events[fk]
+                seed_deletes.append((fk,))
+
+        # Copy on write. An in-flight query can keep reading any prior snapshot.
+        with seed.fts_lock:
+            if seed_deletes:
+                seed.fts.executemany("DELETE FROM fts_docs WHERE doc_key=?", seed_deletes)
+            if seed_inserts:
+                seed.fts.executemany(
+                    "INSERT INTO fts_docs(doc_key, layer, tokens) VALUES (?,?,?)",
+                    seed_inserts,
+                )
+            if seed_deletes or seed_inserts:
+                seed.fts.commit()
+            seed.fts.backup(snap.fts)
+        snap.fts.execute("DELETE FROM fts_docs WHERE layer!='events'")
+
+        self._total_event_cache_hits += cache_hits
+        self._total_event_payload_decrypts += payload_decrypts
+        self._total_event_vector_decrypts += vector_decrypts
+        snap.event_cache_stats = {
+            "cached_entries": len(self._event_cache),
+            "hits": cache_hits,
+            "payload_decrypts": payload_decrypts,
+            "vector_decrypts": vector_decrypts,
+            "fts_inserts": len(seed_inserts),
+            "evicted": evicted_count,
+            "total_hits": self._total_event_cache_hits,
+            "total_payload_decrypts": self._total_event_payload_decrypts,
+            "total_vector_decrypts": self._total_event_vector_decrypts,
+        }
 
         for turns in groups.values():
             convo = Conversation.build(self.owner, turns)
-            for index, member in enumerate(convo.turns):
-                snap.conversations[member.id] = convo, index
+            for index in range(len(convo.turns)):
+                for member in convo.members(index):
+                    snap.conversations[member.id] = convo, index
 
         # 4. Layer 1 Notebook entries (prefer E1 semantic vectors; fall back to legacy hash)
         load_nb_vecs = getattr(self.owner, "load_all_notebook_vectors", None)
@@ -516,10 +769,6 @@ class HybridRetriever:
                 snap.legacy_vecs[key] = hash_vector_192(text_for_search)
             fts_batch.append((key, "notes", cjk_fts_text(text_for_search)))
 
-        if stale_events:
-            snap.fts.executemany(
-                "DELETE FROM fts_docs WHERE doc_key=?", ((key,) for key in stale_events)
-            )
         if fts_batch:
             snap.fts.executemany(
                 "INSERT INTO fts_docs(doc_key, layer, tokens) VALUES (?,?,?)", fts_batch
@@ -585,6 +834,7 @@ class HybridRetriever:
             "graph_entities": len(snap.norm_to_facts),
             "graph_links": snap.raw_link_count,
             "vector_dim": snap.sem_dim,
+            "event_cache": dict(snap.event_cache_stats),
         }
 
     def snapshot_stats(self, *, now: float | None = None) -> dict[str, Any]:
@@ -945,6 +1195,7 @@ class HybridRetriever:
         expand_hops: int,
         include_superseded: bool,
         historical_as_of: bool,
+        adaptive_events_fallback: bool = False,
     ) -> dict[str, Any]:
         """Shared Layer 3 retrieval engine powering both recall() and debug_search()."""
         # Embed query if vector channel enabled
@@ -1284,18 +1535,19 @@ class HybridRetriever:
             final_entries.append((dk, mmr_score, via_hop, bd))
 
         slots = self.s.recall_event_slots
-        reserved = 0
-        if (
-            slots
-            and bounded >= 5
+        has_eligible_events = (
+            bounded >= 5
             and "events" in allowed_layer_set
             and len(allowed_layer_set) > 1
             and any(snap.docs[k]["layer"] == "events" for k in eligible_keys)
-        ):
+        )
+        raw_scored_cache: tuple[dict[str, float], dict[str, dict[str, Any]]] | None = None
+        if slots and has_eligible_events:
             # Reuse the filtered evidence and the single query embedding. Rank the
             # raw layer independently so facts cannot displace its best matches.
             start = time.perf_counter()
             raw_scores, raw_breakdowns, _, _ = score(True)
+            raw_scored_cache = (raw_scores, raw_breakdowns)
             raw_pool = [(k, calibrate_score(v), 0) for k, v in raw_scores.items()]
             raw_pool.sort(key=lambda r: (r[1], snap.docs[r[0]]["updated_at"]), reverse=True)
             raw_ranked = self._mmr_rerank(raw_pool[:mmr_pool_size], snap, limit=slots)
@@ -1304,8 +1556,68 @@ class HybridRetriever:
                 for k, sc, hop, pen in raw_ranked
             ]
             final_entries = _reserve_events(final_entries, event_entries, limit=bounded)
-            reserved = sum(bool(bd.get("event_reservation")) for _, _, _, bd in final_entries)
             fusion_ms = round(fusion_ms + (time.perf_counter() - start) * 1000, 2)
+
+        if adaptive_events_fallback and q_clean and has_eligible_events:
+            start_fb = time.perf_counter()
+            event_count = sum(1 for dk, _, _, _ in final_entries if dk.startswith("events:"))
+            cited_event_keys: set[str] = set()
+            has_grounded_fact_citation = False
+            for dk, _, _, _ in final_entries:
+                if dk.startswith("facts:"):
+                    for eid in snap.docs[dk].get("evidence_event_ids") or ():
+                        ek = f"events:{eid}"
+                        cited_event_keys.add(ek)
+                        if ek in hits.bm25 or hits.vectors.get(ek, 0.0) >= 0.35:
+                            has_grounded_fact_citation = True
+            top_cal_score = final_entries[0][1] if final_entries else 0.0
+            needs_fallback = (event_count == 0 and not has_grounded_fact_citation) or (
+                top_cal_score < 0.55 and event_count < 2
+            )
+            if needs_fallback:
+                if raw_scored_cache is None:
+                    raw_scores, raw_breakdowns, _, _ = score(True)
+                else:
+                    raw_scores, raw_breakdowns = raw_scored_cache
+                uncited_pool = [
+                    (k, calibrate_score(v), 0)
+                    for k, v in raw_scores.items()
+                    if k not in cited_event_keys
+                ]
+                if uncited_pool:
+                    uncited_pool.sort(
+                        key=lambda r: (r[1], snap.docs[r[0]]["updated_at"]),
+                        reverse=True,
+                    )
+                    fb_slots = min(2, max(1, bounded // 4))
+                    present_cited = sum(
+                        1
+                        for dk, _, _, _ in final_entries
+                        if dk.startswith("events:") and dk in cited_event_keys
+                    )
+                    if present_cited:
+                        fb_slots = min(fb_slots, max(1, 2 - present_cited))
+                    fb_ranked = self._mmr_rerank(uncited_pool[:mmr_pool_size], snap, limit=fb_slots)
+                    fb_entries = [
+                        (
+                            k,
+                            sc,
+                            hop,
+                            {
+                                **raw_breakdowns[k],
+                                "mmr_penalty": round(pen, 4),
+                                "adaptive_event_fallback": True,
+                            },
+                        )
+                        for k, sc, hop, pen in fb_ranked
+                    ]
+                    final_entries = _reserve_events(final_entries, fb_entries, limit=bounded)
+            fusion_ms = round(fusion_ms + (time.perf_counter() - start_fb) * 1000, 2)
+
+        reserved = sum(bool(bd.get("event_reservation")) for _, _, _, bd in final_entries)
+        adaptive_reserved = sum(
+            bool(bd.get("adaptive_event_fallback")) for _, _, _, bd in final_entries
+        )
 
         # Render excerpts only for the final selection. Inserted events retain the
         # mixed query's exact eligible set for context, citations and follow-ups.
@@ -1342,6 +1654,7 @@ class HybridRetriever:
                 "direct_scored": len(direct_raw),
                 "graph_expanded": graph_added,
                 "events_added_by_reservation": reserved,
+                "events_added_by_adaptive_fallback": adaptive_reserved,
             },
             "timing_ms": {
                 "embed": embed_ms,
@@ -1378,13 +1691,19 @@ class HybridRetriever:
         out = dict(doc)
         if pair := snap.conversations.get(doc["id"]):
             convo, index = pair
-            before, after = convo.window(index, lambda t: f"events:{t.id}" in eligible)
+            main = convo.turns[index]
+            before, after = [], []
+            if f"events:{main.id}" in eligible:
+                before, after = convo.window(index, lambda t: f"events:{t.id}" in eligible)
             out["conversation_context"] = {
                 "id": convo.id,
                 "order": "steps" if convo.by_step else "time",
+                **({"archive_only": True} if main.archive_only else {}),
                 "before": [dict(snap.excerpts[e]) for e in before],
                 "after": [dict(snap.excerpts[e]) for e in after],
             }
+            if main.id != doc["id"] and f"events:{main.id}" in eligible:
+                out["conversation_context"]["latest_reply_id"] = main.id
         # Neighbors explain a match, never promote them to citations. Only attach
         # eligible facts that actually cite this turn, not its whole conversation.
         related = [snap.docs[k] for k in snap.event_facts.get(doc["id"], ()) if k in eligible]
@@ -1426,6 +1745,7 @@ class HybridRetriever:
         enable_recency: bool = True,
         expand_hops: int = 1,
         include_raw_evidence: bool = False,
+        adaptive_events_fallback: bool = False,
         query_vector: bytes | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
@@ -1510,6 +1830,7 @@ class HybridRetriever:
                 "enable_graph": bool(enable_graph),
                 "enable_recency": bool(enable_recency),
                 "recall_event_slots": self.s.recall_event_slots,
+                "adaptive_events_fallback": bool(adaptive_events_fallback),
             },
             "filters": {
                 "source_filter": sorted(allowed_sources) if allowed_sources else None,
@@ -1523,6 +1844,7 @@ class HybridRetriever:
                 "direct_scored": 0,
                 "graph_expanded": 0,
                 "events_added_by_reservation": 0,
+                "events_added_by_adaptive_fallback": 0,
             },
             "timing_ms": timing_ms,
         }
@@ -1600,6 +1922,7 @@ class HybridRetriever:
             expand_hops=expand_hops,
             include_superseded=include_superseded,
             historical_as_of=historical_as_of,
+            adaptive_events_fallback=adaptive_events_fallback,
         )
         base_analysis["vector_mode"] = core["vector_mode"]
         base_analysis["candidate_counts"] = core["counts"]
@@ -1687,6 +2010,7 @@ class HybridRetriever:
         include_superseded: bool = False,
         expand_hops: int = 1,
         include_raw_evidence: bool = False,
+        adaptive_events_fallback: bool = False,
         query_vector: bytes | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
@@ -1767,6 +2091,7 @@ class HybridRetriever:
             expand_hops=expand_hops,
             include_superseded=include_superseded,
             historical_as_of=False,
+            adaptive_events_fallback=adaptive_events_fallback,
         )
 
         items = [
@@ -1973,6 +2298,8 @@ class HybridRetriever:
                 compact = {"id": hit["id"], "text": hit["text"][:500]}
                 context = hit.get("conversation_context")
                 if context:
+                    if context.get("archive_only"):
+                        compact["archive_only"] = True
                     compact["before"] = context["before"][-1:]
                     compact["after"] = context["after"][:1]
                 render_payload["recalled_events"].append(compact)

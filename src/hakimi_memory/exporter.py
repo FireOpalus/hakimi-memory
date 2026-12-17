@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import io
 import json
 import logging
+import os
+import re
 import shutil
 import sqlite3
 import tarfile
@@ -27,13 +30,14 @@ from typing import Any
 
 import httpx
 
+from .auth import redact_secrets
 from .config import (
     LEGACY_FROZEN_DRIVE_FOLDER_ID,
     LEGACY_FROZEN_DRIVE_FOLDER_NAME,
     Settings,
 )
 from .storage.owner_store import OwnerStore
-from .storage.sqlite_util import open_sqlite
+from .storage.sqlite_util import check_not_symlink, open_sqlite
 from .storage.world_store import WorldStore
 from .vault import Vault
 
@@ -42,6 +46,39 @@ log = logging.getLogger("hakimi_memory.exporter")
 DRIVE_FILES_API = "https://www.googleapis.com/drive/v3/files"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_BACKUP_MEMBER_RE = re.compile(
+    r"^(?:owner\.sqlite3|world\.sqlite3|(?:sessions|workspaces)/[A-Za-z0-9._-]+\.sqlite3)\Z"
+)
+_FACT_CATEGORY_ORDER: tuple[str, ...] = (
+    "preference",
+    "decision",
+    "milestone",
+    "fact",
+    "event",
+)
+_FACT_CATEGORY_LABELS: dict[str, str] = {
+    "preference": "偏好设定 (preference)",
+    "decision": "关键决策 (decision)",
+    "milestone": "里程碑 (milestone)",
+    "fact": "客观事实 (fact)",
+    "event": "事件记录 (event)",
+}
+
+
+def _format_fact_ts(ts: float, tz: Any) -> str:
+    try:
+        dt = datetime.fromtimestamp(float(ts), tz)
+    except (OverflowError, OSError, TypeError, ValueError):
+        dt = datetime.fromtimestamp(0.0, tz)
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _format_fact_month(ts: float, tz: Any) -> str:
+    try:
+        dt = datetime.fromtimestamp(float(ts), tz)
+    except (OverflowError, OSError, TypeError, ValueError):
+        dt = datetime.fromtimestamp(0.0, tz)
+    return dt.strftime("%Y-%m")
 
 
 def assert_not_legacy_target(
@@ -274,8 +311,213 @@ class MemoryExporter:
         self.owner = owner_store
         self.world = world_store
 
+    def _load_all_facts(self) -> list[dict[str, Any]]:
+        facts: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        offset = 0
+        while True:
+            page = self.owner.list_facts(include_superseded=True, limit=200, offset=offset)
+            batch = page["items"]
+            if not batch:
+                break
+            for item in batch:
+                fid = str(item["id"])
+                if fid not in seen_ids:
+                    seen_ids.add(fid)
+                    facts.append(item)
+            offset += len(batch)
+            if offset >= int(page["total"]):
+                break
+        return facts
+
+    def _render_fact_files(self, facts: list[dict[str, Any]]) -> dict[str, str]:
+        if not facts:
+            return {}
+        out: dict[str, str] = {}
+        tz = self.s.tz
+        tz_name = getattr(tz, "key", None) or self.s.memory_timezone or "UTC"
+        secrets = self.s.configured_secrets()
+
+        def _clean(val: Any) -> str:
+            return redact_secrets(str(val or ""), secrets, neutralize_role_tags=False)
+
+        def _heading_topic(item: dict[str, Any]) -> str:
+            return " ".join(_clean(item.get("topic") or "").split()) or str(item["id"])
+
+        active_facts = [f for f in facts if bool(f.get("is_active"))]
+        active_lines = [
+            "# 长期语义事实 · 当前生效 (Active Semantic Facts)",
+            "",
+            (
+                f"导出时区：`{tz_name}` · 当前生效：{len(active_facts)} 条"
+                f"（历史总计：{len(facts)} 条）"
+            ),
+            "",
+        ]
+        if not active_facts:
+            active_lines.extend(["_当前暂无生效中的语义事实。_", ""])
+        else:
+            by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for f in active_facts:
+                cat = _clean(f.get("category") or "fact").strip() or "fact"
+                by_cat[cat].append(f)
+            ordered_cats = [c for c in _FACT_CATEGORY_ORDER if c in by_cat] + sorted(
+                c for c in by_cat if c not in _FACT_CATEGORY_ORDER
+            )
+            for cat in ordered_cats:
+                label = _FACT_CATEGORY_LABELS.get(cat, f"自定义分类 ({cat})")
+                active_lines.append(f"## {label}")
+                active_lines.append("")
+                cat_items = sorted(
+                    by_cat[cat],
+                    key=lambda x: (
+                        float(x.get("valid_from", 0.0)),
+                        float(x.get("created_at", 0.0)),
+                        str(x["id"]),
+                    ),
+                )
+                for f in cat_items:
+                    fid = str(f["id"])
+                    anchor = html.escape(fid, quote=True)
+                    topic = _heading_topic(f)
+                    text = _clean(f.get("text") or "").strip()
+                    v_from_str = _format_fact_ts(float(f.get("valid_from", 0.0)), tz)
+                    v_until = f.get("valid_until")
+                    entities = [
+                        _clean(e).strip() for e in (f.get("entities") or []) if _clean(e).strip()
+                    ]
+                    tags = [
+                        _clean(t).strip().lstrip("#")
+                        for t in (f.get("tags") or [])
+                        if _clean(t).strip().lstrip("#")
+                    ]
+                    heat = int(f.get("heat", 1))
+                    ev_ids = [
+                        str(eid).strip()
+                        for eid in (f.get("evidence_event_ids") or [])
+                        if str(eid).strip()
+                    ]
+
+                    active_lines.append(f'<a id="{anchor}"></a>')
+                    active_lines.append(f"### {topic}")
+                    active_lines.append("")
+                    if text:
+                        active_lines.append(text)
+                        active_lines.append("")
+                    active_lines.append(f"- ID: `{fid}`")
+                    active_lines.append(f"- 生效时间 (valid_from): {v_from_str}")
+                    if v_until is not None:
+                        active_lines.append(
+                            f"- 失效时间 (valid_until): {_format_fact_ts(float(v_until), tz)}"
+                        )
+                    active_lines.append(f"- 热度 (heat): {heat}")
+                    active_lines.append(
+                        "- 实体 (entities): " + (", ".join(entities) if entities else "—")
+                    )
+                    active_lines.append(
+                        "- 标签 (tags): " + (" ".join(f"#{t}" for t in tags) if tags else "—")
+                    )
+                    active_lines.append(
+                        "- 证据事件 (evidence_event_ids): "
+                        + (", ".join(f"`{eid}`" for eid in ev_ids) if ev_ids else "—")
+                    )
+                    active_lines.append("")
+        out["facts/active_facts.md"] = "\n".join(active_lines).rstrip() + "\n"
+
+        facts_by_month: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for f in facts:
+            month = _format_fact_month(float(f.get("valid_from", 0.0)), tz)
+            facts_by_month[month].append(f)
+
+        for month, month_facts in sorted(facts_by_month.items()):
+            ordered = sorted(
+                month_facts,
+                key=lambda x: (
+                    float(x.get("valid_from", 0.0)),
+                    float(x.get("created_at", 0.0)),
+                    1 if bool(x.get("is_active")) else 0,
+                    str(x["id"]),
+                ),
+            )
+            active_cnt = sum(1 for x in ordered if bool(x.get("is_active")))
+            sup_cnt = len(ordered) - active_cnt
+            mlines = [
+                f"# 长期语义事实 · {month}",
+                "",
+                (
+                    f"导出时区：`{tz_name}` · 本月总计：{len(ordered)} 条"
+                    f"（当前生效：{active_cnt} · 历史更替/失效：{sup_cnt}）"
+                ),
+                "",
+            ]
+            for f in ordered:
+                fid = str(f["id"])
+                anchor = html.escape(fid, quote=True)
+                is_active = bool(f.get("is_active"))
+                sup_by = str(f["superseded_by"]).strip() if f.get("superseded_by") else None
+                v_from_str = _format_fact_ts(float(f.get("valid_from", 0.0)), tz)
+                v_until = f.get("valid_until")
+                v_until_str = _format_fact_ts(float(v_until), tz) if v_until is not None else None
+                cat = _clean(f.get("category") or "fact").strip() or "fact"
+                topic = _heading_topic(f)
+                text = _clean(f.get("text") or "").strip()
+                entities = [
+                    _clean(e).strip() for e in (f.get("entities") or []) if _clean(e).strip()
+                ]
+                tags = [
+                    _clean(t).strip().lstrip("#")
+                    for t in (f.get("tags") or [])
+                    if _clean(t).strip().lstrip("#")
+                ]
+                heat = int(f.get("heat", 1))
+                ev_ids = [
+                    str(eid).strip()
+                    for eid in (f.get("evidence_event_ids") or [])
+                    if str(eid).strip()
+                ]
+
+                if is_active:
+                    badge = "[ACTIVE]"
+                    status_desc = "active (当前生效)"
+                elif sup_by:
+                    badge = "[SUPERSEDED]"
+                    status_desc = f"superseded (已更替 -> `{sup_by}`)"
+                elif v_until_str:
+                    badge = "[SUPERSEDED]"
+                    status_desc = f"superseded / expired (已于 {v_until_str} 失效)"
+                else:
+                    badge = "[INACTIVE]"
+                    status_desc = "inactive (未生效)"
+
+                mlines.append(f'<a id="{anchor}"></a>')
+                mlines.append(f"## {badge} {topic}")
+                mlines.append("")
+                if text:
+                    mlines.append(text)
+                    mlines.append("")
+                mlines.append(f"- ID: `{fid}`")
+                mlines.append(f"- 状态 (status): {status_desc}")
+                mlines.append(f"- 分类 (category): `{cat}`")
+                mlines.append(f"- 生效时间 (valid_from): {v_from_str}")
+                if v_until_str is not None:
+                    mlines.append(f"- 失效时间 (valid_until): {v_until_str}")
+                if sup_by is not None:
+                    mlines.append(f"- 更替为 (superseded_by): `{sup_by}`")
+                mlines.append(f"- 热度 (heat): {heat}")
+                mlines.append("- 实体 (entities): " + (", ".join(entities) if entities else "—"))
+                mlines.append(
+                    "- 标签 (tags): " + (" ".join(f"#{t}" for t in tags) if tags else "—")
+                )
+                mlines.append(
+                    "- 证据事件 (evidence_event_ids): "
+                    + (", ".join(f"`{eid}`" for eid in ev_ids) if ev_ids else "—")
+                )
+                mlines.append("")
+            out[f"facts/{month}.md"] = "\n".join(mlines).rstrip() + "\n"
+        return out
+
     def render_export_files(self) -> dict[str, str]:
-        """Render one-way Markdown tree (notebook.md, long_term/YYYY-MM.md, notes/*.md)."""
+        """Render one-way Markdown tree (notebook.md, facts/*.md, long_term/*.md, notes/*.md)."""
         files: dict[str, str] = {}
         files["notebook.md"] = self.owner.render_notebook_markdown(include_index=True)
 
@@ -311,6 +553,8 @@ class MemoryExporter:
                     lines.append(f"- {b}")
                 lines.append("")
             files[f"long_term/{month}.md"] = "\n".join(lines).rstrip() + "\n"
+
+        files.update(self._render_fact_files(self._load_all_facts()))
 
         for doc in self.owner.list_note_docs():
             slug = doc["slug"]
@@ -394,9 +638,14 @@ class MemoryExporter:
                 sources.append((self.owner.db_path, "owner.sqlite3"))
             if self.world.db_path.exists():
                 sources.append((self.world.db_path, "world.sqlite3"))
-            if self.s.sessions_dir.exists():
+            if self.s.sessions_dir.exists() or self.s.sessions_dir.is_symlink():
+                check_not_symlink(self.s.sessions_dir, root=self.s.memory_data_dir)
                 for sp in sorted(self.s.sessions_dir.glob("*.sqlite3")):
                     sources.append((sp, f"sessions/{sp.name}"))
+            if self.s.workspaces_dir.exists() or self.s.workspaces_dir.is_symlink():
+                check_not_symlink(self.s.workspaces_dir, root=self.s.memory_data_dir)
+                for wp in sorted(self.s.workspaces_dir.glob("*.sqlite3")):
+                    sources.append((wp, f"workspaces/{wp.name}"))
 
             for src_path, arcname in sources:
                 dst = tmp_path / arcname
@@ -482,6 +731,126 @@ class MemoryExporter:
             "verified": True,
             "databases": checked,
             "bytes": backup_file.stat().st_size,
+            "sha256": digest,
+        }
+
+    @staticmethod
+    def restore_encrypted_backup(
+        backup_file: Path,
+        vault: Vault,
+        target_data_dir: Path,
+        *,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Decrypt, verify, and restore SQLite DBs (owner, world, sessions, optional workspaces).
+
+        Fully compatible with legacy pre-V2 backups that contain no `workspaces/` directory.
+        Enforces `0o700` dirs, `0o600` DB files, and refuses symlinks or frozen legacy paths.
+        """
+        assert_not_legacy_target(local_dir=target_data_dir)
+        check_not_symlink(backup_file)
+        check_not_symlink(target_data_dir)
+
+        ciphertext = backup_file.read_bytes()
+        digest = hashlib.sha256(ciphertext).hexdigest()
+        raw_tar = vault.decrypt_bytes(ciphertext)
+        del ciphertext
+
+        with tempfile.TemporaryDirectory(prefix="hakimi-restore-") as tmp:
+            tmp_path = Path(tmp)
+            staged: list[tuple[str, Path]] = []
+            with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
+                for member in tf.getmembers():
+                    clean_name = member.name.removeprefix("./")
+                    if (
+                        not member.isfile()
+                        or ".." in clean_name
+                        or clean_name.startswith("/")
+                        or not _BACKUP_MEMBER_RE.fullmatch(clean_name)
+                    ):
+                        continue
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    staged_dest = tmp_path / clean_name
+                    staged_dest.parent.mkdir(parents=True, exist_ok=True)
+                    with staged_dest.open("wb") as out:
+                        shutil.copyfileobj(extracted, out)
+                    conn = sqlite3.connect(staged_dest)
+                    try:
+                        res = conn.execute("PRAGMA integrity_check").fetchone()[0]
+                        if res != "ok":
+                            raise RuntimeError(f"corrupt_backup_db:{clean_name}:{res}")
+                    finally:
+                        conn.close()
+                    staged.append((clean_name, staged_dest))
+
+            if not staged:
+                raise RuntimeError("empty_backup")
+
+            target_root = target_data_dir.expanduser()
+            target_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                target_root.chmod(0o700)
+            except OSError:
+                pass
+            resolved_root = target_root.resolve()
+
+            # Pre-validate destination paths before mutating target_data_dir
+            planned: list[tuple[str, Path, Path]] = []
+            for rel_name, staged_path in staged:
+                dest = target_root / rel_name
+                check_not_symlink(dest, root=target_root)
+                if dest.parent != target_root:
+                    check_not_symlink(dest.parent, root=target_root)
+                if dest.exists() and not overwrite:
+                    raise FileExistsError(f"restore_target_exists:{rel_name}")
+                planned.append((rel_name, staged_path, dest))
+
+            restored: list[str] = []
+            restored_workspaces: list[str] = []
+            for rel_name, staged_path, dest in planned:
+                dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    dest.parent.chmod(0o700)
+                except OSError:
+                    pass
+                check_not_symlink(dest, root=target_root)
+                if not dest.parent.resolve().is_relative_to(resolved_root):
+                    raise PermissionError("restore_path_escape")
+
+                tmp_target = dest.parent / f".{dest.name}.restore-{uuid.uuid4().hex[:12]}"
+                fd = os.open(
+                    tmp_target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600
+                )
+                try:
+                    with os.fdopen(fd, "wb") as out_f, staged_path.open("rb") as in_f:
+                        shutil.copyfileobj(in_f, out_f)
+                    try:
+                        tmp_target.chmod(0o600)
+                    except OSError:
+                        pass
+                    os.replace(tmp_target, dest)
+                except BaseException:
+                    tmp_target.unlink(missing_ok=True)
+                    raise
+                try:
+                    dest.chmod(0o600)
+                except OSError:
+                    pass
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{dest}{suffix}")
+                    if sidecar.exists() and not sidecar.is_symlink():
+                        sidecar.unlink(missing_ok=True)
+                restored.append(rel_name)
+                if rel_name.startswith("workspaces/"):
+                    restored_workspaces.append(rel_name)
+
+        return {
+            "restored": True,
+            "databases": restored,
+            "workspaces_restored": restored_workspaces,
+            "target_data_dir": str(target_data_dir),
             "sha256": digest,
         }
 

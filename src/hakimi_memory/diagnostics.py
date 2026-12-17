@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
+import stat
 import time
 import unicodedata
 from collections.abc import Iterable, Iterator
@@ -23,7 +25,13 @@ from .storage.episode_threads import EpisodeThreads
 from .storage.owner_events import _bump_cursor
 from .storage.session_store import RECENT_SLICE_WINDOW_DAYS, RECENT_SLICE_WINDOW_SECONDS
 from .storage.sqlite_util import open_sqlite
-from .vault import is_semantic_blob, semantic_blob_to_numpy, tokenize_cjk_terms
+from .topic_layout import build_topic_map
+from .vault import (
+    is_semantic_blob,
+    semantic_blob_to_numpy,
+    tokenize_cjk_terms,
+    try_open_vector_blob,
+)
 
 _PUNCT_SPACE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
 _LOW_VALUE_TEXTS = frozenset(
@@ -128,7 +136,7 @@ class MemoryDiagnostics:
         sess_db = 0
         sess_wal = 0
         sess_shm = 0
-        if self.sessions.sessions_dir.exists():
+        if self.sessions.sessions_dir.exists() and not self.sessions.sessions_dir.is_symlink():
             for p in self.sessions.sessions_dir.glob("*.sqlite3"):
                 if p.is_symlink():
                     continue
@@ -137,6 +145,21 @@ class MemoryDiagnostics:
                 sess_db += sz["db_bytes"]
                 sess_wal += sz["wal_bytes"]
                 sess_shm += sz["shm_bytes"]
+
+        ws_count = 0
+        ws_db = 0
+        ws_wal = 0
+        ws_shm = 0
+        ws_dir = self.s.workspaces_dir
+        if ws_dir.exists() and not ws_dir.is_symlink():
+            for p in ws_dir.glob("*.sqlite3"):
+                if p.is_symlink():
+                    continue
+                ws_count += 1
+                sz = _db_file_sizes(p)
+                ws_db += sz["db_bytes"]
+                ws_wal += sz["wal_bytes"]
+                ws_shm += sz["shm_bytes"]
 
         total_bytes = (
             owner_sz["db_bytes"]
@@ -148,6 +171,9 @@ class MemoryDiagnostics:
             + sess_db
             + sess_wal
             + sess_shm
+            + ws_db
+            + ws_wal
+            + ws_shm
         )
         return {
             "data_dir": str(self.s.memory_data_dir),
@@ -158,6 +184,12 @@ class MemoryDiagnostics:
                 "db_bytes": sess_db,
                 "wal_bytes": sess_wal,
                 "shm_bytes": sess_shm,
+            },
+            "workspaces": {
+                "count": ws_count,
+                "db_bytes": ws_db,
+                "wal_bytes": ws_wal,
+                "shm_bytes": ws_shm,
             },
             "total_bytes": total_bytes,
         }
@@ -880,9 +912,62 @@ class MemoryDiagnostics:
                 "coverage": round(lsem / ltotal, 4) if ltotal else 1.0,
             }
 
+        ws_counts = {"semantic": 0, "legacy_hash": 0, "none": 0}
+        ws_dir = self.s.workspaces_dir
+        if ws_dir.exists() and not ws_dir.is_symlink():
+            for p in sorted(
+                (cand for cand in ws_dir.iterdir() if cand.name.endswith(".sqlite3")),
+                key=lambda x: x.name,
+            ):
+                if p.is_symlink():
+                    continue
+                w_conn: sqlite3.Connection | None = None
+                try:
+                    w_conn = open_sqlite(
+                        p,
+                        readonly=True,
+                        durable=self.s.sqlite_durable,
+                        root=self.s.memory_data_dir,
+                    )
+                    has_entries = (
+                        w_conn.execute(
+                            "SELECT 1 FROM sqlite_master "
+                            "WHERE type='table' AND name='workspace_entries'"
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_entries:
+                        for wr in w_conn.execute(
+                            "SELECT vector_kind, COUNT(*) AS c FROM workspace_entries "
+                            "WHERE superseded_by IS NULL GROUP BY vector_kind"
+                        ).fetchall():
+                            vk = str(wr["vector_kind"] or "none")
+                            c = int(wr["c"] or 0)
+                            if vk in ws_counts:
+                                ws_counts[vk] += c
+                            else:
+                                ws_counts["none"] += c
+                except Exception:
+                    continue
+                finally:
+                    if w_conn is not None:
+                        w_conn.close()
+
+        ws_total = sum(ws_counts.values())
+        ws_sem = ws_counts["semantic"]
+        ws_non_sem = ws_total - ws_sem
+        ws_cov = round(ws_sem / ws_total, 4) if ws_total else 1.0
+        layers_info["workspaces"] = {
+            "total": ws_total,
+            "semantic": ws_sem,
+            "legacy_hash": ws_counts["legacy_hash"],
+            "none": ws_counts["none"],
+            "coverage": ws_cov,
+        }
+
         overall_cov = round(sem_all / total_all, 4) if total_all else 1.0
         sample_candidates = self.owner.select_backfill_candidates(limit=20)
-        items = [
+        items: list[dict[str, Any]] = [
             {
                 "layer": layer,
                 "item_id": item_id,
@@ -891,6 +976,22 @@ class MemoryDiagnostics:
             }
             for layer, item_id, txt in sample_candidates
         ]
+        if ws_non_sem > 0:
+            items.append(
+                {
+                    "layer": "workspaces",
+                    "item_id": "workspaces_v2",
+                    "severity": "info",
+                    "preview": (
+                        f"Workspace V2 共有 {ws_non_sem}/{ws_total} 条活跃卡片"
+                        "使用离线 legacy_hash 向量"
+                    ),
+                    "detail": (
+                        f"Workspace V2 活跃条目语义向量覆盖率 {ws_cov * 100:.1f}% "
+                        f"({ws_sem}/{ws_total})，离线 legacy_hash 卡片不计入健康扣分"
+                    ),
+                }
+            )
 
         if missing_all == 0:
             status = "ok"
@@ -901,6 +1002,9 @@ class MemoryDiagnostics:
             severity = "warn"
             penalty = min(10, max(2, int(round((1.0 - overall_cov) * 10))))
 
+        ws_note = (
+            f"（Workspace V2 活跃条目: {ws_sem}/{ws_total} E1 语义向量）" if ws_total > 0 else ""
+        )
         return {
             "id": "embedding_coverage",
             "title": "E1 语义向量覆盖率",
@@ -910,11 +1014,12 @@ class MemoryDiagnostics:
             "count": missing_all,
             "score_penalty": penalty,
             "summary": (
-                f"全部 {total_all} 条可向量化记忆均已覆盖 E1 语义向量 (100%)。"
+                f"全部 {total_all} 条可向量化记忆均已覆盖 E1 语义向量 (100%)。{ws_note}"
                 if missing_all == 0
                 else (
                     f"语义向量总覆盖率 {overall_cov * 100:.1f}%（{sem_all}/{total_all}），"
-                    f"尚有 {missing_all} 条处于 legacy_hash 或缺失状态，可运行 Backfill 补齐。"
+                    f"尚有 {missing_all} 条处于 legacy_hash 或缺失状态，"
+                    f"可运行 Backfill 补齐。{ws_note}"
                 )
             ),
             "metrics": {
@@ -922,6 +1027,9 @@ class MemoryDiagnostics:
                 "semantic_docs": sem_all,
                 "missing_or_legacy": missing_all,
                 "overall_coverage": overall_cov,
+                "workspaces_entries_total": ws_total,
+                "workspaces_semantic_entries": ws_sem,
+                "workspaces_coverage": ws_cov,
                 "layers": layers_info,
             },
             "items": items,
@@ -1010,10 +1118,164 @@ class MemoryDiagnostics:
                     }
                 )
 
+        known_hashes = {
+            str(sess.get("scope_hash") or "") for sess in sessions if sess.get("scope_hash")
+        }
+        zone1_pending_slices = 0
+        recent_cutoff = ts - RECENT_SLICE_WINDOW_SECONDS
+        sess_dir = self.sessions.sessions_dir
+        if sess_dir.exists() and not sess_dir.is_symlink():
+            for p in sorted(
+                (cand for cand in sess_dir.iterdir() if cand.name.endswith(".sqlite3")),
+                key=lambda x: x.name,
+            ):
+                if p.is_symlink():
+                    continue
+                s_conn: sqlite3.Connection | None = None
+                try:
+                    s_conn = open_sqlite(
+                        p,
+                        readonly=True,
+                        durable=self.s.sqlite_durable,
+                        root=self.s.memory_data_dir,
+                    )
+                    s_tables = {
+                        str(r[0])
+                        for r in s_conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        ).fetchall()
+                    }
+                    if "memory_slice_jobs" not in s_tables:
+                        continue
+                    job_cols = {
+                        str(r["name"])
+                        for r in s_conn.execute("PRAGMA table_info(memory_slice_jobs)").fetchall()
+                    }
+                    if "status" not in job_cols:
+                        continue
+
+                    cur_epoch: int | None = None
+                    if "rolling_state" in s_tables and "cold_history_slices" in s_tables:
+                        rrow = s_conn.execute(
+                            "SELECT epoch FROM rolling_state WHERE singleton=1"
+                        ).fetchone()
+                        if rrow is not None:
+                            cur_epoch = int(rrow["epoch"])
+
+                    retry_cond = (
+                        "(j.retry_at IS NULL OR j.retry_at <= 0 OR j.retry_at <= ?)"
+                        if "retry_at" in job_cols
+                        else "1=1"
+                    )
+                    retry_params: tuple[Any, ...] = (int(ts),) if "retry_at" in job_cols else ()
+                    if cur_epoch is not None and "id" in job_cols:
+                        p_row = s_conn.execute(
+                            f"SELECT COUNT(*) AS cnt FROM memory_slice_jobs j "
+                            f"LEFT JOIN cold_history_slices c ON c.id = j.id "
+                            f"WHERE j.status='pending' AND (c.epoch IS NULL OR c.epoch=?) "
+                            f"AND {retry_cond}",
+                            (cur_epoch, *retry_params),
+                        ).fetchone()
+                    else:
+                        p_row = s_conn.execute(
+                            f"SELECT COUNT(*) AS cnt FROM memory_slice_jobs j "
+                            f"WHERE j.status='pending' AND {retry_cond}",
+                            retry_params,
+                        ).fetchone()
+                    zone1_pending_slices += int(p_row["cnt"] or 0) if p_row is not None else 0
+
+                    if p.stem not in known_hashes:
+                        if (
+                            "attempted_at" in job_cols
+                            and "cold_history_slices" in s_tables
+                            and "id" in job_cols
+                        ):
+                            f_rows = s_conn.execute(
+                                "SELECT "
+                                "CASE WHEN COALESCE(NULLIF(j.attempted_at, 0), c.created) IS NULL "
+                                "OR COALESCE(NULLIF(j.attempted_at, 0), c.created)>=? "
+                                "THEN 1 ELSE 0 END AS is_recent, "
+                                "COUNT(*) AS cnt "
+                                "FROM memory_slice_jobs j "
+                                "LEFT JOIN cold_history_slices c ON c.id = j.id "
+                                "WHERE j.status='failed' "
+                                "GROUP BY is_recent",
+                                (recent_cutoff,),
+                            ).fetchall()
+                            db_rf = sum(int(r["cnt"] or 0) for r in f_rows if bool(r["is_recent"]))
+                            db_lf = sum(
+                                int(r["cnt"] or 0) for r in f_rows if not bool(r["is_recent"])
+                            )
+                        elif "attempted_at" in job_cols:
+                            f_rows = s_conn.execute(
+                                "SELECT "
+                                "CASE WHEN j.attempted_at IS NULL OR j.attempted_at<=0 "
+                                "OR j.attempted_at>=? "
+                                "THEN 1 ELSE 0 END AS is_recent, "
+                                "COUNT(*) AS cnt "
+                                "FROM memory_slice_jobs j "
+                                "WHERE j.status='failed' "
+                                "GROUP BY is_recent",
+                                (recent_cutoff,),
+                            ).fetchall()
+                            db_rf = sum(int(r["cnt"] or 0) for r in f_rows if bool(r["is_recent"]))
+                            db_lf = sum(
+                                int(r["cnt"] or 0) for r in f_rows if not bool(r["is_recent"])
+                            )
+                        else:
+                            f_row = s_conn.execute(
+                                "SELECT COUNT(*) AS cnt FROM memory_slice_jobs "
+                                "WHERE status='failed'"
+                            ).fetchone()
+                            db_rf = int(f_row["cnt"] or 0) if f_row is not None else 0
+                            db_lf = 0
+                        failed_total += db_rf + db_lf
+                        recent_failed_total += db_rf
+                        legacy_failed_total += db_lf
+                        if db_rf > 0:
+                            items.append(
+                                {
+                                    "kind": "session_failed_slices",
+                                    "scope": f"sessions/{p.name}",
+                                    "count": db_rf,
+                                    "legacy_count": db_lf,
+                                    "detail": (
+                                        f"Zone 1 会话库 ({p.name}) 近 {RECENT_SLICE_WINDOW_DAYS} 天"
+                                        f"存在 {db_rf} 个归档失败切片 (failed)"
+                                        + (
+                                            f"（另有 {db_lf} 个历史切片仅作留存）"
+                                            if db_lf > 0
+                                            else ""
+                                        )
+                                    ),
+                                }
+                            )
+                except Exception:
+                    continue
+                finally:
+                    if s_conn is not None:
+                        s_conn.close()
+
+        zone1_failed_slices = recent_failed_total
+        heavy_zone1_pending = zone1_pending_slices >= 20
+        if heavy_zone1_pending:
+            items.append(
+                {
+                    "kind": "zone1_pending_slices_backlog",
+                    "count": zone1_pending_slices,
+                    "threshold": 20,
+                    "detail": (
+                        f"Zone 1 待压缩到期切片积压过多 ({zone1_pending_slices} >= 20)，"
+                        "请检查会话压缩后台队列或隔离模型路由"
+                    ),
+                }
+            )
+
         issue_count = (
             (1 if active_events >= threshold else 0)
             + recent_failed_total
             + recent_unconfirmed_total
+            + (1 if heavy_zone1_pending else 0)
         )
         if recent_failed_total >= 10 or active_events >= threshold * 3:
             status = "critical"
@@ -1029,7 +1291,8 @@ class MemoryDiagnostics:
             15,
             (5 if active_events >= threshold else 0)
             + min(6, recent_failed_total * 2)
-            + min(4, recent_unconfirmed_total),
+            + min(4, recent_unconfirmed_total)
+            + (4 if heavy_zone1_pending else 0),
         )
         legacy_total = legacy_failed_total + legacy_unconfirmed_total
         legacy_note = (
@@ -1038,6 +1301,7 @@ class MemoryDiagnostics:
             if legacy_total > 0
             else ""
         )
+        pending_note = f" / pending_due={zone1_pending_slices}" if heavy_zone1_pending else ""
         return {
             "id": "archive_backlog",
             "title": "归档积压与会话切片队列",
@@ -1053,7 +1317,7 @@ class MemoryDiagnostics:
                 else (
                     f"检测到归档积压或近期异常切片：Zone 2 活跃事件 {active_events}/{threshold}，"
                     f"Zone 1 近 {RECENT_SLICE_WINDOW_DAYS} 天 failed={recent_failed_total} / "
-                    f"unconfirmed={recent_unconfirmed_total}。{legacy_note}"
+                    f"unconfirmed={recent_unconfirmed_total}{pending_note}。{legacy_note}"
                 )
             ),
             "metrics": {
@@ -1067,6 +1331,8 @@ class MemoryDiagnostics:
                 "legacy_failed_slices": legacy_failed_total,
                 "recent_unconfirmed_slices": recent_unconfirmed_total,
                 "legacy_unconfirmed_slices": legacy_unconfirmed_total,
+                "zone1_failed_slices": zone1_failed_slices,
+                "zone1_pending_slices": zone1_pending_slices,
                 "recent_window_days": RECENT_SLICE_WINDOW_DAYS,
             },
             "items": items[:100],
@@ -1227,7 +1493,190 @@ class MemoryDiagnostics:
         finally:
             world_conn.close()
 
-        # 4. Legacy frozen Drive folder safety check
+        # 4. Workspace V2 (workspaces/*.sqlite3) symlink, permission, quick_check & leak audit
+        workspace_dbs_checked = 0
+        workspace_dbs_failed = 0
+        ws_dir = self.s.workspaces_dir
+        if ws_dir.is_symlink():
+            workspace_dbs_failed += 1
+            items.append(
+                {
+                    "kind": "workspace_symlink_detected",
+                    "target": "workspaces",
+                    "detail": "workspaces 目录检测到非法符号链接 (symlink)",
+                }
+            )
+        elif ws_dir.exists():
+            if os.name == "posix":
+                try:
+                    dir_mode = stat.S_IMODE(ws_dir.lstat().st_mode) & 0o777
+                except OSError:
+                    dir_mode = -1
+                if dir_mode != 0o700:
+                    items.append(
+                        {
+                            "kind": "workspace_permission_violation",
+                            "target": "workspaces",
+                            "detail": (
+                                "workspaces 目录权限异常 "
+                                f"({oct(dir_mode) if dir_mode >= 0 else 'unknown'})，必须为 0o700"
+                            ),
+                        }
+                    )
+            for p in sorted(
+                (cand for cand in ws_dir.iterdir() if cand.name.endswith(".sqlite3")),
+                key=lambda x: x.name,
+            ):
+                workspace_dbs_checked += 1
+                if p.is_symlink() or Path(f"{p}-wal").is_symlink() or Path(f"{p}-shm").is_symlink():
+                    workspace_dbs_failed += 1
+                    items.append(
+                        {
+                            "kind": "workspace_symlink_detected",
+                            "target": f"workspaces/{p.name}",
+                            "detail": (
+                                f"Workspace V2 数据库检测到非法符号链接: workspaces/{p.name}"
+                            ),
+                        }
+                    )
+                    continue
+                if os.name == "posix":
+                    try:
+                        f_mode = stat.S_IMODE(p.lstat().st_mode) & 0o777
+                    except OSError:
+                        f_mode = -1
+                    if f_mode != 0o600:
+                        items.append(
+                            {
+                                "kind": "workspace_permission_violation",
+                                "target": f"workspaces/{p.name}",
+                                "detail": (
+                                    "Workspace V2 数据库文件权限异常 "
+                                    f"({oct(f_mode) if f_mode >= 0 else 'unknown'})，必须为 0o600"
+                                ),
+                            }
+                        )
+                ok_w, msg_w = _quick_check_sqlite(
+                    p, root=self.s.memory_data_dir, durable=self.s.sqlite_durable
+                )
+                if not ok_w:
+                    workspace_dbs_failed += 1
+                    items.append(
+                        {
+                            "kind": "sqlite_integrity_failed",
+                            "target": f"workspaces/{p.name}",
+                            "detail": f"Workspace V2 数据库 PRAGMA quick_check 失败: {msg_w}",
+                        }
+                    )
+                    continue
+
+                w_conn: sqlite3.Connection | None = None
+                try:
+                    w_conn = open_sqlite(
+                        p,
+                        readonly=True,
+                        durable=self.s.sqlite_durable,
+                        root=self.s.memory_data_dir,
+                    )
+                    ws_tables = {
+                        str(r[0])
+                        for r in w_conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        ).fetchall()
+                    }
+                    if "workspace_meta" in ws_tables:
+                        for mr in w_conn.execute(
+                            "SELECT workspace_id_blob FROM workspace_meta "
+                            "WHERE workspace_id_blob IS NOT NULL LIMIT 10"
+                        ).fetchall():
+                            blobs_verified += 1
+                            if not bytes(mr[0]).startswith(_FERNET_PREFIX):
+                                unencrypted_blobs += 1
+                                items.append(
+                                    {
+                                        "kind": "non_fernet_blob",
+                                        "target": (
+                                            f"workspaces/{p.name}.workspace_meta.workspace_id_blob"
+                                        ),
+                                        "detail": (
+                                            "检测到非 Fernet 密文前缀的 payload "
+                                            f"(workspaces/{p.name}.workspace_meta)"
+                                        ),
+                                    }
+                                )
+                    if "workspace_entries" in ws_tables:
+                        for br in w_conn.execute(
+                            "SELECT payload_blob, vector_blob FROM workspace_entries LIMIT 200"
+                        ).fetchall():
+                            for col_name in ("payload_blob", "vector_blob"):
+                                val_b = br[col_name]
+                                if val_b is None:
+                                    continue
+                                blobs_verified += 1
+                                if not bytes(val_b).startswith(_FERNET_PREFIX):
+                                    unencrypted_blobs += 1
+                                    items.append(
+                                        {
+                                            "kind": "non_fernet_blob",
+                                            "target": (
+                                                f"workspaces/{p.name}.workspace_entries.{col_name}"
+                                            ),
+                                            "detail": (
+                                                "检测到非 Fernet 密文前缀的 payload "
+                                                f"(workspaces/{p.name}.workspace_entries.{col_name})"
+                                            ),
+                                        }
+                                    )
+                        for wr in w_conn.execute(
+                            "SELECT id, dedupe_key, kind, harness, content_sha256, vector_kind "
+                            "FROM workspace_entries"
+                        ).fetchall():
+                            leaked_cols: list[str] = []
+                            for col_name in (
+                                "id",
+                                "dedupe_key",
+                                "kind",
+                                "harness",
+                                "content_sha256",
+                                "vector_kind",
+                            ):
+                                raw_val = str(wr[col_name] or "").casefold()
+                                if raw_val and any(m in raw_val for m in _OWNER_LEAK_MARKERS):
+                                    leaked_cols.append(col_name)
+                            if leaked_cols:
+                                zone_leaks += len(leaked_cols)
+                                items.append(
+                                    {
+                                        "kind": "workspace_owner_marker_leak",
+                                        "target": f"workspaces/{p.name}:{wr['id']}",
+                                        "columns": leaked_cols,
+                                        "detail": (
+                                            f"Workspace V2 明文列 ({', '.join(leaked_cols)}) "
+                                            "检测到 Owner 私有标记越界泄漏"
+                                        ),
+                                    }
+                                )
+                except Exception as exc:
+                    workspace_dbs_failed += 1
+                    items.append(
+                        {
+                            "kind": "sqlite_integrity_failed",
+                            "target": f"workspaces/{p.name}",
+                            "detail": (
+                                f"Workspace V2 数据库审计读取失败: error:{type(exc).__name__}"
+                            ),
+                        }
+                    )
+                finally:
+                    if w_conn is not None:
+                        w_conn.close()
+        db_checks["workspaces"] = {
+            "ok": workspace_dbs_failed == 0,
+            "checked": workspace_dbs_checked,
+            "failed": workspace_dbs_failed,
+        }
+
+        # 5. Legacy frozen Drive folder safety check
         legacy_violation = False
         for fid in (self.s.gdrive_export_folder_id, self.s.gdrive_backup_folder_id):
             if fid.strip() == LEGACY_FROZEN_DRIVE_FOLDER_ID:
@@ -1261,7 +1710,7 @@ class MemoryDiagnostics:
             "score_penalty": penalty,
             "summary": (
                 f"所有数据库 quick_check 通过，已抽检 {blobs_verified} 条 "
-                "Fernet 密文载荷且 Zone 0/2 零越界。"
+                "Fernet 密文载荷且 Zone 0/2/V2 零越界。"
                 if cnt == 0
                 else f"发现 {cnt} 项严重存储完整性或加密隔离异常，请立即排查！"
             ),
@@ -1269,6 +1718,8 @@ class MemoryDiagnostics:
                 "sqlite_checks": db_checks,
                 "session_dbs_checked": session_dbs_checked,
                 "session_dbs_failed": session_dbs_failed,
+                "workspace_dbs_checked": workspace_dbs_checked,
+                "workspace_dbs_failed": workspace_dbs_failed,
                 "fernet_blobs_verified": blobs_verified,
                 "non_fernet_blobs": unencrypted_blobs,
                 "zone_isolation_violations": zone_leaks,
@@ -1924,6 +2375,7 @@ class MemoryDiagnostics:
         max_notes: int | None = None,
         max_sessions: int | None = None,
         compact_events: bool = False,
+        include_topics: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Load every eligible node by default. Explicit limits apply only to that layer."""
@@ -2053,6 +2505,7 @@ class MemoryDiagnostics:
                         )
 
         nodes_map: dict[str, dict[str, Any]] = {}
+        topic_vectors: dict[str, bytes] = {}
         edges: list[dict[str, Any]] = []
         seen_edges: set[tuple[str, str, str]] = set()
         timestamps: list[float] = []
@@ -2113,7 +2566,9 @@ class MemoryDiagnostics:
             )
             kept_facts: list[dict[str, Any]] = []
             for row in window("facts", fact_rows):
-                fact, _ = self.owner._decode_fact_row(conn, row, ts=ts)
+                fact, vector = self.owner._decode_fact_row(conn, row, ts=ts)
+                if include_topics and vector:
+                    topic_vectors[f"fact:{fact['id']}"] = vector
                 kept_facts.append(fact)
 
             kept_fact_ids = {f["id"] for f in kept_facts}
@@ -2333,6 +2788,12 @@ class MemoryDiagnostics:
                 ev = self.owner._decode_event_row(conn, r, include_amendments=False)
                 paths.add(ev)
                 evid = f"event:{ev['id']}"
+                if include_topics and r["vector_blob"]:
+                    vector = try_open_vector_blob(
+                        self.owner.vault, f"owner:event_vec:{ev['id']}", r["vector_blob"]
+                    )
+                    if vector:
+                        topic_vectors[evid] = vector
                 _track_ts(ev["timestamp_epoch"])
                 user_txt = str(ev["dialogue"].get("user") or "").strip()
                 asst_txt = str(ev["dialogue"].get("assistant") or "").strip()
@@ -2387,7 +2848,12 @@ class MemoryDiagnostics:
             for convo in conversations:
                 members = convo["turns"]
                 hub = f"conversation:{convo['id']}"
-                first = min(members, key=lambda t: t["created_at"])
+                # A time slider can stop between the first saved response and
+                # its revision. Only versions inside the current window count.
+                first = min(
+                    (t for m in members for t in (m, *m.get("earlier_replies", ()))),
+                    key=lambda t: t["created_at"],
+                )
                 root = nodes_map[f"event:{first['id']}"]
                 nodes_map[hub] = {
                     "id": hub,
@@ -2422,15 +2888,38 @@ class MemoryDiagnostics:
                         conversation_key=convo["id"],
                         conversation_index=i,
                     )
+                    # Keep original evidence nodes and citations intact. Earlier
+                    # Stop replies are siblings within a turn, never its neighbors.
+                    for version_index, reply in enumerate(member.get("earlier_replies", [])):
+                        earlier = f"event:{reply['id']}"
+                        nodes_map[earlier]["meta"].update(
+                            conversation_key=convo["id"],
+                            conversation_index=i,
+                            reply_index=version_index,
+                            reply_to=member["id"],
+                        )
+                        _add_edge(
+                            target,
+                            earlier,
+                            "reply_version",
+                            "同轮较早回复",
+                            0.42,
+                            meta={"conversation_key": convo["id"]},
+                        )
                     if member["linked"]:
+                        meta = {"conversation_key": convo["id"]}
+                        relation = "下一轮" if convo["order"] == "steps" else "时间相邻"
+                        if member.get("archive_only"):
+                            meta["archived"] = True
+                            relation = "后续存档"
                         _add_edge(
                             f"event:{members[i - 1]['id']}",
                             target,
                             "next_turn",
-                            "下一轮" if convo["order"] == "steps" else "时间相邻",
+                            relation,
                             0.66,
                             directed=True,
-                            meta={"conversation_key": convo["id"]},
+                            meta=meta,
                         )
                     else:
                         _add_edge(
@@ -2706,4 +3195,9 @@ class MemoryDiagnostics:
             "conversations": conversations,
             "duplicate_pairs": duplicate_pairs,
             "truncated": truncated,
+            **(
+                {"topic_map": build_topic_map(nodes_map, edges, topic_vectors)}
+                if include_topics
+                else {}
+            ),
         }
