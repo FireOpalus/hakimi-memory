@@ -82,7 +82,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         dedupe_key TEXT UNIQUE,
         harness TEXT NOT NULL,
         kind TEXT NOT NULL CHECK(kind IN (
-            'status', 'handoff', 'review', 'decision', 'question', 'dialogue', 'note'
+            'status', 'handoff', 'review', 'decision',
+            'architecture', 'pitfall', 'question', 'dialogue', 'note'
         )),
         summary TEXT NOT NULL,
         body TEXT NOT NULL DEFAULT '',
@@ -658,8 +659,70 @@ class WorkspaceBus:
 
     def _ensure_initialized(self) -> None:
         with self._write_tx(_init=True) as conn:
+            msg_tbl = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
+            ).fetchone()
+            needs_kind_mig = False
+            if msg_tbl is not None:
+                ddl = str(msg_tbl["sql"] or "")
+                if "'architecture'" not in ddl or "'pitfall'" not in ddl:
+                    needs_kind_mig = True
+
+            legacy_seq_val = 0
+            if needs_kind_mig:
+                seq_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+                ).fetchone()
+                if seq_tbl is not None:
+                    seq_row = conn.execute(
+                        "SELECT seq FROM sqlite_sequence WHERE name='messages'"
+                    ).fetchone()
+                    if seq_row is not None and seq_row["seq"] is not None:
+                        legacy_seq_val = int(seq_row["seq"])
+                for idx_name in (
+                    "idx_messages_kind_seq",
+                    "idx_messages_harness_seq",
+                    "idx_messages_promoted_seq",
+                    "idx_messages_created_at",
+                ):
+                    conn.execute(f"DROP INDEX IF EXISTS {idx_name}")
+                conn.execute("ALTER TABLE messages RENAME TO _messages_legacy_kind_mig")
+
             for sql in _SCHEMA_STATEMENTS:
                 conn.execute(sql.strip())
+
+            if needs_kind_mig:
+                conn.execute(
+                    """
+                    INSERT INTO messages (
+                        seq, id, dedupe_key, harness, kind, summary, body,
+                        files_json, commit_sha, refs_json, conversation_id,
+                        tags_json, created_at, promoted_at
+                    )
+                    SELECT
+                        seq, id, dedupe_key, harness, kind, summary, body,
+                        files_json, commit_sha, refs_json, conversation_id,
+                        tags_json, created_at, promoted_at
+                    FROM _messages_legacy_kind_mig
+                    ORDER BY seq ASC
+                    """
+                )
+                conn.execute("DROP TABLE _messages_legacy_kind_mig")
+                if legacy_seq_val > 0:
+                    cur_row = conn.execute(
+                        "SELECT seq FROM sqlite_sequence WHERE name='messages'"
+                    ).fetchone()
+                    if cur_row is None:
+                        conn.execute(
+                            "INSERT INTO sqlite_sequence(name, seq) VALUES ('messages', ?)",
+                            (legacy_seq_val,),
+                        )
+                    elif int(cur_row["seq"] or 0) < legacy_seq_val:
+                        conn.execute(
+                            "UPDATE sqlite_sequence SET seq = ? WHERE name='messages'",
+                            (legacy_seq_val,),
+                        )
+
             existing_cols = {
                 str(r["name"]) for r in conn.execute("PRAGMA table_info(leases)").fetchall()
             }
@@ -1045,7 +1108,7 @@ class WorkspaceBus:
                     returned_token = lease_token
                     new_token_hash = expected_hash
                 else:
-                    returned_token = secrets.token_urlsafe(32)
+                    returned_token = f"lt_{secrets.token_urlsafe(32)}"
                     new_token_hash = _hash_lease_token(returned_token)
 
                 conn.execute(
@@ -1072,7 +1135,7 @@ class WorkspaceBus:
                 )
             else:
                 lease_id = f"lease_{uuid.uuid4().hex[:16]}"
-                returned_token = secrets.token_urlsafe(32)
+                returned_token = f"lt_{secrets.token_urlsafe(32)}"
                 new_token_hash = _hash_lease_token(returned_token)
                 conn.execute(
                     """

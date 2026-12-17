@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -18,11 +19,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import (
     DEFAULT_TIMEZONE,
+    atomic_write_private,
     default_event_id,
     enforce_private_file,
     ensure_private_dir,
     source_badge_for,
 )
+from .router import resolve_writable_ramdisk_dir
 
 CONTEXT_SAFETY_HEADER = (
     "【哈基米记忆中枢已连接】\n"
@@ -306,6 +309,383 @@ def _normalize_recalled_event(item: Any) -> dict[str, Any] | None:
     return compact
 
 
+_SAFE_RAMDISK_KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
+RAMDISK_LRU_MAX_ENTRIES = 32
+RAMDISK_QUERY_TTL_SECONDS = 120.0
+RAMDISK_SUBDIR_MAX_BYTES = 1_600_000
+
+
+def _sanitize_ramdisk_stem(raw: str, *, default: str = "latest") -> str:
+    cleaned = _SAFE_RAMDISK_KEY_RE.sub("_", str(raw or "").strip()).strip("._-")
+    return cleaned[:96] if cleaned else default
+
+
+def _normalize_workspace_brief(raw_wb: Any, *, max_json_chars: int = 1750) -> dict[str, Any] | None:
+    ws_id = ""
+    if isinstance(raw_wb, dict):
+        ws_id = str(raw_wb.get("workspace_id") or "").strip()[:160]
+        raw_cards = (
+            raw_wb.get("cards")
+            if isinstance(raw_wb.get("cards"), list)
+            else (
+                raw_wb.get("active_decisions")
+                if isinstance(raw_wb.get("active_decisions"), list)
+                else []
+            )
+        )
+    elif isinstance(raw_wb, list):
+        raw_cards = raw_wb
+    else:
+        return None
+
+    cards: list[dict[str, Any]] = []
+    for item in raw_cards:
+        if not isinstance(item, dict):
+            continue
+        summary = str(item.get("summary") or "").strip()[:240]
+        if not summary:
+            continue
+        card: dict[str, Any] = {
+            "kind": str(item.get("kind") or "decision").strip()[:32],
+            "summary": summary,
+        }
+        harness = str(item.get("harness") or "").strip()[:48]
+        if harness:
+            card["harness"] = harness
+        body = str(item.get("body") or "").strip()[:200]
+        if body:
+            card["body"] = body
+        files = item.get("files")
+        if isinstance(files, list):
+            clean_files = [str(f).strip()[:120] for f in files[:4] if str(f).strip()]
+            if clean_files:
+                card["files"] = clean_files
+        cards.append(card)
+        if len(cards) >= 5:
+            break
+
+    if not cards:
+        return None
+
+    out: dict[str, Any] = {"cards": cards}
+    if ws_id:
+        out["workspace_id"] = ws_id
+
+    while out["cards"] and len(json.dumps(out, ensure_ascii=False)) > max_json_chars:
+        trimmed_any = False
+        for card in reversed(out["cards"]):
+            if "body" in card or "files" in card:
+                card.pop("body", None)
+                card.pop("files", None)
+                trimmed_any = True
+                break
+        if not trimmed_any:
+            out["cards"].pop()
+
+    return out if out["cards"] else None
+
+
+def _normalize_thread_focus(raw_tf: Any, tz_name: str = DEFAULT_TIMEZONE) -> list[dict[str, Any]]:
+    items = (
+        raw_tf.get("threads")
+        if isinstance(raw_tf, dict) and isinstance(raw_tf.get("threads"), list)
+        else (raw_tf if isinstance(raw_tf, list) else [])
+    )
+    out: list[dict[str, Any]] = []
+    for item in items[:4]:
+        if not isinstance(item, dict):
+            continue
+        sc = str(item.get("source_client") or "antigravity_mac").strip()
+        badge = str(item.get("source_badge") or "").strip() or source_badge_for(sc)
+        raw_tails = item.get("tail_turns") if isinstance(item.get("tail_turns"), list) else []
+        tail_turns: list[dict[str, Any]] = []
+        for tt in raw_tails[-2:]:
+            if not isinstance(tt, dict):
+                continue
+            dlg = tt.get("dialogue") if isinstance(tt.get("dialogue"), dict) else {}
+            u_txt = str(tt.get("user") if tt.get("user") is not None else dlg.get("user") or "")[
+                :220
+            ]
+            a_txt = str(
+                tt.get("assistant")
+                if tt.get("assistant") is not None
+                else dlg.get("assistant") or ""
+            )[:260]
+            ts_str = str(tt.get("timestamp") or "").strip()
+            if not ts_str and tt.get("timestamp_utc"):
+                ts_str = _format_local_timestamp(str(tt.get("timestamp_utc")), tz_name)
+            tail_turns.append(
+                {
+                    "id": str(tt.get("id") or "")[:64],
+                    "timestamp": ts_str[:32],
+                    "user": u_txt,
+                    "assistant": a_txt,
+                }
+            )
+        thread_id = str(item.get("thread_id") or item.get("conversation_id") or "").strip()[:128]
+        if not thread_id and not tail_turns:
+            continue
+        entry: dict[str, Any] = {
+            "thread_id": thread_id or f"{sc}:default",
+            "source_client": sc,
+            "source_badge": badge,
+            "tag": str(item.get("tag") or "日常交流")[:64],
+            "turn_count_in_window": int(item.get("turn_count_in_window") or len(tail_turns)),
+            "tail_turns": tail_turns,
+        }
+        cid = str(item.get("conversation_id") or "").strip()[:128]
+        if cid:
+            entry["conversation_id"] = cid
+        updated_at = str(item.get("updated_at") or "").strip()[:32]
+        if updated_at:
+            entry["updated_at"] = updated_at
+        latest_eid = str(item.get("latest_event_id") or "").strip()[:64]
+        if latest_eid:
+            entry["latest_event_id"] = latest_eid
+        out.append(entry)
+    return out
+
+
+class RamDiskCache:
+    """Bounded (<4 MB) RamDisk snapshot & query result cache with 0600 permissions."""
+
+    def __init__(
+        self,
+        ramdisk_dir: Path | None,
+        *,
+        max_entries: int = RAMDISK_LRU_MAX_ENTRIES,
+        query_ttl_seconds: float = RAMDISK_QUERY_TTL_SECONDS,
+        subdir_max_bytes: int = RAMDISK_SUBDIR_MAX_BYTES,
+    ) -> None:
+        self._configured_dir = ramdisk_dir
+        self.max_entries = max(1, int(max_entries))
+        self.query_ttl_seconds = max(1.0, float(query_ttl_seconds))
+        self.subdir_max_bytes = max(65536, int(subdir_max_bytes))
+
+    def active_dir(self) -> Path | None:
+        return resolve_writable_ramdisk_dir(self._configured_dir)
+
+    @property
+    def enabled(self) -> bool:
+        return self.active_dir() is not None
+
+    def _read_json(self, path: Path) -> dict[str, Any] | None:
+        if not path.exists() or path.is_symlink() or not path.is_file():
+            return None
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            return obj if isinstance(obj, dict) else None
+        except (OSError, ValueError, UnicodeError):
+            return None
+
+    def _prune_lru_dir(self, folder: Path) -> None:
+        try:
+            files = []
+            for p in folder.iterdir():
+                if p.name.startswith(".") or p.is_symlink() or not p.is_file():
+                    continue
+                if p.suffix == ".json":
+                    st = p.stat()
+                    files.append((float(st.st_mtime), int(st.st_size), p))
+        except OSError:
+            return
+        files.sort(key=lambda item: item[0], reverse=True)
+        kept_bytes = 0
+        for idx, (_mtime, size, path) in enumerate(files):
+            if idx >= self.max_entries or (idx > 0 and kept_bytes + size > self.subdir_max_bytes):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            else:
+                kept_bytes += size
+
+    def _cursor_state_path(self, root: Path) -> Path:
+        return root / "cursor_state.json"
+
+    def read_cursor_token(self, fallback_cursor: int | None = None) -> str:
+        root = self.active_dir()
+        if root is None:
+            return f"c:{fallback_cursor}" if fallback_cursor is not None else "c:none"
+        state = self._read_json(self._cursor_state_path(root)) or {}
+        cur = state.get("cursor")
+        if cur is None and fallback_cursor is not None:
+            cur = fallback_cursor
+        wgen = int(state.get("write_gen") or 0)
+        return f"c:{cur}|w:{wgen}"
+
+    def update_cursor(self, cursor: int | None) -> None:
+        if cursor is None:
+            return
+        root = self.active_dir()
+        if root is None:
+            return
+        state_path = self._cursor_state_path(root)
+        prev = self._read_json(state_path) or {}
+        payload = {
+            "cursor": int(cursor),
+            "write_gen": int(prev.get("write_gen") or 0),
+            "updated_at": time.time(),
+        }
+        try:
+            atomic_write_private(state_path, json.dumps(payload, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def bump_write_generation(self, cursor: int | None = None) -> None:
+        root = self.active_dir()
+        if root is None:
+            return
+        state_path = self._cursor_state_path(root)
+        prev = self._read_json(state_path) or {}
+        payload = {
+            "cursor": int(cursor) if cursor is not None else prev.get("cursor"),
+            "write_gen": int(prev.get("write_gen") or 0) + 1,
+            "updated_at": time.time(),
+        }
+        try:
+            atomic_write_private(state_path, json.dumps(payload, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def write_session_snapshot(
+        self,
+        data: dict[str, Any],
+        *,
+        conversation_id: str = "",
+        context_hint: str = "",
+    ) -> str | None:
+        """Write untruncated SessionStart payload to sessions/<cid>.json & latest_context.json."""
+        root = self.active_dir()
+        if root is None:
+            return None
+        sessions_dir = ensure_private_dir(root / "sessions")
+        stem = _sanitize_ramdisk_stem(conversation_id, default="latest")
+        session_path = sessions_dir / f"{stem}.json"
+        latest_path = root / "latest_context.json"
+
+        snapshot = dict(data)
+        snapshot["saved_at"] = time.time()
+        snapshot["conversation_id"] = stem
+        if context_hint:
+            snapshot["context_hint"] = context_hint
+        if data.get("cursor") is not None:
+            try:
+                self.update_cursor(int(data["cursor"]))
+            except (TypeError, ValueError):
+                pass
+
+        encoded = json.dumps(snapshot, ensure_ascii=False) + "\n"
+        try:
+            atomic_write_private(session_path, encoded)
+            atomic_write_private(latest_path, encoded)
+            self._prune_lru_dir(sessions_dir)
+            return str(session_path)
+        except OSError:
+            return None
+
+    def read_latest_context(self) -> dict[str, Any] | None:
+        root = self.active_dir()
+        if root is None:
+            return None
+        return self._read_json(root / "latest_context.json")
+
+    @staticmethod
+    def query_cache_key(namespace: str, params: dict[str, Any]) -> str:
+        safe_ns = _sanitize_ramdisk_stem(namespace, default="q")[:24]
+        canonical = json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(f"{safe_ns}:{canonical}".encode()).hexdigest()[:24]
+        return f"{safe_ns}_{digest}"
+
+    def get_query(
+        self,
+        namespace: str,
+        params: dict[str, Any],
+        *,
+        cursor_token: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        root = self.active_dir()
+        if root is None:
+            return None
+        key = self.query_cache_key(namespace, params)
+        q_path = root / "queries" / f"{key}.json"
+        env_obj = self._read_json(q_path)
+        if env_obj is None:
+            return None
+        now_ts = time.time() if now is None else float(now)
+        exp = env_obj.get("expires_at")
+        if not isinstance(exp, (int, float)) or now_ts >= float(exp):
+            try:
+                q_path.unlink()
+            except OSError:
+                pass
+            return None
+        if cursor_token and str(env_obj.get("cursor_token") or "") != cursor_token:
+            try:
+                q_path.unlink()
+            except OSError:
+                pass
+            return None
+        result = env_obj.get("result")
+        if not isinstance(result, dict):
+            return None
+        try:
+            os.utime(str(q_path), None)
+        except OSError:
+            pass
+        return copy.deepcopy(result)
+
+    def put_query(
+        self,
+        namespace: str,
+        params: dict[str, Any],
+        result: dict[str, Any],
+        *,
+        cursor_token: str = "",
+        is_recall: bool = False,
+        now: float | None = None,
+    ) -> str | None:
+        root = self.active_dir()
+        if root is None:
+            return None
+        queries_dir = ensure_private_dir(root / "queries")
+        key = self.query_cache_key(namespace, params)
+        q_path = queries_dir / f"{key}.json"
+        now_ts = time.time() if now is None else float(now)
+        envelope = {
+            "key": key,
+            "namespace": namespace,
+            "saved_at": now_ts,
+            "expires_at": now_ts + self.query_ttl_seconds,
+            "cursor_token": cursor_token,
+            "result": result,
+        }
+        try:
+            atomic_write_private(q_path, json.dumps(envelope, ensure_ascii=False) + "\n")
+            if is_recall:
+                self.write_latest_recall(result, now=now_ts)
+            self._prune_lru_dir(queries_dir)
+            return str(q_path)
+        except OSError:
+            return None
+
+    def write_latest_recall(
+        self, result: dict[str, Any], *, now: float | None = None
+    ) -> str | None:
+        root = self.active_dir()
+        if root is None:
+            return None
+        target = root / "latest_recall.json"
+        payload = dict(result)
+        payload.setdefault("saved_at", time.time() if now is None else float(now))
+        try:
+            atomic_write_private(target, json.dumps(payload, ensure_ascii=False) + "\n")
+            return str(target)
+        except OSError:
+            return None
+
+
 def render_session_context(
     data: dict[str, Any],
     *,
@@ -343,6 +723,10 @@ def render_session_context(
     compact_events = [
         norm for ev in raw_events if (norm := _normalize_recalled_event(ev)) is not None
     ]
+    workspace_brief = _normalize_workspace_brief(data.get("workspace_brief"))
+    thread_focus = _normalize_thread_focus(data.get("thread_focus"), timezone_name)
+    recall_mode = str(data.get("recall_mode") or "").strip()[:64]
+    ramdisk_snapshot = str(data.get("ramdisk_snapshot") or "").strip()[:512]
 
     payload: dict[str, Any] = {
         "storage": "hakimi-memory:offline-cache"
@@ -356,6 +740,14 @@ def render_session_context(
         "total_active": max(total_active, len(normalized_recent)),
         "omitted": max(total_active, len(normalized_recent)),
     }
+    if recall_mode:
+        payload["recall_mode"] = recall_mode
+    if ramdisk_snapshot:
+        payload["ramdisk_snapshot"] = ramdisk_snapshot
+    if workspace_brief is not None:
+        payload["workspace_brief"] = workspace_brief
+    if thread_focus:
+        payload["thread_focus"] = thread_focus
     if resonance:
         payload["resonance"] = resonance[:5]
     if pending_ledger:
@@ -371,9 +763,29 @@ def render_session_context(
     if len(_encode()) > limit:
         payload.pop("resonance", None)
         payload.pop("pending_ledger", None)
+        payload.pop("ramdisk_snapshot", None)
+        payload.pop("recall_mode", None)
+    if len(_encode()) > limit and payload.get("thread_focus"):
+        for tf_entry in payload["thread_focus"]:
+            if isinstance(tf_entry.get("tail_turns"), list) and len(tf_entry["tail_turns"]) > 1:
+                tf_entry["tail_turns"] = tf_entry["tail_turns"][-1:]
+        while payload.get("thread_focus") and len(_encode()) > limit:
+            payload["thread_focus"].pop()
+        if not payload.get("thread_focus"):
+            payload.pop("thread_focus", None)
     if len(_encode()) > limit:
         payload["notebook"] = notebook_raw[: max(256, notebook_limit // 2)]
         payload["notebook_truncated"] = True
+    if len(_encode()) > limit and isinstance(payload.get("workspace_brief"), dict):
+        wb_cards = payload["workspace_brief"].get("cards")
+        if isinstance(wb_cards, list):
+            for wb_card in wb_cards:
+                wb_card.pop("body", None)
+                wb_card.pop("files", None)
+            while wb_cards and len(_encode()) > limit:
+                wb_cards.pop()
+            if not wb_cards:
+                payload.pop("workspace_brief", None)
     while payload.get("recalled_facts") and len(_encode()) > limit:
         payload["recalled_facts"].pop()
     if "recalled_facts" in payload and not payload["recalled_facts"]:
@@ -926,6 +1338,47 @@ class HotCacheStore:
                     self._set_meta(conn, "notebook_truncated", "1" if truncated else "0")
             if isinstance(ctx.get("client_activity"), dict):
                 self._set_meta(conn, "client_activity_json", ctx["client_activity"])
+            if isinstance(ctx.get("thread_focus"), list):
+                self._set_meta(conn, "thread_focus_json", ctx["thread_focus"])
+            if isinstance(ctx.get("pending_ledger"), list):
+                self._set_meta(conn, "pending_ledger_json", ctx["pending_ledger"])
+            if isinstance(ctx.get("recalled_facts"), list):
+                self._set_meta(conn, "recalled_facts_json", ctx["recalled_facts"])
+                for fact in ctx["recalled_facts"]:
+                    if not isinstance(fact, dict) or not fact.get("id") or not fact.get("text"):
+                        continue
+                    conn.execute(
+                        """
+                        INSERT INTO recent_facts (
+                            id, source, category, topic, text, tags_json,
+                            entities_json, evidence_ids_json, heat, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            topic = CASE WHEN excluded.topic != ''
+                                         THEN excluded.topic ELSE recent_facts.topic END,
+                            text = CASE WHEN length(excluded.text) >= length(recent_facts.text)
+                                        THEN excluded.text ELSE recent_facts.text END,
+                            updated_at = MAX(recent_facts.updated_at, excluded.updated_at)
+                        """,
+                        (
+                            str(fact["id"]),
+                            str(fact.get("source") or ""),
+                            str(fact.get("category") or "fact"),
+                            str(fact.get("topic") or ""),
+                            str(fact.get("text") or ""),
+                            json.dumps(fact.get("tags") or [], ensure_ascii=False),
+                            json.dumps(fact.get("entities") or [], ensure_ascii=False),
+                            json.dumps(fact.get("evidence_event_ids") or [], ensure_ascii=False),
+                            int(fact.get("heat") or 1),
+                            float(fact.get("updated_at") or fact.get("created_at") or time.time()),
+                        ),
+                    )
+            if isinstance(ctx.get("recalled_events"), list):
+                self._set_meta(conn, "recalled_events_json", ctx["recalled_events"])
+            if isinstance(ctx.get("workspace_brief"), dict):
+                self._set_meta(conn, "workspace_brief_json", ctx["workspace_brief"])
+            if isinstance(ctx.get("context_hint"), str):
+                self._set_meta(conn, "last_context_hint", ctx["context_hint"])
             self._set_meta(conn, "warmed_at", str(time.time()))
             for ev in ctx.get("recent") or []:
                 if isinstance(ev, dict):
@@ -1222,17 +1675,216 @@ class HotCacheStore:
         recalled_events = [item[2] for item in scored_events[: max(0, event_limit)]]
         return recalled_facts, recalled_events
 
+    def latest_focus(
+        self,
+        *,
+        limit_threads: int = 4,
+        turns_per_thread: int = 2,
+        source_clients: list[str] | None = None,
+        pending_outbox_events: list[dict[str, Any]] | None = None,
+        ramdisk_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Compute distinct active threads from cached/RamDisk recent events for offline focus."""
+        max_threads = max(1, min(10, int(limit_threads)))
+        per_thread = max(1, min(5, int(turns_per_thread)))
+        allowed_sc = (
+            {str(s).strip() for s in source_clients if str(s).strip()} if source_clients else None
+        )
+        events = self.list_recent(limit=100, pending_outbox_events=pending_outbox_events)
+        if not events and ramdisk_dir is not None:
+            snap = RamDiskCache(ramdisk_dir).read_latest_context()
+            if isinstance(snap, dict) and isinstance(snap.get("thread_focus"), list):
+                tf = [
+                    t
+                    for t in snap["thread_focus"]
+                    if isinstance(t, dict)
+                    and (not allowed_sc or str(t.get("source_client") or "") in allowed_sc)
+                ][:max_threads]
+                return {
+                    "threads": tf,
+                    "total_threads_in_window": len(tf),
+                    "lookback_events": 0,
+                }
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        meta_by_tid: dict[str, dict[str, Any]] = {}
+        for ev in events:
+            sc = str(ev.get("source_client") or "antigravity_mac")
+            if allowed_sc and sc not in allowed_sc:
+                continue
+            cid = str(ev.get("conversation_id") or "").strip()
+            tag = str(ev.get("tag") or "日常交流")
+            ldate = str(ev.get("local_date") or str(ev.get("timestamp") or "")[:10] or "default")
+            tid = f"{sc}:{cid}" if cid else f"{sc}:{tag}:{ldate}"
+            grouped.setdefault(tid, []).append(ev)
+            ts_ep = _to_sort_ts(ev.get("timestamp_utc") or ev.get("timestamp"), 0.0)
+            meta_by_tid[tid] = {
+                "thread_id": tid,
+                "conversation_id": cid,
+                "source_client": sc,
+                "source_badge": str(ev.get("source_badge") or source_badge_for(sc)),
+                "tag": tag,
+                "updated_at": str(ev.get("timestamp") or ev.get("timestamp_utc") or ""),
+                "updated_at_epoch": ts_ep,
+                "latest_event_id": str(ev.get("id") or ""),
+            }
+
+        if not grouped:
+            with self._connect() as conn:
+                raw_cached = self._get_meta(conn, "thread_focus_json", "")
+            if raw_cached:
+                try:
+                    parsed_tf = json.loads(raw_cached)
+                    if isinstance(parsed_tf, list):
+                        filtered_tf = [
+                            t
+                            for t in parsed_tf
+                            if isinstance(t, dict)
+                            and (not allowed_sc or str(t.get("source_client") or "") in allowed_sc)
+                        ][:max_threads]
+                        return {
+                            "threads": filtered_tf,
+                            "total_threads_in_window": len(filtered_tf),
+                            "lookback_events": 0,
+                        }
+                except ValueError:
+                    pass
+
+        ordered_tids = sorted(
+            grouped.keys(),
+            key=lambda k: float(meta_by_tid[k]["updated_at_epoch"]),
+            reverse=True,
+        )
+        threads_out: list[dict[str, Any]] = []
+        for tid in ordered_tids[:max_threads]:
+            turns = grouped[tid]
+            m = meta_by_tid[tid]
+            started_at = str(turns[0].get("timestamp") or turns[0].get("timestamp_utc") or "")
+            tails = []
+            for item in turns[-per_thread:]:
+                dlg = item.get("dialogue") if isinstance(item.get("dialogue"), dict) else {}
+                tails.append(
+                    {
+                        "id": str(item.get("id") or ""),
+                        "timestamp": str(item.get("timestamp") or item.get("timestamp_utc") or ""),
+                        "user": str(dlg.get("user") or "")[:220],
+                        "assistant": str(dlg.get("assistant") or "")[:260],
+                    }
+                )
+            threads_out.append(
+                {
+                    **m,
+                    "turn_count_in_window": len(turns),
+                    "started_at": started_at,
+                    "tail_turns": tails,
+                }
+            )
+        return {
+            "threads": threads_out,
+            "total_threads_in_window": len(grouped),
+            "lookback_events": len(events),
+        }
+
+    def entity_timeline(
+        self,
+        entity: str,
+        *,
+        include_evidence: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Construct offline best-effort entity timeline from cached recent_facts."""
+        clean_ent = str(entity or "").strip()
+        if not clean_ent:
+            return {
+                "entity": "",
+                "matched_aliases": [],
+                "active_count": 0,
+                "historical_count": 0,
+                "total": 0,
+                "chains": [],
+                "items": [],
+            }
+        needle = clean_ent.casefold()
+        like = f"%{clean_ent}%"
+        cap = max(1, min(200, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, source, category, topic, text, tags_json, entities_json,
+                       evidence_ids_json, heat, updated_at
+                FROM recent_facts
+                WHERE entities_json LIKE ? OR topic LIKE ? OR text LIKE ?
+                ORDER BY updated_at ASC
+                LIMIT ?
+                """,
+                (like, like, like, cap * 2),
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            ents = json.loads(r["entities_json"] or "[]")
+            blob = f"{r['topic']}\n{r['text']}\n{' '.join(str(x) for x in ents)}".casefold()
+            if needle not in blob:
+                continue
+            ev_ids = [str(x) for x in json.loads(r["evidence_ids_json"] or "[]") if str(x).strip()]
+            item: dict[str, Any] = {
+                "id": str(r["id"]),
+                "source": str(r["source"] or ""),
+                "category": str(r["category"] or "fact"),
+                "topic": str(r["topic"] or ""),
+                "text": str(r["text"] or ""),
+                "tags": json.loads(r["tags_json"] or "[]"),
+                "entities": ents,
+                "evidence_event_ids": ev_ids,
+                "heat": int(r["heat"] or 1),
+                "is_active": True,
+                "valid_from": float(r["updated_at"] or 0.0),
+                "updated_at": float(r["updated_at"] or 0.0),
+                "supersedes_ids": [],
+            }
+            if include_evidence and ev_ids:
+                item["evidence_events"] = self.get_evidence(ev_ids[:4])
+            items.append(item)
+            if len(items) >= cap:
+                break
+        chains = [
+            {
+                "chain_id": f"chain_{it['id']}",
+                "head_fact_id": it["id"],
+                "is_active": True,
+                "step_count": 1,
+                "fact_ids": [it["id"]],
+            }
+            for it in items
+        ]
+        return {
+            "entity": clean_ent,
+            "matched_aliases": [clean_ent],
+            "active_count": len(items),
+            "historical_count": 0,
+            "total": len(items),
+            "chains": chains,
+            "items": items,
+        }
+
     def build_session_context_data(
         self,
         *,
         recent_limit: int = 20,
         pending_outbox_events: list[dict[str, Any]] | None = None,
         context_hint: str = "",
+        ramdisk_dir: Path | None = None,
     ) -> dict[str, Any]:
-        """Build offline SessionStart context payload from local SQLite hot cache + outbox."""
+        """Build offline SessionStart context from RamDisk snapshot + SQLite hot cache + outbox."""
         clean_hint = " ".join(str(context_hint or "").split())[:500]
+        ramdisk_snap = RamDiskCache(ramdisk_dir).read_latest_context() if ramdisk_dir else None
+
         recalled_facts: list[dict[str, Any]] = []
         recalled_events: list[dict[str, Any]] = []
+        cached_thread_focus: list[dict[str, Any]] = []
+        cached_pending_ledger: list[dict[str, Any]] = []
+        cached_recalled_facts: list[dict[str, Any]] = []
+        cached_recalled_events: list[dict[str, Any]] = []
+        cached_hint = ""
         with self._connect() as conn:
             notebook = self._get_meta(conn, "notebook_evergreen_md", "")
             if not notebook:
@@ -1262,6 +1914,21 @@ class HotCacheStore:
             ]
             cursor_val = self._get_meta(conn, "cursor", "")
             notebook_truncated = self._get_meta(conn, "notebook_truncated") == "1"
+            for meta_key, target_list in (
+                ("thread_focus_json", cached_thread_focus),
+                ("pending_ledger_json", cached_pending_ledger),
+                ("recalled_facts_json", cached_recalled_facts),
+                ("recalled_events_json", cached_recalled_events),
+            ):
+                raw_meta = self._get_meta(conn, meta_key, "")
+                if raw_meta:
+                    try:
+                        parsed_meta = json.loads(raw_meta)
+                        if isinstance(parsed_meta, list):
+                            target_list.extend(parsed_meta)
+                    except ValueError:
+                        pass
+            cached_hint = self._get_meta(conn, "last_context_hint", "")
             if clean_hint:
                 recalled_facts, recalled_events = self._recall_for_hint(
                     conn,
@@ -1275,9 +1942,75 @@ class HotCacheStore:
             limit=recent_limit,
             pending_outbox_events=pending_outbox_events,
         )
-        return {
+        cursor_int = int(cursor_val) if cursor_val.isdigit() else None
+        workspace_brief: dict[str, Any] | None = None
+        thread_focus = list(cached_thread_focus)
+        pending_ledger = list(cached_pending_ledger)
+
+        # Prefer freshest RamDisk latest_context.json snapshot when available.
+        if isinstance(ramdisk_snap, dict):
+            snap_cur_raw = ramdisk_snap.get("cursor")
+            snap_cur = int(snap_cur_raw) if isinstance(snap_cur_raw, int) else None
+            snap_is_fresher = (
+                cursor_int is None
+                or (snap_cur is not None and snap_cur >= cursor_int)
+                or not notebook
+            )
+            if snap_is_fresher:
+                if isinstance(ramdisk_snap.get("notebook"), str) and ramdisk_snap["notebook"]:
+                    notebook = ramdisk_snap["notebook"]
+                    notebook_truncated = bool(ramdisk_snap.get("notebook_truncated"))
+                if snap_cur is not None:
+                    cursor_int = snap_cur
+                if (
+                    isinstance(ramdisk_snap.get("thread_focus"), list)
+                    and ramdisk_snap["thread_focus"]
+                ):
+                    thread_focus = list(ramdisk_snap["thread_focus"])
+                if (
+                    isinstance(ramdisk_snap.get("pending_ledger"), list)
+                    and ramdisk_snap["pending_ledger"]
+                ):
+                    pending_ledger = list(ramdisk_snap["pending_ledger"])
+                if isinstance(ramdisk_snap.get("resonance"), list) and not hints:
+                    hints = list(ramdisk_snap["resonance"])[:5]
+                if isinstance(ramdisk_snap.get("workspace_brief"), dict):
+                    workspace_brief = ramdisk_snap["workspace_brief"]
+                snap_recent = ramdisk_snap.get("recent")
+                if isinstance(snap_recent, list) and snap_recent:
+                    merged_by_id: list[dict[str, Any]] = []
+                    seen_ids: set[str] = set()
+                    seen_dkeys: set[str] = set()
+                    for ev in [*snap_recent, *recent]:
+                        if not isinstance(ev, dict):
+                            continue
+                        eid = str(ev.get("id") or "")
+                        dk = str(ev.get("dedupe_key") or "")
+                        if (eid and eid in seen_ids) or (dk and dk in seen_dkeys):
+                            continue
+                        if eid:
+                            seen_ids.add(eid)
+                        if dk:
+                            seen_dkeys.add(dk)
+                        merged_by_id.append(ev)
+                    recent = merged_by_id[-recent_limit:] if recent_limit > 0 else []
+
+            snap_hint = str(ramdisk_snap.get("context_hint") or "").strip()
+            if clean_hint and snap_hint == clean_hint:
+                if not recalled_facts and isinstance(ramdisk_snap.get("recalled_facts"), list):
+                    recalled_facts = list(ramdisk_snap["recalled_facts"])
+                if not recalled_events and isinstance(ramdisk_snap.get("recalled_events"), list):
+                    recalled_events = list(ramdisk_snap["recalled_events"])
+
+        if clean_hint and cached_hint == clean_hint:
+            if not recalled_facts and cached_recalled_facts:
+                recalled_facts = cached_recalled_facts[:4]
+            if not recalled_events and cached_recalled_events:
+                recalled_events = cached_recalled_events[:3]
+
+        out: dict[str, Any] = {
             "storage": "hakimi-memory:offline-cache",
-            "cursor": int(cursor_val) if cursor_val.isdigit() else None,
+            "cursor": cursor_int,
             "notebook": notebook,
             "notebook_truncated": notebook_truncated,
             "recent": recent,
@@ -1287,6 +2020,13 @@ class HotCacheStore:
             "total_active": len(recent),
             "omitted": 0,
         }
+        if thread_focus:
+            out["thread_focus"] = thread_focus
+        if pending_ledger:
+            out["pending_ledger"] = pending_ledger
+        if workspace_brief is not None:
+            out["workspace_brief"] = workspace_brief
+        return out
 
     def search(
         self,

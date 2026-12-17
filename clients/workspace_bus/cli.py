@@ -19,7 +19,14 @@ from .store import (
     db_filename_for_workspace,
     resolve_bus_storage,
 )
-from .v2_bridge import WORKSPACE_HEADER, V2BridgeConfig, V2BridgeError, V2WorkspaceBridge
+from .v2_bridge import (
+    AUTO_PROMOTE_KINDS,
+    WORKSPACE_HEADER,
+    V2BridgeConfig,
+    V2BridgeError,
+    V2WorkspaceBridge,
+    auto_promote_workspace,
+)
 from .workspace_id import resolve_workspace_id
 
 ENV_HARNESS = "HAKIMI_HARNESS"
@@ -273,6 +280,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read V2 Bearer token from file (default: HAKIMI_WORKSPACE_TOKEN env)",
     )
 
+    # auto-promote (idempotent V1 -> V2 decision/architecture/pitfall + RamDisk brief cache)
+    p_auto = sub.add_parser(
+        "auto-promote",
+        help=(
+            "Idempotently promote unpromoted decision/architecture/pitfall cards to V2, "
+            "cache workspace_brief_<hash[:12]>.json in RamDisk, and exit 0 even when offline"
+        ),
+    )
+    _add_common_flags(p_auto, suppress=True)
+    p_auto.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect promotion candidates without network calls or cache writes",
+    )
+    p_auto.add_argument("--limit", type=int, default=50, help="Max messages to scan (default: 50)")
+    p_auto.add_argument(
+        "--kind",
+        dest="kinds",
+        action="append",
+        default=[],
+        choices=VALID_KINDS,
+        help="Filter kinds to promote (default: decision, architecture, pitfall)",
+    )
+    p_auto.add_argument("--url", default=None, help="Override HAKIMI_WORKSPACE_URL")
+    p_auto.add_argument(
+        "--token-file",
+        default=None,
+        help="Read V2 Bearer token from file (default: ~/.hakimi-memory/workspace_token)",
+    )
+    p_auto.add_argument(
+        "--brief-cache-dir",
+        default=None,
+        help="Optional directory override for workspace_brief_<hash[:12]>.json",
+    )
+
     # pull (V2 read-only)
     p_pull = sub.add_parser(
         "pull", help="Pull brief, entries, or recall results from remote V2 Workspace Memory"
@@ -466,40 +508,11 @@ def _autodetect_remote_v2(
     token_file: str | None,
     use_owner_token: bool = False,
 ) -> V2BridgeConfig:
-    resolved_url = base_url
-    if not resolved_url and not os.environ.get("HAKIMI_WORKSPACE_URL", "").strip():
-        hm_dir = Path.home() / ".hakimi-memory"
-        route_cache = hm_dir / "route_cache.json"
-        if route_cache.is_file() and not route_cache.is_symlink():
-            try:
-                rc = json.loads(route_cache.read_text(encoding="utf-8"))
-                cand = str(rc.get("base_url") or rc.get("url") or "").strip()
-                if cand.startswith(("http://", "https://")):
-                    resolved_url = cand
-            except (OSError, ValueError, TypeError):
-                pass
-        if not resolved_url:
-            cfg_file = hm_dir / "config.json"
-            if cfg_file.is_file() and not cfg_file.is_symlink():
-                try:
-                    raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-                    endpoints = raw_cfg.get("endpoints") or {}
-                    for tier_key in ("lan", "mesh", "public"):
-                        cand = str(endpoints.get(tier_key) or "").strip()
-                        if cand.startswith(("http://", "https://")):
-                            resolved_url = cand
-                            break
-                except (OSError, ValueError, TypeError):
-                    pass
-    resolved_token_file = token_file
-    if not resolved_token_file and (
-        use_owner_token or not os.environ.get("HAKIMI_WORKSPACE_TOKEN", "").strip()
-    ):
-        default_name = "token" if use_owner_token else "workspace_token"
-        candidate = Path.home() / ".hakimi-memory" / default_name
-        if candidate.is_file() and not candidate.is_symlink():
-            resolved_token_file = str(candidate)
-    return V2BridgeConfig.from_env(base_url=resolved_url, token_file=resolved_token_file)
+    return V2BridgeConfig.from_env(
+        base_url=base_url,
+        token_file=token_file,
+        use_owner_token=use_owner_token,
+    )
 
 
 def _emit(
@@ -892,6 +905,43 @@ def run_cli(
                 )
             _emit(res, as_json=as_json, markdown=md, stdout=out)
             return 0 if not res["failed"] else 1
+
+        if args.command == "auto-promote":
+            try:
+                cfg = V2BridgeConfig.from_env(base_url=args.url, token_file=args.token_file)
+            except V2BridgeError as exc:
+                if args.token_file or args.url:
+                    raise
+                cfg = V2BridgeConfig()
+                fallback_err = exc.code
+            else:
+                fallback_err = ""
+            bridge = V2WorkspaceBridge(cfg)
+            kinds = tuple(args.kinds) if args.kinds else AUTO_PROMOTE_KINDS
+            res = auto_promote_workspace(
+                bus,
+                bridge,
+                kinds=kinds,
+                limit=args.limit,
+                dry_run=args.dry_run,
+                brief_cache_dir=args.brief_cache_dir,
+            )
+            if fallback_err and "fallback_reason" not in res:
+                res["fallback_reason"] = fallback_err
+            if args.dry_run:
+                md = (
+                    f"- dry-run auto-promote (`{bus.workspace_id}`): "
+                    f"{res['candidate_count']} candidate(s)"
+                )
+            else:
+                state_label = "offline" if res["offline"] else "online"
+                md = (
+                    f"- auto-promote (`{bus.workspace_id}`, {state_label}): "
+                    f"promoted `{res['promoted_count']}`/{res['candidate_count']}, "
+                    f"brief_cached={res['brief_cached']} ({res.get('cached_cards_count', 0)} cards)"
+                )
+            _emit(res, as_json=as_json, markdown=md, stdout=out)
+            return 0
 
         raise ValueError(f"Unknown command: {args.command}")
     except RamdiskUnavailableError as exc:

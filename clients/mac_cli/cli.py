@@ -23,6 +23,8 @@ if __package__ in (None, ""):
     from mac_cli.config import (
         DEFAULT_HTTPS_URL,
         DEFAULT_LAN_URL,
+        DEFAULT_MESH_URL,
+        DEFAULT_SSH_REMOTE_HOST,
         ClientConfig,
         atomic_write_private,
         default_unified_config_path,
@@ -33,6 +35,8 @@ else:
     from .config import (
         DEFAULT_HTTPS_URL,
         DEFAULT_LAN_URL,
+        DEFAULT_MESH_URL,
+        DEFAULT_SSH_REMOTE_HOST,
         ClientConfig,
         atomic_write_private,
         default_unified_config_path,
@@ -252,12 +256,13 @@ def _cmd_init_config(args: argparse.Namespace) -> dict:
             "lan": args.lan_url,
             "mesh": args.mesh_url,
             "https": args.https_url,
+            "ssh_remote": args.ssh_remote,
         },
         "token_env": "HAKIMI_MEMORY_TOKEN",
         "token_file": str(target.parent / "token"),
         "probe_timeout_ms": 150,
         "https_probe_timeout_ms": 2000,
-        "route_cache_ttl_seconds": 60,
+        "route_cache_ttl_seconds": 300,
         "session_start_timeout_seconds": 1.5,
         "max_context_chars": 32000,
         "max_notebook_chars": 6000,
@@ -281,8 +286,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--mode", choices=("legacy", "unified"), default="legacy")
     p_init.add_argument("--client-name", default="antigravity_mac")
     p_init.add_argument("--lan-url", default=DEFAULT_LAN_URL)
-    p_init.add_argument("--mesh-url", default="")
+    p_init.add_argument("--mesh-url", default=DEFAULT_MESH_URL)
     p_init.add_argument("--https-url", default=DEFAULT_HTTPS_URL)
+    p_init.add_argument("--ssh-remote", default=DEFAULT_SSH_REMOTE_HOST)
     p_init.add_argument("--force", action="store_true")
 
     for name in ("status", "doctor"):
@@ -303,6 +309,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--cwd",
         default="",
         help="Optional directory to derive a repo/project hint when --hint is empty",
+    )
+    p_ctx.add_argument(
+        "--conversation-id",
+        default=os.environ.get("HAKIMI_CONVERSATION_ID", ""),
+        help="Optional conversation ID for RamDisk sessions/<id>.json snapshot",
+    )
+    p_ctx.add_argument(
+        "--workspace-id",
+        default=os.environ.get("HAKIMI_WORKSPACE_ID", ""),
+        help="Optional canonical workspace ID for RamDisk workspace_brief injection",
     )
 
     p_sync = sub.add_parser(
@@ -388,6 +404,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_arch.add_argument("--force", action="store_true")
 
+    p_focus = sub.add_parser(
+        "focus",
+        help="Fetch top distinct cross-client conversation threads (/v1/focus)",
+    )
+    p_focus.add_argument("--limit-threads", type=int, default=4)
+    p_focus.add_argument("--turns-per-thread", type=int, default=2)
+    p_focus.add_argument("--source-client", default=None)
+
+    p_tl = sub.add_parser(
+        "timeline",
+        help="Trace bi-temporal entity evolution timeline (/v1/entities/<entity>/timeline)",
+    )
+    p_tl.add_argument("entity")
+    p_tl.add_argument("--limit", type=int, default=50)
+    p_tl.add_argument("--include-evidence", action="store_true")
+
     return parser
 
 
@@ -411,10 +443,17 @@ def main(argv: list[str] | None = None) -> int:
             }
         elif args.command == "context":
             context_hint = resolve_context_hint(args.hint, args.cwd)
-            ctx, meta = client.session_start_context(
-                timeout_seconds=args.timeout,
-                context_hint=context_hint,
-            )
+            ctx_kwargs: dict[str, object] = {
+                "timeout_seconds": args.timeout,
+                "context_hint": context_hint,
+            }
+            if args.conversation_id:
+                ctx_kwargs["conversation_id"] = args.conversation_id
+            if args.workspace_id:
+                ctx_kwargs["workspace_id"] = args.workspace_id
+            if args.cwd:
+                ctx_kwargs["cwd"] = args.cwd
+            ctx, meta = client.session_start_context(**ctx_kwargs)  # type: ignore[arg-type]
             if args.raw_meta:
                 out = {"meta": meta, "context": ctx}
             else:
@@ -501,6 +540,18 @@ def main(argv: list[str] | None = None) -> int:
             out = client.amend_event(args.event_id, args.content, kind=args.kind)
         elif args.command == "archive":
             out = client.trigger_archive(force=bool(args.force))
+        elif args.command == "focus":
+            out = client.latest_focus(
+                limit_threads=args.limit_threads,
+                turns_per_thread=args.turns_per_thread,
+                source_client=args.source_client,
+            )
+        elif args.command == "timeline":
+            out = client.entity_timeline(
+                args.entity,
+                include_evidence=bool(args.include_evidence),
+                limit=args.limit,
+            )
         else:
             raise ValueError(f"Unknown command: {args.command}")
 

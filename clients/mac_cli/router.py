@@ -10,11 +10,15 @@ Pure Python 3.9+ standard library only.
 
 from __future__ import annotations
 
+import base64
 import http.client
 import ipaddress
 import json
+import os
+import re
 import socket
 import ssl
+import subprocess
 import threading
 import time
 import urllib.error
@@ -25,9 +29,357 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import CLIENT_VERSION, ClientConfig, atomic_write_private
+from .config import CLIENT_VERSION, ClientConfig, atomic_write_private, ensure_private_dir
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_RFC1918_192_168_NET = ipaddress.ip_network("192.168.0.0/16")
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}\Z")
+LAN_NEGATIVE_CACHE_TTL_SECONDS = 300.0
+SSH_MIN_DEADLINE_SECONDS = 0.9
+_SYSTEM_SYMLINK_PARENTS = frozenset({"/tmp", "/var", "/private/tmp", "/private/var"})
+
+_LAN_NEG_CACHE_LOCK = threading.Lock()
+_LAN_NEG_CACHE: dict[tuple[str, str], float] = {}
+
+_SSH_RELAY_SCRIPT = (
+    "import base64,json,sys,urllib.error,urllib.request\n"
+    'p=json.loads(sys.stdin.buffer.read().decode("utf-8"))\n'
+    'b=p.get("body_b64")\n'
+    "d=base64.b64decode(b) if isinstance(b,str) and b else "
+    '(p["body"].encode("utf-8") if isinstance(p.get("body"),str) else None)\n'
+    'u=str(p.get("base_url") or "http://127.0.0.1:12150").rstrip("/")+str(p["path"])\n'
+    'h=dict(p.get("headers") or {})\n'
+    'r=urllib.request.Request(u,data=d,headers=h,method=str(p["method"]))\n'
+    "o=urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+    't=float(p.get("timeout") or 4.0)\n'
+    'm=int(p.get("max_bytes") or 8388608)\n'
+    "try:\n"
+    " with o.open(r,timeout=t) as resp:\n"
+    "  raw=resp.read(m+1)\n"
+    '  st=int(getattr(resp,"status",200))\n'
+    '  ce=str(resp.headers.get("Content-Encoding") or "")\n'
+    "except urllib.error.HTTPError as e:\n"
+    " st=int(e.code)\n"
+    " raw=e.read(min(m,16384))\n"
+    ' ce=str(e.headers.get("Content-Encoding") or "") if e.headers else ""\n'
+    'out={"status":st,"content_encoding":ce,"oversized":len(raw)>m,'
+    '"body_b64":base64.b64encode(raw[:m]).decode("ascii")}\n'
+    'sys.stdout.buffer.write(json.dumps(out).encode("utf-8"))\n'
+)
+
+
+def resolve_writable_ramdisk_dir(ramdisk_dir: Path | None) -> Path | None:
+    """Return initialized 0700 RamDisk directory if mounted and writable, else None."""
+    if ramdisk_dir is None:
+        return None
+    try:
+        candidate = Path(ramdisk_dir).expanduser()
+        if candidate.is_symlink():
+            return None
+        parent = candidate.parent
+        if str(parent) not in _SYSTEM_SYMLINK_PARENTS and parent.is_symlink():
+            return None
+        # Never create a fake .ramdisk_mnt folder on SSD if the RAM disk is unmounted.
+        for anc in (candidate, *candidate.parents):
+            if anc.name == ".ramdisk_mnt":
+                if not anc.exists() or not anc.is_dir() or anc.is_symlink():
+                    return None
+                break
+        ensure_private_dir(candidate)
+        if not os.access(str(candidate), os.W_OK):
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
+def detect_udp_route_local_ip(host: str, port: int) -> str:
+    """Determine local outbound interface IPv4 via zero-packet UDP connect (<0.1ms)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((host, max(1, int(port))))
+            return str(sock.getsockname()[0] or "").strip()
+    except OSError:
+        return ""
+
+
+def _read_persisted_lan_neg(
+    neg_cache_path: Path | None, now_ts: float
+) -> dict[tuple[str, str], float]:
+    if neg_cache_path is None or not neg_cache_path.is_file():
+        return {}
+    try:
+        raw = json.loads(neg_cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return {}
+    entries = raw.get("entries") if isinstance(raw, dict) else None
+    if not isinstance(entries, list):
+        return {}
+    loaded: dict[tuple[str, str], float] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        u = str(item.get("url") or "").strip().rstrip("/")
+        lip = str(item.get("local_ip") or "").strip()
+        exp = item.get("expires_at")
+        if u and lip and isinstance(exp, (int, float)) and float(exp) > now_ts:
+            loaded[(u, lip)] = float(exp)
+    return loaded
+
+
+def _persist_lan_neg(
+    neg_cache_path: Path | None, snapshot: dict[tuple[str, str], float], now_ts: float
+) -> None:
+    if neg_cache_path is None:
+        return
+    active = [
+        {"url": u, "local_ip": lip, "expires_at": round(exp, 3)}
+        for (u, lip), exp in sorted(snapshot.items(), key=lambda kv: kv[1], reverse=True)
+        if exp > now_ts
+    ][:16]
+    try:
+        atomic_write_private(
+            neg_cache_path,
+            json.dumps({"version": 1, "entries": active}, ensure_ascii=False) + "\n",
+        )
+    except OSError:
+        pass
+
+
+def check_lan_fast_skip(
+    base_url: str,
+    *,
+    neg_cache_path: Path | None = None,
+    now: float | None = None,
+) -> tuple[bool, str, str]:
+    """Return (should_skip, reason, local_ip) for RFC1918 LAN endpoints.
+
+    Preserves 127.0.0.0/8 loopback servers in tests while skipping unreachable
+    cross-/24 192.168.x.x LAN probes in <0.1ms and negative-caching failed
+    private LAN probes for 300s keyed by local_ip.
+    """
+    if os.environ.get("HAKIMI_FORCE_LAN_PROBE", "").strip() == "1":
+        return False, "", ""
+    clean_url = base_url.strip().rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(clean_url)
+        host = (parsed.hostname or "").strip()
+        scheme = (parsed.scheme or "http").lower()
+        port = parsed.port or (443 if scheme == "https" else 80)
+        target_ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False, "", ""
+
+    if not isinstance(target_ip, ipaddress.IPv4Address) or target_ip.is_loopback:
+        return False, "", ""
+    if not target_ip.is_private:
+        return False, "", ""
+
+    local_ip_str = detect_udp_route_local_ip(str(target_ip), port)
+    local_ip: ipaddress.IPv4Address | None = None
+    if local_ip_str:
+        try:
+            cand = ipaddress.ip_address(local_ip_str)
+            if isinstance(cand, ipaddress.IPv4Address):
+                local_ip = cand
+        except ValueError:
+            local_ip = None
+
+    if (
+        target_ip in _RFC1918_192_168_NET
+        and local_ip is not None
+        and local_ip in _RFC1918_192_168_NET
+        and target_ip.packed[:3] != local_ip.packed[:3]
+    ):
+        return True, "subnet_mismatch", local_ip_str
+
+    if local_ip_str:
+        now_ts = time.time() if now is None else float(now)
+        key = (clean_url, local_ip_str)
+        with _LAN_NEG_CACHE_LOCK:
+            exp = _LAN_NEG_CACHE.get(key, 0.0)
+            if exp <= now_ts and neg_cache_path is not None:
+                loaded = _read_persisted_lan_neg(neg_cache_path, now_ts)
+                _LAN_NEG_CACHE.update(loaded)
+                exp = _LAN_NEG_CACHE.get(key, 0.0)
+            if exp > now_ts:
+                return True, "lan_negative_cache", local_ip_str
+            _LAN_NEG_CACHE.pop(key, None)
+
+    return False, "", local_ip_str
+
+
+def record_lan_probe_failure(
+    base_url: str,
+    local_ip: str,
+    *,
+    neg_cache_path: Path | None = None,
+    ttl_s: float = LAN_NEGATIVE_CACHE_TTL_SECONDS,
+    now: float | None = None,
+) -> None:
+    """Negative-cache a failed private non-loopback LAN probe for 300s keyed by local_ip."""
+    if not local_ip or os.environ.get("HAKIMI_FORCE_LAN_PROBE", "").strip() == "1":
+        return
+    clean_url = base_url.strip().rstrip("/")
+    try:
+        host = (urllib.parse.urlsplit(clean_url).hostname or "").strip()
+        target_ip = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if (
+        not isinstance(target_ip, ipaddress.IPv4Address)
+        or target_ip.is_loopback
+        or not target_ip.is_private
+    ):
+        return
+    now_ts = time.time() if now is None else float(now)
+    with _LAN_NEG_CACHE_LOCK:
+        if neg_cache_path is not None:
+            _LAN_NEG_CACHE.update(_read_persisted_lan_neg(neg_cache_path, now_ts))
+        _LAN_NEG_CACHE[(clean_url, local_ip)] = now_ts + max(1.0, float(ttl_s))
+        stale_keys = [k for k, v in _LAN_NEG_CACHE.items() if v <= now_ts]
+        for k in stale_keys:
+            _LAN_NEG_CACHE.pop(k, None)
+        snapshot = dict(_LAN_NEG_CACHE)
+    _persist_lan_neg(neg_cache_path, snapshot, now_ts)
+
+
+def clear_lan_probe_failure(
+    base_url: str,
+    local_ip: str,
+    *,
+    neg_cache_path: Path | None = None,
+) -> None:
+    if not local_ip:
+        return
+    clean_url = base_url.strip().rstrip("/")
+    now_ts = time.time()
+    with _LAN_NEG_CACHE_LOCK:
+        if (clean_url, local_ip) not in _LAN_NEG_CACHE:
+            return
+        _LAN_NEG_CACHE.pop((clean_url, local_ip), None)
+        snapshot = dict(_LAN_NEG_CACHE)
+    _persist_lan_neg(neg_cache_path, snapshot, now_ts)
+
+
+def clear_lan_negative_cache(neg_cache_path: Path | None = None) -> None:
+    """Clear all in-memory (and optional persisted) LAN negative cache entries."""
+    with _LAN_NEG_CACHE_LOCK:
+        _LAN_NEG_CACHE.clear()
+    if neg_cache_path is not None:
+        try:
+            if neg_cache_path.exists():
+                neg_cache_path.unlink()
+        except OSError:
+            pass
+
+
+def validate_ssh_remote_host(ssh_host: str) -> str:
+    """Validate SSH host alias/user@host, rejecting option injection (leading '-')."""
+    clean = str(ssh_host or "").strip()
+    if not clean or not _SSH_HOST_RE.fullmatch(clean):
+        return ""
+    return clean
+
+
+def execute_ssh_http_relay(
+    ssh_host: str,
+    method: str,
+    path_with_query: str,
+    *,
+    headers: dict[str, str],
+    body: bytes | None,
+    timeout_s: float,
+    max_bytes: int = 8 * 1024 * 1024,
+    remote_base_url: str = "http://127.0.0.1:12150",
+) -> tuple[int, bytes, str]:
+    """Execute HTTP request on remote host loopback via SSH, passing headers/token ONLY on stdin."""
+    clean_host = validate_ssh_remote_host(ssh_host)
+    if not clean_host:
+        raise HttpError("invalid_ssh_host", status=0, code="ssh_invalid_host", retryable=False)
+
+    relay_headers = {
+        k: v for k, v in headers.items() if k.lower() not in ("accept-encoding", "connection")
+    }
+    remote_timeout = max(0.3, min(float(timeout_s) - 0.15, float(timeout_s)))
+    stdin_obj: dict[str, Any] = {
+        "base_url": remote_base_url,
+        "method": method.upper(),
+        "path": path_with_query,
+        "headers": relay_headers,
+        "timeout": round(remote_timeout, 3),
+        "max_bytes": int(max_bytes),
+    }
+    if body is not None:
+        stdin_obj["body_b64"] = base64.b64encode(body).decode("ascii")
+
+    stdin_bytes = json.dumps(stdin_obj, ensure_ascii=False).encode("utf-8")
+    cmd = [
+        "ssh",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=3",
+        clean_host,
+        f"python3 -c '{_SSH_RELAY_SCRIPT}'",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=stdin_bytes,
+            capture_output=True,
+            timeout=max(0.5, float(timeout_s)),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HttpError("ssh_relay_timeout", status=0, code="timeout", retryable=True) from exc
+    except OSError as exc:
+        raise HttpError(type(exc).__name__, status=0, code="ssh_error", retryable=True) from exc
+
+    if proc.returncode != 0:
+        raise HttpError(
+            f"ssh_exit_{proc.returncode}",
+            status=0,
+            code="ssh_error",
+            retryable=True,
+        )
+
+    try:
+        envelope = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+    except ValueError as exc:
+        raise HttpError(
+            "ssh_bad_json", status=502, code="ssh_bad_response", retryable=True
+        ) from exc
+
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("status"), int):
+        raise HttpError("ssh_bad_envelope", status=502, code="ssh_bad_response", retryable=True)
+
+    if envelope.get("oversized"):
+        raise HttpError("response_too_large", status=502, code="oversized", retryable=False)
+
+    status = int(envelope["status"])
+    content_encoding = str(envelope.get("content_encoding") or "")
+    if isinstance(envelope.get("body_b64"), str):
+        try:
+            raw = base64.b64decode(envelope["body_b64"])
+        except ValueError as exc:
+            raise HttpError(
+                "ssh_bad_b64", status=502, code="ssh_bad_response", retryable=True
+            ) from exc
+    elif isinstance(envelope.get("body"), str):
+        raw = envelope["body"].encode("utf-8")
+    elif isinstance(envelope.get("body"), dict):
+        raw = json.dumps(envelope["body"], ensure_ascii=False).encode("utf-8")
+    else:
+        raw = b""
+
+    if len(raw) > max_bytes:
+        raise HttpError("response_too_large", status=502, code="oversized", retryable=False)
+    raw = _decompress_if_gzip(raw, content_encoding, max_bytes=max_bytes)
+    return status, raw, content_encoding
+
+
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _POOL_IDLE_TTL_SECONDS = 55.0
 _POOL_MAX_PER_KEY = 4
@@ -412,12 +764,22 @@ class RouteResult:
 
 
 class EndpointRouter:
-    """Concurrent fast-probing 4-tier endpoint router with 60s persistent cache."""
+    """Concurrent fast-probing 4-tier endpoint router with persistent/RamDisk cache."""
 
     def __init__(self, config: ClientConfig) -> None:
         self.config = config
-        self._cache_path: Path = config.cache_dir / "route_cache.json"
+        self._ramdisk_dir: Path | None = resolve_writable_ramdisk_dir(config.ramdisk_dir)
+        cache_base = self._ramdisk_dir if self._ramdisk_dir is not None else config.cache_dir
+        self._cache_path: Path = cache_base / "route_cache.json"
+        self._lan_neg_cache_path: Path = cache_base / "lan_neg_cache.json"
         self._pool: _KeepAliveConnectionPool = _SHARED_POOL
+
+    @property
+    def route_cache_path(self) -> Path:
+        return self._cache_path
+
+    def _ssh_relay_host(self) -> str:
+        return validate_ssh_remote_host(self.config.ssh_remote_host)
 
     def configured_online_tiers(self) -> list[tuple[int, str, str]]:
         tiers: list[tuple[int, str, str]] = []
@@ -448,6 +810,12 @@ class EndpointRouter:
         url = data.get("url", "")
         if not isinstance(tier, int) or tier not in (1, 2, 3, 4) or not isinstance(name, str):
             return None
+        if tier == 1 and url:
+            skip, _, _ = check_lan_fast_skip(
+                str(url), neg_cache_path=self._lan_neg_cache_path, now=now_ts
+            )
+            if skip:
+                return None
         return RouteResult(
             tier=tier,
             name=name,
@@ -490,6 +858,14 @@ class EndpointRouter:
         self, tier: int, name: str, base_url: str, timeout_s: float
     ) -> RouteResult | None:
         """Probe one tier's unauthenticated GET /v1/healthz (warms Keep-Alive pool on hit)."""
+        local_ip = ""
+        if tier == 1 or name == "lan":
+            skip, _reason, local_ip = check_lan_fast_skip(
+                base_url, neg_cache_path=self._lan_neg_cache_path
+            )
+            if skip:
+                return None
+
         started = time.monotonic()
         url = base_url.rstrip("/") + "/v1/healthz"
         headers = {
@@ -507,10 +883,20 @@ class EndpointRouter:
                 pool=self._pool,
             )
             if status != 200:
+                if (tier == 1 or name == "lan") and local_ip:
+                    record_lan_probe_failure(
+                        base_url, local_ip, neg_cache_path=self._lan_neg_cache_path
+                    )
                 return None
             data = json.loads(raw.decode("utf-8", errors="replace"))
             if not isinstance(data, dict) or data.get("status") != "ok":
+                if (tier == 1 or name == "lan") and local_ip:
+                    record_lan_probe_failure(
+                        base_url, local_ip, neg_cache_path=self._lan_neg_cache_path
+                    )
                 return None
+            if (tier == 1 or name == "lan") and local_ip:
+                clear_lan_probe_failure(base_url, local_ip, neg_cache_path=self._lan_neg_cache_path)
             elapsed_ms = (time.monotonic() - started) * 1000.0
             return RouteResult(
                 tier=tier,
@@ -528,6 +914,10 @@ class EndpointRouter:
             ValueError,
             TimeoutError,
         ):
+            if (tier == 1 or name == "lan") and local_ip:
+                record_lan_probe_failure(
+                    base_url, local_ip, neg_cache_path=self._lan_neg_cache_path
+                )
             return None
 
     def probe_all(self, *, deadline: float | None = None) -> list[dict[str, Any]]:
@@ -726,6 +1116,8 @@ class EndpointRouter:
         for tier, name, url in self.configured_online_tiers():
             if name in excluded:
                 continue
+            if tier == 1 and check_lan_fast_skip(url, neg_cache_path=self._lan_neg_cache_path)[0]:
+                continue
             routes.append(
                 RouteResult(
                     tier=tier,
@@ -768,9 +1160,20 @@ class EndpointRouter:
             if filtered:
                 qs = "?" + urllib.parse.urlencode(filtered, doseq=True)
 
+        ssh_host = self._ssh_relay_host()
         candidates = self.failover_routes(deadline=deadline)
-        if not candidates:
+        if not candidates and not ssh_host:
             raise HttpError("all_tiers_offline", status=0, code="offline", retryable=True)
+
+        base_headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": f"hakimi-memory-client/{CLIENT_VERSION}",
+        }
+        if encoded_body is not None:
+            base_headers["Content-Type"] = "application/json; charset=utf-8"
+        if extra_headers:
+            base_headers.update(extra_headers)
 
         last_err: HttpError | None = None
         for idx, route in enumerate(candidates):
@@ -784,15 +1187,7 @@ class EndpointRouter:
                 effective_timeout = min(effective_timeout, remaining)
 
             url = route.url.rstrip("/") + path + qs
-            headers = {
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/json",
-                "User-Agent": f"hakimi-memory-client/{CLIENT_VERSION}",
-            }
-            if encoded_body is not None:
-                headers["Content-Type"] = "application/json; charset=utf-8"
-            if extra_headers:
-                headers.update(extra_headers)
+            headers = dict(base_headers)
 
             started = time.monotonic()
             try:
@@ -850,6 +1245,63 @@ class EndpointRouter:
                     retryable=True,
                 )
                 self.invalidate_cache()
+
+        # Tier 3.5: SSH Relay fallback against remote host loopback (e.g. DX4600-remote).
+        if ssh_host and (allow_failover or not candidates):
+            can_try_ssh = True
+            ssh_timeout = max(req_timeout, 4.0)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < SSH_MIN_DEADLINE_SECONDS:
+                    can_try_ssh = False
+                else:
+                    ssh_timeout = min(max(req_timeout, 3.5), remaining)
+            if can_try_ssh:
+                started = time.monotonic()
+                try:
+                    status, raw, _ = execute_ssh_http_relay(
+                        ssh_host,
+                        method.upper(),
+                        path + qs,
+                        headers=base_headers,
+                        body=encoded_body,
+                        timeout_s=ssh_timeout,
+                        max_bytes=_MAX_RESPONSE_BYTES,
+                    )
+                    if status >= 300:
+                        err_code, err_msg = _parse_error_payload(status, raw)
+                        retryable = status in (429, 500, 502, 503, 504)
+                        raise HttpError(err_msg, status=status, code=err_code, retryable=retryable)
+                    if not raw:
+                        parsed_ssh: dict[str, Any] = {}
+                    else:
+                        decoded_ssh = json.loads(raw.decode("utf-8"))
+                        parsed_ssh = (
+                            decoded_ssh if isinstance(decoded_ssh, dict) else {"data": decoded_ssh}
+                        )
+                    elapsed_ms = (time.monotonic() - started) * 1000.0
+                    ssh_route = RouteResult(
+                        tier=3,
+                        name="ssh_remote",
+                        url=f"ssh://{ssh_host}",
+                        latency_ms=elapsed_ms,
+                        from_cache=False,
+                        checked_at=time.time(),
+                    )
+                    return parsed_ssh, ssh_route
+                except HttpError as exc:
+                    last_err = exc
+                    if not exc.retryable:
+                        raise
+                except ValueError as exc:
+                    last_err = HttpError(
+                        type(exc).__name__,
+                        status=0,
+                        code="ssh_bad_response",
+                        retryable=True,
+                    )
+            elif last_err is None:
+                last_err = HttpError("deadline_exceeded", status=0, code="timeout", retryable=True)
 
         assert last_err is not None
         raise last_err

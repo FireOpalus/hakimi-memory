@@ -5,6 +5,11 @@ Pure Python 3.9+ standard library only.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import re
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -21,8 +26,136 @@ from .config import (
     source_badge_for,
     source_digest,
 )
-from .local_store import HotCacheStore, OutboxStore, render_session_context
+from .local_store import (
+    HotCacheStore,
+    OutboxStore,
+    RamDiskCache,
+    _normalize_workspace_brief,
+    render_session_context,
+)
 from .router import EndpointRouter, HttpError
+
+_SCP_WS_RE = re.compile(
+    r"^(?:(?P<user>[^@/\s:]+)@)?(?P<host>[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]):(?P<path>[^?\s#]+)$"
+)
+_CASE_INSENSITIVE_HOSTS = frozenset({"github.com", "bitbucket.org"})
+
+
+def _normalize_remote_to_ws_id(remote_url: str) -> str:
+    raw = str(remote_url or "").strip()
+    if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return ""
+    host = ""
+    hostname = ""
+    path = ""
+    if "://" in raw:
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme.lower() not in (
+            "http",
+            "https",
+            "ssh",
+            "git",
+            "git+https",
+            "git+http",
+            "git+ssh",
+        ):
+            return ""
+        hostname = (parsed.hostname or "").strip().lower()
+        if not hostname:
+            return ""
+        try:
+            port = parsed.port
+        except ValueError:
+            return ""
+        default_ports = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
+        base_scheme = parsed.scheme.lower().split("+")[-1]
+        host = (
+            f"{hostname}:{port}"
+            if port is not None and default_ports.get(base_scheme) != port
+            else hostname
+        )
+        path = parsed.path.strip().strip("/")
+    else:
+        m = _SCP_WS_RE.match(raw)
+        if not m or "\\" in raw:
+            return ""
+        hostname = m.group("host").lower()
+        host = hostname
+        path = m.group("path").strip().strip("/")
+    while path.lower().endswith(".git"):
+        path = path[:-4].rstrip("/")
+    segs = [s for s in path.split("/") if s and s not in (".", "..")]
+    if not host or not segs:
+        return ""
+    norm_path = "/".join(segs).lower() if hostname in _CASE_INSENSITIVE_HOSTS else "/".join(segs)
+    return f"{host}/{norm_path}"
+
+
+def _fast_resolve_cwd_ws_id(cwd: str | Path | None) -> str:
+    if not cwd:
+        return ""
+    try:
+        target = Path(cwd).expanduser()
+        if not target.exists():
+            return ""
+        resolved = target.resolve()
+    except (OSError, RuntimeError):
+        return ""
+    if resolved.is_file():
+        resolved = resolved.parent
+    cur = resolved
+    git_root: Path | None = None
+    git_dir: Path | None = None
+    while True:
+        marker = cur / ".git"
+        if marker.exists():
+            git_root = cur
+            if marker.is_file():
+                try:
+                    first = marker.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+                    if first.lower().startswith("gitdir:"):
+                        git_dir = (cur / first.split(":", 1)[1].strip()).resolve()
+                except (OSError, IndexError):
+                    git_dir = None
+            else:
+                git_dir = marker
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    if git_dir is not None:
+        commondir = git_dir / "commondir"
+        if commondir.is_file():
+            try:
+                rel = commondir.read_text(encoding="utf-8", errors="replace").strip()
+                if rel:
+                    git_dir = (git_dir / rel).resolve()
+            except OSError:
+                pass
+        cfg_file = git_dir / "config"
+        if cfg_file.is_file():
+            try:
+                in_origin = False
+                for line in cfg_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    s = line.strip()
+                    if s.startswith("[") and s.endswith("]"):
+                        in_origin = s[1:-1].strip().lower() == 'remote "origin"'
+                    elif in_origin and "=" in s:
+                        k, v = s.split("=", 1)
+                        if k.strip().lower() == "url":
+                            ws = _normalize_remote_to_ws_id(v.strip().strip('"'))
+                            if ws:
+                                return ws
+            except OSError:
+                pass
+
+    anchor = git_root if git_root is not None else resolved
+    real_str = os.path.realpath(str(anchor))
+    digest = hashlib.sha256(real_str.encode("utf-8")).hexdigest()[:12]
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(real_str).name or "workspace")
+    safe = re.sub(r"\.{2,}", "-", safe).strip("._-")[:48] or "workspace"
+    return f"local:{safe}:{digest}"
 
 
 def _parse_timestamps(
@@ -63,6 +196,212 @@ class HakimiMemoryClient:
         self.router = EndpointRouter(self.config)
         self.cache = HotCacheStore(self.config.cache_dir, timezone_name=self.config.timezone)
         self.outbox = OutboxStore(self.config.cache_dir)
+        self.ramdisk = RamDiskCache(self.config.ramdisk_dir)
+
+    def known_cursor_token(self) -> str:
+        st = self.cache.stats()
+        cur = st.get("seen_cursor")
+        if cur is None:
+            cur = st.get("cursor")
+        return self.ramdisk.read_cursor_token(fallback_cursor=cur)
+
+    def _gather_workspace_brief(
+        self,
+        *,
+        workspace_id: str = "",
+        context_hint: str = "",
+        cwd: str | Path | None = None,
+    ) -> dict[str, Any] | None:
+        """Read up to 5 active decision/architecture/pitfall cards from RamDisk (<2ms)."""
+        env_bus_raw = (os.environ.get("HAKIMI_BUS_DIR") or "").strip()
+        rd_dir = self.config.ramdisk_dir
+        if rd_dir is None and not env_bus_raw:
+            return None
+
+        bus_dirs: list[Path] = []
+        brief_dirs: list[Path] = []
+        if env_bus_raw:
+            eb = Path(env_bus_raw).expanduser()
+            bus_dirs.append(eb)
+            brief_dirs.append(eb / "workspaces")
+        if rd_dir is not None:
+            brief_dirs.append(rd_dir / "workspaces")
+            sib_bus = rd_dir.parent / "workspace_bus"
+            if sib_bus not in bus_dirs:
+                bus_dirs.append(sib_bus)
+                brief_dirs.append(sib_bus / "workspaces")
+
+        candidate_ws_ids: list[str] = []
+
+        def _add_ws(val: str) -> None:
+            clean = val.strip().strip("/")
+            if len(clean) >= 2 and clean not in candidate_ws_ids:
+                candidate_ws_ids.append(clean)
+
+        explicit_ws = workspace_id.strip() or (os.environ.get("HAKIMI_WORKSPACE_ID") or "").strip()
+        if explicit_ws:
+            if "/" in explicit_ws and not explicit_ws.lower().startswith("local:"):
+                h_part, p_part = explicit_ws.split("/", 1)
+                if h_part.lower().split(":", 1)[0] in _CASE_INSENSITIVE_HOSTS:
+                    _add_ws(f"{h_part.lower()}/{p_part.lower()}")
+                else:
+                    _add_ws(f"{h_part.lower()}/{p_part}")
+            else:
+                _add_ws(explicit_ws)
+
+        if cwd is not None:
+            cwd_ws = _fast_resolve_cwd_ws_id(cwd)
+            if cwd_ws:
+                _add_ws(cwd_ws)
+
+        clean_hint = " ".join(str(context_hint or "").split())
+        first_tok = clean_hint.split()[0] if clean_hint else ""
+        if first_tok and "/" in first_tok and ".." not in first_tok:
+            tok_clean = first_tok.strip(".,;:()[]{}\"'")
+            if tok_clean.count("/") >= 2:
+                h_part, p_part = tok_clean.split("/", 1)
+                if h_part.lower().split(":", 1)[0] in _CASE_INSENSITIVE_HOSTS:
+                    _add_ws(f"{h_part.lower()}/{p_part.lower()}")
+                else:
+                    _add_ws(f"{h_part.lower()}/{p_part}")
+            elif tok_clean.count("/") == 1:
+                _add_ws(f"github.com/{tok_clean.lower()}")
+                _add_ws(f"bitbucket.org/{tok_clean.lower()}")
+                _add_ws(f"gitlab.com/{tok_clean}")
+                _add_ws(tok_clean.lower())
+
+        # Also check cached workspace_brief_*.json files if hint mentions a repo name.
+        if clean_hint and not candidate_ws_ids:
+            hint_low = clean_hint.casefold()
+            for bdir in brief_dirs:
+                if not bdir.exists() or bdir.is_symlink() or not bdir.is_dir():
+                    continue
+                try:
+                    for p in bdir.glob("workspace_brief_*.json"):
+                        if p.is_symlink() or not p.is_file():
+                            continue
+                        obj = json.loads(p.read_text(encoding="utf-8"))
+                        ws_val = (
+                            str(obj.get("workspace_id") or "").strip()
+                            if isinstance(obj, dict)
+                            else ""
+                        )
+                        if not ws_val:
+                            continue
+                        tail = ws_val.split("/", 1)[-1].casefold()
+                        base_name = (
+                            ws_val.split(":")[-2].casefold()
+                            if ws_val.startswith("local:")
+                            else ws_val.rsplit("/", 1)[-1].casefold()
+                        )
+                        if (tail and tail in hint_low) or (
+                            len(base_name) >= 3 and base_name in hint_low
+                        ):
+                            _add_ws(ws_val)
+                except (OSError, ValueError, UnicodeError):
+                    continue
+
+        if not candidate_ws_ids:
+            return None
+
+        for ws_cand in candidate_ws_ids:
+            ws_hash = hashlib.sha256(ws_cand.encode("utf-8")).hexdigest()
+            cards: list[dict[str, Any]] = []
+            seen_sigs: set[str] = set()
+
+            # 1) Read local RamDisk WorkspaceBus SQLite DB directly (<0.5ms, read-only).
+            for bdir in bus_dirs:
+                db_file = bdir / f"{ws_hash}.sqlite3"
+                if not db_file.exists() or db_file.is_symlink() or not db_file.is_file():
+                    continue
+                try:
+                    uri = f"file:{urllib.parse.quote(str(db_file))}?mode=ro"
+                    conn = sqlite3.connect(uri, uri=True, timeout=0.05)
+                    conn.row_factory = sqlite3.Row
+                    try:
+                        rows = conn.execute(
+                            """
+                            SELECT id, dedupe_key, harness, kind, summary, body, files_json
+                            FROM messages
+                            WHERE kind IN ('decision', 'architecture', 'pitfall')
+                            ORDER BY seq DESC
+                            LIMIT 8
+                            """
+                        ).fetchall()
+                    finally:
+                        conn.close()
+                    for r in rows:
+                        summary = str(r["summary"] or "").strip()
+                        if not summary:
+                            continue
+                        sig = f"{r['kind']}:{summary}"
+                        if sig in seen_sigs:
+                            continue
+                        seen_sigs.add(sig)
+                        cards.append(
+                            {
+                                "id": str(r["id"] or ""),
+                                "kind": str(r["kind"] or "decision"),
+                                "harness": str(r["harness"] or ""),
+                                "summary": summary,
+                                "body": str(r["body"] or "").strip(),
+                                "files": json.loads(r["files_json"] or "[]"),
+                            }
+                        )
+                except (sqlite3.Error, OSError, ValueError):
+                    continue
+
+            # 2) Merge cached V2 brief JSON from RamDisk (<0.2ms).
+            brief_fname = f"workspace_brief_{ws_hash[:12]}.json"
+            for bf_dir in brief_dirs:
+                bf_path = bf_dir / brief_fname
+                if not bf_path.exists() or bf_path.is_symlink() or not bf_path.is_file():
+                    continue
+                try:
+                    bf_obj = json.loads(bf_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, UnicodeError):
+                    continue
+                if not isinstance(bf_obj, dict):
+                    continue
+                raw_sources: list[Any] = []
+                if isinstance(bf_obj.get("cards"), list):
+                    raw_sources.extend(bf_obj["cards"])
+                rb = bf_obj.get("remote_brief")
+                if isinstance(rb, dict):
+                    for lk in ("active_decisions", "decisions", "cards", "recent_entries", "items"):
+                        if isinstance(rb.get(lk), list):
+                            raw_sources.extend(rb[lk])
+                for item in raw_sources:
+                    if not isinstance(item, dict):
+                        continue
+                    kind = str(item.get("kind") or "decision").strip()
+                    if kind not in ("decision", "architecture", "pitfall"):
+                        continue
+                    summary = str(item.get("summary") or "").strip()
+                    if not summary:
+                        continue
+                    sig = f"{kind}:{summary}"
+                    if sig in seen_sigs:
+                        continue
+                    seen_sigs.add(sig)
+                    cards.append(
+                        {
+                            "id": str(item.get("id") or ""),
+                            "kind": kind,
+                            "harness": str(item.get("harness") or ""),
+                            "summary": summary,
+                            "body": str(item.get("body") or "").strip(),
+                            "files": list(item.get("files") or [])
+                            if isinstance(item.get("files"), list)
+                            else [],
+                        }
+                    )
+
+            normalized = _normalize_workspace_brief({"workspace_id": ws_cand, "cards": cards[:5]})
+            if normalized is not None:
+                return normalized
+
+        return None
 
     # ------------------------------------------------------------------
     # SessionStart (hard 1.5s timeout -> instant Tier 4 hot cache)
@@ -76,11 +415,14 @@ class HakimiMemoryClient:
         recent_limit: int | None = None,
         include_resonance: bool = True,
         context_hint: str = "",
+        conversation_id: str = "",
+        workspace_id: str = "",
+        cwd: str | Path | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Fetch SessionStart context under a hard wall-clock ceiling (default 1.5s).
 
-        Falls back immediately to local ~/.hakimi-memory/cache.sqlite3 + pending
-        outbox on timeout, offline route, or transport error.
+        Falls back immediately to local RamDisk snapshot + ~/.hakimi-memory/cache.sqlite3
+        + pending outbox on timeout, offline route, or transport error.
         """
         started = time.monotonic()
         budget = (
@@ -98,6 +440,12 @@ class HakimiMemoryClient:
         result_box: dict[str, Any] = {}
         done_event = threading.Event()
         clean_hint = " ".join(str(context_hint or "").split())[:500]
+        eff_cid = str(conversation_id or os.environ.get("HAKIMI_CONVERSATION_ID") or "").strip()
+        ws_brief = self._gather_workspace_brief(
+            workspace_id=workspace_id,
+            context_hint=clean_hint,
+            cwd=cwd,
+        )
 
         def _fetch_online() -> None:
             try:
@@ -108,6 +456,8 @@ class HakimiMemoryClient:
                     "recent_limit": eff_recent,
                     "include_resonance": "true" if include_resonance else "false",
                 }
+                if self.config.compact_history:
+                    query_params["recent_archive_state"] = "all"
                 if clean_hint:
                     query_params["query"] = clean_hint
                 data, route = self.router.request_json(
@@ -119,23 +469,42 @@ class HakimiMemoryClient:
                 )
                 result_box["data"] = data
                 result_box["route"] = route
-                # The server's rendered active-only window may have dropped long turns.
-                # Keep the first response if the optional history fetch times out.
+                # Single-RTT fast path: v2.1+ honors recent_archive_state=all directly.
+                # Fall back to GET /v1/events ONLY on older servers lacking recall_mode/thread_focus
+                # where len(recent) < eff_recent and total_active < eff_recent.
                 if self.config.compact_history and eff_recent > 0:
-                    history, _ = self.router.request_json(
-                        "GET",
-                        "/v1/events",
-                        query={
-                            "archive_state": "all",
-                            "limit": min(50, eff_recent),
-                            "order": "desc",
-                        },
-                        timeout_s=max(0.05, deadline - time.monotonic() - 0.05),
-                        deadline=deadline - 0.05,
+                    recent_items = (
+                        data.get("recent") if isinstance(data.get("recent"), list) else []
                     )
-                    items = history.get("items", [])
-                    if items and len(items) >= len(data.get("recent") or []):
-                        result_box["data"] = {**data, "recent": list(reversed(items))}
+                    target_recent = min(50, eff_recent)
+                    total_act = int(data.get("total_active") or 0)
+                    has_single_rtt = (
+                        "recall_mode" in data
+                        or "thread_focus" in data
+                        or any(
+                            isinstance(ev, dict) and ev.get("archive_state") == "archived"
+                            for ev in recent_items
+                        )
+                    )
+                    if (
+                        not has_single_rtt
+                        and len(recent_items) < target_recent
+                        and total_act < target_recent
+                    ):
+                        history, _ = self.router.request_json(
+                            "GET",
+                            "/v1/events",
+                            query={
+                                "archive_state": "all",
+                                "limit": target_recent,
+                                "order": "desc",
+                            },
+                            timeout_s=max(0.05, deadline - time.monotonic() - 0.05),
+                            deadline=deadline - 0.05,
+                        )
+                        items = history.get("items", [])
+                        if items and len(items) >= len(recent_items):
+                            result_box["data"] = {**data, "recent": list(reversed(items))}
             except Exception as exc:
                 result_box["error"] = exc
             finally:
@@ -154,14 +523,13 @@ class HakimiMemoryClient:
         ):
             data = result_box["data"]
             route = result_box["route"]
-            # Warm local cache asynchronously-safe (<5ms) so Tier 4 stays fresh.
-            try:
-                self.cache.update_from_session_context(data)
-            except Exception:
-                pass
             # Merge any unsynced local outbox turns so they stay visible immediately.
             pending = self.outbox.pending_events(limit=20)
             merged_data = dict(data)
+            if ws_brief is not None and "workspace_brief" not in merged_data:
+                merged_data["workspace_brief"] = ws_brief
+            if clean_hint:
+                merged_data.setdefault("context_hint", clean_hint)
             if pending:
                 existing_recent = list(data.get("recent") or [])
                 existing_ids = {str(e.get("id") or "") for e in existing_recent if e.get("id")}
@@ -193,6 +561,21 @@ class HakimiMemoryClient:
                         }
                     )
                 merged_data["recent"] = existing_recent
+
+            snap_path = self.ramdisk.write_session_snapshot(
+                merged_data,
+                conversation_id=eff_cid,
+                context_hint=clean_hint,
+            )
+            if snap_path:
+                merged_data["ramdisk_snapshot"] = snap_path
+
+            # Warm local cache asynchronously-safe (<5ms) so Tier 4 stays fresh.
+            try:
+                self.cache.update_from_session_context(merged_data)
+            except Exception:
+                pass
+
             rendered = render_session_context(
                 merged_data,
                 max_chars=eff_max_chars,
@@ -204,7 +587,7 @@ class HakimiMemoryClient:
                 compact_history=self.config.compact_history,
             )
             elapsed_ms = (time.monotonic() - started) * 1000.0
-            return rendered, {
+            meta_online: dict[str, Any] = {
                 "tier": route.name,
                 "tier_num": route.tier,
                 "offline": False,
@@ -214,8 +597,13 @@ class HakimiMemoryClient:
                 "cursor": data.get("cursor"),
                 "pending_outbox": len(pending),
             }
+            if data.get("recall_mode"):
+                meta_online["recall_mode"] = data["recall_mode"]
+            if snap_path:
+                meta_online["ramdisk_snapshot"] = snap_path
+            return rendered, meta_online
 
-        # Hard timeout or offline fallback -> Tier 4 local SQLite hot cache + outbox.
+        # Hard timeout or offline fallback -> RamDisk latest_context.json + Tier 4 SQLite + outbox.
         fallback_reason = "session_start_timeout"
         if finished and "error" in result_box:
             err = result_box["error"]
@@ -225,7 +613,17 @@ class HakimiMemoryClient:
             recent_limit=eff_recent,
             pending_outbox_events=pending,
             context_hint=clean_hint,
+            ramdisk_dir=self.config.ramdisk_dir,
         )
+        if ws_brief is not None and "workspace_brief" not in offline_data:
+            offline_data["workspace_brief"] = ws_brief
+        snap_path = self.ramdisk.write_session_snapshot(
+            offline_data,
+            conversation_id=eff_cid,
+            context_hint=clean_hint,
+        )
+        if snap_path:
+            offline_data["ramdisk_snapshot"] = snap_path
         rendered = render_session_context(
             offline_data,
             max_chars=eff_max_chars,
@@ -237,7 +635,7 @@ class HakimiMemoryClient:
             compact_history=self.config.compact_history,
         )
         elapsed_ms = (time.monotonic() - started) * 1000.0
-        return rendered, {
+        meta_off: dict[str, Any] = {
             "tier": "offline",
             "tier_num": 4,
             "offline": True,
@@ -248,6 +646,9 @@ class HakimiMemoryClient:
             "cursor": offline_data.get("cursor"),
             "pending_outbox": len(pending),
         }
+        if snap_path:
+            meta_off["ramdisk_snapshot"] = snap_path
+        return rendered, meta_off
 
     # ------------------------------------------------------------------
     # Stop / Event Ingest + Offline Outbox Idempotent Replay
@@ -312,6 +713,7 @@ class HakimiMemoryClient:
 
         # Write-ahead into local durable outbox and warm local hot cache immediately.
         self.outbox.enqueue_event(event_payload)
+        self.ramdisk.bump_write_generation()
         try:
             self.cache.upsert_event(
                 {
@@ -435,6 +837,7 @@ class HakimiMemoryClient:
                 break
 
         if total_flushed > 0:
+            self.ramdisk.bump_write_generation()
             try:
                 self.outbox.prune_sent(keep_days=7)
             except Exception:
@@ -505,6 +908,11 @@ class HakimiMemoryClient:
             timeout_s=timeout_s or max(self.config.request_timeout_seconds, 6.0),
         )
         stats = self.cache.apply_hot_cache_payload(data)
+        if data.get("cursor") is not None:
+            try:
+                self.ramdisk.update_cursor(int(data["cursor"]))
+            except (TypeError, ValueError):
+                pass
         return {
             "synced": True,
             "tier": route.name,
@@ -538,10 +946,25 @@ class HakimiMemoryClient:
             body["source_clients"] = list(source_clients)
         if time_range:
             body["time_range"] = time_range
+
+        cursor_token = self.known_cursor_token()
+        cached_hit = self.ramdisk.get_query("recall", body, cursor_token=cursor_token)
+        if cached_hit is not None:
+            cached_hit["from_ramdisk_cache"] = True
+            self.ramdisk.write_latest_recall(cached_hit)
+            return cached_hit
+
         try:
             resp, route = self.router.request_json("POST", "/v1/recall", body=body)
             resp["tier"] = route.name
             resp["offline"] = False
+            self.ramdisk.put_query(
+                "recall",
+                body,
+                resp,
+                cursor_token=cursor_token,
+                is_recall=True,
+            )
             return resp
         except HttpError as exc:
             if not exc.retryable and exc.status not in (0, 401):
@@ -552,10 +975,101 @@ class HakimiMemoryClient:
                 layers=layers,
                 source_clients=source_clients,
             )
-            return {
+            offline_resp = {
                 "query": query.strip(),
                 "used_semantic_vector": False,
                 "items": items,
+                "tier": "offline",
+                "offline": True,
+                "fallback_reason": exc.code or str(exc),
+            }
+            self.ramdisk.write_latest_recall(offline_resp)
+            return offline_resp
+
+    def latest_focus(
+        self,
+        *,
+        limit_threads: int = 4,
+        turns_per_thread: int = 2,
+        source_client: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch top distinct conversation threads across clients (with RamDisk fallback)."""
+        query_params: dict[str, Any] = {
+            "limit_threads": max(1, min(10, int(limit_threads))),
+            "turns_per_thread": max(1, min(5, int(turns_per_thread))),
+        }
+        if source_client:
+            query_params["source_client"] = source_client
+        cursor_token = self.known_cursor_token()
+        cached = self.ramdisk.get_query("focus", query_params, cursor_token=cursor_token)
+        if cached is not None:
+            cached["from_ramdisk_cache"] = True
+            return cached
+        try:
+            resp, route = self.router.request_json("GET", "/v1/focus", query=query_params)
+            resp["tier"] = route.name
+            resp["offline"] = False
+            self.ramdisk.put_query("focus", query_params, resp, cursor_token=cursor_token)
+            return resp
+        except HttpError as exc:
+            if not exc.retryable and exc.status not in (0, 401):
+                raise
+            fallback = self.cache.latest_focus(
+                limit_threads=int(query_params["limit_threads"]),
+                turns_per_thread=int(query_params["turns_per_thread"]),
+                source_clients=[source_client] if source_client else None,
+                pending_outbox_events=self.outbox.pending_events(limit=50),
+                ramdisk_dir=self.config.ramdisk_dir,
+            )
+            return {
+                **fallback,
+                "tier": "offline",
+                "offline": True,
+                "fallback_reason": exc.code or str(exc),
+            }
+
+    def entity_timeline(
+        self,
+        entity: str,
+        *,
+        include_evidence: bool = False,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Fetch chronological bi-temporal evolution timeline for an entity."""
+        clean_ent = str(entity or "").strip()
+        if not clean_ent:
+            raise ValueError("entity is required")
+        query_params: dict[str, Any] = {
+            "include_evidence": "true" if include_evidence else "false",
+            "limit": max(1, min(300, int(limit))),
+        }
+        cache_key_params = {"entity": clean_ent, **query_params}
+        cursor_token = self.known_cursor_token()
+        cached = self.ramdisk.get_query("timeline", cache_key_params, cursor_token=cursor_token)
+        if cached is not None:
+            cached["from_ramdisk_cache"] = True
+            return cached
+        encoded = urllib.parse.quote(clean_ent, safe="")
+        try:
+            resp, route = self.router.request_json(
+                "GET",
+                f"/v1/entities/{encoded}/timeline",
+                query=query_params,
+            )
+            resp["tier"] = route.name
+            resp["offline"] = False
+            self.ramdisk.put_query("timeline", cache_key_params, resp, cursor_token=cursor_token)
+            return resp
+        except HttpError as exc:
+            if not exc.retryable and exc.status not in (0, 401):
+                raise
+            fallback = self.cache.entity_timeline(
+                clean_ent,
+                include_evidence=include_evidence,
+                limit=int(query_params["limit"]),
+            )
+            return {
+                **fallback,
                 "tier": "offline",
                 "offline": True,
                 "fallback_reason": exc.code or str(exc),
@@ -705,6 +1219,7 @@ class HakimiMemoryClient:
             if category:
                 body["category"] = category
             resp, route = self.router.request_json("POST", "/v1/notes", body=body)
+            self.ramdisk.bump_write_generation()
             resp["tier"] = route.name
             return resp
 
@@ -718,6 +1233,7 @@ class HakimiMemoryClient:
         if title:
             body["title"] = title
         resp, route = self.router.request_json("POST", "/v1/notebook", body=body)
+        self.ramdisk.bump_write_generation()
         resp["tier"] = route.name
         return resp
 
@@ -740,6 +1256,7 @@ class HakimiMemoryClient:
             f"/v1/events/{encoded_id}/amendments",
             body={"kind": kind, "content": content.strip(), "author": author},
         )
+        self.ramdisk.bump_write_generation()
         resp["tier"] = route.name
         return resp
 
@@ -769,6 +1286,7 @@ class HakimiMemoryClient:
             if dedupe_key:
                 body["dedupe_key"] = dedupe_key
             resp, route = self.router.request_json("POST", "/v1/world/events", body=body)
+            self.ramdisk.bump_write_generation()
             resp["tier"] = route.name
             return resp
 
@@ -783,6 +1301,7 @@ class HakimiMemoryClient:
         if dedupe_key:
             body["dedupe_key"] = dedupe_key
         resp, route = self.router.request_json("POST", "/v1/facts", body=body)
+        self.ramdisk.bump_write_generation()
         resp["tier"] = route.name
         return resp
 
