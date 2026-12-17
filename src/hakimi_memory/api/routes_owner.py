@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -19,6 +19,9 @@ from ..vault import decode_b64_vector
 from .schemas import (
     AmendmentCreateRequest,
     ArchiveNowRequest,
+    CandidateFactBatchDecideRequest,
+    CandidateFactDecideRequest,
+    CandidateFactImportRequest,
     EventBatchRequest,
     EventIngestItem,
     FactRecordRequest,
@@ -45,9 +48,12 @@ async def session_context(
     max_chars: int = Query(default=32000, ge=1024, le=200000),
     max_notebook_chars: int = Query(default=6000, ge=256, le=50000),
     recent_limit: int = Query(default=20, ge=0, le=50),
+    recent_archive_state: Literal["active", "all"] = Query(default="active"),
     include_resonance: bool = Query(default=True),
     include_world_highlights: bool = Query(default=True),
+    include_thread_focus: bool = Query(default=True),
     query: str | None = Query(default=None, max_length=500),
+    query_embed_timeout_ms: int = Query(default=450, ge=50, le=5000),
 ) -> dict[str, Any]:
     svc = _svc(request)
     return await svc.retriever.build_session_context(
@@ -55,9 +61,30 @@ async def session_context(
         max_chars=max_chars,
         max_notebook_chars=max_notebook_chars,
         recent_limit=recent_limit,
+        recent_archive_state=recent_archive_state,
         include_resonance=include_resonance,
         include_world_highlights=include_world_highlights,
+        include_thread_focus=include_thread_focus,
         query=query,
+        query_embed_timeout_ms=query_embed_timeout_ms,
+    )
+
+
+@router.get("/focus")
+async def get_latest_focus(
+    request: Request,
+    _p: Principal = Depends(require_owner_zone),
+    limit_threads: int = Query(default=4, ge=1, le=10),
+    turns_per_thread: int = Query(default=2, ge=1, le=10),
+    source_client: str | None = Query(default=None, max_length=64),
+    lookback_events: int = Query(default=120, ge=20, le=200),
+) -> dict[str, Any]:
+    svc = _svc(request)
+    return await svc.retriever.latest_focus(
+        limit_threads=limit_threads,
+        turns_per_thread=turns_per_thread,
+        source_clients=[source_client] if source_client else None,
+        lookback_events=lookback_events,
     )
 
 
@@ -466,6 +493,160 @@ async def list_facts(
         limit=limit,
         offset=offset,
     )
+
+
+def _get_candidate_for_embed(owner: Any, candidate_id: str) -> dict[str, Any] | None:
+    getter = getattr(owner, "get_fact_candidate", None) or getattr(
+        owner, "get_fact_candidate_raw_for_embed", None
+    )
+    return getter(candidate_id) if callable(getter) else None
+
+
+def _candidate_embed_text(svc: Any, cand: dict[str, Any] | None) -> str | None:
+    if not cand or cand.get("has_semantic_vector") or cand.get("vector_kind") == "semantic":
+        return None
+    if cand.get("status") == "approved" and cand.get("promoted_fact_id"):
+        return None
+    topic = str(cand.get("topic") or "").strip()
+    text = str(cand.get("text") or "").strip()
+    tags = [str(t) for t in (cand.get("tags") or []) if str(t).strip()]
+    raw_entities = [str(e) for e in (cand.get("entities") or []) if str(e).strip()]
+    resolver = getattr(svc.owner, "entity_resolver", None)
+    if resolver is not None and (topic or text):
+        entities, origins = resolver.direct(topic, text, raw_entities)
+        explicit = embedding_labels(entities, origins)
+    else:
+        explicit = raw_entities
+    doc_text = " ".join(p for p in (topic, text, " ".join(tags), " ".join(explicit)) if p).strip()
+    return doc_text or None
+
+
+@router.get("/entities/{entity}/timeline")
+async def get_entity_timeline(
+    request: Request,
+    entity: str,
+    _p: Principal = Depends(require_owner_zone),
+    include_evidence: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=300),
+) -> dict[str, Any]:
+    return _svc(request).owner.get_entity_timeline(
+        entity,
+        include_evidence=include_evidence,
+        limit=limit,
+    )
+
+
+@router.get("/facts/candidates")
+async def list_fact_candidates(
+    request: Request,
+    _p: Principal = Depends(require_owner_zone),
+    status: str = Query(default="pending", max_length=32),
+    category: str | None = Query(default=None, max_length=64),
+    batch_id: str | None = Query(default=None, max_length=128),
+    q: str | None = Query(default=None, max_length=300),
+    include_evidence: bool = Query(default=True),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    return _svc(request).owner.list_fact_candidates(
+        status=status,
+        category=category,
+        batch_id=batch_id,
+        q=q,
+        include_evidence=include_evidence,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/facts/candidates/import")
+async def import_fact_candidates(
+    request: Request,
+    body: CandidateFactImportRequest,
+    _p: Principal = Depends(require_owner_zone),
+) -> dict[str, Any]:
+    svc = _svc(request)
+    prepared: list[dict[str, Any]] = []
+    for item in body.items:
+        d = item.model_dump(exclude_none=True)
+        emb_b64 = d.pop("embedding_b64", None)
+        if emb_b64 and "embedding" not in d:
+            vec = decode_b64_vector(emb_b64)
+            if vec is not None:
+                d["embedding"] = vec
+        prepared.append(d)
+    return svc.owner.import_fact_candidates(prepared, batch_id=body.batch_id)
+
+
+@router.post("/facts/candidates/batch-decide")
+async def batch_decide_fact_candidates(
+    request: Request,
+    body: CandidateFactBatchDecideRequest,
+    _p: Principal = Depends(require_owner_zone),
+) -> dict[str, Any]:
+    svc = _svc(request)
+    embeddings_by_id: dict[str, bytes] = {}
+    if body.action == "approve" and svc.embedder is not None:
+        to_embed: list[tuple[str, str]] = []
+        seen_cids: set[str] = set()
+        for cid in body.candidate_ids:
+            if cid in seen_cids:
+                continue
+            seen_cids.add(cid)
+            cand = _get_candidate_for_embed(svc.owner, cid)
+            doc_text = _candidate_embed_text(svc, cand)
+            if doc_text:
+                to_embed.append((cid, doc_text))
+        if to_embed:
+            try:
+                if hasattr(svc.embedder, "embed_texts"):
+                    vecs = await svc.embedder.embed_texts(
+                        [txt for _, txt in to_embed], task_type="RETRIEVAL_DOCUMENT"
+                    )
+                    for (cid, _), vec in zip(to_embed, vecs, strict=False):
+                        if vec is not None:
+                            embeddings_by_id[cid] = vec
+                else:
+                    for cid, txt in to_embed:
+                        vec = await svc.embedder.embed_one(txt, task_type="RETRIEVAL_DOCUMENT")
+                        if vec is not None:
+                            embeddings_by_id[cid] = vec
+            except Exception:
+                pass
+    res = svc.owner.batch_decide_fact_candidates(
+        body.candidate_ids,
+        action=body.action,
+        embeddings_by_id=embeddings_by_id or None,
+    )
+    svc.retriever.invalidate()
+    return res
+
+
+@router.post("/facts/candidates/{candidate_id}/decide")
+async def decide_fact_candidate(
+    request: Request,
+    candidate_id: str,
+    body: CandidateFactDecideRequest,
+    _p: Principal = Depends(require_owner_zone),
+) -> dict[str, Any]:
+    svc = _svc(request)
+    emb: bytes | None = None
+    if body.action == "approve" and svc.embedder is not None:
+        cand = _get_candidate_for_embed(svc.owner, candidate_id)
+        doc_text = _candidate_embed_text(svc, cand)
+        if doc_text:
+            try:
+                emb = await svc.embedder.embed_one(doc_text, task_type="RETRIEVAL_DOCUMENT")
+            except Exception:
+                emb = None
+    res = svc.owner.decide_fact_candidate(
+        candidate_id,
+        action=body.action,
+        embedding=emb,
+        supersede_id=body.supersede_id,
+    )
+    svc.retriever.invalidate()
+    return res
 
 
 @router.get("/facts/{fact_id}")
