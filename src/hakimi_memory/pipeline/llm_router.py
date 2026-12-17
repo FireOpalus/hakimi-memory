@@ -1,10 +1,10 @@
-"""Zone-isolated dual-priority LLM Router: optional Hermes P1 -> Vertex gemini-4-hydrogen P2.
+"""Zone-isolated LLM routing with separate private and session fallbacks.
 
 Security invariant (audit #10):
 - Zone 2 background jobs (archiver / fact_extractor) can optionally try Priority 1 local Hermes
   API Server (bypassing proxy, sending ephemeral `X-Hermes-Session-Key: memory-bg:<job_id>`,
   rejecting any `tool_calls`), and cleanly fail over (or route directly when P1 is unconfigured)
-  to Priority 2 Vertex `gemini-4-hydrogen` (`store=False`, zero tools, via proxy).
+  to the configured owner fallback (Vertex or an on-demand Mac AGY worker).
 - Zone 1 group compression (untrusted group chats) NEVER calls Owner-privileged Hermes!
   It routes directly to Vertex `gemini-4-hydrogen` (`store=False`, zero tools, zero owner context),
   unless an explicit separate `hermes_isolated_model` is configured.
@@ -13,6 +13,7 @@ Security invariant (audit #10):
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import random
@@ -30,7 +31,10 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from google.oauth2 import service_account
 
+from ..agy_context import masked
 from ..config import Settings
+from .agy_bridge import MODEL as AGY_MODEL
+from .agy_bridge import BridgeError, OwnerBridge
 
 log = logging.getLogger("hakimi_memory.llm_router")
 
@@ -274,7 +278,7 @@ class HermesProvider:
 
 
 class VertexGeminiProvider:
-    """Priority 2 Vertex AI gemini-4-hydrogen adapter (store=False, zero tools, proxy)."""
+    """Priority 2 Vertex AI adapter (store=False, zero tools, proxy, streaming JSON)."""
 
     name = "vertex"
 
@@ -283,7 +287,7 @@ class VertexGeminiProvider:
         settings: Settings,
         *,
         client: Any = None,
-        timeout_seconds: float = 90.0,
+        timeout_seconds: float | None = None,
         max_attempts: int = VERTEX_RETRY_MAX_ATTEMPTS,
         retry_initial_delay: float = VERTEX_RETRY_INITIAL_DELAY_SECONDS,
         retry_backoff_multiplier: float = VERTEX_RETRY_BACKOFF_MULTIPLIER,
@@ -291,7 +295,9 @@ class VertexGeminiProvider:
         retry_jitter_max: float = VERTEX_RETRY_JITTER_MAX_SECONDS,
     ) -> None:
         self.s = settings
-        self.timeout_seconds = float(timeout_seconds)
+        self.timeout_seconds = float(
+            settings.llm_fallback_timeout_seconds if timeout_seconds is None else timeout_seconds
+        )
         self.max_attempts = max(1, int(max_attempts))
         self.retry_initial_delay = max(0.0, float(retry_initial_delay))
         self.retry_backoff_multiplier = max(1.0, float(retry_backoff_multiplier))
@@ -413,27 +419,56 @@ class VertexGeminiProvider:
         if client is None:
             raise LLMProviderError("vertex_unconfigured")
         model = self.s.llm_fallback_model.strip() or "gemini-4-hydrogen"
-        # Thinking models (e.g. gemini-4-hydrogen) count thought_tokens inside max_output_tokens;
-        # use LOW thinking + headroom so structured JSON never truncates at MAX_TOKENS.
-        effective_max_tokens = min(16384, max(int(max_tokens) + 4096, 6144))
+        thinking_level = str(self.s.llm_fallback_thinking_level or "LOW").strip().upper()
+        # Thinking models count thought_tokens inside max_output_tokens;
+        # HIGH/XHIGH need full headroom so structured JSON never truncates at MAX_TOKENS.
+        if thinking_level in {"HIGH", "XHIGH"}:
+            effective_max_tokens = 65536
+        else:
+            effective_max_tokens = min(16384, max(int(max_tokens) + 4096, 6144))
         cfg_kwargs: dict[str, Any] = {
             "system_instruction": system_prompt,
             "temperature": temperature,
             "max_output_tokens": effective_max_tokens,
-            "thinking_config": types.ThinkingConfig(thinking_level="LOW"),
+            "thinking_config": types.ThinkingConfig(thinking_level=thinking_level),
             "response_mime_type": "application/json",
         }
         if json_schema is not None:
             cfg_kwargs["response_json_schema"] = json_schema
         cfg = types.GenerateContentConfig(**cfg_kwargs)
-        resp: Any = None
+        text = ""
+        stream_fn = getattr(client.aio.models, "generate_content_stream", None)
         for attempt in range(1, self.max_attempts + 1):
             try:
-                resp = await client.aio.models.generate_content(
-                    model=model,
-                    contents=user_prompt,
-                    config=cfg,
-                )
+                if callable(stream_fn):
+                    stream = await stream_fn(
+                        model=model,
+                        contents=user_prompt,
+                        config=cfg,
+                    )
+                    parts: list[str] = []
+                    try:
+                        async for chunk in stream:
+                            chunk_text = getattr(chunk, "text", None)
+                            if isinstance(chunk_text, str) and chunk_text:
+                                parts.append(chunk_text)
+                    finally:
+                        aclose = getattr(stream, "aclose", None)
+                        if callable(aclose):
+                            try:
+                                closed = aclose()
+                                if inspect.isawaitable(closed):
+                                    await closed
+                            except Exception:
+                                pass
+                    text = "".join(parts).strip()
+                else:
+                    resp = await client.aio.models.generate_content(
+                        model=model,
+                        contents=user_prompt,
+                        config=cfg,
+                    )
+                    text = str(getattr(resp, "text", "") or "").strip()
                 break
             except Exception as exc:
                 status_code = _extract_http_status(exc)
@@ -468,14 +503,32 @@ class VertexGeminiProvider:
                     else type(exc).__name__
                 )
                 raise LLMProviderError("vertex_call_failed", detail) from exc
-        text = str(getattr(resp, "text", "") or "").strip()
         if not text:
             raise LLMProviderError("vertex_empty_response")
         return LLMResponse(text=text, provider="vertex", model=model, used_fallback=True)
 
 
+def _masked_owner_payload(prompt: str, secrets: list[str]) -> str:
+    """Cover legacy summaries too. Decode escapes before masking multiline keys."""
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            return masked(value, secrets)
+        if isinstance(value, list):
+            return [clean(v) for v in value]
+        if isinstance(value, dict):
+            return {k: clean(v) for k, v in value.items()}
+        return value
+
+    try:
+        payload = json.loads(prompt)
+    except json.JSONDecodeError:
+        return masked(prompt, secrets)
+    return json.dumps(clean(payload), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
 class LLMRouter:
-    """Zone-aware LLM router with optional Hermes P1 -> Vertex P2 failover and circuit breaker."""
+    """Hermes primary with independent cooldowns. Owner AGY has no further fallback."""
 
     def __init__(
         self,
@@ -530,12 +583,29 @@ class LLMRouter:
         self.fallback: LLMProvider = (
             fallback if fallback is not None else VertexGeminiProvider(settings)
         )
+        needs_agy = settings.owner_llm_fallback == "agy_cli" or settings.session_llm_fallback in {
+            "agy_cli",
+            "vertex_then_agy",
+            "agy_then_vertex",
+        }
+        self.agy_bridge = (
+            OwnerBridge(
+                settings.agy_cli_timeout_seconds,
+                host=settings.agy_cli_host,
+                port=settings.agy_cli_port,
+                directory=settings.agy_cli_tls_dir,
+            )
+            if needs_agy
+            else None
+        )
         self._cooldown_seconds = float(cooldown_seconds)
         self._primary_cooldown_until = 0.0
         self._isolated_cooldown_until = 0.0
         self.primary_calls = 0
         self.isolated_calls = 0
         self.fallback_calls = 0
+        self.owner_fallback_calls = 0
+        self.session_fallback_calls = 0
         self.failover_count = 0
         self.last_primary_error: str | None = None
         self.last_isolated_error: str | None = None
@@ -564,6 +634,8 @@ class LLMRouter:
         temperature: float = 0.2,
     ) -> tuple[dict[str, Any], LLMResponse]:
         """Generate & parse JSON respecting strict Zone 1 vs Zone 2 isolation."""
+        if zone not in {"owner", "session"}:
+            raise LLMProviderError("unknown_llm_zone")
         is_owner = zone == "owner"
         p1: LLMProvider | None = self.primary if is_owner else self.isolated_primary
         cooldown_until = self._primary_cooldown_until if is_owner else self._isolated_cooldown_until
@@ -579,7 +651,14 @@ class LLMRouter:
                     max_tokens=max_tokens,
                     temperature=temperature,
                 )
-                parsed = json.loads(self._extract_json_text(resp.text))
+                try:
+                    parsed = json.loads(self._extract_json_text(resp.text))
+                except json.JSONDecodeError:
+                    # Some upstream failures are delivered as HTTP 200 assistant text.
+                    # Never log that content or treat valid JSON mentioning quota as an error.
+                    if "monthly google ai ultra allowance" in resp.text.casefold():
+                        raise LLMProviderError("hermes_monthly_allowance") from None
+                    raise LLMProviderError("hermes_invalid_content_json") from None
                 if not isinstance(parsed, dict):
                     raise LLMProviderError("primary_non_object_json")
                 if is_owner:
@@ -605,7 +684,125 @@ class LLMRouter:
                     err_code,
                 )
 
-        # Priority 2: Vertex AI gemini-4-hydrogen (zero tools, store=False)
+        if is_owner:
+            if self.s.owner_llm_fallback == "agy_cli" and self.agy_bridge is not None:
+                return await self._call_agy_bridge(
+                    zone="owner",
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    json_schema=json_schema,
+                )
+            return await self._call_vertex_fallback(
+                zone="owner",
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                json_schema=json_schema,
+                job_id=job_id,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+
+        session_mode = self.s.session_llm_fallback
+        if session_mode == "agy_cli" and self.agy_bridge is not None:
+            return await self._call_agy_bridge(
+                zone="session",
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                json_schema=json_schema,
+            )
+        if session_mode == "agy_then_vertex" and self.agy_bridge is not None:
+            try:
+                return await self._call_agy_bridge(
+                    zone="session",
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    json_schema=json_schema,
+                )
+            except LLMProviderError as exc:
+                self.failover_count += 1
+                log.warning("event=session_agy_failover_to_vertex reason=%s", exc.code)
+                return await self._call_vertex_fallback(
+                    zone="session",
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    json_schema=json_schema,
+                    job_id=job_id,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
+        if session_mode == "vertex_then_agy" and self.agy_bridge is not None:
+            try:
+                return await self._call_vertex_fallback(
+                    zone="session",
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    json_schema=json_schema,
+                    job_id=job_id,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
+            except LLMProviderError as exc:
+                self.failover_count += 1
+                log.warning("event=session_vertex_failover_to_agy reason=%s", exc.code)
+                return await self._call_agy_bridge(
+                    zone="session",
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    json_schema=json_schema,
+                )
+        return await self._call_vertex_fallback(
+            zone="session",
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=json_schema,
+            job_id=job_id,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+
+    async def _call_agy_bridge(
+        self,
+        *,
+        zone: Literal["owner", "session"],
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], LLMResponse]:
+        assert self.agy_bridge is not None
+        try:
+            secrets = self.s.configured_secrets()
+            parsed = await self.agy_bridge.generate(
+                masked(system_prompt, secrets),
+                _masked_owner_payload(user_prompt, secrets),
+                json_schema,
+            )
+        except BridgeError as exc:
+            raise LLMProviderError(str(exc)) from None
+        except (ValueError, RecursionError):
+            raise LLMProviderError("agy_invalid_payload") from None
+        self.fallback_calls += 1
+        if zone == "owner":
+            self.owner_fallback_calls += 1
+        else:
+            self.session_fallback_calls += 1
+        return parsed, LLMResponse(
+            text=json.dumps(parsed, ensure_ascii=False),
+            provider="agy_cli",
+            model=AGY_MODEL,
+            used_fallback=True,
+        )
+
+    async def _call_vertex_fallback(
+        self,
+        *,
+        zone: Literal["owner", "session"],
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+        job_id: str = "",
+        max_tokens: int = 2048,
+        temperature: float = 0.2,
+    ) -> tuple[dict[str, Any], LLMResponse]:
         resp = await self.fallback.generate_json(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
@@ -621,6 +818,10 @@ class LLMRouter:
         if not isinstance(parsed, dict):
             raise LLMProviderError("fallback_non_object_json")
         self.fallback_calls += 1
+        if zone == "owner":
+            self.owner_fallback_calls += 1
+        else:
+            self.session_fallback_calls += 1
         return parsed, resp
 
     def status(self) -> dict[str, Any]:
@@ -635,20 +836,39 @@ class LLMRouter:
         primary_effort = str(getattr(self.primary, "reasoning_effort", "") or "")
         iso_model = str(getattr(self.isolated_primary, "model", "") or "")
         iso_effort = str(getattr(self.isolated_primary, "reasoning_effort", "") or "")
+        vertex = f"vertex:{self.s.llm_fallback_model}"
+        owner_backend = (
+            f"agy_cli:{AGY_MODEL}"
+            if (self.s.owner_llm_fallback == "agy_cli" and self.agy_bridge is not None)
+            else vertex
+        )
+        session_mode = self.s.session_llm_fallback
+        if session_mode == "agy_cli" and self.agy_bridge is not None:
+            zone1_fb = f"agy_cli:{AGY_MODEL}"
+        elif session_mode == "vertex_then_agy" and self.agy_bridge is not None:
+            zone1_fb = f"{vertex} -> agy_cli:{AGY_MODEL}"
+        elif session_mode == "agy_then_vertex" and self.agy_bridge is not None:
+            zone1_fb = f"agy_cli:{AGY_MODEL} -> {vertex}"
+        else:
+            zone1_fb = vertex
         z2_backend = (
             f"hermes:{primary_model}"
             if (primary_ok and primary_model)
-            else ("hermes" if primary_ok else f"vertex:{self.s.llm_fallback_model}")
+            else ("hermes" if primary_ok else owner_backend)
         )
         z1_backend = (
-            f"hermes:{iso_model}"
-            if (iso_ok and iso_model)
-            else ("hermes" if iso_ok else f"vertex:{self.s.llm_fallback_model}")
+            f"hermes:{iso_model}" if (iso_ok and iso_model) else ("hermes" if iso_ok else zone1_fb)
         )
         return {
             "summarizer_backend": z2_backend,
             "zone1_backend": z1_backend,
-            "fallback_backend": f"vertex:{self.s.llm_fallback_model}",
+            "fallback_backend": owner_backend,
+            "zone1_fallback_backend": zone1_fb,
+            "llm_fallback_thinking_level": self.s.llm_fallback_thinking_level.lower(),
+            "session_llm_fallback": session_mode,
+            "owner_fallback_calls": self.owner_fallback_calls,
+            "session_fallback_calls": self.session_fallback_calls,
+            "agy_cli": self.agy_bridge.status() if self.agy_bridge is not None else None,
             "hermes_configured": primary_configured,
             "hermes_healthy": primary_ok,
             "hermes_model": primary_model if primary_configured else "",

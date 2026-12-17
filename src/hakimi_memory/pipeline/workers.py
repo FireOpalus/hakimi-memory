@@ -17,6 +17,7 @@ from ..storage.owner_store import OwnerStore
 from .archiver import EpisodeArchiver
 from .embedder import EmbeddingService
 from .fact_extractor import FactExtractor
+from .session_compressor import SessionCompressor
 
 log = logging.getLogger("hakimi_memory.workers")
 
@@ -34,6 +35,7 @@ class BackgroundSupervisor:
         exporter: MemoryExporter,
         *,
         agy: AgyIndex | None = None,
+        session_compressor: SessionCompressor | None = None,
     ) -> None:
         self.s = settings
         self.owner = owner_store
@@ -42,6 +44,7 @@ class BackgroundSupervisor:
         self.fact_extractor = fact_extractor
         self.exporter = exporter
         self.agy = agy
+        self.session_compressor = session_compressor
         self._tasks: list[asyncio.Task[None]] = []
         self._stop = asyncio.Event()
         self._embed_wakeup = asyncio.Event()
@@ -70,6 +73,12 @@ class BackgroundSupervisor:
             asyncio.create_task(self._archive_loop(), name="hakimi-mem-archive"),
             asyncio.create_task(self._export_backup_loop(), name="hakimi-mem-export"),
         ]
+        if self.session_compressor is not None:
+            self._tasks.append(
+                asyncio.create_task(
+                    self._session_compress_loop(), name="hakimi-mem-session-compress"
+                )
+            )
 
     async def stop(self) -> None:
         self._stop.set()
@@ -89,6 +98,59 @@ class BackgroundSupervisor:
             [job.text for job in jobs], task_type="RETRIEVAL_DOCUMENT"
         )
         return self.owner.apply_backfill(jobs, blobs)
+
+    async def run_session_backfill_pass(self, *, limit: int = 32) -> int:
+        if self.session_compressor is None:
+            return 0
+        jobs = self.session_compressor.sessions.list_backfill_chronicles(limit=limit)
+        if not jobs:
+            return 0
+        # STRICT ZONE ISOLATION: Zone 1 session texts MUST NEVER populate Zone 2 owner cache.
+        blobs = await self.embedder.embed_texts(
+            [job["text"] for job in jobs],
+            task_type="RETRIEVAL_DOCUMENT",
+            use_owner_cache=False,
+        )
+        updates = [(job["scope"], job["cid"], blob) for job, blob in zip(jobs, blobs, strict=True)]
+        return self.session_compressor.sessions.apply_backfill_chronicles(updates)
+
+    async def run_session_compress_pass(self, *, max_scopes: int = 4) -> int:
+        if self.session_compressor is None:
+            return 0
+        due_scopes = self.session_compressor.sessions.list_due_pending_scopes(limit=max_scopes)
+        processed = 0
+        for scope in due_scopes:
+            if self._stop.is_set():
+                break
+            try:
+                res = await self.session_compressor.compress_scope(scope, max_batches=1)
+                if res.get("status") == "compressed":
+                    processed += int(res.get("batches_processed", 1))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug(
+                    "event=session_compress_sweep_error scope=%s exc=%s",
+                    scope,
+                    type(exc).__name__,
+                )
+        return processed
+
+    async def _session_compress_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self.run_session_compress_pass()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("event=session_compress_loop_error exc=%s", type(exc).__name__)
+            try:
+                await asyncio.wait_for(
+                    self._stop.wait(), timeout=self.s.session_compress_poll_seconds
+                )
+                return
+            except TimeoutError:
+                pass
 
     async def _embed_loop(self) -> None:
         while not self._stop.is_set():

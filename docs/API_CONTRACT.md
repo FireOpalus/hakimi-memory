@@ -190,7 +190,8 @@ For `session` tokens, returns ONLY `{status, principal, zone, server_time_utc}` 
     "archive_queue_depth": 0,
     "summarizer_backend": "hermes:gemini-4-neon",
     "zone1_backend": "hermes:gemini-4-neon",
-    "fallback_backend": "vertex:gemini-4-hydrogen",
+    "fallback_backend": "agy_cli:gemini-4-neon-xhigh",
+    "zone1_fallback_backend": "agy_cli:gemini-4-neon-xhigh -> vertex:gemini-4-neon",
     "hermes_healthy": true,
     "zone1_isolated_healthy": true,
     "last_export_at": "2026-12-07T07:00:00Z",
@@ -342,9 +343,13 @@ If `dedupe_key` already exists, **returns HTTP 200** with `recorded: false, dupl
 
 The response contains an opaque `conversation_key`, `order` (`steps`, `time` or `unassigned`), chronological `items` with full event objects, the zero-based `anchor_index` and nullable `previous_event_id` and `next_event_id` just outside the page. Use `next_event_id` as the next anchor with `before=0`, or `previous_event_id` with `after=0` to go back. Both directions stop at the first unresolved link or excluded turn. An unassigned anchor returns only itself and a null key. A missing or excluded anchor returns 404.
 
+A verified chain of AGY replies to a single user step occupies one turn. When multiple versions are visible, `latest_reply_id` and `earlier_reply_ids` identify them, with earlier replies in oldest-first order. A request for an earlier reply returns that exact event at `anchor_index`. Adjacent turns use their latest replies. If the latest reply is excluded by the time range, an earlier anchor stays isolated. An optional `archive_only: true` means the order describes saved user steps. Intervening dialogue can be missing.
+
 #### Reviewing a whole conversation
 
 `POST /v1/events/{event_id}/conversation-review` takes no body. Only request this when the user wants a whole conversation reviewed. The owner model receives masked, segmented dialogue from the entire identified private conversation, including active and archived events. Uncertain boundaries are marked. The review does not inherit a search window. It writes no facts, episodes or event state.
+
+For a verified multi-reply turn, the review uses the latest reply. Separate backup segments of one conversation are reviewed with boundaries intact.
 
 After 8 seconds a pending request can return HTTP 200 and `{"status":"processing","event_id":"mem_…","poll_after_seconds":5,"persisted":false}`. Repeat the same request with the same event ID to join the running task. On `status="ready"` the response includes `conversation_key`, `turn_count`, `break_count`, `model_calls`, `overview`, `overview_evidence_ids`, `bullets`, `structured_bullets`, `tags` and `persisted=false`. Each structured bullet cites original event IDs. The service releases a result on delivery or five minutes after completion if nobody collects it. A restart clears pending reviews. Repeating a completed request can start another model call. Unknown or unassigned anchors return 404 and a failed or unverifiable review returns 502.
 
@@ -417,7 +422,8 @@ Non-destructive annotation on an immutable Layer 0 event.
 
 - `GET /v1/episodes` (query: `month` e.g. `2026-12`, `tag`, `limit=50`, `offset=0`) → `{items: [...], total}`
 - `GET /v1/episodes/{episode_id}` (query: `include_events=false`) → `{id, batch_id, period, start_ts, end_ts, tags, overview, bullets, structured_bullets, mode, model_meta, evidence_event_ids, evidence_events?}`
-- `POST /v1/episodes/archive-now` accepts `{"force":false}`. It processes a single [contiguous batch](AGY_CONTEXT.md#按会话归档) and extracts facts directly from original turns. The default configuration skips saved summaries even when forced. By default 40 active events trigger selection, the newest 20 stay active and the oldest eligible event selects a single source and conversation. Up to 20 turns form one batch. An unidentified event is processed alone. `force=true` skips the threshold and reserve.
+- `POST /v1/episodes/archive-now` accepts `{"force":false}`. It processes a single [contiguous batch](AGY_CONTEXT.md#按会话归档) and extracts facts directly from original turns. The default configuration skips saved summaries even when forced. By default 40 active turns trigger selection, the newest 20 stay active and the oldest eligible turn selects a single source and conversation. Up to 20 turns form one batch. An unidentified event is processed alone. `force=true` skips the threshold and reserve.
+- A verified revision chain uses one turn for selection and extraction. `event_count` counts all events marked processed, including optional `earlier_reply_count` events with `reply_…` batch IDs. The latter remain individually readable. Processing a delayed earlier reply whose successor was already processed can finish without a model call.
 - The response separates `archived` (raw batch committed) from `summary_created`. It includes `active_event_count` and `facts_extracted`. A successful batch also returns `batch_id` and `event_count`. Failed or skipped selection can report `reason` as `below_threshold`, `no_active_events`, `batch_changed` or `raw_extraction_failed`. A saved summary adds `episode` and `provider_used`. A `summary_error` leaves committed facts and event state intact.
 - `archive_state="archived"` records completed processing. Keep `batch_id` for provenance. Neither field guarantees a saved summary. A fact with `source="events:raw_…"` came from raw extraction. A migrated `events:legacy_…` fact was originally generated through a saved summary. Both expose direct `evidence_event_ids`. A source suffix is opaque and cannot be used to read turns.
 - `HAKIMI_CONVERSATION_SUMMARY_TURNS=0` is the default. Existing rows remain readable through the legacy GET routes until [explicit migration](RAW_HISTORY.md#停用情景归档). A positive threshold opts into the legacy retrieval and graph views, periodic `long_conversation` summaries over uncovered contiguous turns and saved `manual` summaries after manual processing. The independent [on-demand review](#reading-original-turns) stays available in either mode.
@@ -462,6 +468,8 @@ For facts inferred from dialogue, the [resolver](../src/hakimi_memory/entities.p
 ### 3.7 Layer 3 — Unified 4-Way Hybrid Recall & Reverse Resonance
 
 Send `layers=["events"]` to search original dialogue across archive states. A hit with a confirmed conversation has `conversation_context` with `id`, `order` and arrays `before` and `after`. Each contains up to two ordered neighbors with `id`, Unix `created_at` and credential-masked `user` and `assistant` excerpts (140 and 220 characters). These excerpts explain the match. They do not add citations or require AGY passage indexing. The window stops at any uncertain link or excluded turn. Read the [full turns](#reading-original-turns) before quoting.
+
+Earlier reply hits retain their own citations. If the latest reply passes all filters, `conversation_context.latest_reply_id` identifies it. `conversation_context.archive_only` marks links based on the order of surviving archived inputs.
 
 When facts are eligible, `related_facts` gives up to three of the most recently updated facts directly citing the hit. Each entry has `id`, `topic`, `text` (up to 240 characters) and `entities`. A search restricted to events excludes these facts.
 
@@ -584,8 +592,9 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
 `session` tokens MUST NEVER touch `owner.sqlite3` or `world.sqlite3`.
 
 - `POST /v1/sessions/{scope}/prefetch`
-  - Request: `{query: "", user_id: str, bot_id?: "", related_user_ids?: [], recall?: bool, allow_dual_profile?: bool, query_vector_b64?: str, limit?: 3}`
-  - Response `200`: `{enabled: bool, speaker_profile: {slot: text}, mentioned_profiles?: {uid: {slot: text}}, chronicle_recall: [text, ...]}`
+  - Request: `{query: "", user_id: str, bot_id?: "", related_user_ids?: [], recall?: bool, allow_dual_profile?: bool, query_vector_b64?: str, limit?: 3, raw_limit?: int}`
+  - Uses per-scope bounded in-memory `:memory:` CJK FTS5 + `float16` NumPy snapshots (zero disk plaintext) with stopword filtering. When `recall=true`, also queries current-epoch `cold_history_slices` via FTS5 for up to `raw_limit` (default `HAKIMI_SESSION_RAW_RECALL_SLOTS=2`) compact, secret-redacted raw excerpts (`raw_recall`).
+  - Response `200`: `{enabled: bool, speaker_profile: {slot: text}, mentioned_profiles?: {uid: {slot: text}}, chronicle_recall: [text, ...], raw_recall: [text, ...]}`
 - `POST /v1/sessions/{scope}/probe-resonance`
   - Request: `{query_text: str, query_vector_b64?: str, limit?: 2, now?: float}`
   - Response `200`: `{items: [{id, source: "dual_memory", topic, text, score, entities}]}`
@@ -599,9 +608,9 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
   - For both `/slices` and `/compress` with messages, omission means epoch 0. After a clear, send the current `epoch` from `/clear` or `/stats`. Stale and future epochs return `409 session_changed`. Discard retries from the previous epoch.
   - Response `200`: `{slice_id: str, status: "pending"|"covered"|"existing", duplicate: bool}`
 - `POST /v1/sessions/{scope}/compress`
-  - Request: `{force?: false, retry_failed?: false, epoch?: int, messages?: [...]}`
-  - If supplied, `messages` are appended first. With `retry_failed`, only `failed` slices are requeued. Extraction uses the `zone="session"` route from §8 and commits verified `profiles` and `chronicles`. The route uses the isolated Hermes profile when configured and goes directly to Vertex otherwise.
-  - Response `200`: `{status: "compressed"|"not_due"|"queued"|"failed"|"provider_backoff", compressed_messages: int, profiles_written: int, chronicles_written: int, requeued_failed: int}`
+  - Request: `{force?: false, retry_failed?: false, include_unconfirmed?: false, max_batches?: 1, epoch?: int, messages?: [...]}`
+  - If supplied, `messages` are appended first. With `retry_failed`, `failed` slices are requeued (and `unconfirmed` slices when `include_unconfirmed=true`). Claims bounded batches (`<=60` msgs / `<=18,000` chars), splits large batches into `<=40` msg / `<=12,000` char secret-masked chunks with `known_profiles`, `known_chronicles`, and up to 3 read-only `previous_context` messages, and routes strictly through `zone="session"` from §8. Transient provider errors defer with exponential backoff (`provider_backoff`) and are auto-retried by the background worker rather than failing permanently on first error.
+  - Response `200`: `{status: "compressed"|"not_due"|"queued"|"failed"|"provider_backoff", compressed_messages: int, profiles_written: int, chronicles_written: int, requeued_failed: int, batches_processed: int, remaining_pending: int}`
 - `GET /v1/sessions/{scope}/view`
   - Query: `query` (optional filter)
   - Response `200`: `{epoch, version, ready, enabled, entries: [...], jobs: {pending, attempted, done, failed, unconfirmed}, flex_retry, mirror_enabled, mirror}`
@@ -609,6 +618,7 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
   - Response `200`: `{enabled, epoch, version, ready, dual_entries_count, dual_chars, archive_failed_slices, archive_unconfirmed_slices, flex_retry}`
 - `PUT /v1/sessions/{scope}/entries`
   - Request: `{version: int, edits: [{id, action: "edit"|"delete"|"unlock", text?: "", expires?: 0}]}`
+  - Editing a chronicle re-embeds its text+tags into an E1 semantic vector (`use_owner_cache=False`) instead of degrading to legacy 192-dim hash.
   - Returns `200` `{status: "saved", version: new_version}`, or `409` `session_changed` on version mismatch.
 - `POST /v1/sessions/{scope}/enable`
   - Request: `{enabled: bool}` → `200` `{enabled: bool}`
@@ -616,7 +626,7 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
   - Request: `{epoch?: int}` — resets session entries/slices/jobs and bumps `epoch` (`>= requested epoch`).
   - Response `200`: `{status: "reset", epoch: int, version: int}`
 - `POST /v1/sessions/{scope}/prune`
-  - Request: `{cold_slice_days?: 60, soft_delete_days?: 30, locked_tombstone_days?: 90, now?: float}`
+  - Request: `{cold_slice_days?: null, soft_delete_days?: 30, locked_tombstone_days?: 90, now?: float}` (`cold_slice_days` defaults to `HAKIMI_SESSION_COLD_SLICE_RETENTION_DAYS=0`, preserving cold slices for raw recall & evidence traceability unless a positive retention window is explicitly supplied).
   - Response `200`: `{cold_history_slices: int, member_profiles: int, chronicle_events: int}`
 
 ---
@@ -737,13 +747,16 @@ All server-side summarization routes through `pipeline/llm_router.py` with **str
 
 - **Zone 2 session grouping and fact extraction** (`archiver.py` and `fact_extractor.py`)
   1. **Priority 1 — Local DX4600 Hermes isolated profile** uses `POST /p/memory-isolated/v1/chat/completions` with `provider="google-ai-ultra"`, `model="gemini-4-neon"`, `model_options={"reasoning_effort": "xhigh"}`, `stream=false`, an ephemeral `X-Hermes-Session-Key: memory-bg:<job_id>` and `trust_env=False`. It requests a JSON object and includes the schema in the system prompt. It rejects tool calls and attempts `DELETE /api/sessions/{X-Hermes-Session-Id}` after a response. The router skips Hermes when unconfigured or in cooldown.
-  2. **Priority 2 — Vertex AI `gemini-4-hydrogen`** (`store=False`, zero tools, Flex with Standard fallback, routed via `HAKIMI_MEMORY_PROXY_URL` / `HTTPS_PROXY`).
+  2. **Priority 2** is selected by `HAKIMI_OWNER_LLM_FALLBACK`. The default `vertex` preserves the existing Vertex route. DX4600 uses [`agy_cli`](../clients/agy_cli/README.md) for owner jobs, including on-demand reviews. Each call opens a fresh mutually authenticated connection to the paired Mac. The worker runs one tool-disabled AGY CLI task with `gemini-4-neon-xhigh` and exits. Unavailable workers, invalid replies and timeouts fail the call without forwarding owner content to Vertex. Failed background extraction keeps its source events active. Interactive callers can retry their request.
   3. [The router](../src/hakimi_memory/pipeline/llm_router.py) falls back on provider errors, timeouts, rejected tool calls or failure to parse a JSON object. Evidence validation happens after routing. The [direct extractor](../src/hakimi_memory/pipeline/fact_extractor.py) masks configured secrets and recognized credential patterns before splitting dialogue into parts of up to 20 turns or 32,000 body characters. Up to two preceding excerpts can resolve references. Each fact must cite at least one current turn and can cite preceding turns supplied in that request. Unknown and context-only citations fail the batch. An empty fact list is valid.
   4. [Batch commit](../src/hakimi_memory/storage/archive_plan.py) rechecks activity and continuity before publishing facts, entity links and event state in one transaction. Failed extraction leaves the batch active. With a positive summary threshold, saved summaries run separately after commit. Only explicitly checkpointed pre-upgrade jobs resume through the legacy path. Historical episodes otherwise remain unchanged.
 
 - **Zone 1 (`session_compressor.py`, untrusted group chats)**:
   - **NEVER routes through Owner-privileged default Hermes Agent** (prevents prompt injection from untrusted QQ/TG group messages from invoking Zone 2 MCP tools or exfiltrating `USER.md`).
-  - Routes through the strictly tool-less, zero-MCP, zero-memory `memory-isolated` profile (`platform_toolsets.api_server: []`, dedicated profile-scoped `API_SERVER_KEY`) when `HAKIMI_HERMES_ISOLATED_MODEL` is configured (independent circuit breaker & 35s timeout), with automatic transparent failover to **Vertex AI `gemini-4-hydrogen`** (`store=False`, zero tools, zero owner context).
+  - Routes through the strictly tool-less, zero-MCP, zero-memory `memory-isolated` profile (`platform_toolsets.api_server: []`, dedicated profile-scoped `API_SERVER_KEY`) when `HAKIMI_HERMES_ISOLATED_MODEL` is configured (independent circuit breaker & 35s timeout).
+  - **Priority 2 fallback** is selected by `HAKIMI_SESSION_LLM_FALLBACK` (`vertex` | `agy_cli` | `vertex_then_agy` | `agy_then_vertex`; default `vertex`). When an `agy_cli` mode is enabled, Zone 1 reuses the strictly tool-less, zero-memory (`MEMORY_KEEPER_ARCHIVE_WORKER=1`, `toolPermission="strict"`, empty sandbox workspace) Mac AGY CLI relay (`gemini-4-neon-xhigh`) after full secret masking. The Vertex fallback uses `HAKIMI_LLM_FALLBACK_MODEL` (DX4600: `gemini-4-neon`), `HAKIMI_LLM_FALLBACK_THINKING_LEVEL` (`MINIMAL`..`XHIGH`, DX4600: `XHIGH`, automatic `max_output_tokens=65536` for `HIGH`/`XHIGH`), `HAKIMI_LLM_FALLBACK_TIMEOUT_SECONDS` (DX4600: `300`), and streaming `generate_content_stream` (`store=False`, zero tools, zero owner context) to avoid unary gateway 504 timeouts during deep thinking. On DX4600, `HAKIMI_SESSION_LLM_FALLBACK=agy_then_vertex` uses Mac `agy_cli` first when online and transparently fails over to streaming Vertex `gemini-4-neon (XHIGH)` whenever Mac is offline, busy, or times out.
+
+**Observability.** Owner and admin status expose `pipeline.fallback_backend`, `pipeline.zone1_fallback_backend` and `pipeline.agy_cli`. The authenticated Inspector overview exposes the same fields under `pipeline.llm_router` plus `llm_fallback_thinking_level`, `session_llm_fallback`, and owner/session fallback counts. `agy_cli` is null when neither `owner_llm_fallback` nor `session_llm_fallback` enables AGY CLI. In on-demand mode it reports `mode`, `busy`, `pending`, `successes`, `failures` and a sanitized `last_error`. Idle status makes no network request. Counters reset on restart. Embeddings always stay on Vertex `gemini-embedding-001`.
 
 ## 9. Inspector dialogue paths (port 12151)
 
@@ -759,14 +772,85 @@ With [AGY indexing](AGY_CONTEXT.md) enabled, `dialogue_turns` contains brief pre
 
 The Inspector loads an out-of-window original using `GET /api/explore/events/{event_id}`. This read leaves graph membership and stored events unchanged.
 
+### Optional topic layout
+
+The default request omits `topic_map`. Pass `include_topics=true` to add it to the same graph. This flag works independently of `compact_events` and the six size controls.
+
+| Field in `topic_map` | Meaning |
+| --- | --- |
+| `version` | Integer schema version, currently 1. |
+| `group_count` | Number of private topics fitted in this response, from 0 to 10. Zero means the view should fall back to the original layout. |
+| `secondary_ratio` | An original turn qualifies for a second topic when its score reaches this fraction of a positive first score. Currently 0.55. |
+| `by_node` | Maps loaded Zone 2 graph node IDs to ordered, distinct integer group indices in `[0, group_count)`. The first is the home group. Unassigned nodes and Zone 1 sessions have no entry. |
+
+Indices are local to the response. Each node still has one ID and contributes once to `counts`. Facts have at most one assignment. Turns and conversations can have two. Entity hubs can occur in all topics supported by their linked facts. The client derives display names from eligible fact tags and entities and shows group sessions separately.
+
+Only compatible vectors of active Zone 2 facts in the loaded window train the centers. A turn can borrow scores directly across a loaded `next_turn` link. Missing turns, version edges and unconfirmed breaks cannot bridge the gap. Existing references can place nodes without a usable vector. These display hints add no graph edges or stored associations. They expose no raw vectors or extra dialogue text and require no provider requests.
+
 ### Original conversation paths
 
 The `conversations` array groups loaded Zone 2 turns independently of AGY passage indexing or episode membership. Each entry includes an opaque `id`, `source_badge`, `order` (`steps` or `time`) and `turns`. Each turn includes `id`, Unix `created_at`, optional `step` and `linked`, which indicates a confirmed link from the preceding visible turn. Active and archived events share the same path. Source clients stay separate. Unassigned events remain available individually.
 
 Each group has a `kind="conversation"` node. A `conversation_start` edge joins it to the start of each visible run. A directed `next_turn` edge joins adjacent turns within a run. No extra limit applies to conversation nodes. A `max_events` window can remove members but cannot connect across an omitted turn. Raw conversation IDs are absent from this index. Independent Zone 1 session nodes remain separate.
 
+For a verified multi-reply turn, `earlier_replies` lists visible versions with `id`, `created_at` and `reply_step`. A `reply_version` edge connects each one to the displayed answer. All replies retain their own evidence nodes. When only an earlier answer is in range, `partial` marks that turn and links stop on both sides. `segment_start` marks an independent backup segment within the same session. `archive_only` marks a saved input whose exact assistant step is unknown. Adjacent saved inputs carry `meta.archived=true` on their `next_turn` edge.
+
 ### Episode conversation paths
 
 With saved summaries disabled, `episode_threads` is empty, episode nodes and edges are absent and `max_episodes` cannot re-enable them. With legacy summaries enabled, `episode_threads` works independently of AGY semantic indexing. Each item has an opaque keyed `id`, `source_badge`, `order` (`steps` or `time`) and `segments`. Each segment carries `episode_id`, `turns` (raw event `id`, Unix `created_at`, optional `step`) and the incoming `relation` (`null`, `ordered`, `shared` or `outside`). A single episode may occur in more than one conversation or in multiple non-contiguous segments. The array carries no dialogue text or raw conversation identifiers. Single-episode sessions are available from their episode inspector.
 
 Only adjacent visible segments produce `episode_thread` edges. A directed edge indicates verified relative step order. An undirected edge indicates shared identity with uncertain order. Each `meta.threads` object maps thread IDs to Unix visibility times for the corresponding transition. Multiple sessions can share a link. A pair may have both types through different sessions. An explicit `max_episodes` limit hides omitted segments without joining across a gap. `max_events` limits rendered evidence nodes independently. The timeline filters each individual turn and each edge membership. These paths are derived from private Zone 2 evidence and do not add retrieval neighbors or expose group session content.
+
+---
+
+## 10. Zone V2 — Per-Workspace Isolated Endpoints (`/v1/workspaces/*`)
+
+Physically backed ONLY by `data/workspaces/<sha256(workspace_id)>.sqlite3` (`0o700` dir, `0o600` DB files, symlink rejection, WAL + `BEGIN IMMEDIATE` writes, `BEGIN` snapshot reads). Workspace operations NEVER open `owner.sqlite3`, `world.sqlite3`, or `sessions/*.sqlite3`, NEVER touch Zone 2 embedding caches (`use_owner_cache=False`), and NEVER route through Owner LLM / Hermes / AGY paths.
+
+### 10.1 Canonical Workspace IDs & Deny-by-Default Authorization
+
+- **Fixed paths only**: repository paths NEVER appear in URL paths or query strings. Pass the workspace ID exclusively in a single `X-Hakimi-Workspace` request header.
+  - Missing or duplicate `X-Hakimi-Workspace` headers return `422 invalid_workspace_id`.
+  - Supplying `workspace_id` or `workspace` in query parameters returns `422 workspace_conflict`.
+  - Supplying unknown fields (including `workspace_id` / `workspace`) in JSON request bodies returns `422 validation_error` (`extra="forbid"`).
+- **Platform-aware case canonicalization**:
+  - For `host/path` workspace IDs, the host is lowercased; the repository path is lowercased ONLY for canonically case-insensitive hosts (`github.com`, `bitbucket.org`).
+  - All other git hosts (e.g. self-hosted GitLab/Gitea/custom SSH hosts) and `local:<name>:<hash>` IDs preserve exact path case so distinct repositories never collapse into a single permission domain.
+- **Strict 4-part AAD binding**: every Vault-encrypted blob binds `(zone, workspace_hash, table, record_id)`:
+  - `workspace:<sha256>:workspace_meta:singleton`
+  - `workspace:<sha256>:workspace_entries:payload:<entry_id>`
+  - `workspace:<sha256>:workspace_entries:vector:<entry_id>`
+- **Deny-by-default `zone="workspace"` tokens**:
+  - Configured via `HAKIMI_MEMORY_TOKENS_JSON` (requires non-empty `allowed_scopes` list of valid canonical workspace IDs; wildcard `"*"` is rejected at load time) or `HAKIMI_TOKEN_WORKSPACE` + `HAKIMI_WORKSPACE_ALLOWED_IDS` (empty allowlist denies ALL workspaces; `"*"` is rejected).
+  - `workspace` tokens are authorized ONLY on `/v1/workspaces/*` (excluding `/v1/workspaces/list`) for explicitly allowed workspace IDs, and receive `403 zone_forbidden` on all Zone 2 Owner, Zone 0 World, Zone 1 Session, `/v1/status`, `/v1/admin/*`, and `/mcp` endpoints (and `401` on Inspector port 12151).
+  - Authorization runs strictly BEFORE opening or creating any workspace DB file or invoking the embedder (`403 workspace_forbidden` leaves zero files on disk).
+
+### 10.2 Endpoints
+
+- `POST /v1/workspaces/entries` (`zone in {"workspace", "owner", "admin"}` + `X-Hakimi-Workspace`)
+  - Request (`extra="forbid"`): `{kind: "dialogue"|"decision"|"handoff"|"review"|"architecture"|"pitfall"|"status"|"note", harness: str, summary: str, body?: "", files?: [], commit_sha?: "", tags?: [], conversation_id?: "", refs?: [], dedupe_key?: str, embedding_b64?: str, meta?: {}, now?: float}`
+  - Redacts credentials (PEM keys, provider tokens, URL credentials, `CREDENTIAL_RE`, and configured secrets) BEFORE embedding (`use_owner_cache=False`), hashing (`content_sha256`), and Vault encryption.
+  - Idempotent on `dedupe_key`.
+  - Response `200`: `{recorded: bool, duplicate: bool, entry: WorkspaceEntry}`
+- `GET /v1/workspaces/entries` (`zone in {"workspace", "owner", "admin"}` + `X-Hakimi-Workspace`)
+  - Query: `after_seq` (`>= 0`, default `0`; `after_seq == 0` returns newest-first, `after_seq > 0` returns ascending incremental polling batches), `kind?`, `harness?`, `include_superseded` (default `false`), `limit` (`1..200`, default `30`).
+  - Side-effect-free on nonexistent workspaces (returns `{workspace_id, cursor: 0, items: []}` without creating a DB file).
+  - Response `200`: `{workspace_id: str, cursor: int, items: [WorkspaceEntry, ...]}`
+- `GET /v1/workspaces/brief` (`zone in {"workspace", "owner", "admin"}` + `X-Hakimi-Workspace`)
+  - Query: `limit_decisions` (`0..50`, default `8`), `limit_recent` (`0..50`, default `8`).
+  - Response `200`: `{workspace_id, cursor, stats: {total_entries, active_entries, superseded_entries, by_kind, by_harness}, active_decisions, recent_handoffs, recent_entries}`
+- `POST /v1/workspaces/recall` (`zone in {"workspace", "owner", "admin"}` + `X-Hakimi-Workspace`)
+  - Request (`extra="forbid"`): `{query?: "", query_vector_b64?: str, kinds?: [...], harness?: str, include_superseded?: false, limit?: 10, now?: float}`
+  - Hybrid semantic/legacy vector + lexical + recency scoring strictly within this single workspace DB (`use_owner_cache=False`).
+  - Response `200`: `{workspace_id, cursor, items: [{...WorkspaceEntry, score: float}, ...]}`
+- `POST /v1/workspaces/entries/{entry_id}/supersede` (`zone in {"workspace", "owner", "admin"}` + `X-Hakimi-Workspace`)
+  - Request (`extra="forbid"`): `{superseded_by: str, harness?: "", now?: float}`
+  - Returns `404 entry_not_found` if missing, `409 already_superseded` if superseded by a different target, idempotent `200` if already superseded by the same target.
+  - Response `200`: `{superseded: true, already_superseded: bool, entry: WorkspaceEntry}`
+- `GET /v1/workspaces/list` (`zone in {"owner", "admin"}` ONLY — `workspace` tokens ALWAYS receive `403 zone_forbidden`)
+  - Response `200`: `{workspaces: [{workspace_id, workspace_hash, cursor, entry_count, active_entry_count, created_at, updated_at}, ...]}`
+
+### 10.3 Encrypted Backups
+
+- `MemoryExporter` snapshots `workspaces/*.sqlite3` alongside `owner.sqlite3`, `world.sqlite3`, and `sessions/*.sqlite3` inside admin/owner encrypted backups (`POST /v1/admin/backup`).
+- `MemoryExporter.restore_encrypted_backup(...)` verifies every SQLite member via `PRAGMA integrity_check`, enforces `0o700`/`0o600` and symlink refusal, and remains backward-compatible with legacy pre-V2 backups that contain no `workspaces/` directory.

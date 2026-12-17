@@ -12,6 +12,14 @@ Hakimi Memory 是运行在 DX4600 上的记忆服务。Antigravity（AGY，Mac �
 2. **按文件分工**。一个模型实现，另一个复现问题、检查边界并验证结果。并行改代码时，共用文件由一方整合。发现同一段已有新改动，先读差异再合并，保留已有工作。
 3. 用[交接模板](docs/HANDOFF.md#交接模板)**留下证据**。区分本地测试、隔离测试和生产验证。只记录必要的汇总，不贴私聊、令牌、密钥或完整日志。
 
+同一工作区内，Codex 和 Antigravity 使用 [`temp-workspace`](clients/workspace_bus/README.md) 显式发送精简卡片，按路径领取租约。双方都不自动同步聊天原文。
+
+- 开工先用 `temp-workspace brief` 查看近期卡片和活跃租约。修改前用 `claim` 认领涉及的路径，妥善保存返回的租约 ID 和令牌。遇到冲突先协调分工。
+- 交接时用 `post` 发一张短卡，写清结论、文件和验证结果。长任务按需 `renew`，收工用 `release` 释放自己的租约。令牌不写入卡片。
+- 只将值得长期保留的决策、架构约定和踩坑经验按需同步到 DX4600。先用 `promote --dry-run` 核对候选，再按类型 `promote`。后续用 `pull --query` 检索。
+
+需要子代理独立核对资料时，优先用本机 [`$agy-subagent`](skills/agy-subagent/SKILL.md)。主代理先选取允许共享的最少材料，收到结果后自行复核证据。此技能与记忆服务的后台生成分别运行。
+
 ```bash
 git rev-parse --show-toplevel
 git status --short --branch
@@ -34,7 +42,7 @@ git diff --cached --stat
 | --- | --- | --- |
 | AGY 对话有没有入库 | [Mac 客户端](clients/mac_cli/README.md) · [Cloud 客户端](clients/antigravity_cloud/README.md) · [原话存储](src/hakimi_memory/storage/owner_events.py) | 逐字稿 SHA-256、时间、去重和离线重放 |
 | 长回复和“继续吧”能否找回 | [全文切分](src/hakimi_memory/passages.py) · [上下文](src/hakimi_memory/agy_context.py) · [索引](src/hakimi_memory/storage/agy_index.py) · [检索](src/hakimi_memory/retrieval.py) | 同来源、同会话、步骤顺序和时间过滤 |
-| 如何从原话顺着会话读 | [识别会话与相邻轮次](src/hakimi_memory/storage/conversations.py) · [星图阅读器](src/hakimi_memory/inspector_ui/conversations.js) · [测试](tests/test_raw_conversations.py) | 活跃与历史原话共用一个会话。步骤冲突、筛选缺口和改答会断开 |
+| 如何从原话顺着会话读 | [识别会话与相邻轮次](src/hakimi_memory/storage/conversations.py) · [星图阅读器](src/hakimi_memory/inspector_ui/conversations.js) · [核对旧备份](docs/AGY_CONTEXT.md#从旧版-agy-备份补回会话位置) | 同一问题的多次回复可在一轮内切换。分支冲突、独立备份片段和筛选缺口会断开 |
 | 如何回顾长会话 | [原话窗口](src/hakimi_memory/storage/conversations.py) · [分段与回顾](src/hakimi_memory/pipeline/review.py) · [停用情景归档](docs/RAW_HISTORY.md#停用情景归档) | 以任意一轮为锚点，按需总结整场会话。回顾不写入记忆库 |
 | 新原话怎样变成事实 | [任务调度](src/hakimi_memory/pipeline/workers.py) · [原话分段](src/hakimi_memory/pipeline/raw_dialogue.py) · [批次提交](src/hakimi_memory/storage/archive_plan.py) | 每条事实要引用当前片段。提交前复核会话顺序，失败时整批保留待处理 |
 | 为什么实体或连线缺失 | [批次处理](src/hakimi_memory/pipeline/archiver.py) · [事实抽取](src/hakimi_memory/pipeline/fact_extractor.py) · [实体识别](src/hakimi_memory/entities.py) · [存储](src/hakimi_memory/storage/owner_knowledge.py) | 对照 `entity_origins` 的证据、`entities` 和 `fact_entities` |
@@ -51,6 +59,12 @@ git diff --cached --stat
 打开「对话链 → 原话会话」，按预览、日期或来源筛选。点击某一轮看完整问答。长会话每页 16 轮，选「全链」查看整场连线。点原话节点也可以用「上一轮」「下一轮」浏览，或用「查看会话」回到它在会话中的位置。分段虚线从会话节点指向片段开头。前后关系未确认时，阅读器会标出断点。
 
 「短句跟进」保留“继续吧”与先前任务的关联。会话连线直接由原话生成，旧归档入口默认隐藏。新旧原话的会话识别规则见[会话维护指南](docs/AGY_CONTEXT.md#按会话归档)。
+
+**按话题浏览**
+
+在搜索框下方选「话题」，或在 Inspector 地址后加 `/?layout=topics#/`。首次进入默认显示「星轨」，浏览器会记住之后的选择。悬停话题名可以看跨组引用，点名称或用下拉框展开。关闭节点详情后按 Esc 回到全部话题。两种布局分别保留手动固定的位置。
+
+总图中每个节点只出现一次，展开某个话题时也能找到与它相关的共享节点。选中原话仍可沿真实对话链查看前后轮次、同轮的不同回复和跨组证据。群聊单列，缺少依据的内容放在「未归类」。分组只用当前窗口已有的私人向量与关联，不写回记忆，不额外调用模型。详见[分组规则与隔离试验](docs/TOPIC_MAP_TRIAL.md)。
 
 **让模型查原话**
 
@@ -85,6 +99,8 @@ uv run --frozen python -m hakimi_memory.entity_backfill --dry-run --category tur
 需要写入时，先核对范围和可恢复的备份。保持相同筛选条件，将 `--dry-run` 换成 `--apply`，同时传入预演的 `--expect-links <additional_links>` 和 `--expect-plan <plan_sha256>`。数量或候选记录变化时整个事务回滚。工具只追加加密标签、来源和实体索引，更新检索游标。重复执行不会增加热度。没有事实的历史归档需要另行处理。
 
 ## 权限与运行边界
+
+DX4600 私人区先用 Hermes，失败时[按需唤醒 Mac 上的 AGY CLI](clients/agy_cli/README.md)。Mac 离线时后台抽取保留原话等重试。群聊使用隔离 Hermes，备用仍为 Vertex。向量计算继续使用 `gemini-embedding-001`。新安装默认沿用原来的 Vertex 备用，须单独配置 Mac 配对。
 
 | 权限区 | 相对数据目录的 SQLite 文件 | 数据和访问范围 |
 | --- | --- | --- |

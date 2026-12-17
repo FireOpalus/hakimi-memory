@@ -13,7 +13,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .api import mcp_server, routes_admin, routes_owner, routes_sessions, routes_world
+from .api import (
+    mcp_server,
+    routes_admin,
+    routes_owner,
+    routes_sessions,
+    routes_workspaces,
+    routes_world,
+)
 from .auth import ApiError, TokenRegistry, new_request_id
 from .config import Settings
 from .exporter import MemoryExporter
@@ -27,6 +34,8 @@ from .retrieval import HybridRetriever
 from .storage.agy_index import AgyIndex
 from .storage.owner_store import OwnerStore
 from .storage.session_store import SessionStoreManager
+from .storage.sqlite_util import check_not_symlink
+from .storage.workspace_store import WorkspaceStoreManager
 from .storage.world_store import WorldStore
 from .vault import Vault
 
@@ -58,6 +67,7 @@ class MemoryService:
         self.owner = OwnerStore(settings, self.vault)
         self.world = WorldStore(settings, self.vault)
         self.sessions = SessionStoreManager(settings, self.vault)
+        self.workspaces = WorkspaceStoreManager(settings, self.vault)
         self.embedder = embedder if embedder is not None else EmbeddingService(settings, self.owner)
         self.llm_router = llm_router if llm_router is not None else LLMRouter(settings)
         self.agy = AgyIndex(self.owner) if settings.agy_index_enabled else None
@@ -77,12 +87,19 @@ class MemoryService:
             self.fact_extractor,
             self.exporter,
             agy=self.agy,
+            session_compressor=self.session_compressor,
         )
 
     def initialize(self) -> None:
         self.owner.initialize()
         self.world.initialize()
         self.s.sessions_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        check_not_symlink(self.s.workspaces_dir, root=self.s.memory_data_dir)
+        self.s.workspaces_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            self.s.workspaces_dir.chmod(0o700)
+        except OSError:
+            pass
 
     async def start(self) -> None:
         self.initialize()
@@ -209,5 +226,6 @@ def create_app(
     app.include_router(routes_owner.router)
     app.include_router(routes_world.router)
     app.include_router(routes_sessions.router)
+    app.include_router(routes_workspaces.router)
     app.include_router(mcp_server.router)
     return app

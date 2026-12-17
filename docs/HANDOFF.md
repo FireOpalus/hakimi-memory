@@ -2,6 +2,80 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-17 14:24 DX4600 上线 Zone 1 `agy_then_vertex` 与流式 Vertex `gemini-4-neon (XHIGH)`
+
+**发布范围**　在 `zone1-align-20261217`（`caaffc94e3c4`）基础上仅更新 2 个运行文件（`src/hakimi_memory/config.py`、`src/hakimi_memory/pipeline/llm_router.py`），**未带入本地未提交的 `storage/archive_plan.py` 改动**。仅重建 `hakimi-memory` 容器，不触碰其余容器及数据库结构。
+
+**核心变更**
+- **Zone 1 支持 `agy_cli` 复用与组合策略**：新增 `HAKIMI_SESSION_LLM_FALLBACK`（`vertex` | `agy_cli` | `vertex_then_agy` | `agy_then_vertex`，默认 `vertex`）。DX4600 配置为 `agy_then_vertex`：在隔离 Hermes 熔断时优先通过脱敏后的 Mac `agy_cli`（`gemini-4-neon-xhigh`，`toolPermission="strict"` + `MEMORY_KEEPER_ARCHIVE_WORKER=1`，无工具无记忆，零 Vertex 计费）补压；当 Mac 离线、排队超时或出错时自动无缝切回 Vertex。
+- **Vertex 升级 `gemini-4-neon` + `XHIGH` 流式调用**：新增 `HAKIMI_LLM_FALLBACK_THINKING_LEVEL`（默认 `LOW`，DX4600 设为 `XHIGH` 并自动放宽 `max_output_tokens=65536`）与 `HAKIMI_LLM_FALLBACK_TIMEOUT_SECONDS`（默认 `180`，DX4600 设为 `300`）。`VertexGeminiProvider.generate_json()` 升级为流式 `generate_content_stream`（跳过 thought-only 分片并在退出时 `aclose()`，同时兼容仅实现 unary 的单测 mock），根治了 `gemini-4-neon (XHIGH)` 深度思考触发 unary `:generateContent` 180s `504 Gateway Timeout` 的问题。
+
+**验证与补压结果**　上线镜像 `hakimi-memory:zone1-neon-stream-20261217`（ID 前缀 `94cd285621a4`，过渡镜像 `zone1-neon-agy-20261217` `33790c6af81c`）。NAS 源码、容器 `/app/src` 与 `site-packages/hakimi_memory` 三端全部 52 个 `.py` 文件 `LC_ALL=C` SHA-256 逐一匹配；`12150/v1/healthz` 与 `12151/api/healthz` 均返回 `200 ok`；离线 UID 10001 冒烟与零写库流式 Vertex 实测探针均通过（`VERTEX_STREAM_PROBE_OK 6.41s`）。生产双路径均已实战验证：Mac `agy_cli` 成功 8 次，期间 1 次排队超时（`agy_timeout`）自动切至 `gemini-4-neon:streamGenerateContent?alt=sse` 返回 `HTTP/1.1 200 OK`（零 `504`）。`POST /v1/admin/backfill`（`zone="sessions"`）返回 `updated=0`（100% E1 语义向量）。两个 QQ 群历史故障切片已全部恢复为 `failed=0 / unconfirmed=0`：`group:…1013`（`0f19e746256a6d43`）达 `done=366, covered=6, profiles=11, chronicles=222`（仅剩 3 在途 + 1 待压由后台循环收尾）；`group:…2452`（`b2f8b93720fc6a5f`）达 `done=387, covered=9, profiles=7, chronicles=56`（仅剩最后 9 片后台循环收尾）。本地 `ruff` 与 74 项定向单测全绿。
+
+**回退**　回退目录 `/volume2/docker/hakimi/memory/rollbacks/zone1-neon-stream-20261217/`，含 `prev-image-id.txt`（`33790c6af81c`）、`env-before.bak`、`llm_router.py.before` 与 `release.sha256`（前序快照 `/volume2/docker/hakimi/memory/rollbacks/zone1-neon-agy-20261217/` 与 `zone1-align-20261217/` 均保留）。
+
+## 2026-12-17 13:55 DX4600 上线 Zone 1 群聊记忆方案一对齐加固
+
+**发布范围**　严格基于 Codex 13:32 上线的话题星图基线镜像 `hakimi-memory:topics-20261217-1255`（`4b19fd4045a8`，核验 `rollbacks/topics-20261217-1255/release.sha256`），仅覆盖 8 个 Zone 1 运行文件（`app.py`、`config.py`、`api/schemas.py`、`api/routes_sessions.py`、`api/routes_admin.py`、`storage/session_store.py`、`pipeline/session_compressor.py`、`pipeline/workers.py`），**未带入本地 `storage/archive_plan.py`**。仅重建 `hakimi-memory` 容器，不触碰其余容器及数据库结构；配套 `hakimi-surf`（提交 `c6ac24259055`）已完成 `hakimi-bot` 热更（`11ab78c2492b`），透传 `raw_recall` 并对齐冷切片默认保留策略。
+
+**核心能力**
+- **Zone 1 检索与原话兜底**：每会话按 `(db_fingerprint, epoch, version, slice_count)` 懒加载 `:memory:` CJK FTS5 + `float16` NumPy 快照（零明文落盘，最多缓存 16 个会话）；`prefetch(recall=true)` 新增 `raw_recall`（默认 2 槽，支持 `raw_limit`），从 `cold_history_slices` 捞取脱敏原话摘录；`prune()` 默认保留冷切片（`HAKIMI_SESSION_COLD_SLICE_RETENTION_DAYS=0`）。
+- **压缩器加固与后台自愈**：按 `60 条 / 18 KB` 控批 + `40 条 / 12 KB` 分块并带 3 条只读 `previous_context`；送模前与入库前双向密钥脱敏；注入活跃成员 `known_profiles` 防覆写；按会话加 `asyncio.Lock` 防并发 `compression_stale`；瞬态 `LLMProviderError` 指数退避重排（默认 3 次）并由 `BackgroundSupervisor._session_compress_loop` 自动补压；修复 `PUT /{scope}/entries` 编辑编年史时向量退化与 `POST /v1/admin/backfill` 跳过 `sessions` 的问题。
+
+**验证与历史切片补提**　最终镜像 `hakimi-memory:zone1-align-20261217`，镜像 ID 前缀 `caaffc94e3c4`。切换前完成 7 库加密备份并上传 Drive（`hakimi_memory_daily_20261217_134536_508939.tar.gz.vault`，`verified=true`）。离线只读容器冒烟验证通过；NAS 源码、容器 `/app/src` 与 `site-packages/hakimi_memory` 三端 69 个运行文件 SHA-256 一致；`12150/v1/healthz`、`12151/api/healthz` 与 `hakimi-bot` `12141/healthz` 均返回 `ok`；跨区 `session` Token 调 `/v1/recall` 返回 `403`；`/v1/admin/backfill`（`zone="sessions"`）返回 `updated=0`（100% 语义向量）。两个 QQ 群历史失败/待确认切片已全部重排入队并由新分块器与后台循环持续补压（`group:…1013` 条目 `174→191`，`group:…2452` 条目 `41→44` 且剩余 73 片后台静默消化中，两群 `failed=0`、`unconfirmed=0`）。本地测试 `hakimi-memory` 47 项 + `hakimi-surf` 54 项及 `ruff` 全绿。
+
+**回退**　回退目录 `/volume2/docker/hakimi/memory/rollbacks/zone1-align-20261217/`，含 `old.id`（`4b19fd4045a8`）、`new.id`（`caaffc94e3c4`）、`source-before.sha256`、`release.sha256`、`src-at-cutover/` 与 `rollback.sh`（只回退代码与镜像，不覆盖在线数据库）；旧镜像标为 `hakimi-memory:before-zone1-align-20261217`。
+
+## 2026-12-17 13:32 DX4600 上线话题星图
+
+初次打开默认用星轨。搜索框下点「话题」，也可以直接打开[话题星图](http://100.64.0.1:12151/?layout=topics#/)或[星轨](http://100.64.0.1:12151/?layout=orbit#/)。[分组算法和对照结果](TOPIC_MAP_TRIAL.md) · [接口](API_CONTRACT.md#optional-topic-layout)。分组来自私人区已有的有效事实向量。原话可以跨话题，群聊单列，缺少依据时归入「未归类」。分类和名称只用于浏览。
+
+**发布范围**　基于实际在运行的工作区 V2 镜像 `8b140696868a`，只更新 10 个星图运行文件，含会话节点按窗口内最早可见回复确定起点的修正。`storage/archive_plan.py` 的本地修正未包含。仅替换 `hakimi-memory` 容器。工作区 V2 的 1 个工作区、私人 AGY 按需备用、群聊 Vertex 备用、向量模型、配置和 4 个关联容器保持原样。没有迁移、重新抽取或导入数据。
+
+**验证**　镜像 `hakimi-memory:topics-20261217-1255`，镜像 ID 前缀 `4b19fd4045a8`，静态资源版本 `0ba8d9674ce84595`。NAS 源码、容器源码和安装包的 69 个运行文件逐一匹配。切换前后 7 个数据库均通过加密备份校验和 SQLite 检查，58 张业务表行内容完全相同，含 2,175 条原话、384 条事实和 640 条事实引用。发布时两种布局均为 3,199 节点、3,682 条关系，普通视图隐藏 17 条体检专用提示。10 个私人话题，8 个私人节点未归类，4 个群聊会话单列。后续增量会改变数值。
+
+本地全量 Python 回归通过 543 项和 16 个子测试，前端通过 16 项。另用实际发布源码跑过 62 项星图、会话和权限等专项测试。独立 Edge 会话访问正式地址，普通刷新匹配 16 个静态资源，验证了触屏宽度、横竖屏切换、按话题展开、跨话题引用、时间轴、体检和多回复定位。没有找到已打开的 12151 标签页。通过外网组网访问健康接口时观察到约 4.4 秒中断。
+
+本次交付的正式页面截图为 `topic-map-dx4600.png`、`topic-map-dx4600-links.png`、`topic-map-dx4600-mobile.png` 和 `topic-map-dx4600-light.png`。截图含私人话题名，仅保存在本机，未放入仓库。窄屏图使用 Edge 的 393 × 852 视口。浅色复测时正式库已新增一条原话，截图数字相应变化。
+
+**回退**　通过 `ssh DX4600-remote` 进入 NAS，回退目录为 `/volume2/docker/hakimi/memory/rollbacks/topics-20261217-1255`。目录内 `release.sha256` 是发布清单，`source-before.sha256` 是原版清单，`delta` 列出改动文件。`immediate.vault` 和 `after.vault` 是切换前后加密备份。需要退回上个程序版本时先检查是否已有后续发布，按 `backup.sha256` 和 `release-files.sha256` 复核，再执行该目录的 `bash rollback.sh`。脚本校验运行镜像和部署配置，切回上版应用与镜像，保留在线数据库。切勿用旧快照覆盖之后的新写入。
+
+## 2026-12-17 12:11 工作区协作改用精简卡片和路径租约
+
+已停用并移除本机 Codex 的全量对话同步服务、登录启动项、安装包、进度文件、源码和专用测试。Antigravity 侧也已移除自动同步入口。共享的 [Workspace Bus](../clients/workspace_bus/README.md) 和 DX4600 V2 工作区服务继续使用。
+
+按[仓库协作说明](../README.md#codex-与-antigravity-中的-gemini-如何协作)执行。用 `temp-workspace brief` 查看交接和租约，明确认领修改路径，完成后发精简卡片并释放租约。只按需保存长期项目决策，不自动上传聊天原文。
+
+## 2026-12-17 00:45 私人区备用生成改用按需 AGY
+
+外网用 `ssh DX4600-remote`。本次运行镜像为 `hakimi-memory:agy-private-20261217-0013`，ID 前缀 `83765c6c320e`，静态资源版本 `4c68ca445df83985`。本次只发布私人区备用生成、对应状态显示和组网转发。后续工作区协作开发独立进行。正式包以回退目录的 `package.sha256` 为准。
+
+私人 Hermes 失败后由 DX4600 发起一次双向证书验证，按需调用 Mac 的 `gemini-4-neon-xhigh`。群聊继续使用隔离 Hermes 和 Vertex `gemini-4-hydrogen`，向量仍为 `gemini-embedding-001`。详见[配对、验证和回退](../clients/agy_cli/README.md)。重建容器时保留现有 `compose.tailscale.yaml` 的启动命令和只读转发目录，保留 `/run/secrets/agy-mac`。不要在镜像里打包证书私钥。
+
+切换前后均验证了 6 个数据库的加密备份。同一份备份在新旧镜像中的 197 个会话、轮次顺序和旧回复关系摘要一致。模拟主路由失败和 Mac 离线后，原话仍待处理。恢复后真实 AGY 返回一条带原话引用的事实。正式容器另用独立路由实例核对了一次虚构输入，无正式写入。Edge 在普通刷新后加载了 14 个匹配的静态文件，确认总览两条备用路由和旧回复切换。未重跑历史事实。
+
+DX4600 回退目录为 `/volume2/docker/hakimi/memory/rollbacks/agy-private-20261217-0013/`，Mac 回退目录为 `~/.hakimi-memory/agy-fallback/rollback-20261217-0013/`。检查是否有更新的部署后再决定回退。切勿用旧快照覆盖后续新记忆。
+
+### 这次发布之后的本地改动
+
+按 Antigravity 的两条复核意见，`diagnostics.py` 把会话可见时间提前到窗口内最早保存的回复。`storage/archive_plan.py` 在检查归档阈值前识别已归档回复的迟到版本，只处理已证实的单一路径，提交时再核对一次。合成样例中 4 项回归测试均从失败转为通过。发布前快照中这两类受影响记录均为 0。13:32 仅前一项随星图上线。
+
+[话题星图试验](TOPIC_MAP_TRIAL.md)在同一份隔离快照上比较了 4 种分组方式。当时只做了隔离试验。13:32 新增了可切换的话题视图，保留原有引用和对话链。
+
+## 2026-12-16 23:46 原话会话归组与备份核对
+
+**当时部署**　外网用 `ssh DX4600-remote`。镜像 `hakimi-memory:agy-turns-20261216-2303`，ID 前缀 `8d474abe0c2d`，静态资源版本 `f72bc5579a6e6d73`。以回退目录中的 `package.sha256` 为运行文件清单。63 个文件在 NAS 源码、容器源码和安装包中逐一一致。只切换记忆服务，Hermes 容器与模型路由不变。继续停用持久情景摘要。
+
+**星图与检索**　[会话识别规则](AGY_CONTEXT.md#原话如何连接)将同一输入下有完整修订链的 AGY Stop 回复归到同一轮。旧回复保持原 ID 和独立证据关系。在星图打开「对话链 → 原话会话」，展开带回复数量的轮次即可切换版本。回归样本 16 条回复分属 4 轮，按用户步骤排列为 0、198、218、320，各有 6、2、7、1 条。无明确关系的重复步骤继续分开。批处理、原话窗口、检索前后文和会话回顾都按轮处理。离线历史审计仍逐条覆盖全部原话。
+
+**历史数据**　只用 DX4600 上 12 月 9 日、13 日的两个 AGY 备份包，[恢复流程](AGY_CONTEXT.md#从旧版-agy-备份补回会话位置)新增 106 条加密位置，含 13 条主会话逐字稿、77 条独立备份片段和 16 条仅可验证存档顺序的来源键。后两类分别标出片段边界和存档顺序。独立片段之间不能按步骤接续。剩余 85 条原话单独保留，内含 11 月 12 日的 52 条。没有把历史事实候选写入正式库。
+
+**验证与回退**　切换时共 2,117 条原话，原话会话由 195 个增至 199 个。新增 106 条绑定的事务前后，除 `agy_origins` 外其余 17 张所有者表的内容哈希均未变化。正式接口逐条复核了上述 122 条原话、窗口与证据哈希。独立 Edge 桌面、390 像素窄屏、普通刷新、14 个资源和回复切换验证通过。原有 Edge 标签页已刷新，浏览器禁止从 AppleScript 读取页面内容。核验时服务端和客户端共 400 项测试及 16 个子测试、前端 11 项、混合检索 18 项通过。
+
+回退目录为 `/volume2/docker/hakimi/memory/rollbacks/agy-turns-20261216-2303/`。切换前后验证过 6 个数据库的加密快照。需要回退时先核实当前镜像与 `new.id` 一致并检查是否已有后续发布。`rollback.sh` 按原加密计划精确撤回新增绑定并恢复旧源码和镜像，保留后来写入的对话。不要直接覆盖正在接收新数据的数据库。
+
+## 2026-12-16 19:37 停用情景归档
+
 **Codex 留给 Gemini**　2026-12-16 19:37（上海时间）DX4600 已[停用情景归档](RAW_HISTORY.md#停用情景归档)。通过 `ssh DX4600-remote` 连接。运行镜像 `hakimi-memory:raw-only-20261216-1908`，ID 前缀 `e07a43402606`，对应提交 `f5ce2ad`。该提交的 63 个运行文件与 NAS、容器源码及实际安装包逐一相同。独立检出验证通过 Python 370 项及 16 个子测试、前端 9 项。后续格式化仅给 `retrieval.py` 增加一个空行，无需重启服务。只重建了记忆容器。保留 `HAKIMI_RECALL_EVENT_SLOTS=1`，将 `HAKIMI_CONVERSATION_SUMMARY_TURNS` 设为 0。新原话继续抽取事实，强制处理也不会保存摘要。用户需要时用 `memory_review_conversation` 临时回顾。
 
 **迁移与验证**　19:37 的正式库有 2,100 轮原话、315 条事实和 384 个实体。旧归档和成员关系均为 0，111 条历史事实改用 `events:legacy_…` 标记，原话证据全部保留。断网副本以相同原话逐题比较 443 个样例，未发现可追溯性下降。正式接口复测 269 题，改写题 111 / 114 可追溯。星图有 189 个原话会话、3,012 个节点和 3,202 条边。原标签页已刷新，另用 Edge 桌面与窄屏验证「原话会话」和 13 个静态资源，版本 `1706941fe2239fde`。原来基于归档数量判断处理进度的检查，改为查看原话状态和事实的直接引用。
@@ -132,7 +206,7 @@ docker compose up -d -t 90 --no-deps --no-build --pull never --wait --wait-timeo
 | Zone 1 群聊压缩 | 同一隔离配置，`low`，35 秒超时 | 合成的 3 条消息生成 2 条成员资料和 1 条纪事。与 Zone 2 分别记录失败和冷却时间 |
 | AGY 语义检索 | `gemini-embedding-001`，768 维 | 正式库有 2,017 条 AGY 原话，6,660 个片段向量、27 个上下文向量，待处理数为 0 |
 
-正式配置的备用模型是 Vertex `gemini-4-hydrogen`。上述合成测试在测试进程中禁用备用模型，未运行向量计算。新安装若留空 `HAKIMI_HERMES_ISOLATED_MODEL`，Zone 1 直接使用 Vertex。启用时核对实际指向的隔离配置，避免继承带私有记忆的主 Agent 地址。
+当时的备用模型是 Vertex `gemini-4-hydrogen`。上述合成测试在测试进程中禁用备用模型，未运行向量计算。新安装若留空 `HAKIMI_HERMES_ISOLATED_MODEL`，Zone 1 直接使用 Vertex。启用时核对实际指向的隔离配置，避免继承带私有记忆的主 Agent 地址。
 
 **首批正式归档。** 11:33 有 36 条活跃原话，自动归档阈值为 40。22:47:35 归档 20 轮，Hermes 使用 `gemini-4-neon` 生成 5 条结构化要点，未回退。后续见[切换时中断的一次日常抽取](#切换时中断的一次日常抽取)。
 

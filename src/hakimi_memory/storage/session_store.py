@@ -15,25 +15,40 @@ import re
 import sqlite3
 import threading
 import time
+import weakref
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..auth import ApiError, scope_hash, validate_session_scope
+import numpy as np
+
+from ..auth import ApiError, contains_secret, redact_secrets, scope_hash, validate_session_scope
 from ..config import Settings
 from ..vault import (
+    _CJK_GLUE_BIGRAMS,
     Vault,
     cosine_similarity_blobs,
     hash_vector_192,
     hybrid_score,
     is_semantic_blob,
-    lexical_overlap_norm,
     resolve_vector_similarity,
     seal_vector_blob,
+    semantic_blob_to_numpy,
     tokenize_cjk_terms,
     try_open_vector_blob,
+    weighted_lexical_overlap_norm,
 )
-from .sqlite_util import check_not_symlink, ensure_private_db_file, open_sqlite
+from .sqlite_util import (
+    build_fts5_match_query,
+    check_not_symlink,
+    cjk_fts_text,
+    db_fingerprint,
+    ensure_private_db_file,
+    open_sqlite,
+)
 
 MAX_ENTRIES = 512
 VALID_SLOTS = frozenset({"alias", "preferences", "boundaries", "state"})
@@ -41,7 +56,132 @@ VALID_CATEGORIES = frozenset({"event", "slang", "consensus", "open_question"})
 FLEX_CAPACITY_DELAYS = (60, 120)
 RECENT_SLICE_WINDOW_DAYS = 7
 RECENT_SLICE_WINDOW_SECONDS = RECENT_SLICE_WINDOW_DAYS * 86400.0
+MAX_CACHED_SESSIONS = 16
+MAX_INDEXED_RAW_MESSAGES = 20_000
+RAW_PROXIMITY_GAP = 3
+DEFAULT_CLAIM_MAX_SLICES = 16
+DEFAULT_CLAIM_MAX_MESSAGES = 60
+DEFAULT_CLAIM_MAX_CHARS = 18_000
 _PROCESS_STARTED_AT = time.time()
+
+
+@dataclass(frozen=True, slots=True)
+class _ChronicleDoc:
+    id: str
+    topic: str
+    text: str
+    tags: tuple[str, ...]
+    terms: frozenset[str]
+    heat: int
+    updated: float
+    legacy_vec: bytes | None
+
+
+@dataclass(frozen=True, slots=True)
+class _RawMessageDoc:
+    seq: int
+    created_at: float
+    role: str
+    user_id: str
+    speaker: str
+    text: str
+    terms: frozenset[str]
+
+
+class _SessionIndexSnapshot:
+    """In-memory zero-disk-plaintext CJK FTS5 + NumPy snapshot for one isolated Zone 1 scope."""
+
+    def __init__(self, signature: tuple[Any, ...]) -> None:
+        self.signature = signature
+        self.chronicles: dict[str, _ChronicleDoc] = {}
+        self.sem_ids: list[str] = []
+        self.sem_id_to_idx: dict[str, int] = {}
+        self.sem_matrix: np.ndarray | None = None
+        self.sem_dim: int = 0
+        self.raw_by_seq: dict[int, _RawMessageDoc] = {}
+        self.raw_seqs: list[int] = []
+        self.fts = sqlite3.connect(":memory:", check_same_thread=False)
+        self.fts.execute("PRAGMA temp_store=MEMORY")
+        weakref.finalize(self, self.fts.close)
+        self.fts.execute(
+            "CREATE VIRTUAL TABLE fts_chronicles USING fts5("
+            "cid UNINDEXED, tokens, tokenize='unicode61')"
+        )
+        self.fts.execute(
+            "CREATE VIRTUAL TABLE fts_raw USING fts5(seq UNINDEXED, tokens, tokenize='unicode61')"
+        )
+        self.fts_lock = threading.Lock()
+
+
+_SESSION_NOISE_CHARS: frozenset[str] = frozenset(
+    "的了是在我有和就不人都一个上也很到说要去你会着没看这那吧吗呢啊哦嗯呀嘛喵"
+    "把被给让从对为与及或但而并且之以于么什怎能可做想得地还再又太更最只才已经"
+    "他她它其此些每各该某们昨今天明哈嘻嘿喔呃"
+)
+
+
+def _has_strong_lexical_match(
+    q_terms: set[str] | frozenset[str],
+    doc_terms: set[str] | frozenset[str],
+) -> bool:
+    """Require at least one discriminative token (filter out pure stopword/glue overlaps)."""
+    matched = q_terms & doc_terms
+    if not matched:
+        return False
+    for t in matched:
+        if t.isascii():
+            if len(t) >= 2:
+                return True
+            continue
+        if len(t) >= 2:
+            if t not in _CJK_GLUE_BIGRAMS and not all(ch in _SESSION_NOISE_CHARS for ch in t):
+                return True
+        elif len(q_terms) <= 2 and t not in _SESSION_NOISE_CHARS:
+            return True
+    return False
+
+
+def _format_raw_excerpt(
+    msg: _RawMessageDoc,
+    prev_msg: _RawMessageDoc | None,
+    *,
+    tz: Any,
+    secrets: list[str],
+) -> str:
+    clean_body = redact_secrets(" ".join(msg.text.split()), secrets).strip()
+    if not clean_body:
+        return ""
+    speaker = msg.speaker or (
+        f"用户{msg.user_id}" if msg.user_id else ("助手" if msg.role == "assistant" else "群友")
+    )
+    prefix = ""
+    if msg.created_at > 0:
+        try:
+            dt = datetime.fromtimestamp(msg.created_at, tz)
+            prefix = f"[{dt.strftime('%m-%d %H:%M')}] "
+        except (OSError, OverflowError, ValueError):
+            prefix = ""
+    line = f"{prefix}{speaker}: {clean_body}"
+    if (
+        len(clean_body) < 24
+        and prev_msg is not None
+        and prev_msg.text
+        and (
+            msg.created_at <= 0
+            or prev_msg.created_at <= 0
+            or 0.0 <= msg.created_at - prev_msg.created_at <= 300.0
+        )
+    ):
+        prev_body = redact_secrets(" ".join(prev_msg.text.split()), secrets).strip()
+        if prev_body:
+            prev_speaker = prev_msg.speaker or (
+                f"用户{prev_msg.user_id}"
+                if prev_msg.user_id
+                else ("助手" if prev_msg.role == "assistant" else "群友")
+            )
+            line = f"{prefix}{prev_speaker}: {prev_body[:70]} | {speaker}: {clean_body}"
+    return line[:260]
+
 
 SESSION_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -153,6 +293,159 @@ class SessionStoreManager:
         self._clock = clock
         self._locks: dict[str, threading.RLock] = {}
         self._locks_guard = threading.Lock()
+        self._index_cache: OrderedDict[str, _SessionIndexSnapshot] = OrderedDict()
+        self._index_guard = threading.Lock()
+
+    def _invalidate_index(self, shash: str) -> None:
+        with self._index_guard:
+            self._index_cache.pop(shash, None)
+
+    def _get_or_build_index(
+        self,
+        conn: sqlite3.Connection,
+        shash: str,
+        path: Path,
+    ) -> _SessionIndexSnapshot:
+        rrow = conn.execute("SELECT epoch, version FROM rolling_state WHERE singleton=1").fetchone()
+        epoch = int(rrow["epoch"]) if rrow else 0
+        version = int(rrow["version"]) if rrow else 0
+        srow = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(created), 0.0) AS max_c "
+            "FROM cold_history_slices WHERE epoch=?",
+            (epoch,),
+        ).fetchone()
+        slice_cnt = int(srow["cnt"]) if srow else 0
+        slice_max = float(srow["max_c"]) if srow else 0.0
+        fp = db_fingerprint(path)
+        sig = (fp, epoch, version, slice_cnt, slice_max)
+
+        with self._index_guard:
+            cached = self._index_cache.get(shash)
+            if cached is not None and cached.signature == sig:
+                self._index_cache.move_to_end(shash)
+                return cached
+
+        snap = _SessionIndexSnapshot(sig)
+        sem_rows: list[tuple[str, np.ndarray]] = []
+        chron_fts_batch: list[tuple[str, str]] = []
+
+        crows = conn.execute(
+            "SELECT id, payload, vector, heat, updated FROM chronicle_events "
+            "WHERE deleted=0 ORDER BY updated DESC LIMIT ?",
+            (MAX_ENTRIES,),
+        ).fetchall()
+        for r in crows:
+            cid = str(r["id"])
+            try:
+                data = self.vault.open(self._ctx(shash, f"e:{cid}"), r["payload"])
+            except Exception:
+                continue
+            vec = try_open_vector_blob(self.vault, self._ctx(shash, f"v:{cid}"), r["vector"])
+            topic = str(data.get("topic") or "")
+            text = str(data.get("text") or "")
+            tags = tuple(str(t) for t in (data.get("tags") or []) if str(t).strip())
+            full_text = f"{topic} {text} {' '.join(tags)}".strip()
+            sem_arr = semantic_blob_to_numpy(vec) if is_semantic_blob(vec) else None
+            leg_vec = vec if (vec is not None and sem_arr is None) else None
+            doc = _ChronicleDoc(
+                id=cid,
+                topic=topic,
+                text=text,
+                tags=tags,
+                terms=frozenset(tokenize_cjk_terms(full_text)),
+                heat=int(r["heat"]),
+                updated=float(r["updated"]),
+                legacy_vec=leg_vec,
+            )
+            snap.chronicles[cid] = doc
+            if sem_arr is not None:
+                if snap.sem_dim == 0:
+                    snap.sem_dim = int(sem_arr.shape[0])
+                if int(sem_arr.shape[0]) == snap.sem_dim:
+                    sem_rows.append((cid, sem_arr))
+            fts_tokens = cjk_fts_text(full_text)
+            if fts_tokens:
+                chron_fts_batch.append((cid, fts_tokens))
+
+        if sem_rows:
+            snap.sem_ids = [cid for cid, _ in sem_rows]
+            snap.sem_id_to_idx = {cid: idx for idx, cid in enumerate(snap.sem_ids)}
+            snap.sem_matrix = np.vstack([arr for _, arr in sem_rows]).astype(np.float32, copy=False)
+
+        raw_map: dict[int, _RawMessageDoc] = {}
+        srows = conn.execute(
+            "SELECT id, payload, created FROM cold_history_slices "
+            "WHERE epoch=? ORDER BY created ASC, id ASC",
+            (epoch,),
+        ).fetchall()
+        for sr in srows:
+            sid = str(sr["id"])
+            slice_ts = float(sr["created"] or 0.0)
+            try:
+                msgs = self.vault.open(self._ctx(shash, f"cold:{sid}"), sr["payload"])
+            except Exception:
+                continue
+            if not isinstance(msgs, list):
+                continue
+            for idx, m in enumerate(msgs):
+                if not isinstance(m, dict):
+                    continue
+                raw_txt = str(m.get("text") or "").strip()
+                if not raw_txt or raw_txt.startswith("[协议事件"):
+                    continue
+                seq = int(m.get("seq", idx + 1))
+                if seq in raw_map:
+                    continue
+                created_val = m.get("memory_created_at") or m.get("created_at") or slice_ts
+                try:
+                    created_ts = float(created_val)
+                except (TypeError, ValueError):
+                    created_ts = slice_ts
+                speaker = str(m.get("speaker") or m.get("sender_nickname") or "").strip()[:48]
+                user_id = str(m.get("user_id") or "").strip()[:48]
+                role = str(m.get("role") or "user").strip()[:16]
+                searchable = f"{speaker} {raw_txt}".strip()
+                raw_map[seq] = _RawMessageDoc(
+                    seq=seq,
+                    created_at=created_ts,
+                    role=role,
+                    user_id=user_id,
+                    speaker=speaker,
+                    text=raw_txt[:1000],
+                    terms=frozenset(tokenize_cjk_terms(searchable)),
+                )
+
+        ordered_seqs = sorted(raw_map)
+        if len(ordered_seqs) > MAX_INDEXED_RAW_MESSAGES:
+            ordered_seqs = ordered_seqs[-MAX_INDEXED_RAW_MESSAGES:]
+        raw_fts_batch: list[tuple[str, str]] = []
+        for seq in ordered_seqs:
+            mdoc = raw_map[seq]
+            snap.raw_by_seq[seq] = mdoc
+            snap.raw_seqs.append(seq)
+            fts_tokens = cjk_fts_text(f"{mdoc.speaker} {mdoc.text}")
+            if fts_tokens:
+                raw_fts_batch.append((str(seq), fts_tokens))
+
+        with snap.fts_lock:
+            if chron_fts_batch:
+                snap.fts.executemany(
+                    "INSERT INTO fts_chronicles(cid, tokens) VALUES (?, ?)",
+                    chron_fts_batch,
+                )
+            if raw_fts_batch:
+                snap.fts.executemany(
+                    "INSERT INTO fts_raw(seq, tokens) VALUES (?, ?)",
+                    raw_fts_batch,
+                )
+            snap.fts.commit()
+
+        with self._index_guard:
+            self._index_cache[shash] = snap
+            self._index_cache.move_to_end(shash)
+            while len(self._index_cache) > MAX_CACHED_SESSIONS:
+                self._index_cache.popitem(last=False)
+        return snap
 
     def _now(self) -> float:
         return float(self._clock())
@@ -220,6 +513,219 @@ class SessionStoreManager:
     # Prefetch & Reverse Resonance (strictly read-only, single scope DB)
     # ------------------------------------------------------------------
 
+    def _search_chronicles_in_snapshot(
+        self,
+        snap: _SessionIndexSnapshot,
+        *,
+        query: str,
+        query_vector: bytes | None,
+        limit: int,
+        now: float,
+    ) -> list[tuple[float, _ChronicleDoc]]:
+        if not snap.chronicles:
+            return []
+        q_clean = str(query or "").strip()
+        q_terms = tokenize_cjk_terms(q_clean) if q_clean else set()
+        sem_qvec = query_vector if is_semantic_blob(query_vector) else None
+        q_arr = semantic_blob_to_numpy(sem_qvec) if sem_qvec is not None else None
+        leg_qvec = hash_vector_192(q_clean) if q_clean else None
+        if not q_terms and q_arr is None:
+            return []
+
+        bm25_ranks: dict[str, int] = {}
+        fts_q = build_fts5_match_query(q_clean) if q_clean else ""
+        if fts_q:
+            with snap.fts_lock:
+                try:
+                    rows = snap.fts.execute(
+                        "SELECT cid FROM fts_chronicles WHERE fts_chronicles MATCH ? "
+                        "ORDER BY bm25(fts_chronicles) LIMIT 64",
+                        (fts_q,),
+                    ).fetchall()
+                    bm25_ranks = {str(r[0]): idx for idx, r in enumerate(rows)}
+                except sqlite3.OperationalError:
+                    bm25_ranks = {}
+
+        sem_scores: dict[str, float] = {}
+        if (
+            q_arr is not None
+            and snap.sem_matrix is not None
+            and snap.sem_dim == int(q_arr.shape[0])
+        ):
+            dots = snap.sem_matrix @ q_arr
+            for cid, idx in snap.sem_id_to_idx.items():
+                val = float(dots[idx])
+                if math.isfinite(val):
+                    sem_scores[cid] = max(0.0, min(1.0, val))
+
+        hits: list[tuple[float, float, _ChronicleDoc]] = []
+        for cid, doc in snap.chronicles.items():
+            if cid in sem_scores:
+                vec_sim = sem_scores[cid]
+                used_sem = True
+            elif doc.legacy_vec is not None:
+                vec_sim, used_sem = resolve_vector_similarity(
+                    doc.legacy_vec, semantic_query_vec=None, legacy_query_vec=leg_qvec
+                )
+            else:
+                vec_sim, used_sem = (0.0, q_arr is not None)
+
+            lex_norm = (
+                weighted_lexical_overlap_norm(q_terms, doc.terms, doc_term_count=len(doc.terms))
+                if q_terms
+                else 0.0
+            )
+            strong_lex = _has_strong_lexical_match(q_terms, doc.terms) if q_terms else False
+            fts_rank = bm25_ranks.get(cid)
+
+            if used_sem:
+                if not (
+                    vec_sim >= 0.42
+                    or (fts_rank is not None and strong_lex and lex_norm >= 0.18)
+                    or (vec_sim >= 0.34 and strong_lex and lex_norm >= 0.12)
+                ):
+                    continue
+            else:
+                if not (
+                    (fts_rank is not None and strong_lex and lex_norm >= 0.18)
+                    or (strong_lex and lex_norm >= 0.28)
+                    or vec_sim >= 0.38
+                ):
+                    continue
+
+            score = hybrid_score(
+                vec_sim,
+                lex_norm,
+                used_semantic=used_sem,
+                age_seconds=now - doc.updated,
+                recency_weight=0.06,
+                heat=doc.heat,
+                heat_step=0.005,
+            )
+            if fts_rank is not None and strong_lex:
+                score = min(0.998, score + 0.10 / (1.0 + 0.25 * fts_rank))
+            hits.append((score, doc.updated, doc))
+
+        hits.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        bounded = max(1, min(int(limit), 10))
+        return [(h[0], h[2]) for h in hits[:bounded]]
+
+    def _search_raw_in_snapshot(
+        self,
+        snap: _SessionIndexSnapshot,
+        *,
+        query: str,
+        raw_limit: int,
+        now: float,
+        exclude_texts: Sequence[str] = (),
+    ) -> list[str]:
+        if raw_limit <= 0 or not snap.raw_by_seq:
+            return []
+        q_clean = str(query or "").strip()
+        if not q_clean:
+            return []
+        q_terms = tokenize_cjk_terms(q_clean)
+        fts_q = build_fts5_match_query(q_clean)
+        if not q_terms or not fts_q:
+            return []
+
+        with snap.fts_lock:
+            try:
+                rows = snap.fts.execute(
+                    "SELECT seq FROM fts_raw WHERE fts_raw MATCH ? ORDER BY bm25(fts_raw) LIMIT 48",
+                    (fts_q,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+
+        if not rows:
+            return []
+
+        scored: list[tuple[float, float, int, _RawMessageDoc]] = []
+        for rank, row in enumerate(rows):
+            try:
+                seq = int(row[0])
+            except (TypeError, ValueError):
+                continue
+            doc = snap.raw_by_seq.get(seq)
+            if doc is None:
+                continue
+            if not _has_strong_lexical_match(q_terms, doc.terms):
+                continue
+            lex_norm = weighted_lexical_overlap_norm(
+                q_terms, doc.terms, doc_term_count=len(doc.terms)
+            )
+            if lex_norm < 0.20:
+                continue
+            age = max(0.0, now - doc.created_at) if doc.created_at > 0 else 0.0
+            recency = 0.08 * math.exp(-age / 2592000.0) if doc.created_at > 0 else 0.0
+            role_bonus = 0.03 if doc.role == "user" else 0.0
+            score = 0.72 * lex_norm + (0.20 / (1.0 + 0.25 * rank)) + recency + role_bonus
+            scored.append((score, doc.created_at, seq, doc))
+
+        scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        secrets = self.s.configured_secrets()
+        seq_pos = {seq: idx for idx, seq in enumerate(snap.raw_seqs)}
+        selected_seqs: list[int] = []
+        out: list[str] = []
+        for _score, _ts, seq, doc in scored:
+            if any(abs(seq - prev_seq) <= RAW_PROXIMITY_GAP for prev_seq in selected_seqs):
+                continue
+            if any(doc.text and doc.text in chron for chron in exclude_texts):
+                continue
+            pos = seq_pos.get(seq)
+            prev_doc = (
+                snap.raw_by_seq.get(snap.raw_seqs[pos - 1]) if pos is not None and pos > 0 else None
+            )
+            formatted = _format_raw_excerpt(doc, prev_doc, tz=self.s.tz, secrets=secrets)
+            if not formatted:
+                continue
+            selected_seqs.append(seq)
+            out.append(formatted)
+            if len(out) >= raw_limit:
+                break
+        return out
+
+    def active_profiles_for_members(
+        self,
+        scope: str,
+        member_ids: Sequence[str],
+        *,
+        now: float | None = None,
+        limit: int = 32,
+    ) -> list[dict[str, Any]]:
+        """Read current active member_profiles for a bounded set of member IDs."""
+        clean_ids = list(dict.fromkeys(str(m).strip() for m in member_ids if str(m).strip()))[:32]
+        if not clean_ids:
+            return []
+        opened = self._open_or_init(scope, create=False, readonly=True)
+        if opened is None:
+            return []
+        conn, _clean, shash = opened
+        ts = float(self._now() if now is None else now)
+        try:
+            ph = ",".join("?" for _ in clean_ids)
+            rows = conn.execute(
+                f"SELECT member_id, slot, payload FROM member_profiles "
+                f"WHERE member_id IN ({ph}) AND deleted=0 AND (expires=0 OR expires>?) "
+                "ORDER BY updated DESC LIMIT ?",
+                (*clean_ids, ts, max(1, int(limit))),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                mid = str(r["member_id"])
+                slot = str(r["slot"])
+                try:
+                    data = self.vault.open(self._ctx(shash, f"p:{mid}:{slot}"), r["payload"])
+                except Exception:
+                    continue
+                txt = str(data.get("text") or "").strip()
+                if txt:
+                    out.append({"member_id": mid, "slot": slot, "text": txt[:200]})
+            return out
+        finally:
+            conn.close()
+
     def prefetch(
         self,
         scope: str,
@@ -232,16 +738,28 @@ class SessionStoreManager:
         allow_dual_profile: bool = True,
         query_vector: bytes | None = None,
         limit: int = 3,
+        raw_limit: int | None = None,
     ) -> dict[str, Any]:
         opened = self._open_or_init(scope, create=False, readonly=True)
         if opened is None:
-            return {"enabled": True, "speaker_profile": {}, "chronicle_recall": []}
-        conn, _clean, shash = opened
+            return {
+                "enabled": True,
+                "speaker_profile": {},
+                "chronicle_recall": [],
+                "raw_recall": [],
+            }
+        conn, clean, shash = opened
+        _, _, path = self.db_path(clean)
         now = self._now()
         try:
             meta = conn.execute("SELECT enabled FROM session_meta WHERE singleton=1").fetchone()
             if not meta or not meta["enabled"]:
-                return {"enabled": False, "speaker_profile": {}, "chronicle_recall": []}
+                return {
+                    "enabled": False,
+                    "speaker_profile": {},
+                    "chronicle_recall": [],
+                    "raw_recall": [],
+                }
 
             speaker_profile: dict[str, str] = {}
             mentioned_profiles: dict[str, dict[str, str]] = {}
@@ -284,47 +802,30 @@ class SessionStoreManager:
                                 break
 
             found: list[str] = []
+            raw_found: list[str] = []
             if recall:
-                crows = conn.execute(
-                    "SELECT id, payload, vector, heat, updated FROM chronicle_events "
-                    "WHERE deleted=0 ORDER BY updated DESC LIMIT ?",
-                    (MAX_ENTRIES,),
-                ).fetchall()
-                cards = []
-                for r in crows:
-                    cid = str(r["id"])
-                    data = self.vault.open(self._ctx(shash, f"e:{cid}"), r["payload"])
-                    vec = try_open_vector_blob(
-                        self.vault, self._ctx(shash, f"v:{cid}"), r["vector"]
+                snap = self._get_or_build_index(conn, shash, path)
+                chron_hits = self._search_chronicles_in_snapshot(
+                    snap,
+                    query=query,
+                    query_vector=query_vector,
+                    limit=limit,
+                    now=now,
+                )
+                found = [doc.text[:350] for _, doc in chron_hits]
+                eff_raw_limit = (
+                    int(self.s.session_raw_recall_slots)
+                    if raw_limit is None
+                    else max(0, min(int(raw_limit), 4))
+                )
+                if eff_raw_limit > 0:
+                    raw_found = self._search_raw_in_snapshot(
+                        snap,
+                        query=query,
+                        raw_limit=eff_raw_limit,
+                        now=now,
+                        exclude_texts=found,
                     )
-                    tag_str = " ".join(data.get("tags") or [])
-                    text = str(data.get("text") or "")
-                    cards.append((cid, text, tag_str, vec, int(r["heat"]), float(r["updated"])))
-                if cards:
-                    q_terms = tokenize_cjk_terms(query)
-                    sem_qvec = query_vector if is_semantic_blob(query_vector) else None
-                    leg_qvec = hash_vector_192(query) if query else None
-                    scored = []
-                    for c in cards:
-                        overlap = len(q_terms & tokenize_cjk_terms(f"{c[1]} {c[2]}"))
-                        sim, _ = resolve_vector_similarity(
-                            c[3], semantic_query_vec=sem_qvec, legacy_query_vec=leg_qvec
-                        )
-                        scored.append((c, overlap, sim))
-                    kw_rank = sorted(scored, key=lambda x: x[1], reverse=True)
-                    vec_rank = sorted(scored, key=lambda x: x[2], reverse=True)
-                    rrf = {item[0][0]: 1.0 / (60 + idx) for idx, item in enumerate(kw_rank)}
-                    for idx, item in enumerate(vec_rank):
-                        rrf[item[0][0]] += 1.0 / (60 + idx)
-                    for c, _ov, _sim in scored:
-                        rrf[c[0]] *= (
-                            1.0
-                            + min(c[4], 10) * 0.015
-                            + 0.15 * math.exp(-max(0.0, now - c[5]) / 2592000.0)
-                        )
-                    ranked = sorted(scored, key=lambda x: rrf[x[0][0]], reverse=True)
-                    bounded = max(1, min(int(limit), 10))
-                    found = [x[0][1][:350] for x in ranked if x[1] > 0 or x[2] > 0.35][:bounded]
         finally:
             conn.close()
 
@@ -332,6 +833,7 @@ class SessionStoreManager:
             "enabled": True,
             "speaker_profile": speaker_profile,
             "chronicle_recall": found,
+            "raw_recall": raw_found,
         }
         if mentioned_profiles:
             res["mentioned_profiles"] = mentioned_profiles
@@ -353,65 +855,34 @@ class SessionStoreManager:
         opened = self._open_or_init(scope, create=False, readonly=True)
         if opened is None:
             return []
-        conn, _clean, shash = opened
+        conn, clean, shash = opened
+        _, _, path = self.db_path(clean)
         ts = float(self._now() if now is None else now)
         try:
             meta = conn.execute("SELECT enabled FROM session_meta WHERE singleton=1").fetchone()
             if not meta or not meta["enabled"]:
                 return []
-            crows = conn.execute(
-                "SELECT id, payload, vector, heat, updated FROM chronicle_events "
-                "WHERE deleted=0 ORDER BY updated DESC LIMIT ?",
-                (MAX_ENTRIES,),
-            ).fetchall()
-            q_terms = tokenize_cjk_terms(q_clean) if q_clean else set()
-            leg_qvec = hash_vector_192(q_clean) if q_clean else None
-            hits: list[tuple[float, float, dict[str, Any]]] = []
-            for r in crows:
-                cid = str(r["id"])
-                data = self.vault.open(self._ctx(shash, f"e:{cid}"), r["payload"])
-                vec = try_open_vector_blob(self.vault, self._ctx(shash, f"v:{cid}"), r["vector"])
-                text = str(data.get("text") or "")
-                tags = list(data.get("tags") or [])
-                topic = str(data.get("topic") or "")
-                c_terms = tokenize_cjk_terms(f"{topic} {text} {' '.join(tags)}")
-                overlap = len(q_terms & c_terms) if q_terms else 0
-                lex_norm = lexical_overlap_norm(overlap, len(q_terms))
-                vec_sim, used_sem = resolve_vector_similarity(
-                    vec, semantic_query_vec=sem_qvec, legacy_query_vec=leg_qvec
-                )
-                if used_sem:
-                    if vec_sim < 0.32 and overlap == 0:
-                        continue
-                elif overlap == 0 and vec_sim < 0.35:
-                    continue
-                score = hybrid_score(
-                    vec_sim,
-                    lex_norm,
-                    used_semantic=used_sem,
-                    age_seconds=ts - float(r["updated"]),
-                    recency_weight=0.05,
-                    heat=int(r["heat"]),
-                    heat_step=0.004,
-                )
-                hits.append(
-                    (
-                        score,
-                        float(r["updated"]),
-                        {
-                            "id": f"e:{cid}",
-                            "source": "dual_memory",
-                            "topic": topic,
-                            "text": text[:350],
-                            "score": round(score, 4),
-                            "entities": tags,
-                        },
-                    )
-                )
+            snap = self._get_or_build_index(conn, shash, path)
+            ranked = self._search_chronicles_in_snapshot(
+                snap,
+                query=q_clean,
+                query_vector=sem_qvec,
+                limit=max(1, min(int(limit), 10)),
+                now=ts,
+            )
+            return [
+                {
+                    "id": f"e:{doc.id}",
+                    "source": "dual_memory",
+                    "topic": doc.topic,
+                    "text": doc.text[:350],
+                    "score": round(score, 4),
+                    "entities": list(doc.tags),
+                }
+                for score, doc in ranked
+            ]
         finally:
             conn.close()
-        hits.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        return [x[2] for x in hits[: max(1, min(int(limit), 10))]]
 
     # ------------------------------------------------------------------
     # Direct Chronicle Write, Cold Slices & Extraction Commits
@@ -516,6 +987,7 @@ class SessionStoreManager:
                 conn.execute("UPDATE memory_control SET ready=1 WHERE singleton=1")
                 conn.execute("UPDATE rolling_state SET version=version+1 WHERE singleton=1")
                 conn.execute("COMMIT")
+                self._invalidate_index(shash)
                 return {"recorded": True, "id": f"e:{ident}"}
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -650,6 +1122,7 @@ class SessionStoreManager:
                     [(seq, int(epoch)) for seq in fresh_seqs],
                 )
                 conn.execute("COMMIT")
+                self._invalidate_index(shash)
                 return {"slice_id": ident, "status": status, "duplicate": False}
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -658,10 +1131,19 @@ class SessionStoreManager:
                 conn.close()
 
     def claim_pending_slices(
-        self, scope: str, *, now: float | None = None
+        self,
+        scope: str,
+        *,
+        now: float | None = None,
+        max_slices: int = DEFAULT_CLAIM_MAX_SLICES,
+        max_messages: int = DEFAULT_CLAIM_MAX_MESSAGES,
+        max_chars: int = DEFAULT_CLAIM_MAX_CHARS,
     ) -> dict[str, Any] | None:
         clean, shash, _ = self.db_path(scope)
         ts = float(self._now() if now is None else now)
+        slice_limit = max(1, int(max_slices))
+        msg_limit = max(1, int(max_messages))
+        char_limit = max(512, int(max_chars))
         with self._scope_lock(shash):
             opened = self._open_or_init(clean, create=False, readonly=False)
             if opened is None:
@@ -687,8 +1169,8 @@ class SessionStoreManager:
                     "SELECT c.id, c.payload, c.created FROM cold_history_slices c "
                     "JOIN memory_slice_jobs j ON j.id = c.id "
                     "WHERE c.epoch=? AND j.status='pending' AND (j.retry_at=0 OR j.retry_at<=?) "
-                    "ORDER BY c.created ASC, c.id ASC LIMIT 16",
-                    (epoch, int(ts)),
+                    "ORDER BY c.created ASC, c.id ASC LIMIT ?",
+                    (epoch, int(ts), slice_limit),
                 ).fetchall()
                 if not pending:
                     conn.execute("COMMIT")
@@ -696,11 +1178,26 @@ class SessionStoreManager:
                 ids: list[str] = []
                 messages: list[dict[str, Any]] = []
                 max_created = ts
+                total_chars = 0
                 for row in pending:
                     sid = str(row["id"])
-                    msgs = self.vault.open(self._ctx(shash, f"cold:{sid}"), row["payload"])
+                    msgs = [
+                        m
+                        for m in self.vault.open(self._ctx(shash, f"cold:{sid}"), row["payload"])
+                        if isinstance(m, dict) and m.get("archive_eligible", True)
+                    ]
+                    slice_chars = sum(
+                        len(str(m.get("text") or "")) + len(str(m.get("speaker") or ""))
+                        for m in msgs
+                    )
+                    if ids and (
+                        len(messages) + len(msgs) > msg_limit
+                        or total_chars + slice_chars > char_limit
+                    ):
+                        break
                     ids.append(sid)
-                    messages.extend(m for m in msgs if m.get("archive_eligible", True))
+                    messages.extend(msgs)
+                    total_chars += slice_chars
                     max_created = max(max_created, float(row["created"]))
                 batch_id = (
                     f"sb_{self.vault.digest('session-batch', shash, epoch, version, ids)[:24]}"
@@ -710,6 +1207,13 @@ class SessionStoreManager:
                     "attempted_at=?, error=NULL WHERE id=?",
                     [(batch_id, ts, sid) for sid in ids],
                 )
+                rem_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM cold_history_slices c "
+                    "JOIN memory_slice_jobs j ON j.id = c.id "
+                    "WHERE c.epoch=? AND j.status='pending' AND (j.retry_at=0 OR j.retry_at<=?)",
+                    (epoch, int(ts)),
+                ).fetchone()
+                remaining_pending = int(rem_row["cnt"]) if rem_row else 0
                 conn.execute("COMMIT")
                 return {
                     "scope": clean,
@@ -720,6 +1224,7 @@ class SessionStoreManager:
                     "version": version,
                     "created": max_created,
                     "messages": messages,
+                    "remaining_pending": remaining_pending,
                 }
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -761,6 +1266,7 @@ class SessionStoreManager:
                     return {"committed": False, "profiles_written": 0, "chronicles_written": 0}
 
                 rows_by_seq = {int(m["seq"]): m for m in snapshot["messages"]}
+                secrets = self.s.configured_secrets()
                 for p in profiles:
                     seq = int(p.get("evidence_seq", 0))
                     src = rows_by_seq.get(seq)
@@ -769,14 +1275,18 @@ class SessionStoreManager:
                     uid = str(src.get("user_id") or "")
                     slot = str(p.get("slot") or "")
                     quote = str(p.get("quote") or "")
+                    p_text = str(p.get("text") or "").strip()[:300]
                     src_text = str(src.get("text") or "")
                     valid_days = int(p.get("valid_days", 0))
                     if (
                         src.get("role") != "user"
                         or uid != str(p.get("member_id") or "")
                         or slot not in VALID_SLOTS
+                        or not p_text
                         or not quote
                         or quote not in src_text
+                        or contains_secret(p_text, secrets)
+                        or contains_secret(quote, secrets)
                         or re.search(r"开玩笑|玩梗|反讽|假的|逗你玩|他们说|据说", src_text)
                         or (slot == "state") != (valid_days > 0)
                         or (kind == "private" and uid != conv_id)
@@ -801,7 +1311,7 @@ class SessionStoreManager:
                             slot,
                             self.vault.seal(
                                 self._ctx(shash, f"p:{uid}:{slot}"),
-                                {"text": str(p["text"])[:300], "source_seq": seq},
+                                {"text": p_text, "source_seq": seq},
                             ),
                             expires,
                             fact_time,
@@ -822,9 +1332,17 @@ class SessionStoreManager:
                     topic = str(ch.get("topic") or "").strip()[:80]
                     text = str(ch.get("text") or "").strip()[:500]
                     tags = [
-                        str(t).strip()[:40] for t in (ch.get("tags") or [])[:8] if str(t).strip()
+                        str(t).strip()[:40]
+                        for t in (ch.get("tags") or [])[:8]
+                        if str(t).strip() and not contains_secret(str(t), secrets)
                     ]
-                    if cat not in VALID_CATEGORIES or not topic or not text:
+                    if (
+                        cat not in VALID_CATEGORIES
+                        or not topic
+                        or not text
+                        or contains_secret(topic, secrets)
+                        or contains_secret(text, secrets)
+                    ):
                         continue
                     ident = self.vault.digest("chronicle-topic", shash, cat, topic.lower())[:24]
                     sem_vec = (
@@ -896,6 +1414,7 @@ class SessionStoreManager:
                     [(sid,) for sid in snapshot["ids"]],
                 )
                 conn.execute("COMMIT")
+                self._invalidate_index(shash)
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
@@ -938,7 +1457,83 @@ class SessionStoreManager:
             finally:
                 conn.close()
 
-    def requeue_failed(self, scope: str) -> int:
+    def defer_or_fail_slice_batch(
+        self,
+        scope: str,
+        batch_id: str,
+        ids: list[str],
+        *,
+        error: str,
+        max_retries: int | None = None,
+        base_delay_seconds: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Exponential backoff for transient compression errors; fail only after budget exhausts."""
+        clean, shash, _ = self.db_path(scope)
+        ts = float(self._now() if now is None else now)
+        retries = (
+            int(self.s.session_compress_max_retries)
+            if max_retries is None
+            else max(0, int(max_retries))
+        )
+        base_delay = (
+            float(self.s.session_compress_retry_base_seconds)
+            if base_delay_seconds is None
+            else max(1.0, float(base_delay_seconds))
+        )
+        err_text = (error or "failed")[:64]
+        with self._scope_lock(shash):
+            opened = self._open_or_init(clean, create=False, readonly=False)
+            if opened is None:
+                return {"status": "failed", "retry_number": 0, "next_retry_at": 0}
+            conn, _, _ = opened
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if not ids:
+                    conn.execute("COMMIT")
+                    return {"status": "failed", "retry_number": 0, "next_retry_at": 0}
+                ph = ",".join("?" for _ in ids)
+                row = conn.execute(
+                    f"SELECT COALESCE(MAX(flex_failures), 0) AS mf FROM memory_slice_jobs "
+                    f"WHERE id IN ({ph}) AND batch_id=?",
+                    (*ids, batch_id),
+                ).fetchone()
+                failures = int(row["mf"] if row else 0) + 1
+                if failures <= retries:
+                    delay = base_delay * (2 ** (failures - 1))
+                    retry_at = int(math.ceil(ts + delay))
+                    conn.executemany(
+                        "UPDATE memory_slice_jobs "
+                        "SET status='pending', attempt=NULL, batch_id=NULL, attempted_at=NULL, "
+                        "error=?, flex_failures=?, retry_at=? "
+                        "WHERE id=? AND batch_id=?",
+                        [(err_text, failures, retry_at, sid, batch_id) for sid in ids],
+                    )
+                    conn.execute("COMMIT")
+                    return {
+                        "status": "provider_backoff",
+                        "retry_number": failures,
+                        "next_retry_at": retry_at,
+                    }
+                conn.executemany(
+                    "UPDATE memory_slice_jobs "
+                    "SET status='failed', error=?, flex_failures=?, retry_at=0 "
+                    "WHERE id=? AND batch_id=?",
+                    [(err_text, failures, sid, batch_id) for sid in ids],
+                )
+                conn.execute("COMMIT")
+                return {
+                    "status": "failed",
+                    "retry_number": failures,
+                    "next_retry_at": 0,
+                }
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def requeue_failed(self, scope: str, *, include_unconfirmed: bool = False) -> int:
         clean, shash, _ = self.db_path(scope)
         with self._scope_lock(shash):
             opened = self._open_or_init(clean, create=False, readonly=False)
@@ -947,11 +1542,20 @@ class SessionStoreManager:
             conn, _, _ = opened
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                cur = conn.execute(
-                    "UPDATE memory_slice_jobs SET status='pending', attempt=NULL, batch_id=NULL, "
-                    "attempted_at=NULL, error=NULL, flex_failures=0, retry_at=0 "
-                    "WHERE status='failed'"
-                )
+                if include_unconfirmed:
+                    cur = conn.execute(
+                        "UPDATE memory_slice_jobs SET status='pending', attempt=NULL, "
+                        "batch_id=NULL, attempted_at=NULL, error=NULL, flex_failures=0, retry_at=0 "
+                        "WHERE status IN ('failed', 'unconfirmed') "
+                        "OR (status='attempted' AND (attempted_at IS NULL OR attempted_at<?))",
+                        (_PROCESS_STARTED_AT,),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE memory_slice_jobs SET status='pending', attempt=NULL, "
+                        "batch_id=NULL, attempted_at=NULL, error=NULL, flex_failures=0, retry_at=0 "
+                        "WHERE status='failed'"
+                    )
                 conn.execute("COMMIT")
                 return max(0, int(cur.rowcount or 0))
             except BaseException:
@@ -959,6 +1563,51 @@ class SessionStoreManager:
                 raise
             finally:
                 conn.close()
+
+    def list_due_pending_scopes(self, *, now: float | None = None, limit: int = 16) -> list[str]:
+        """Return canonical Zone 1 scopes that currently have due pending cold slices."""
+        if not self.sessions_dir.exists():
+            return []
+        ts = int(self._now() if now is None else now)
+        due_scopes: list[str] = []
+        cap = max(1, int(limit))
+        for path in sorted(self.sessions_dir.glob("*.sqlite3")):
+            shash = path.stem
+            if not re.fullmatch(r"[a-f0-9]{64}", shash):
+                continue
+            try:
+                conn = open_sqlite(
+                    path, readonly=True, durable=self.s.sqlite_durable, root=self.s.memory_data_dir
+                )
+                try:
+                    meta = conn.execute(
+                        "SELECT identity, enabled FROM session_meta WHERE singleton=1"
+                    ).fetchone()
+                    if meta is None or not meta["enabled"]:
+                        continue
+                    rrow = conn.execute(
+                        "SELECT epoch FROM rolling_state WHERE singleton=1"
+                    ).fetchone()
+                    if rrow is None:
+                        continue
+                    has_due = conn.execute(
+                        "SELECT 1 FROM cold_history_slices c "
+                        "JOIN memory_slice_jobs j ON j.id = c.id "
+                        "WHERE c.epoch=? AND j.status='pending' "
+                        "AND (j.retry_at=0 OR j.retry_at<=?) LIMIT 1",
+                        (int(rrow["epoch"]), ts),
+                    ).fetchone()
+                    if has_due is None:
+                        continue
+                    scope = str(self.vault.open(f"session:{shash}", meta["identity"]))
+                    due_scopes.append(scope)
+                finally:
+                    conn.close()
+            except Exception:
+                continue
+            if len(due_scopes) >= cap:
+                break
+        return due_scopes
 
     # ------------------------------------------------------------------
     # Admin View, Stats, Edit, Enable, Clear, Prune, List
@@ -1148,7 +1797,14 @@ class SessionStoreManager:
             "flex_retry": None,
         }
 
-    def edit_many(self, scope: str, *, version: int, edits: list[dict[str, Any]]) -> dict[str, Any]:
+    def edit_many(
+        self,
+        scope: str,
+        *,
+        version: int,
+        edits: list[dict[str, Any]],
+        chronicle_embeddings: dict[str, bytes] | None = None,
+    ) -> dict[str, Any]:
         clean, shash, _ = self.db_path(scope)
         now = self._now()
         with self._scope_lock(shash):
@@ -1226,10 +1882,21 @@ class SessionStoreManager:
                     else:
                         cid = ident[2:]
                         if action == "edit":
+                            sem_vec = (
+                                chronicle_embeddings.get(ident)
+                                if chronicle_embeddings is not None
+                                else None
+                            )
+                            tag_str = " ".join(str(t) for t in (data.get("tags") or []))
+                            raw_vec = (
+                                bytes(sem_vec)
+                                if is_semantic_blob(sem_vec)
+                                else hash_vector_192(f"{data['text']} {tag_str}".strip())
+                            )
                             vec = seal_vector_blob(
                                 self.vault,
                                 self._ctx(shash, f"v:{cid}"),
-                                hash_vector_192(data["text"]),
+                                raw_vec,
                             )
                         else:
                             vec = conn.execute(
@@ -1242,6 +1909,7 @@ class SessionStoreManager:
                         )
                 conn.execute("UPDATE rolling_state SET version=version+1 WHERE singleton=1")
                 conn.execute("COMMIT")
+                self._invalidate_index(shash)
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
@@ -1297,6 +1965,7 @@ class SessionStoreManager:
                     (next_epoch, next_version),
                 )
                 conn.execute("COMMIT")
+                self._invalidate_index(shash)
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
@@ -1308,13 +1977,18 @@ class SessionStoreManager:
         self,
         scope: str,
         *,
-        cold_slice_days: int = 60,
+        cold_slice_days: int | None = None,
         soft_delete_days: int = 30,
         locked_tombstone_days: int = 90,
         now: float | None = None,
     ) -> dict[str, int]:
         clean, shash, _ = self.db_path(scope)
         ts = float(self._now() if now is None else now)
+        eff_cold_days = (
+            int(self.s.session_cold_slice_retention_days)
+            if cold_slice_days is None
+            else max(0, int(cold_slice_days))
+        )
         with self._scope_lock(shash):
             opened = self._open_or_init(clean, create=False, readonly=False)
             if opened is None:
@@ -1322,21 +1996,23 @@ class SessionStoreManager:
             conn, _, _ = opened
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                slice_cut = ts - max(1, int(cold_slice_days)) * 86400.0
                 soft_cut = ts - max(1, int(soft_delete_days)) * 86400.0
                 lock_cut = ts - max(int(soft_delete_days), int(locked_tombstone_days)) * 86400.0
-                old_ids = [
-                    str(r["id"])
-                    for r in conn.execute(
-                        "SELECT c.id FROM cold_history_slices c "
-                        "JOIN memory_slice_jobs j ON j.id=c.id "
-                        "WHERE j.status='done' AND c.created<=?",
-                        (slice_cut,),
-                    ).fetchall()
-                ]
-                for sid in old_ids:
-                    conn.execute("DELETE FROM memory_slice_jobs WHERE id=?", (sid,))
-                    conn.execute("DELETE FROM cold_history_slices WHERE id=?", (sid,))
+                old_ids: list[str] = []
+                if eff_cold_days > 0:
+                    slice_cut = ts - eff_cold_days * 86400.0
+                    old_ids = [
+                        str(r["id"])
+                        for r in conn.execute(
+                            "SELECT c.id FROM cold_history_slices c "
+                            "JOIN memory_slice_jobs j ON j.id=c.id "
+                            "WHERE j.status='done' AND c.created<=?",
+                            (slice_cut,),
+                        ).fetchall()
+                    ]
+                    for sid in old_ids:
+                        conn.execute("DELETE FROM memory_slice_jobs WHERE id=?", (sid,))
+                        conn.execute("DELETE FROM cold_history_slices WHERE id=?", (sid,))
                 p_cur = conn.execute(
                     "DELETE FROM member_profiles "
                     "WHERE (slot='state' AND locked=0 AND expires>0 AND expires<=?) "
@@ -1349,6 +2025,7 @@ class SessionStoreManager:
                     (soft_cut, lock_cut),
                 )
                 conn.execute("COMMIT")
+                self._invalidate_index(shash)
                 return {
                     "cold_history_slices": len(old_ids),
                     "member_profiles": max(0, int(p_cur.rowcount or 0)),
@@ -1359,6 +2036,90 @@ class SessionStoreManager:
                 raise
             finally:
                 conn.close()
+
+    def list_backfill_chronicles(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Select non-deleted Zone 1 chronicles whose vectors are not yet E1 semantic blobs."""
+        if not self.sessions_dir.exists() or limit <= 0:
+            return []
+        cap = max(1, int(limit))
+        jobs: list[dict[str, Any]] = []
+        for path in sorted(self.sessions_dir.glob("*.sqlite3")):
+            shash = path.stem
+            if not re.fullmatch(r"[a-f0-9]{64}", shash):
+                continue
+            try:
+                conn = open_sqlite(
+                    path, readonly=True, durable=self.s.sqlite_durable, root=self.s.memory_data_dir
+                )
+                try:
+                    row = conn.execute(
+                        "SELECT identity FROM session_meta WHERE singleton=1"
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    scope = str(self.vault.open(f"session:{shash}", row["identity"]))
+                    for cr in conn.execute(
+                        "SELECT id, payload, vector FROM chronicle_events "
+                        "WHERE deleted=0 ORDER BY updated DESC LIMIT ?",
+                        (MAX_ENTRIES,),
+                    ).fetchall():
+                        cid = str(cr["id"])
+                        vec = try_open_vector_blob(
+                            self.vault, self._ctx(shash, f"v:{cid}"), cr["vector"]
+                        )
+                        if is_semantic_blob(vec):
+                            continue
+                        data = self.vault.open(self._ctx(shash, f"e:{cid}"), cr["payload"])
+                        text = str(data.get("text") or "").strip()
+                        tags = [str(t).strip() for t in (data.get("tags") or []) if str(t).strip()]
+                        doc_text = f"{text} {' '.join(tags)}".strip()
+                        if not doc_text:
+                            continue
+                        jobs.append({"scope": scope, "cid": cid, "text": doc_text})
+                        if len(jobs) >= cap:
+                            return jobs
+                finally:
+                    conn.close()
+            except Exception:
+                continue
+        return jobs
+
+    def apply_backfill_chronicles(self, updates: Sequence[tuple[str, str, bytes | None]]) -> int:
+        """Persist freshly embedded E1 vectors into Zone 1 chronicle_events."""
+        by_scope: dict[str, list[tuple[str, bytes]]] = {}
+        for scope, cid, blob in updates:
+            if blob is not None and is_semantic_blob(blob):
+                by_scope.setdefault(scope, []).append((cid, bytes(blob)))
+        updated_total = 0
+        for scope, items in by_scope.items():
+            clean, shash, _ = self.db_path(scope)
+            with self._scope_lock(shash):
+                opened = self._open_or_init(clean, create=False, readonly=False)
+                if opened is None:
+                    continue
+                conn, _, _ = opened
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    changed = 0
+                    for cid, blob in items:
+                        sealed = seal_vector_blob(self.vault, self._ctx(shash, f"v:{cid}"), blob)
+                        cur = conn.execute(
+                            "UPDATE chronicle_events SET vector=? WHERE id=? AND deleted=0",
+                            (sealed, cid),
+                        )
+                        changed += max(0, int(cur.rowcount or 0))
+                    if changed > 0:
+                        conn.execute("UPDATE rolling_state SET version=version+1 WHERE singleton=1")
+                    conn.execute("COMMIT")
+                    if changed > 0:
+                        self._invalidate_index(shash)
+                        updated_total += changed
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn.close()
+        return updated_total
 
     def list_sessions(
         self,
