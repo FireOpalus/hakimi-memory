@@ -4385,3 +4385,159 @@ html[data-episodes="off"] :is(#episode-mode, [for="scale-max-episodes"], [data-l
   .map-layout > button svg { display: none; }
   .topic-caption.narrow .topic-name { max-width: 75px; }
 }
+
+/* ---------- V2 Contradiction Detector, Workspaces, Entity Timeline & Triage Inbox ---------- */
+.contradiction-pair-card {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--amber-border);
+}
+
+.contradiction-detail-banner {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+  color: var(--amber-text);
+}
+
+.contradiction-side--older {
+  border-left: 3px solid var(--amber);
+}
+
+.contradiction-side--newer {
+  border-left: 3px solid var(--emerald);
+}
+
+.entity-jump-chip {
+  cursor: pointer;
+  transition: transform 0.12s ease, filter 0.12s ease, border-color 0.12s ease;
+}
+
+.entity-jump-chip:hover {
+  filter: brightness(1.12);
+  border-color: var(--amber);
+  transform: translateY(-1px);
+}
+
+.ws-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.ws-summary-card {
+  text-align: left;
+  width: 100%;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1_5);
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.ws-summary-card:hover {
+  background: var(--bg-surface-3);
+  border-color: var(--border-strong);
+}
+
+.ws-summary-card.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 1px var(--accent-border);
+}
+
+.ws-entry-body {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2_5) var(--space-3);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: var(--fs-md);
+  line-height: 1.6;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.ws-file-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.timeline-chains-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: var(--space-2_5);
+}
+
+.timeline-chain-card {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2_5) var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1_5);
+}
+
+.timeline-item.timeline-step-active {
+  border-left: 3px solid var(--emerald);
+}
+
+.timeline-item.timeline-step-superseded {
+  border-left: 3px solid var(--rose);
+  opacity: 0.92;
+}
+
+.timeline-item.timeline-step-Active::before,
+.timeline-item.timeline-step-active::before {
+  background: var(--emerald);
+}
+
+.timeline-item.timeline-step-superseded::before {
+  background: var(--rose);
+}
+
+.triage-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2_5);
+}
+
+.triage-card {
+  border: 1px solid var(--border-default);
+}
+
+.triage-card--warn {
+  border-color: var(--amber-border);
+}
+
+.triage-warning-banner {
+  padding: var(--space-2) var(--space-2_5);
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+  color: var(--amber-text);
+  font-size: var(--fs-xs);
+}
+
+.triage-evidence-panel {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2_5);
+}
