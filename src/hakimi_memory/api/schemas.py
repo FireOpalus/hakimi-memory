@@ -118,6 +118,44 @@ class FactRecordRequest(BaseModel):
     now: float | None = None
 
 
+class CandidateFactImportItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str | None = Field(default=None, max_length=128)
+    source: str = Field(default="triage_import", min_length=1, max_length=64)
+    topic: str = Field(min_length=1, max_length=200)
+    text: str = Field(min_length=1, max_length=2000)
+    category: str = Field(default="fact", max_length=32)
+    tags: list[str] = Field(default_factory=list, max_length=16)
+    entities: list[str] = Field(default_factory=list, max_length=32)
+    entity_origins: dict[str, str] | None = None
+    links: list[FactLinkInput] = Field(default_factory=list, max_length=16)
+    evidence_event_ids: list[str] = Field(default_factory=list, max_length=64)
+    valid_from: float | None = None
+    valid_until: float | None = None
+    supersedes_topic: str | None = Field(default=None, max_length=200)
+    supersede_id: str | None = Field(default=None, max_length=64)
+    dedupe_key: str | None = Field(default=None, max_length=256)
+    embedding_b64: str | None = None
+
+
+class CandidateFactImportRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    items: list[CandidateFactImportItem] = Field(min_length=1, max_length=500)
+    batch_id: str | None = Field(default=None, max_length=128)
+
+
+class CandidateFactDecideRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["approve", "skip", "reset"]
+    supersede_id: str | None = Field(default=None, max_length=64)
+
+
+class CandidateFactBatchDecideRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    candidate_ids: list[str] = Field(min_length=1, max_length=200)
+    action: Literal["approve", "skip", "reset"]
+
+
 class TimeRangeFilter(BaseModel):
     model_config = ConfigDict(extra="forbid")
     start: float | None = None
@@ -327,7 +365,7 @@ class WorldEventCreateRequest(BaseModel):
 
 class BackfillRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    zone: Literal["owner", "sessions", "all"] = "owner"
+    zone: Literal["owner", "sessions", "workspaces", "all"] = "owner"
     limit: int = Field(default=50, ge=1, le=500)
 
 
