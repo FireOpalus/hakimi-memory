@@ -196,6 +196,60 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "memory_latest_focus",
+        "description": (
+            "Return distinct active conversation threads across clients ordered by "
+            "latest turn timestamp, preventing a single noisy session from drowning "
+            "out other recent threads."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit_threads": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "default": 4,
+                },
+                "turns_per_thread": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "default": 2,
+                },
+                "source_clients": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "name": "memory_entity_timeline",
+        "description": (
+            "Trace the chronological bi-temporal evolution timeline and supersession "
+            "chains of semantic facts for an entity or alias."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["entity"],
+            "properties": {
+                "entity": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Entity name or alias to inspect",
+                },
+                "include_evidence": {"type": "boolean", "default": False},
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 50,
+                },
+            },
+        },
+    },
 ]
 
 
@@ -367,6 +421,34 @@ async def _dispatch_tool(
             kind=str(args.get("kind") or "note"),
             content=str(args.get("content") or ""),
             author=principal.principal,
+        )
+
+    if name == "memory_latest_focus":
+        raw_sc = args.get("source_clients")
+        sc_list = (
+            [str(s) for s in raw_sc if isinstance(s, str) and s.strip()]
+            if isinstance(raw_sc, list)
+            else None
+        )
+        limit_threads = max(1, min(10, int(args.get("limit_threads", 4))))
+        turns_per_thread = max(1, min(5, int(args.get("turns_per_thread", 2))))
+        return await svc.retriever.latest_focus(
+            limit_threads=limit_threads,
+            turns_per_thread=turns_per_thread,
+            source_clients=sc_list,
+        )
+
+    if name == "memory_entity_timeline":
+        entity = str(args.get("entity") or "").strip()
+        if not entity:
+            raise ValueError("entity is required")
+        include_ev = bool(args.get("include_evidence", False))
+        limit_val = max(1, min(200, int(args.get("limit", 50))))
+        return await asyncio.to_thread(
+            svc.owner.get_entity_timeline,
+            entity,
+            include_evidence=include_ev,
+            limit=limit_val,
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")
