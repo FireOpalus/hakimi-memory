@@ -2,6 +2,21 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-17 22:45 DX4600 上线双时态事实演进、可读事实导出、自适应检索、Workspace 体检与本机 `SessionStart` 预召回
+
+**发布范围**　将 DX4600 运行镜像对齐至 `main` 分支 `7a31965`（全量 69 个运行文件中 60 个保持不变，更新 9 个文件：`api/{mcp_server,routes_owner,schemas}.py`、`diagnostics.py`、`exporter.py`、`inspector_ui/views_overview_checkup.js`、`pipeline/fact_extractor.py`、`retrieval.py`、`storage/archive_plan.py`）。仅重建 `hakimi-memory` 容器，不触碰 `hermes-agent`、`dx4600-tailscale` 及数据库结构。同步将本机 `~/.gemini/config/plugins/memory-keeper` 的 `scripts/hakimi_thin/{client,local_store}.py` 对齐至 `clients/mac_cli`，并在 `on_session_start.py` 接通工作区项目名 + 首句输入的 `context_hint` 预召回及 `~/.local/bin/hakimi-mem` 软链。
+
+**核心能力**
+- **可读双时态事实导出（`exporter.py`）**：在停用情景归档（`HAKIMI_CONVERSATION_SUMMARY_TURNS=0`）下自动导出按分类聚合的 `facts/active_facts.md` 与按月演进档案 `facts/YYYY-MM.md`（标注 `[ACTIVE]` / `[SUPERSEDED]`，保持 `Antigravity_Memory` 旧目录冻结红线）。上线后已立即向 `Antigravity_Memory_Export/facts/` 导出并上传 `active_facts.md`（284.6 KB）、`2026-12.md`（274.8 KB）与 `2026-11.md`（47.6 KB）。
+- **双时态事实保守对齐与迟到回复消费（`fact_extractor.py`、`archive_plan.py`）**：抽取前按词项与实体注入至多 24 条脱敏既有活跃事实参考，落库前经本地三级保守核验解析 `supersede_id`；归档规划在阈值判断前原子消费已归档轮次的迟到旧回复。
+- **跨 `invalidate()` 增量原话缓存与自适应原话补查（`retrieval.py`、`mcp_server.py`）**：Layer 0 原话解密与内存 FTS 种子跨 `fact`/`notebook` 更新复用；MCP `memory_recall` 默认开启零额外 Embedding 的 `adaptive_events_fallback`。
+- **`Workspace V2` 与 `Zone 1` 纳入体检与总览（`diagnostics.py`、`views_overview_checkup.js`）**：总览与 8 项体检覆盖 `workspaces/*.sqlite3` 字节统计、`quick_check`、权限/Fernet 校验与 E1 向量覆盖率（`2/2 = 100%`），并纳入 `zone1_failed_slices` / `zone1_pending_slices`（当前均为 `0`）。
+- **Mac `SessionStart` 全链路 `context_hint`**：线上透传 `GET /v1/session-context?query=...`，1.5s 超时或断网自动回退 `~/.hakimi-memory/cache.sqlite3`（已刷新 50 条热事实 + 50 条热原话）本地词面与 CJK 双字组召回。
+
+**验证**　上线镜像 `hakimi-memory:mem-evolve-20261217-2230`（ID 前缀 `2521dd3b487e`），静态资源版本 `b985cd0d49aab7ee`。切换前完成 7 库 `VACUUM INTO` 加密备份并通过 `PRAGMA integrity_check` 及 Drive 上传（`hakimi_memory_daily_20261217_223216_238317.tar.gz.vault`，`verified=true`）。断网只读 UID 10001 容器通过 18/18 混合检索基准与 5 项新特性冒烟校验。上线后 NAS `/app/src`、容器 `/app/src` 与 `site-packages/hakimi_memory` 三端 69 个运行文件 SHA-256 100% 一致；`12150/v1/healthz`、`12151/api/healthz` 与 `hermes-agent` MCP 9 工具探测全绿；全库 2,699 条文档 + 2 条工作区记录语义向量覆盖率 `1.0`；Mac Apple Python 3.9 下插件单测与 `test_context_hint.py` 全绿，实测线上 Tier-2 Mesh 与离线 Tier-4 均能按工作区提示召回目标项目事实与原话。
+
+**回退**　DX4600 回退目录 `/volume2/docker/hakimi/memory/rollbacks/mem-evolve-20261217-2230/`（含 `old.id` `94cd285621a4`、`new.id` `2521dd3b487e`、`immediate.vault`、`backup.sha256`、`source-before.sha256`、`release.sha256`、`src-at-cutover/` 与 `rollback.sh`，旧镜像标为 `hakimi-memory:before-mem-evolve-20261217-2230`）；Mac 插件回退目录 `~/.gemini/config/plugin-backups/memory-keeper-before-20261217-2244/`。
+
 ## 2026-12-17 14:24 DX4600 上线 Zone 1 `agy_then_vertex` 与流式 Vertex `gemini-4-neon (XHIGH)`
 
 **发布范围**　在 `zone1-align-20261217`（`caaffc94e3c4`）基础上仅更新 2 个运行文件（`src/hakimi_memory/config.py`、`src/hakimi_memory/pipeline/llm_router.py`），**未带入本地未提交的 `storage/archive_plan.py` 改动**。仅重建 `hakimi-memory` 容器，不触碰其余容器及数据库结构。
