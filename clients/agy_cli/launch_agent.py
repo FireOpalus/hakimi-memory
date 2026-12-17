@@ -11,7 +11,9 @@ from pathlib import Path
 LABEL = "com.boiser.hakimi-memory-agy"
 
 
-def definition(directory: Path, port: int = 12152, label: str = LABEL, launcher: Path | None = None):
+def definition(
+    directory: Path, port: int = 12152, label: str = LABEL, launcher: Path | None = None
+):
     if not 1024 <= port <= 65535 or not re.fullmatch(r"[a-zA-Z0-9.-]+", label):
         raise ValueError("invalid service options")
     directory = directory.resolve()
@@ -65,7 +67,11 @@ if __name__ == "__main__":
         ap.error("mac.key must be private")
     launcher_path: Path | None = None
     if args.launcher is not None:
-        if not args.launcher.is_file() or args.launcher.is_symlink() or not os.access(args.launcher, os.X_OK):
+        if (
+            not args.launcher.is_file()
+            or args.launcher.is_symlink()
+            or not os.access(args.launcher, os.X_OK)
+        ):
             ap.error("launcher must be an executable regular file")
         launcher_path = args.launcher.resolve()
     (folder / "work").mkdir(mode=0o700, exist_ok=True)
