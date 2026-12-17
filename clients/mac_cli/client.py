@@ -5,7 +5,6 @@ Pure Python 3.9+ standard library only.
 
 from __future__ import annotations
 
-import sqlite3
 import threading
 import time
 import urllib.parse
@@ -98,32 +97,23 @@ class HakimiMemoryClient:
 
         result_box: dict[str, Any] = {}
         done_event = threading.Event()
-
-        def add_hints(ctx: dict) -> None:
-            if not self.config.compact_history or eff_recent <= 0:
-                return
-            recent = ctx.get("recent") or []
-            hint = context_hint.strip()
-            if not hint and recent:
-                hint = (recent[-1].get("dialogue") or {}).get("user") or ""
-            try:
-                ctx["archive_hints"] = self.cache.archive_hints(hint, recent)
-            except (ValueError, OSError, TypeError, sqlite3.Error):
-                # An unreadable optional hint must not hide a valid online response.
-                ctx["archive_hints"] = []
+        clean_hint = " ".join(str(context_hint or "").split())[:500]
 
         def _fetch_online() -> None:
             try:
+                query_params: dict[str, Any] = {
+                    "client": self.config.client_name,
+                    "max_chars": eff_max_chars,
+                    "max_notebook_chars": eff_nb_chars,
+                    "recent_limit": eff_recent,
+                    "include_resonance": "true" if include_resonance else "false",
+                }
+                if clean_hint:
+                    query_params["query"] = clean_hint
                 data, route = self.router.request_json(
                     "GET",
                     "/v1/session-context",
-                    query={
-                        "client": self.config.client_name,
-                        "max_chars": eff_max_chars,
-                        "max_notebook_chars": eff_nb_chars,
-                        "recent_limit": eff_recent,
-                        "include_resonance": "true" if include_resonance else "false",
-                    },
+                    query=query_params,
                     timeout_s=max(0.05, deadline - time.monotonic()),
                     deadline=deadline,
                 )
@@ -203,7 +193,6 @@ class HakimiMemoryClient:
                         }
                     )
                 merged_data["recent"] = existing_recent
-            add_hints(merged_data)
             rendered = render_session_context(
                 merged_data,
                 max_chars=eff_max_chars,
@@ -235,8 +224,8 @@ class HakimiMemoryClient:
         offline_data = self.cache.build_session_context_data(
             recent_limit=eff_recent,
             pending_outbox_events=pending,
+            context_hint=clean_hint,
         )
-        add_hints(offline_data)
         rendered = render_session_context(
             offline_data,
             max_chars=eff_max_chars,
@@ -497,13 +486,14 @@ class HakimiMemoryClient:
         *,
         force_full: bool = False,
         recent_limit: int = 50,
-        episodes_days: int = 90,
+        episodes_days: int | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         query: dict[str, Any] = {
             "recent_limit": recent_limit,
-            "episodes_days": episodes_days,
         }
+        if episodes_days is not None:
+            query["episodes_days"] = int(episodes_days)
         if not force_full:
             cur = self.cache.cursor()
             if cur is not None:
@@ -556,7 +546,12 @@ class HakimiMemoryClient:
         except HttpError as exc:
             if not exc.retryable and exc.status not in (0, 401):
                 raise
-            items = self.cache.search(query.strip(), limit=top_k)
+            items = self.cache.search(
+                query.strip(),
+                limit=top_k,
+                layers=layers,
+                source_clients=source_clients,
+            )
             return {
                 "query": query.strip(),
                 "used_semantic_vector": False,
@@ -565,6 +560,57 @@ class HakimiMemoryClient:
                 "offline": True,
                 "fallback_reason": exc.code or str(exc),
             }
+
+    def read_conversation(
+        self,
+        event_id: str,
+        *,
+        before: int = 2,
+        after: int = 2,
+        time_range: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read full, unmodified owner turns around a recalled event without a model call."""
+        clean = str(event_id or "").strip()
+        if not clean:
+            raise ValueError("event_id is required")
+        encoded = urllib.parse.quote(clean, safe="")
+        query: dict[str, Any] = {
+            "before": max(0, min(10, int(before))),
+            "after": max(0, min(10, int(after))),
+        }
+        if isinstance(time_range, dict):
+            if time_range.get("start") is not None:
+                query["time_start"] = time_range["start"]
+            if time_range.get("end") is not None:
+                query["time_end"] = time_range["end"]
+        resp, route = self.router.request_json(
+            "GET",
+            f"/v1/events/{encoded}/conversation",
+            query=query,
+        )
+        resp["tier"] = route.name
+        resp["offline"] = False
+        return resp
+
+    def review_conversation(
+        self,
+        event_id: str,
+        *,
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        """Request an on-demand cited review of an entire private conversation (no DB write)."""
+        clean = str(event_id or "").strip()
+        if not clean:
+            raise ValueError("event_id is required")
+        encoded = urllib.parse.quote(clean, safe="")
+        resp, route = self.router.request_json(
+            "POST",
+            f"/v1/events/{encoded}/conversation-review",
+            timeout_s=max(self.config.request_timeout_seconds, float(timeout_s)),
+        )
+        resp["tier"] = route.name
+        resp["offline"] = False
+        return resp
 
     def get_evidence(
         self, ids: list[str], *, include_amendments: bool = True
@@ -741,6 +787,7 @@ class HakimiMemoryClient:
         return resp
 
     def trigger_archive(self, *, force: bool = False) -> dict[str, Any]:
+        """Legacy/manual server-side batch trigger (episodic summaries are being retired)."""
         resp, route = self.router.request_json(
             "POST",
             "/v1/episodes/archive-now",

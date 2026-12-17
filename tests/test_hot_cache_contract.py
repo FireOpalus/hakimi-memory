@@ -89,3 +89,33 @@ def test_cache_upgrade_and_rollback_do_not_acknowledge_partial_snapshot(tmp_path
         )
     assert cache.cursor() == 1
     assert cache.stats()["recent_events"] == 0
+
+
+def test_hot_cache_upgrade_clears_legacy_episodes_and_syncs_recent_facts(mac, service):
+    service.owner.record_fact(
+        source="antigravity_mac",
+        topic="去情景归档",
+        text="离线热缓存直接保留近期语义事实，不再缓存旧情景归档。",
+        category="decision",
+        entities=["hakimi-memory"],
+    )
+    with closing(mac.cache._connect()) as db, db:
+        db.execute("DROP TABLE recent_facts")
+        db.execute(
+            "INSERT INTO recent_episodes (id, overview) VALUES (?, ?)",
+            ("archive_old", "旧情景归档摘要"),
+        )
+        mac.cache._set_meta(db, "sync_cursor", "999999")
+
+    reopened = HotCacheStore(mac.config.cache_dir, timezone_name=mac.config.timezone)
+    assert reopened.cursor() is None
+    assert reopened.stats()["recent_episodes"] == 0
+    assert reopened.search("旧情景归档摘要") == []
+
+    mac.cache = reopened
+    sync_res = mac.sync_hot_cache()
+    assert sync_res["full_snapshot"]
+    assert mac.cache.stats()["recent_episodes"] == 0
+    assert mac.cache.stats()["recent_facts"] >= 1
+    hits = mac.cache.search("近期语义事实")
+    assert hits and hits[0]["layer"] == "facts"

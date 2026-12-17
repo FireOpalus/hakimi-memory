@@ -237,7 +237,21 @@ class CaptureTests(unittest.TestCase):
                     },
                     {"id": "latest", "end_ts": 3, "overview": "天气"},
                     {"id": "topical", "end_ts": 1, "overview": "相机运动与镜头焦距"},
-                ]
+                ],
+                "recent_facts": [
+                    {
+                        "id": "om_cam",
+                        "source": "antigravity_mac",
+                        "category": "fact",
+                        "topic": "镜头参数",
+                        "text": "相机运动与镜头焦距方案已确认。",
+                        "tags": ["video"],
+                        "entities": ["VGGT"],
+                        "evidence_event_ids": ["mem_1"],
+                        "heat": 3,
+                        "updated_at": 100.0,
+                    }
+                ],
             }
         )
         route = SimpleNamespace(name="lan", tier=1)
@@ -261,8 +275,14 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(self.client.cache.search("灯塔照明")[0]["event_context"], link)
         self.assertEqual(self.client.cache.get_evidence(["mem_39"])[0]["event_context"], link)
         self.assertEqual(self.client.cache.list_recent(limit=1)[0]["event_context"], link)
-        self.assertEqual(ctx["archive_hints"][0]["id"], "topical")
-        self.assertEqual(len(ctx["archive_hints"]), 2)
+        self.assertNotIn("archive_hints", ctx)
+        self.assertIn("memory_read_conversation", ctx["history_notice"])
+        self.assertIn("memory_review_conversation", ctx["history_notice"])
+        self.assertEqual(self.client.cache.stats()["recent_episodes"], 0)
+        self.assertEqual(self.client.cache.stats()["recent_facts"], 1)
+        fact_hits = self.client.cache.search("镜头焦距")
+        self.assertEqual([h["id"] for h in fact_hits], ["om_cam"])
+        self.assertEqual(fact_hits[0]["layer"], "facts")
         self.assertEqual(ctx["omitted"], 0)
         self.assertTrue(ctx["recent"][0]["context_excerpt_only"])
         self.assertTrue(ctx["recent"][0]["dialogue"]["assistant"].endswith("最后结论"))

@@ -4,10 +4,10 @@ Replaces the legacy Google Drive OR-Set sync (`gdrive_sync.py`) in `FireOpalus/h
 
 ## Contents
 
-- `cloud_boot.py` — Zero-dependency Python 3.9+ HTTPS client (`cloud-boot`, `record`, `record-batch`, `flush`, `recall`, `evidence`, `note`, `status`) with local warm cache & outbox.
+- `cloud_boot.py` — Zero-dependency Python 3.9+ HTTPS client (`cloud-boot`, `record`, `record-batch`, `flush`, `recall`, `read-conversation`, `review-conversation`, `evidence`, `note`, `status`) with local warm cache & outbox.
 - `mcp_config.json` — Native Antigravity Streamable HTTP MCP config using `${HAKIMI_MEMORY_TOKEN}` plugin variable (zero hardcoded secrets).
 - `mcp_config.stdio_fallback.json` — Optional stdio MCP fallback when `HAKIMI_MEMORY_TOKEN` is injected via shell environment.
-- `hooks/` — Modernized `SessionStart` (1.5s budget) and `Stop` hooks yielding to local Mac `memory-keeper-plugin` when opened on Mac.
+- `hooks/` — Modernized `SessionStart` (1.5s budget) and `Stop` hooks yielding to local Mac `memory-keeper` when opened on Mac.
 - `SKILL.md` — Drop-in replacement for `hakimi-cloud/.agents/skills/cloud-memory/SKILL.md`.
 
 ## Cutover Steps (After Phase 1 + KR TLS Ready)

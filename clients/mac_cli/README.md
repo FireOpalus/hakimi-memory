@@ -37,7 +37,7 @@ Configure the following fields in the Mac client's private `config.json`.
 
 - Set `agy_capture_from` to an ISO 8601 cutover timestamp with a time zone. An empty value keeps the original Stop behavior.
 - Set `agy_capture_all_models` to `true` to record main turns across models. Gemini retains exclusive access to automatic SessionStart injection.
-- With `compact_history` enabled, the client requests up to `inject_recent` recent turns across active and archived events. A value of 40 fits a broad window into the default 32,000-character budget by marking long replies as excerpts. Up to three cached episode summaries are selected locally using the initial user input when available. Full evidence remains accessible by ID.
+- With `compact_history` enabled, the client requests up to `inject_recent` recent turns across active and processed events. A value of 40 fits a broad window into the default 32,000-character budget by marking long replies as excerpts (without injecting legacy episodic `archive_hints`). Use `memory_read_conversation` / `read-conversation` to expand surrounding turns, `memory_get_evidence` / `evidence` to verify exact dialogue by ID, and `memory_review_conversation` / `review-conversation` when an explicit whole-conversation summary is requested.
 
 To compare local profiles against the owner API, run this command from the repository root. You can repeat `--mac` or provide `--cloud` for a local copy of a cloud profile.
 
@@ -48,7 +48,7 @@ python3 -m clients.mac_cli.agy_reconcile --lan-only \
 
 The default run reports counts without appending events. It checks main sessions listed in each profile's `conversation_summaries.db` with available JSONL transcripts and matches the UTC second and SHA-256 of the exact dialogue. Missing transcripts and incomplete turns cannot be verified. After reviewing the counts and backing up the owner database, add `--apply` to append missing pairs and verify their timestamps and hashes by reading them back. The procedure preserves the existing events and their original IDs.
 
-For context-aware recall, the Stop hook records `previous_user_step` when the prior turn is complete. A value of `-1` marks a boundary. A revision's `previous_event_id` identifies a different answer to that same user step. The hot cache keeps the bounded `event_context` excerpt and earlier evidence IDs for offline use.
+For context-aware recall, the Stop hook records `previous_user_step` when the prior turn is complete. A value of `-1` marks a boundary. A revision's `previous_event_id` identifies a different answer to that same user step. The hot cache keeps the bounded `event_context` excerpt, earlier evidence IDs, and recent semantic facts for offline use (excluding retired episodic summaries from default offline recall).
 
 The [AGY maintenance guide](../../docs/AGY_CONTEXT.md) covers `--origins-only`, optional `--archive-root`, and the difference between a transcript and an earlier archived turn. This mode emits private matching metadata to a pipe. Keep it out of logs.
 

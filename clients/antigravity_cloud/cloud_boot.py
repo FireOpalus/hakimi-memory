@@ -101,12 +101,15 @@ def default_event_id(dedupe_key: str) -> str:
 
 
 def is_local_mac_host() -> bool:
-    """Yield to global Mac memory-keeper-plugin when opened on BOISER's Mac."""
+    """Yield to global Mac memory-keeper plugin when opened on BOISER's Mac."""
     if os.environ.get("HAKIMI_FORCE_CLOUD_MODE") == "1":
         return False
-    return (Path.home() / ".gemini/config/plugins/memory-keeper-plugin/plugin.json").is_file() and (
-        Path.home() / "Documents/Antigravity"
-    ).is_dir()
+    plugins_dir = Path.home() / ".gemini/config/plugins"
+    has_plugin = any(
+        (plugins_dir / name / "plugin.json").is_file()
+        for name in ("memory-keeper", "memory-keeper-plugin")
+    )
+    return has_plugin and (Path.home() / "Documents/Antigravity").is_dir()
 
 
 def cloud_cache_dir() -> Path:
@@ -636,16 +639,54 @@ class CloudMemoryClient:
             }
 
     def recall(
-        self, query: str, *, top_k: int = 10, include_evidence: bool = False
+        self,
+        query: str,
+        *,
+        top_k: int = 10,
+        layers: list[str] | None = None,
+        include_evidence: bool = False,
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "query": query.strip(),
+            "limit": max(1, min(50, int(top_k))),
+            "include_raw_evidence": bool(include_evidence),
+        }
+        if layers:
+            body["layers"] = list(layers)
+        return self._request("POST", "/v1/recall", body=body)
+
+    def read_conversation(
+        self,
+        event_id: str,
+        *,
+        before: int = 2,
+        after: int = 2,
+        time_range: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean = str(event_id or "").strip()
+        if not clean:
+            raise ValueError("event_id is required")
+        encoded = urllib.parse.quote(clean, safe="")
+        query: dict[str, Any] = {
+            "before": max(0, min(10, int(before))),
+            "after": max(0, min(10, int(after))),
+        }
+        if isinstance(time_range, dict):
+            if time_range.get("start") is not None:
+                query["time_start"] = time_range["start"]
+            if time_range.get("end") is not None:
+                query["time_end"] = time_range["end"]
+        return self._request("GET", f"/v1/events/{encoded}/conversation", query=query)
+
+    def review_conversation(self, event_id: str, *, timeout_s: float = 15.0) -> dict[str, Any]:
+        clean = str(event_id or "").strip()
+        if not clean:
+            raise ValueError("event_id is required")
+        encoded = urllib.parse.quote(clean, safe="")
         return self._request(
             "POST",
-            "/v1/recall",
-            body={
-                "query": query.strip(),
-                "limit": max(1, min(50, int(top_k))),
-                "include_raw_evidence": bool(include_evidence),
-            },
+            f"/v1/events/{encoded}/conversation-review",
+            timeout_s=max(self.timeout_seconds, float(timeout_s)),
         )
 
     def get_evidence(self, ids: list[str]) -> list[dict[str, Any]]:
@@ -743,9 +784,26 @@ def build_parser() -> argparse.ArgumentParser:
         p_s = sub.add_parser(name, help="4-way hybrid semantic + lexical recall")
         p_s.add_argument("query")
         p_s.add_argument("--limit", type=int, default=10)
+        p_s.add_argument("--layer", action="append", default=[])
         p_s.add_argument("--include-evidence", action="store_true")
 
-    p_ev = sub.add_parser("evidence", help="Fetch immutable Layer 0 events / Layer 2 episodes")
+    p_rc = sub.add_parser(
+        "read-conversation",
+        help="Read full original turns around a recalled event (no model call)",
+    )
+    p_rc.add_argument("event_id")
+    p_rc.add_argument("--before", type=int, default=2)
+    p_rc.add_argument("--after", type=int, default=2)
+    p_rc.add_argument("--time-start", type=float, default=None)
+    p_rc.add_argument("--time-end", type=float, default=None)
+
+    p_rev = sub.add_parser(
+        "review-conversation",
+        help="Request an on-demand cited review of a whole private conversation",
+    )
+    p_rev.add_argument("event_id")
+
+    p_ev = sub.add_parser("evidence", help="Fetch immutable Layer 0 verbatim events by ID")
     p_ev.add_argument("ids", nargs="+")
 
     for name in ("note", "cloud-note"):
@@ -810,8 +868,23 @@ def main(argv: list[str] | None = None) -> int:
             out = client.status()
         elif args.command in ("recall", "search"):
             out = client.recall(
-                args.query, top_k=args.limit, include_evidence=bool(args.include_evidence)
+                args.query,
+                top_k=args.limit,
+                layers=args.layer or None,
+                include_evidence=bool(args.include_evidence),
             )
+        elif args.command == "read-conversation":
+            time_range = None
+            if args.time_start is not None or args.time_end is not None:
+                time_range = {"start": args.time_start, "end": args.time_end}
+            out = client.read_conversation(
+                args.event_id,
+                before=args.before,
+                after=args.after,
+                time_range=time_range,
+            )
+        elif args.command == "review-conversation":
+            out = client.review_conversation(args.event_id)
         elif args.command == "evidence":
             out = {"items": client.get_evidence(args.ids)}
         elif args.command in ("note", "cloud-note"):

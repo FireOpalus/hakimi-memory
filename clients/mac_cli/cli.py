@@ -10,7 +10,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
+import tempfile
+import urllib.parse
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -38,6 +42,201 @@ else:
 
 def _dump(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+
+
+_SCP_REMOTE_RE = re.compile(r"^(?:[^@:/\s]+@)?(?P<host>[A-Za-z0-9.-]{2,}):(?P<path>[^:\s]+)$")
+_IGNORED_FIXED_DIRS = frozenset(
+    {
+        "/",
+        "/tmp",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/private",
+        "/Users",
+        "/home",
+        "/root",
+        "/etc",
+        "/private/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/opt",
+        "/dev",
+        "/proc",
+        "/sys",
+    }
+)
+
+
+def _is_ignored_cwd(resolved: Path) -> bool:
+    if resolved == Path(resolved.anchor) or not resolved.name:
+        return True
+    if resolved.name.lower() in ("tmp", "temp"):
+        return True
+    if str(resolved) in _IGNORED_FIXED_DIRS:
+        return True
+    candidates: list[Path] = []
+    try:
+        candidates.append(Path.home().resolve())
+    except (OSError, RuntimeError):
+        pass
+    env_home = os.environ.get("HOME", "").strip()
+    if env_home:
+        try:
+            candidates.append(Path(env_home).expanduser().resolve())
+        except (OSError, RuntimeError):
+            pass
+    try:
+        import pwd
+
+        pw_home = pwd.getpwuid(os.getuid()).pw_dir
+        if pw_home:
+            candidates.append(Path(pw_home).resolve())
+    except (ImportError, KeyError, AttributeError, OSError, RuntimeError):
+        pass
+    try:
+        candidates.append(Path(tempfile.gettempdir()).resolve())
+    except (OSError, RuntimeError):
+        pass
+    return any(resolved == cand for cand in candidates)
+
+
+def _strip_dot_git(path_str: str) -> str:
+    cleaned = path_str.strip().strip("/")
+    while cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4].rstrip("/")
+    return cleaned
+
+
+def _parse_git_remote_hint(remote_url: str) -> str:
+    raw = str(remote_url or "").strip()
+    if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return ""
+    if "://" in raw:
+        parsed = urllib.parse.urlsplit(raw)
+        scheme = parsed.scheme.lower()
+        cleaned = _strip_dot_git(parsed.path)
+        segments = [seg for seg in cleaned.split("/") if seg and seg not in (".", "..")]
+        if not segments:
+            return ""
+        if scheme == "file":
+            last = segments[-1]
+            return "" if last.lower() in ("tmp", "temp") else last
+        if scheme in ("http", "https", "ssh", "git", "git+https", "git+http", "git+ssh"):
+            return "/".join(segments)
+        return ""
+
+    if "\\" not in raw:
+        match = _SCP_REMOTE_RE.match(raw)
+        if match:
+            cleaned = _strip_dot_git(match.group("path"))
+            segments = [seg for seg in cleaned.split("/") if seg and seg not in (".", "..")]
+            if segments:
+                return "/".join(segments)
+
+    local_clean = _strip_dot_git(raw.replace("\\", "/"))
+    base = Path(local_clean).name.strip()
+    if base and base not in (".", "..") and base.lower() not in ("tmp", "temp"):
+        return base
+    return ""
+
+
+def _read_git_remote_url(git_marker: Path) -> str:
+    git_dir = git_marker
+    if git_marker.is_file():
+        try:
+            lines = git_marker.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return ""
+        if not lines or not lines[0].lower().startswith("gitdir:"):
+            return ""
+        rel = lines[0].split(":", 1)[1].strip()
+        try:
+            git_dir = (git_marker.parent / rel).resolve()
+        except OSError:
+            return ""
+    commondir_file = git_dir / "commondir"
+    if commondir_file.is_file():
+        try:
+            rel_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            if rel_common:
+                git_dir = (git_dir / rel_common).resolve()
+        except OSError:
+            pass
+    cfg_path = git_dir / "config"
+    if not cfg_path.is_file():
+        return ""
+    try:
+        raw_cfg = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+    in_origin = False
+    in_any_remote = False
+    fallback_url = ""
+    for line in raw_cfg.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            header_low = stripped[1:-1].strip().lower()
+            in_origin = header_low == 'remote "origin"'
+            in_any_remote = header_low.startswith('remote "')
+            continue
+        if (in_origin or in_any_remote) and "=" in stripped:
+            key, val = stripped.split("=", 1)
+            if key.strip().lower() == "url":
+                cleaned_val = val.strip().strip('"')
+                if in_origin and cleaned_val:
+                    return cleaned_val
+                if in_any_remote and cleaned_val and not fallback_url:
+                    fallback_url = cleaned_val
+    return fallback_url
+
+
+def derive_cwd_hint(cwd: str | Path) -> str:
+    """Derive a clean repo/project hint from git remote or directory basename."""
+    raw_str = str(cwd or "").strip()
+    if not raw_str:
+        return ""
+    try:
+        expanded = Path(raw_str).expanduser()
+        if not expanded.exists():
+            return ""
+        target = expanded.resolve()
+    except (OSError, RuntimeError):
+        return ""
+    if target.is_file():
+        target = target.parent
+    if _is_ignored_cwd(target):
+        return ""
+
+    cur = target
+    while not _is_ignored_cwd(cur):
+        marker = cur / ".git"
+        if marker.exists():
+            remote_url = _read_git_remote_url(marker)
+            remote_hint = _parse_git_remote_hint(remote_url) if remote_url else ""
+            if remote_hint:
+                return remote_hint
+            return cur.name
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    return target.name
+
+
+def resolve_context_hint(hint: str | None = None, cwd: str | Path | None = None) -> str:
+    clean_hint = " ".join(str(hint or "").split())[:500]
+    if clean_hint:
+        return clean_hint
+    if cwd:
+        return " ".join(derive_cwd_hint(cwd).split())[:500]
+    return ""
 
 
 def _cmd_init_config(args: argparse.Namespace) -> dict:
@@ -95,6 +294,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx = sub.add_parser("context", help="Fetch rendered SessionStart context (1.5s budget)")
     p_ctx.add_argument("--timeout", type=float, default=None)
     p_ctx.add_argument("--raw-meta", action="store_true", help="Print JSON with context + meta")
+    p_ctx.add_argument(
+        "--hint",
+        default=os.environ.get("HAKIMI_CONTEXT_HINT", ""),
+        help="Optional SessionStart recall query hint (default: $HAKIMI_CONTEXT_HINT)",
+    )
+    p_ctx.add_argument(
+        "--cwd",
+        default="",
+        help="Optional directory to derive a repo/project hint when --hint is empty",
+    )
 
     p_sync = sub.add_parser(
         "sync-cache", help="Pull /v1/sync/hot-cache into ~/.hakimi-memory/cache.sqlite3"
@@ -112,15 +321,36 @@ def build_parser() -> argparse.ArgumentParser:
         )
         p_rec.add_argument("query")
         p_rec.add_argument("--limit", type=int, default=10)
+        p_rec.add_argument("--layer", action="append", default=[])
+        p_rec.add_argument("--source-client", action="append", default=[])
         p_rec.add_argument("--include-evidence", action="store_true")
 
-    p_list = sub.add_parser("list-short", help="List active recent events")
+    p_read_conv = sub.add_parser(
+        "read-conversation",
+        help="Read full original turns around a recalled event (no model call)",
+    )
+    p_read_conv.add_argument("event_id")
+    p_read_conv.add_argument("--before", type=int, default=2)
+    p_read_conv.add_argument("--after", type=int, default=2)
+    p_read_conv.add_argument("--time-start", type=float, default=None)
+    p_read_conv.add_argument("--time-end", type=float, default=None)
+
+    p_review_conv = sub.add_parser(
+        "review-conversation",
+        help="Request an on-demand cited review of a whole private conversation",
+    )
+    p_review_conv.add_argument("event_id")
+
+    p_list = sub.add_parser("list-short", help="List recent events")
     p_list.add_argument("--limit", type=int, default=20)
     p_list.add_argument("--source-client", default=None)
-
-    p_ev = sub.add_parser(
-        "evidence", help="Fetch immutable Layer 0 events or Layer 2 episodes by ID"
+    p_list.add_argument(
+        "--archive-state",
+        choices=("active", "summarized", "archived", "all"),
+        default="active",
     )
+
+    p_ev = sub.add_parser("evidence", help="Fetch immutable Layer 0 verbatim events by ID")
     p_ev.add_argument("ids", nargs="+")
 
     p_rec_turn = sub.add_parser("record", help="Record one dialogue turn (write-ahead outbox)")
@@ -152,7 +382,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--kind", choices=("note", "correction", "tag_override", "retraction_note"), default="note"
     )
 
-    p_arch = sub.add_parser("archive", help="Trigger server-side DX4600 batch archival")
+    p_arch = sub.add_parser(
+        "archive",
+        help="Trigger server-side DX4600 fact-extraction batch (legacy archive-now endpoint)",
+    )
     p_arch.add_argument("--force", action="store_true")
 
     return parser
@@ -177,7 +410,11 @@ def main(argv: list[str] | None = None) -> int:
                 "selected": client.router.select_route(force_probe=True).to_dict(),
             }
         elif args.command == "context":
-            ctx, meta = client.session_start_context(timeout_seconds=args.timeout)
+            context_hint = resolve_context_hint(args.hint, args.cwd)
+            ctx, meta = client.session_start_context(
+                timeout_seconds=args.timeout,
+                context_hint=context_hint,
+            )
             if args.raw_meta:
                 out = {"meta": meta, "context": ctx}
             else:
@@ -189,10 +426,30 @@ def main(argv: list[str] | None = None) -> int:
             out = client.flush_outbox(batch_size=args.batch_size)
         elif args.command in ("recall", "search"):
             out = client.recall(
-                args.query, top_k=args.limit, include_evidence=bool(args.include_evidence)
+                args.query,
+                top_k=args.limit,
+                layers=args.layer or None,
+                source_clients=args.source_client or None,
+                include_evidence=bool(args.include_evidence),
             )
+        elif args.command == "read-conversation":
+            time_range = None
+            if args.time_start is not None or args.time_end is not None:
+                time_range = {"start": args.time_start, "end": args.time_end}
+            out = client.read_conversation(
+                args.event_id,
+                before=args.before,
+                after=args.after,
+                time_range=time_range,
+            )
+        elif args.command == "review-conversation":
+            out = client.review_conversation(args.event_id)
         elif args.command == "list-short":
-            out = client.list_recent(limit=args.limit, source_client=args.source_client)
+            out = client.list_recent(
+                limit=args.limit,
+                archive_state=args.archive_state,
+                source_client=args.source_client,
+            )
         elif args.command == "evidence":
             out = {"items": client.get_evidence(args.ids)}
         elif args.command == "record":
