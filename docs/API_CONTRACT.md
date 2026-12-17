@@ -213,8 +213,11 @@ Fast single-call boot context for Mac `SessionStart`, Cloud Sandbox, Hermes, and
 - `max_chars`: int `1024..200000` (default `32000`)
 - `max_notebook_chars`: int `256..50000` (default `6000`)
 - `recent_limit`: int `0..50` (default `20`)
+- `recent_archive_state`: `active | all` (default `active`; pass `all` to include processed historical turns directly in `recent` within a single RTT while keeping `total_active` strictly active-only)
 - `include_resonance`: bool (default `true`)
 - `include_world_highlights`: bool (default `true`)
+- `include_thread_focus`: bool (default `true`; includes up to 4 distinct active cross-client conversation threads in `thread_focus`)
+- `query_embed_timeout_ms`: int `50..5000` (default `450`; bounds query vector embedding latency and seamlessly degrades to `recall_mode="lexical_fast_fallback"` using CJK FTS5 + 1-hop graph + recency without failing or stalling `SessionStart`)
 - A nonblank `query` searches events and facts together. The best 12 matches supply up to three `recalled_events` and four `recalled_facts`. The rendered prompt tries to include one excerpt on either side of each event and drops these excerpts before dropping the match when space runs out.
 
 **Source Badge Mapping**:
@@ -267,13 +270,22 @@ Fast single-call boot context for Mac `SessionStart`, Cloud Sandbox, Hermes, and
   ],
   "recalled_events": [],
   "recalled_facts": [],
+  "thread_focus": [],
+  "recall_mode": "none",
   "client_activity": {},
   "total_active": 31,
   "omitted": 11,
   "rendered_context": "【哈基米记忆中枢已连接】\n..."
 }
 ```
-Note: `rendered_context` strictly escapes `<` → `\u003c` and `>` → `\u003e` and respects `max_chars`.
+Note: `rendered_context` strictly escapes `<` → `\u003c` and `>` → `\u003e` and respects `max_chars`. `recall_mode` is `"none"` (no `query`), `"hybrid"` (vector + lexical + graph + recency), or `"lexical_fast_fallback"` (sub-timeout lexical + graph + recency fallback when embedding exceeds `query_embed_timeout_ms`).
+
+#### `GET /v1/focus` (Cross-Client Active Thread Focus)
+
+Returns distinct active conversation threads across clients ordered by latest turn timestamp so a single bursty session does not drown out concurrent threads.
+
+- Query params: `limit_threads` (`1..10`, default `4`), `turns_per_thread` (`1..10`, default `2`), `source_client` (optional filter), `lookback_events` (`20..200`, default `120`).
+- Response `200`: `{threads: [{thread_key, conversation_id, source_client, source_badge, latest_timestamp, latest_iso, turn_count, latest_tag, turns: [...]}], total_threads: int, lookback_events: int}`.
 
 ### 3.2 `POST /v1/events` & `POST /v1/events/batch` (Immutable Layer 0 Ingest)
 
@@ -453,6 +465,12 @@ Non-destructive annotation on an immutable Layer 0 event.
   - Response `200`: `{id: "om_...", superseded_ids: [...], created: bool, heat: int, vector_kind: "semantic"|"legacy_hash"}`.
 - `GET /v1/facts` (query: `include_superseded=false`, `category`, `entity`, `limit=50`, `offset=0`) → `{items: [...], total}`
 - `GET /v1/facts/{fact_id}` → single fact with `entities`, `entity_origins`, `links`, `evidence_event_ids`.
+- `GET /v1/entities/{entity}/timeline` (query: `include_evidence=false`, `limit=100` in `1..300`) → chronological bi-temporal evolution timeline and bidirectional supersession chains across an entity and all configured aliases (`{entity, matched_aliases, total, active_count, historical_count, items: [...], chains: [...]}`).
+- **Fact Triage Inbox** (staged candidate facts encrypted at rest in `fact_candidates`, ordered before `/v1/facts/{fact_id}`):
+  - `GET /v1/facts/candidates` (query: `status="pending"` in `pending|approved|skipped|all`, `category?`, `batch_id?`, `q?`, `include_evidence=true`, `limit=50` in `1..200`, `offset=0`) → priority-sorted candidates (`preference` → `milestone` → `decision` → `fact` → `event`) with `duplicate_fact_id`, `evidence_warnings`, `has_semantic_vector`, `counts_by_status`, and `counts_by_category`.
+  - `POST /v1/facts/candidates/import` → `{batch_id?, items: [{id?, source?, topic, text, category?, tags?, entities?, entity_origins?, links?, evidence_event_ids?, valid_from?, valid_until?, supersedes_topic?, supersede_id?, dedupe_key?, embedding_b64?}]}` → redacts credentials, seals payloads & optional E1 semantic vectors with context-bound Fernet AAD (`owner:fact_cand:<id>`, `owner:fact_cand_vec:<id>`), and returns `{batch_id, imported, duplicates, skipped, ids}`.
+  - `POST /v1/facts/candidates/{candidate_id}/decide` → `{action: "approve"|"skip"|"reset", supersede_id?: str}` → promotes approved candidate into `semantic_facts` (reusing stored E1 vector or computing on-the-fly embedding when absent, optionally superseding `supersede_id`) and invalidates the Layer 3 snapshot.
+  - `POST /v1/facts/candidates/batch-decide` → `{candidate_ids: [...], action: "approve"|"skip"|"reset"}` → batch-embeds only candidates lacking stored semantic vectors, commits decisions atomically, and invalidates the Layer 3 snapshot.
 
 Fact list and detail responses include the read-only field `entity_origins`, keyed by the final automatically assigned label. Each entry contains `kind` and `evidence_event_ids`. A missing key is expected for manual and older labels. Clients cannot assert a provenance record.
 
@@ -494,6 +512,7 @@ Event reads, unbounded event lists, session context, hot-cache sync and MCP evid
       "include_superseded": false,
       "expand_hops": 1,
       "include_raw_evidence": false,
+      "adaptive_events_fallback": false,
       "query_vector_b64": null,
       "now": null
     }
@@ -707,7 +726,7 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
 
 - `GET  /v1/admin/stats` — Full cross-zone observability (Zone 2 + Zone 0 + Zone 1 aggregates, vector coverage, queue depths, LLM router failover stats, last export/backup timestamps).
 - `GET  /v1/admin/sessions` — List all Zone 1 session DB summaries (`scope`, `scope_hash`, `enabled`, `ready`, `epoch`, `version`, `dual_entries_count`, `dual_chars`, `archive_failed_slices`, `archive_unconfirmed_slices`).
-- `POST /v1/admin/backfill` — `{zone: "owner"|"sessions"|"all", limit: 50}` → `{updated: int}`.
+- `POST /v1/admin/backfill` — `{zone: "owner"|"sessions"|"workspaces"|"all", limit: 50}` → `{zone, updated: int}` (Workspace V2 backfill strictly uses `use_owner_cache=False` and 4-part AAD `workspace:<sha256>:workspace_entries:vector:<entry_id>`).
 - `POST /v1/admin/export` — Trigger one-way Google Drive readable Markdown export to `Antigravity_Memory_Export/` (strictly never touches `Antigravity_Memory/`).
 - `POST /v1/admin/backup` — Create and verify an encrypted SQLite snapshot. `verified` describes local integrity. `drive_status` is `disabled`, `missing_oauth`, `failed` or `uploaded`. Only `uploaded` includes a confirmed `drive_file_id`. A verified local snapshot can return HTTP 200 with a failed upload.
 - Scheduled exports and backups run independently when enabled. Drive retries use the newest verified encrypted snapshot and recheck its SHA-256 before upload. The pending retry lives in memory. Pipeline status reports local verification time, the last successful upload, errors and the next retry time separately.
@@ -722,14 +741,14 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
   - `initialize` → protocolVersion `"2025-03-26"`, capabilities `{tools: {}}`, serverInfo `{name: "hakimi-memory", version: "1.0.0"}`
   - `notifications/initialized` → `202 Accepted` (or `200` empty ack)
   - `ping` → `{}`
-  - `tools/list` → lists all 9 tools below
+  - `tools/list` → lists all 11 tools below
   - `tools/call` → executes tool and returns MCP `{content: [{type: "text", text: "<json>"}], isError: false}`
 
 ### Exposed MCP Tools
 
 | Tool | Required Args | Optional Args | Description |
 | :--- | :--- | :--- | :--- |
-| `memory_recall` | `query` | `top_k` (8), `time_range`, `source_clients`, `layers`, `include_evidence` (false), `expand_hops` (1) | 4-way RRF hybrid search (FTS5 + `gemini-embedding-001` + 1-hop graph + recency/heat) across Zone 2 |
+| `memory_recall` | `query` | `top_k` (8), `time_range`, `source_clients`, `layers`, `include_evidence` (false), `expand_hops` (1), `adaptive_events_fallback` (true) | 4-way RRF hybrid search (FTS5 + `gemini-embedding-001` + 1-hop graph + recency/heat) across Zone 2 |
 | `memory_read_conversation` | `event_id` | `before` (2), `after` (2), `time_range` (`start` and `end` in Unix seconds) | Read a [window of original dialogue](#reading-original-turns) without calling a model |
 | `memory_review_conversation` | `event_id` | *(none)* | Request a [cited review](#reviewing-a-whole-conversation) of all turns in the conversation. Repeat with the same ID while processing |
 | `memory_get_evidence` | `ids` (`list[str]`) | `include_amendments` (true) | Fetch original turns (`mem_*`) or surviving legacy summaries by ID |
@@ -738,6 +757,8 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
 | `memory_list_recent` | *(none)* | `limit` (20), `source_filter`, `archive_state` (`active`) | Chronological cross-client interaction timeline with `[AGY]`/`[AGY-Cloud]`/`[QQ]`/`[TG]`/`[Voice]`/`[Hermes]` badges |
 | `memory_status` | *(none)* | *(none)* | Unified memory health, counts, vector coverage, archive progress, per-client last active time |
 | `memory_amend_event` | `event_id`, `content` | `kind` (`note`\|`correction`\|`tag_override`\|`retraction_note`) | Attach non-destructive annotation to an immutable Layer 0 event |
+| `memory_latest_focus` | *(none)* | `limit_threads` (4), `turns_per_thread` (2), `source_clients` | Distinct active conversation threads across clients ordered by latest turn timestamp |
+| `memory_entity_timeline` | `entity` | `include_evidence` (false), `limit` (50) | Chronological bi-temporal evolution timeline and supersession chains for an entity or alias |
 
 ---
 
@@ -800,6 +821,15 @@ For a verified multi-reply turn, `earlier_replies` lists visible versions with `
 With saved summaries disabled, `episode_threads` is empty, episode nodes and edges are absent and `max_episodes` cannot re-enable them. With legacy summaries enabled, `episode_threads` works independently of AGY semantic indexing. Each item has an opaque keyed `id`, `source_badge`, `order` (`steps` or `time`) and `segments`. Each segment carries `episode_id`, `turns` (raw event `id`, Unix `created_at`, optional `step`) and the incoming `relation` (`null`, `ordered`, `shared` or `outside`). A single episode may occur in more than one conversation or in multiple non-contiguous segments. The array carries no dialogue text or raw conversation identifiers. Single-episode sessions are available from their episode inspector.
 
 Only adjacent visible segments produce `episode_thread` edges. A directed edge indicates verified relative step order. An undirected edge indicates shared identity with uncertain order. Each `meta.threads` object maps thread IDs to Unix visibility times for the corresponding transition. Multiple sessions can share a link. A pair may have both types through different sessions. An explicit `max_episodes` limit hides omitted segments without joining across a gap. `max_events` limits rendered evidence nodes independently. The timeline filters each individual turn and each edge membership. These paths are derived from private Zone 2 evidence and do not add retrieval neighbors or expose group session content.
+
+### Inspector V2 Explorer, Bi-Temporal Contradictions & Fact Triage Routes
+
+In addition to `GET /api/overview` and `GET /api/checkup` (which includes `contradictions` and `metrics.contradiction_candidates` alongside the 8 health checks), port `12151` exposes:
+
+- `GET /api/explore/workspaces` — Workspace V2 summary cards and decrypted entry browsing (`workspace_id?`, `kind?`, `harness?`, `q?`, `include_superseded=false`, `limit=50`, `offset=0`).
+- `GET /api/explore/entities/timeline?entity=<name>` — Entity bi-temporal evolution timeline and supersession chains (`include_evidence=true`, `limit=100`).
+- `GET /api/triage/candidates`, `POST /api/triage/candidates/{candidate_id}/decide`, `POST /api/triage/candidates/batch-decide` — Protected Fact Triage Inbox listing, single approve/skip/reset (with optional `supersede_id`), and batch decisions.
+- `POST /api/actions/backfill` — Multi-zone vector backfill (`zone: "owner"|"sessions"|"workspaces"|"all"`, `limit: 50`).
 
 ---
 
