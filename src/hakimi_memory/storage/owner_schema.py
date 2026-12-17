@@ -274,6 +274,29 @@ OWNER_SCHEMA_STATEMENTS: tuple[str, ...] = (
         position_blob BLOB NOT NULL
     )
     """,
+    # Layer 2 Staging: Encrypted Fact Triage Inbox (human-in-the-loop promotion to semantic_facts)
+    """
+    CREATE TABLE IF NOT EXISTS fact_candidates (
+        id TEXT PRIMARY KEY,
+        batch_id TEXT NOT NULL,
+        dedupe_key TEXT UNIQUE,
+        category TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK(status IN ('pending', 'approved', 'skipped')),
+        payload_blob BLOB NOT NULL,
+        vector_blob BLOB,
+        vector_kind TEXT NOT NULL DEFAULT 'none'
+            CHECK(vector_kind IN ('none', 'semantic', 'legacy_hash')),
+        promoted_fact_id TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        decided_at REAL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_fact_candidates_status_cat_created "
+    "ON fact_candidates(status, category, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_fact_candidates_batch "
+    "ON fact_candidates(batch_id, created_at DESC)",
 )
 
 # Indexes on columns added by idempotent ALTER TABLE migrations for pre-existing DBs.
