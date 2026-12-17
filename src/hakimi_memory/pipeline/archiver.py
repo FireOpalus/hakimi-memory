@@ -44,7 +44,7 @@ previous_context 是同会话上一段的少量原话，仅供理解代词、短
 
 
 def _batch_hash(plan: ArchivePlan) -> str:
-    ids = [ev["id"] for ev in plan.events]
+    ids = [ev["id"] for ev in plan.events] or list(plan.earlier_reply_ids)
     return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
@@ -95,25 +95,30 @@ class EpisodeArchiver:
                 "facts_extracted": 0,
                 "summary_created": False,
             }
-            if plan.events:
+            if plan.events or plan.earlier_reply_ids:
                 batch_id = "raw_" + _batch_hash(plan)[:24]
+                facts = []
                 try:
-                    facts = await extractor.prepare_from_events(
-                        batch_id, plan.events, plan.previous_turns
-                    )
+                    if plan.events:
+                        facts = await extractor.prepare_from_events(
+                            batch_id, plan.events, plan.previous_turns
+                        )
                 except (LLMProviderError, ValueError) as exc:
                     log.warning("event=raw_extraction_failed reason=%s", type(exc).__name__)
                     return {**result, "reason": "raw_extraction_failed"}
                 ids = await asyncio.to_thread(commit_raw_batch, self.owner, plan, batch_id, facts)
                 if ids is None:
                     return {**result, "reason": "batch_changed"}
+                consumed = len(plan.events) + len(plan.earlier_reply_ids)
                 result.update(
                     archived=True,
                     batch_id=batch_id,
-                    event_count=len(plan.events),
+                    event_count=consumed,
                     facts_extracted=len(ids),
                     active_event_count=self.owner.stats()["events_active"],
                 )
+                if plan.earlier_reply_ids:
+                    result["earlier_reply_count"] = len(plan.earlier_reply_ids)
             else:
                 result["reason"] = "below_threshold" if plan.total else "no_active_events"
 

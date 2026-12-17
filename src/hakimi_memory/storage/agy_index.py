@@ -43,7 +43,13 @@ def _stored_position(owner: OwnerStore, ev: dict, blob: bytes | None) -> Positio
     if blob is not None:
         data = owner.vault.open(_position_ctx(owner, ev), blob)
         conversation = data["conversation_id"]
-    return Position.parse(conversation, data, allow_archive=blob is not None)
+    position = Position.parse(conversation, data, allow_archive=blob is not None)
+    if blob is not None and position and "backup_segment" in data:
+        segment = data["backup_segment"]
+        if not isinstance(segment, str) or not segment.strip() or segment == conversation:
+            raise ValueError("invalid AGY backup segment")
+        return replace(position, segment=segment)
+    return position
 
 
 def _read_events(owner: OwnerStore, after: int = -1) -> list[tuple[dict, bytes | None]]:
