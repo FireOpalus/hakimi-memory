@@ -3,6 +3,7 @@
  */
 
 import {
+  EPISODES,
   el,
   clear,
   badge,
@@ -10,7 +11,10 @@ import {
   createLatestRequest,
   evidenceChip,
   factTemporalStatus,
+  formatBytes,
   formatInt,
+  formatPct,
+  formatRelativeTime,
   formatTimestamp,
   isAbortError,
   renderSafeMarkdown,
@@ -23,6 +27,19 @@ import { renderEgoGraph } from "./charts.js";
 
 const EXPLORER_PREFS_KEY = "hakimi.inspector.explorer.v1";
 import { EXPLORER_SUBTABS as VALID_SUBTABS } from "./router.js";
+const VALID_WORKSPACE_KINDS = [
+  "",
+  "decision",
+  "architecture",
+  "pitfall",
+  "handoff",
+  "review",
+  "status",
+  "dialogue",
+  "note",
+];
+const VALID_TRIAGE_STATUSES = ["pending", "approved", "skipped"];
+const CORE_TRIAGE_CATEGORIES = ["preference", "milestone", "decision", "fact", "event"];
 const VALID_ARCHIVE_STATES = ["all", "active", "summarized", "archived"];
 const VALID_ORDERS = ["desc", "asc"];
 const VALID_PAGE_LIMITS = [10, 20, 25, 50, 100];
@@ -424,6 +441,7 @@ export function createExplorerController({
   onOpenEvidence,
   onSubtabChange,
   onFactSelect,
+  onDataMutated = null,
 } = {}) {
   const container = document.getElementById("explorer-content");
   const subtabBtns = Array.from(document.querySelectorAll("#view-explorer .subtab-btn"));
@@ -460,6 +478,26 @@ export function createExplorerController({
     episodes: { month: "", tag: "", q: "", limit: savedPrefs.episodes.limit, offset: 0 },
     notebook: { section: savedPrefs.notebook.section, tag: "", q: "" },
     notes: { category: savedPrefs.notes.category, tag: "", q: "", selectedSlug: null },
+    workspaces: {
+      workspace_id: "",
+      kind: "",
+      harness: "",
+      q: "",
+      include_superseded: false,
+      limit: 30,
+      offset: 0,
+    },
+    timeline: {
+      entity: "DX4600",
+      limit: 100,
+    },
+    triage: {
+      status: "pending",
+      category: "",
+      q: "",
+      limit: 25,
+      offset: 0,
+    },
     sessions: { q: "", selectedScope: null, detailQ: "" },
     world: {
       section: savedPrefs.world.section,
@@ -470,6 +508,9 @@ export function createExplorerController({
 
   function syncSubtabButtons() {
     for (const btn of subtabBtns) {
+      if (!EPISODES && btn.dataset.subtab === "episodes") {
+        btn.hidden = true;
+      }
       const isSelected = btn.dataset.subtab === activeSubtab;
       btn.classList.toggle("active", isSelected);
       btn.setAttribute("aria-selected", isSelected ? "true" : "false");
@@ -477,6 +518,9 @@ export function createExplorerController({
   }
 
   for (const btn of subtabBtns) {
+    if (!EPISODES && btn.dataset.subtab === "episodes") {
+      btn.hidden = true;
+    }
     btn.addEventListener("click", () => {
       switchSubtab(btn.dataset.subtab);
     });
@@ -489,6 +533,18 @@ export function createExplorerController({
 
   function switchSubtab(name) {
     activeSubtab = pickAllowed(name, VALID_SUBTABS, "events");
+    syncSubtabButtons();
+    if (typeof onSubtabChange === "function") {
+      onSubtabChange(activeSubtab);
+    }
+    return loadCurrent();
+  }
+
+  async function jumpToEntityTimeline(entityName) {
+    const clean = String(entityName || "").trim().replace(/^@+/, "");
+    if (!clean) return;
+    state.timeline.entity = clean;
+    activeSubtab = "timeline";
     syncSubtabButtons();
     if (typeof onSubtabChange === "function") {
       onSubtabChange(activeSubtab);
@@ -524,8 +580,11 @@ export function createExplorerController({
     try {
       if (activeSubtab === "events") await renderEventsTab(req);
       else if (activeSubtab === "facts") await renderFactsTab(req);
-      else if (activeSubtab === "episodes") await renderEpisodesTab(req);
+      else if (activeSubtab === "episodes" && EPISODES) await renderEpisodesTab(req);
       else if (activeSubtab === "notebook_notes") await renderNotebookNotesTab(req);
+      else if (activeSubtab === "workspaces") await renderWorkspacesTab(req);
+      else if (activeSubtab === "timeline") await renderTimelineTab(req);
+      else if (activeSubtab === "triage") await renderTriageTab(req);
       else if (activeSubtab === "sessions_world") await renderSessionsWorldTab(req);
     } catch (err) {
       if (req.isStale() || isAbortError(err)) return;
@@ -989,9 +1048,17 @@ export function createExplorerController({
         tags.length || entities.length
           ? el(
               "div",
-              { className: "flex flex-wrap gap-1" },
+              { className: "flex flex-wrap gap-1 items-center" },
               ...tags.map((t) => badge(`#${t}`, "")),
-              ...entities.map((e) => badge(`@${e}`, "badge-warn"))
+              ...entities.map((e) =>
+                el("button", {
+                  type: "button",
+                  className: "badge badge-warn entity-jump-chip",
+                  title: `查看实体 @${e} 的双时态演化时间线`,
+                  text: `@${e} →`,
+                  onClick: () => jumpToEntityTimeline(e),
+                })
+              )
             )
           : null,
         el(
@@ -1928,7 +1995,950 @@ export function createExplorerController({
     }
   }
 
-  return { loadCurrent, switchSubtab, jumpToFact, getActiveSubtab };
+  /* ---------- Sub-tab 6: Workspaces V2 Explorer ---------- */
+  async function renderWorkspacesTab(req) {
+    const st = state.workspaces;
+    const data = await api.get(
+      "/api/explore/workspaces",
+      {
+        workspace_id: st.workspace_id || undefined,
+        kind: st.kind || undefined,
+        harness: st.harness || undefined,
+        q: st.q || undefined,
+        include_superseded: st.include_superseded ? "true" : "false",
+        limit: st.limit,
+        offset: st.offset,
+      },
+      { signal: req.signal }
+    );
+    if (req.isStale()) return;
+
+    clear(container);
+    const workspaces = Array.isArray(data.workspaces) ? data.workspaces : [];
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    const totalEntries = Number(data.total_entries) || 0;
+
+    // 1. Workspace Overview Cards Grid
+    const totalActiveAll = workspaces.reduce((acc, w) => acc + (Number(w.active_count) || 0), 0);
+    const totalSemAll = workspaces.reduce((acc, w) => acc + (Number(w.semantic_vector_count) || 0), 0);
+    const totalDbBytes = workspaces.reduce((acc, w) => acc + (Number(w.db_bytes) || 0), 0);
+    const allVecRatio = totalActiveAll > 0 ? totalSemAll / totalActiveAll : 1;
+
+    const wsGrid = el("div", { className: "ws-card-grid" });
+    wsGrid.appendChild(
+      el(
+        "button",
+        {
+          type: "button",
+          className: `ws-summary-card ${!st.workspace_id ? "active" : ""}`,
+          "aria-pressed": !st.workspace_id ? "true" : "false",
+          onClick: () => {
+            if (!st.workspace_id) return;
+            st.workspace_id = "";
+            st.offset = 0;
+            loadCurrent();
+          },
+        },
+        el(
+          "div",
+          { className: "flex items-center justify-between gap-2 w-full" },
+          el("strong", { className: "text-sm", text: "全部工作区 (All Workspaces)" }),
+          badge(`${formatInt(workspaces.length)} 库`, "badge-accent badge-mono")
+        ),
+        el(
+          "div",
+          { className: "flex flex-wrap gap-1 mt-1" },
+          badge(`活跃 ${formatInt(totalActiveAll)}`, "badge-ok badge-mono"),
+          badge(`语义向量 ${formatPct(allVecRatio, 0)}`, allVecRatio >= 0.9 ? "badge-ok badge-mono" : "badge-warn badge-mono"),
+          badge(formatBytes(totalDbBytes), "badge-mono")
+        )
+      )
+    );
+
+    for (const ws of workspaces) {
+      const wsId = String(ws.workspace_id || "");
+      const activeCnt = Number(ws.active_count) || 0;
+      const totalCnt = Number(ws.entries_count) || activeCnt;
+      const semCnt = Number(ws.semantic_vector_count) || 0;
+      const vecRatio = activeCnt > 0 ? semCnt / activeCnt : 1;
+      const isSel = st.workspace_id === wsId;
+      const kb = ws.kinds_breakdown && typeof ws.kinds_breakdown === "object" ? ws.kinds_breakdown : {};
+      const kbBadges = Object.entries(kb)
+        .slice(0, 4)
+        .map(([kName, kCnt]) => badge(`${kName}:${kCnt}`, "badge-mono"));
+
+      wsGrid.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            className: `ws-summary-card ${isSel ? "active" : ""}`,
+            "aria-pressed": isSel ? "true" : "false",
+            title: wsId,
+            onClick: () => {
+              st.workspace_id = isSel ? "" : wsId;
+              st.offset = 0;
+              loadCurrent();
+            },
+          },
+          el(
+            "div",
+            { className: "flex items-center justify-between gap-2 w-full" },
+            el("strong", { className: "mono text-xs truncate", text: wsId }),
+            badge(`#${ws.cursor ?? 0}`, "badge-mono", "Workspace Cursor")
+          ),
+          el(
+            "div",
+            { className: "flex flex-wrap gap-1" },
+            badge(`活跃 ${formatInt(activeCnt)}/${formatInt(totalCnt)}`, "badge-ok badge-mono"),
+            badge(`语义 ${formatPct(vecRatio, 0)}`, vecRatio >= 0.9 ? "badge-ok badge-mono" : "badge-warn badge-mono"),
+            badge(formatBytes(ws.db_bytes), "badge-mono")
+          ),
+          kbBadges.length > 0 ? el("div", { className: "flex flex-wrap gap-1" }, ...kbBadges) : null,
+          ws.updated_at
+            ? el("div", { className: "text-xs muted mono", text: `更新: ${formatRelativeTime(ws.updated_at)}` })
+            : null
+        )
+      );
+    }
+
+    // 2. Filter Bar
+    const wsSel = el(
+      "select",
+      { id: "exp-ws-id", className: "select mono" },
+      el("option", { value: "", text: "全部工作区 (All)" }),
+      ...workspaces.map((w) =>
+        el("option", {
+          value: String(w.workspace_id || ""),
+          text: String(w.workspace_id || ""),
+          selected: st.workspace_id === String(w.workspace_id || ""),
+        })
+      )
+    );
+    wsSel.value = st.workspace_id;
+
+    const kindSel = el(
+      "select",
+      { id: "exp-ws-kind", className: "select mono" },
+      ...VALID_WORKSPACE_KINDS.map((k) =>
+        el("option", {
+          value: k,
+          text: k || "全部类型 (All Kinds)",
+          selected: st.kind === k,
+        })
+      )
+    );
+    kindSel.value = st.kind;
+
+    const harnessInp = el("input", {
+      id: "exp-ws-harness",
+      type: "text",
+      className: "input mono",
+      value: st.harness,
+      placeholder: "如 codex / antigravity...",
+    });
+
+    const qInp = el("input", {
+      id: "exp-ws-q",
+      type: "text",
+      className: "input",
+      value: st.q,
+      placeholder: "搜索摘要、正文、文件路径、标签或 Commit...",
+    });
+
+    const supChk = el("input", {
+      id: "exp-ws-superseded",
+      type: "checkbox",
+      checked: Boolean(st.include_superseded),
+    });
+
+    const applyFilter = () => {
+      st.workspace_id = wsSel.value;
+      st.kind = pickAllowed(kindSel.value, VALID_WORKSPACE_KINDS, "");
+      st.harness = harnessInp.value.trim();
+      st.q = qInp.value.trim();
+      st.include_superseded = Boolean(supChk.checked);
+      st.offset = 0;
+      loadCurrent();
+    };
+
+    supChk.addEventListener("change", applyFilter);
+
+    const filterForm = el(
+      "form",
+      {
+        className: "filter-bar card card-compact",
+        onSubmit: (e) => {
+          e.preventDefault();
+          applyFilter();
+        },
+      },
+      el("div", { className: "field-group" }, el("label", { for: "exp-ws-id", className: "field-label", text: "工作区 (Workspace)" }), wsSel),
+      el("div", { className: "field-group" }, el("label", { for: "exp-ws-kind", className: "field-label", text: "卡片类型 (Kind)" }), kindSel),
+      el("div", { className: "field-group" }, el("label", { for: "exp-ws-harness", className: "field-label", text: "Harness" }), harnessInp),
+      el("div", { className: "field-group grow" }, el("label", { for: "exp-ws-q", className: "field-label", text: "全文筛选" }), qInp),
+      el(
+        "label",
+        { className: "check-toggle", for: "exp-ws-superseded", style: { alignSelf: "center" } },
+        supChk,
+        el("span", { text: "含已替代卡片" })
+      ),
+      el("button", { type: "submit", className: "btn btn-primary", text: "筛选" })
+    );
+
+    container.appendChild(wsGrid);
+    container.appendChild(filterForm);
+
+    if (!entries.length) {
+      container.appendChild(
+        el(
+          "div",
+          { className: "empty-state" },
+          workspaces.length === 0
+            ? "当前尚未创建任何 Zone V2 加密工作区数据库（workspaces/*.sqlite3）。"
+            : "当前筛选条件下无匹配的 Workspace 记忆卡片。"
+        )
+      );
+      return;
+    }
+
+    const listWrap = el("div", { className: "flex-col gap-3" });
+    for (const entry of entries) {
+      const kind = String(entry.kind || "note");
+      const kindBadgeCls =
+        kind === "decision"
+          ? "badge-accent"
+          : kind === "architecture"
+            ? "badge-info"
+            : kind === "pitfall"
+              ? "badge-warn"
+              : kind === "handoff"
+                ? "badge-violet"
+                : "badge-mono";
+      const isSup = Boolean(entry.superseded_by);
+      const files = Array.isArray(entry.files) ? entry.files : [];
+      const tags = Array.isArray(entry.tags) ? entry.tags : [];
+      const commitSha = String(entry.commit_sha || "").trim();
+      const bodyText = String(entry.body || "").trim();
+
+      listWrap.appendChild(
+        el(
+          "article",
+          { className: "card card-compact flex-col gap-2" },
+          el(
+            "div",
+            { className: "flex items-center justify-between flex-wrap gap-2" },
+            el(
+              "div",
+              { className: "flex items-center gap-1 flex-wrap" },
+              badge(isSup ? "SUPERSEDED" : "ACTIVE", isSup ? "badge-error" : "badge-ok"),
+              badge(kind, kindBadgeCls),
+              entry.harness ? badge(`harness:${entry.harness}`, "badge-mono") : null,
+              badge(`vec:${entry.vector_kind || "legacy_hash"}`, statusToBadgeClass(entry.vector_kind)),
+              entry.workspace_id ? badge(entry.workspace_id, "badge-mono") : null,
+              commitSha
+                ? badge(`commit:${commitSha.slice(0, 12)}`, "badge-info badge-mono", commitSha)
+                : null
+            ),
+            el(
+              "span",
+              { className: "text-xs muted mono" },
+              `#${entry.seq ?? "?"} · ${formatTimestamp(entry.updated_at)} · ${entry.id || ""}`
+            )
+          ),
+          el("div", { style: { fontWeight: "650", fontSize: "14.5px" }, text: entry.summary || "(无摘要)" }),
+          bodyText ? el("div", { className: "ws-entry-body", text: bodyText }) : null,
+          isSup
+            ? el("div", { className: "text-xs muted mono", text: `已被新卡片替代 → ${entry.superseded_by}` })
+            : null,
+          files.length > 0
+            ? el(
+                "div",
+                { className: "flex flex-wrap items-center gap-1" },
+                el("span", { className: "text-xs muted", text: "关联文件:" }),
+                ...files.map((fp) => el("span", { className: "ws-file-chip", text: String(fp) }))
+              )
+            : null,
+          tags.length > 0
+            ? el("div", { className: "flex flex-wrap gap-1" }, ...tags.map((t) => badge(`#${t}`, "")))
+            : null
+        )
+      );
+    }
+
+    container.appendChild(listWrap);
+    container.appendChild(
+      buildPagination({
+        total: totalEntries,
+        limit: st.limit,
+        offset: st.offset,
+        onChange: (nextOffset) => {
+          st.offset = nextOffset;
+          loadCurrent();
+        },
+      })
+    );
+  }
+
+  /* ---------- Sub-tab 7: Entity Bi-Temporal Evolution Timeline ---------- */
+  async function renderTimelineTab(req) {
+    const st = state.timeline;
+    const entityQuery = String(st.entity || "").trim();
+
+    let data = null;
+    if (entityQuery) {
+      data = await api.get(
+        "/api/explore/entities/timeline",
+        {
+          entity: entityQuery,
+          include_evidence: "true",
+          limit: st.limit,
+        },
+        { signal: req.signal }
+      );
+      if (req.isStale()) return;
+    }
+
+    clear(container);
+
+    const entityInp = el("input", {
+      id: "exp-timeline-entity",
+      type: "text",
+      className: "input mono",
+      value: entityQuery,
+      placeholder: "输入实体名或别名，如 DX4600 / Hermes / Antigravity / AGY...",
+    });
+
+    const quickEntities = ["DX4600", "Hermes", "Antigravity", "hakimi-memory", "hakimi-surf"];
+    const quickPills = el(
+      "div",
+      { className: "pill-group" },
+      ...quickEntities.map((name) =>
+        el("button", {
+          type: "button",
+          className: `pill-toggle ${entityQuery.toLowerCase() === name.toLowerCase() ? "active" : ""}`,
+          text: `@${name}`,
+          onClick: () => {
+            st.entity = name;
+            loadCurrent();
+          },
+        })
+      )
+    );
+
+    const searchForm = el(
+      "form",
+      {
+        className: "filter-bar card card-compact",
+        onSubmit: (e) => {
+          e.preventDefault();
+          const val = entityInp.value.trim().replace(/^@+/, "");
+          if (!val) {
+            showToast("请输入要查询的实体名称", "warn", 2200);
+            return;
+          }
+          st.entity = val;
+          loadCurrent();
+        },
+      },
+      el(
+        "div",
+        { className: "field-group grow" },
+        el("label", { for: "exp-timeline-entity", className: "field-label", text: "目标实体 (支持别名自动归一与前后版本链穿透)" }),
+        entityInp
+      ),
+      el("div", { className: "field-group" }, el("span", { className: "field-label", text: "常用实体" }), quickPills),
+      el("button", { type: "submit", className: "btn btn-primary", text: "查看时间线" })
+    );
+
+    container.appendChild(searchForm);
+
+    if (!data) {
+      container.appendChild(
+        el("div", { className: "empty-state", text: "输入任意实体名称并点击「查看时间线」，即可透视其完整的双时态事实演化链。" })
+      );
+      return;
+    }
+
+    const items = Array.isArray(data.items) ? data.items : [];
+    const chains = Array.isArray(data.chains) ? data.chains : [];
+    const aliases = Array.isArray(data.matched_aliases) ? data.matched_aliases : [];
+
+    // Summary Strip
+    const summaryCard = el(
+      "div",
+      { className: "card card-compact mb-3 flex items-center justify-between flex-wrap gap-2" },
+      el(
+        "div",
+        { className: "flex items-center gap-2 flex-wrap" },
+        badge(`实体 @${data.entity || entityQuery}`, "badge-accent"),
+        ...aliases
+          .filter((a) => String(a).toLowerCase() !== String(data.entity || "").toLowerCase())
+          .map((a) => badge(`别名: ${a}`, "badge-mono"))
+      ),
+      el(
+        "div",
+        { className: "flex items-center gap-2 flex-wrap" },
+        badge(`现行 Active: ${formatInt(data.active_count ?? 0)}`, "badge-ok badge-mono"),
+        badge(`历史 Superseded: ${formatInt(data.historical_count ?? 0)}`, "badge-info badge-mono"),
+        badge(`演化链 Chains: ${formatInt(chains.length)}`, "badge-violet badge-mono"),
+        badge(`总节点: ${formatInt(data.total ?? items.length)}`, "badge-mono")
+      )
+    );
+    container.appendChild(summaryCard);
+
+    if (!items.length) {
+      container.appendChild(
+        el("div", { className: "empty-state", text: `未找到与实体 “${entityQuery}” 关联的语义事实演化记录。` })
+      );
+      return;
+    }
+
+    // Evolution Chains Overview
+    if (chains.length > 0) {
+      const chainsSection = el(
+        "div",
+        { className: "card card-compact mb-3 flex-col gap-2" },
+        el(
+          "div",
+          { className: "section-header", style: { marginBottom: "0" } },
+          el(
+            "h4",
+            { className: "section-title" },
+            `演化脉络链 (${formatInt(chains.length)})`,
+            el("span", { className: "section-subtitle", text: "ConnectedSupersede Lineages" })
+          )
+        ),
+        el(
+          "div",
+          { className: "timeline-chains-grid" },
+          ...chains.map((ch) => {
+            const fids = Array.isArray(ch.fact_ids) ? ch.fact_ids : [];
+            return el(
+              "div",
+              { className: "timeline-chain-card" },
+              el(
+                "div",
+                { className: "flex items-center justify-between gap-2 flex-wrap" },
+                el(
+                  "div",
+                  { className: "flex items-center gap-1" },
+                  badge(ch.chain_id || "chain", "badge-mono"),
+                  badge(ch.is_active ? "[ACTIVE]" : "[SUPERSEDED]", ch.is_active ? "badge-ok" : "badge-error")
+                ),
+                badge(`${formatInt(ch.step_count ?? fids.length)} 步演化`, "badge-violet badge-mono")
+              ),
+              el("div", { className: "text-xs muted mono", text: `最新节点 Head: ${ch.head_fact_id || "--"}` }),
+              el(
+                "div",
+                { className: "text-xs mono secondary", style: { wordBreak: "break-all" } },
+                fids.join(" → ")
+              )
+            );
+          })
+        )
+      );
+      container.appendChild(chainsSection);
+    }
+
+    // Chronological Bi-Temporal Steps
+    const timelineList = el("div", { className: "timeline" });
+    for (const item of items) {
+      const tStatus = factTemporalStatus(item);
+      const isSup = tStatus === "superseded" || item.is_active === false || Boolean(item.superseded_by);
+      const stepCls = isSup ? "timeline-step-superseded" : "timeline-step-active";
+      const evIds = Array.isArray(item.evidence_event_ids) ? item.evidence_event_ids : [];
+      const evEvents = Array.isArray(item.evidence_events) ? item.evidence_events : [];
+      const preds = Array.isArray(item.supersedes_ids) ? item.supersedes_ids : [];
+      const ents = Array.isArray(item.entities) ? item.entities : [];
+      const tags = Array.isArray(item.tags) ? item.tags : [];
+
+      const windowStr = `${formatTimestamp(item.valid_from)} → ${
+        item.valid_until ? formatTimestamp(item.valid_until) : "∞ (现行有效)"
+      }`;
+
+      timelineList.appendChild(
+        el(
+          "div",
+          { className: `timeline-item ${stepCls} flex-col gap-2`, dataset: { factId: item.id || "" } },
+          el(
+            "div",
+            { className: "flex items-center justify-between flex-wrap gap-2" },
+            el(
+              "div",
+              { className: "flex items-center gap-1 flex-wrap" },
+              badge(isSup ? "[SUPERSEDED]" : "[ACTIVE]", isSup ? "badge-error" : "badge-ok"),
+              badge(item.category || "fact", "badge-info"),
+              badge(`heat:${item.heat ?? 1}`, "badge-mono"),
+              preds.length > 0 ? badge(`← 承接 ${preds.join(", ")}`, "badge-mono") : null,
+              item.superseded_by ? badge(`已被取代 → ${item.superseded_by}`, "badge-warn badge-mono") : null
+            ),
+            el("span", { className: "text-xs muted mono", text: item.id || "--" })
+          ),
+          el("div", { className: "text-xs mono secondary", text: `有效时间窗 (valid_from → valid_until): ${windowStr}` }),
+          el("div", { style: { fontWeight: "650", fontSize: "14.5px" }, text: item.topic || "(无主题)" }),
+          el("div", { className: "text-sm", style: { whiteSpace: "pre-wrap" }, text: item.text || "--" }),
+          tags.length || ents.length
+            ? el(
+                "div",
+                { className: "flex flex-wrap gap-1 items-center" },
+                ...tags.map((t) => badge(`#${t}`, "")),
+                ...ents.map((entName) =>
+                  el("button", {
+                    type: "button",
+                    className: "badge badge-warn entity-jump-chip",
+                    title: `切换到 @${entName} 时间线`,
+                    text: `@${entName}`,
+                    onClick: () => jumpToEntityTimeline(entName),
+                  })
+                )
+              )
+            : null,
+          el(
+            "div",
+            { className: "flex flex-wrap items-center gap-2" },
+            el("span", { className: "text-xs muted", text: "Layer 0 原话证据:" }),
+            ...(evIds.length > 0
+              ? evIds.map((eid) => evidenceChip(eid, onOpenEvidence))
+              : evEvents.length > 0
+                ? evEvents.map((ev) => evidenceChip(ev.id, onOpenEvidence))
+                : [el("span", { className: "text-xs muted", text: "无绑定证据 ID" })]),
+            el("button", {
+              type: "button",
+              className: "btn btn-xs btn-ghost",
+              text: "在事实图谱中查看 →",
+              onClick: () => jumpToFact(item.id),
+            })
+          )
+        )
+      );
+    }
+
+    container.appendChild(timelineList);
+  }
+
+  /* ---------- Sub-tab 8: Fact Triage Inbox ---------- */
+  async function renderTriageTab(req) {
+    const st = state.triage;
+    const data = await api.get(
+      "/api/triage/candidates",
+      {
+        status: st.status,
+        category: st.category || undefined,
+        q: st.q || undefined,
+        include_evidence: "true",
+        limit: st.limit,
+        offset: st.offset,
+      },
+      { signal: req.signal }
+    );
+    if (req.isStale()) return;
+
+    clear(container);
+    const items = Array.isArray(data.items) ? data.items : [];
+    const total = Number(data.total) || 0;
+    const countsByStatus =
+      data.counts_by_status && typeof data.counts_by_status === "object" ? data.counts_by_status : {};
+    const countsByCategory =
+      data.counts_by_category && typeof data.counts_by_category === "object"
+        ? data.counts_by_category
+        : {};
+
+    const statusOptions = [
+      { val: "pending", label: `待审阅 Pending (${formatInt(countsByStatus.pending ?? (st.status === "pending" ? total : 0))})` },
+      { val: "approved", label: `已采纳 Approved (${formatInt(countsByStatus.approved ?? (st.status === "approved" ? total : 0))})` },
+      { val: "skipped", label: `已跳过 Skipped (${formatInt(countsByStatus.skipped ?? (st.status === "skipped" ? total : 0))})` },
+    ];
+
+    const statusPills = el(
+      "div",
+      { className: "pill-group", role: "group", "aria-label": "候选事实状态过滤" },
+      ...statusOptions.map((opt) =>
+        el("button", {
+          type: "button",
+          className: `pill-toggle ${st.status === opt.val ? "active" : ""}`,
+          "aria-pressed": st.status === opt.val ? "true" : "false",
+          text: opt.label,
+          onClick: () => {
+            if (st.status === opt.val) return;
+            st.status = pickAllowed(opt.val, VALID_TRIAGE_STATUSES, "pending");
+            st.offset = 0;
+            loadCurrent();
+          },
+        })
+      )
+    );
+
+    const extraCats = Object.keys(countsByCategory).filter(
+      (c) => c && !CORE_TRIAGE_CATEGORIES.includes(c)
+    );
+    const allCats = [...CORE_TRIAGE_CATEGORIES, ...extraCats];
+    const totalCatCount = Object.values(countsByCategory).reduce(
+      (acc, v) => acc + (Number(v) || 0),
+      0
+    );
+
+    const catPills = el(
+      "div",
+      { className: "pill-group", role: "group", "aria-label": "候选事实分类过滤" },
+      el("button", {
+        type: "button",
+        className: `pill-toggle ${!st.category ? "active" : ""}`,
+        "aria-pressed": !st.category ? "true" : "false",
+        text: `全部 (${formatInt(totalCatCount || total)})`,
+        onClick: () => {
+          if (!st.category) return;
+          st.category = "";
+          st.offset = 0;
+          loadCurrent();
+        },
+      }),
+      ...allCats.map((cat) =>
+        el("button", {
+          type: "button",
+          className: `pill-toggle ${st.category === cat ? "active" : ""}`,
+          "aria-pressed": st.category === cat ? "true" : "false",
+          text: `${cat} (${formatInt(countsByCategory[cat] ?? 0)})`,
+          onClick: () => {
+            st.category = st.category === cat ? "" : cat;
+            st.offset = 0;
+            loadCurrent();
+          },
+        })
+      )
+    );
+
+    const qInp = el("input", {
+      id: "exp-triage-q",
+      type: "text",
+      className: "input",
+      value: st.q,
+      placeholder: "搜索候选主题、正文、实体或批次...",
+    });
+
+    const pagePendingIds = items
+      .filter((it) => (it.status || st.status) === "pending")
+      .map((it) => String(it.id || it.candidate_id || ""))
+      .filter(Boolean);
+
+    const batchApproveBtn = el("button", {
+      type: "button",
+      className: "btn btn-primary btn-sm",
+      disabled: pagePendingIds.length === 0,
+      text: `批量采纳本页 (${formatInt(pagePendingIds.length)})`,
+      onClick: async () => {
+        if (!pagePendingIds.length) return;
+        batchApproveBtn.disabled = true;
+        batchApproveBtn.textContent = "批量采纳中...";
+        try {
+          const res = await api.post("/api/triage/candidates/batch-decide", {
+            candidate_ids: pagePendingIds,
+            action: "approve",
+          });
+          showToast(
+            `已批量采纳 ${formatInt(res.approved ?? res.updated ?? pagePendingIds.length)} 条候选事实`,
+            "ok",
+            3600
+          );
+          if (typeof onDataMutated === "function") onDataMutated();
+          await loadCurrent();
+        } catch (err) {
+          showToast(`批量采纳失败：${err.message}`, "error", 4800);
+          batchApproveBtn.disabled = false;
+          batchApproveBtn.textContent = `批量采纳本页 (${formatInt(pagePendingIds.length)})`;
+        }
+      },
+    });
+
+    const toolbarCard = el(
+      "div",
+      { className: "card card-compact mb-3 flex-col gap-2" },
+      el(
+        "div",
+        { className: "triage-toolbar" },
+        statusPills,
+        batchApproveBtn
+      ),
+      catPills,
+      el(
+        "form",
+        {
+          className: "filter-bar filter-bar--compact",
+          style: { marginBottom: "0" },
+          onSubmit: (e) => {
+            e.preventDefault();
+            st.q = qInp.value.trim();
+            st.offset = 0;
+            loadCurrent();
+          },
+        },
+        el("div", { className: "field-group grow" }, el("label", { for: "exp-triage-q", className: "field-label", text: "关键词检索" }), qInp),
+        el("button", { type: "submit", className: "btn btn-sm btn-primary", text: "筛选" }),
+        st.q
+          ? el("button", {
+              type: "button",
+              className: "btn btn-sm btn-ghost",
+              text: "清除",
+              onClick: () => {
+                st.q = "";
+                st.offset = 0;
+                loadCurrent();
+              },
+            })
+          : null
+      )
+    );
+
+    container.appendChild(toolbarCard);
+
+    if (!items.length) {
+      container.appendChild(
+        el(
+          "div",
+          { className: "empty-state" },
+          st.status === "pending"
+            ? "当前收件箱无待审阅候选事实（可通过 scripts/import_triage_candidates.py 或 POST /api/triage/candidates/import 导入）。"
+            : `当前分类下无 ${st.status} 状态的候选事实记录。`
+        )
+      );
+      return;
+    }
+
+    const listWrap = el("div", { className: "flex-col gap-3" });
+    items.forEach((cand, idx) => {
+      const cid = String(cand.id || cand.candidate_id || "");
+      const candStatus = String(cand.status || st.status || "pending");
+      const dupId = cand.duplicate_fact_id ? String(cand.duplicate_fact_id) : "";
+      const warnings = Array.isArray(cand.evidence_warnings) ? cand.evidence_warnings : [];
+      const evIds = Array.isArray(cand.evidence_event_ids) ? cand.evidence_event_ids : [];
+      const evEvents = Array.isArray(cand.evidence_events) ? cand.evidence_events : [];
+      const tags = Array.isArray(cand.tags) ? cand.tags : [];
+      const ents = Array.isArray(cand.entities) ? cand.entities : [];
+      const hasWarn = Boolean(dupId) || warnings.length > 0;
+
+      const formatWarningText = (w) => {
+        if (typeof w === "string") return w;
+        if (w && typeof w === "object") {
+          return String(w.detail || w.message || w.warning || w.kind || JSON.stringify(w));
+        }
+        return String(w);
+      };
+
+      const runDecision = async (action, triggerBtn) => {
+        if (!cid) return;
+        const buttons = cardEl.querySelectorAll(".triage-action-btn");
+        buttons.forEach((b) => {
+          b.disabled = true;
+        });
+        const origText = triggerBtn.textContent;
+        triggerBtn.textContent = "处理中...";
+        try {
+          const res = await api.post(
+            `/api/triage/candidates/${encodeURIComponent(cid)}/decide`,
+            { action }
+          );
+          const actionLabel =
+            action === "approve"
+              ? `已采纳并晋升为正式事实 (${res.promoted_fact_id || res.fact_id || "OK"})`
+              : action === "skip"
+                ? "已标记跳过"
+                : "已重置回待审阅";
+          showToast(`${cid}: ${actionLabel}`, "ok", 3200);
+          if (typeof onDataMutated === "function") onDataMutated();
+          await loadCurrent();
+        } catch (err) {
+          showToast(`操作失败：${err.message}`, "error", 4800);
+          buttons.forEach((b) => {
+            b.disabled = false;
+          });
+          triggerBtn.textContent = origText;
+        }
+      };
+
+      const approveBtn = el("button", {
+        type: "button",
+        className: "btn btn-primary btn-sm triage-action-btn",
+        disabled: candStatus === "approved",
+        text: "✓ 采纳",
+        onClick: () => runDecision("approve", approveBtn),
+      });
+      const skipBtn = el("button", {
+        type: "button",
+        className: "btn btn-sm triage-action-btn",
+        disabled: candStatus === "skipped",
+        text: "✕ 跳过",
+        onClick: () => runDecision("skip", skipBtn),
+      });
+      const resetBtn = el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-sm triage-action-btn",
+        disabled: candStatus === "pending",
+        text: "↺ 重置",
+        onClick: () => runDecision("reset", resetBtn),
+      });
+
+      // Inline Collapsible Original Dialogue Evidence Preview
+      const collapseId = `triage-ev-preview-${idx}`;
+      const previewPanel = el("div", {
+        id: collapseId,
+        className: "triage-evidence-panel flex-col gap-2 mt-2",
+        hidden: true,
+      });
+      for (const ev of evEvents) {
+        const dlg = ev.dialogue || {};
+        const uTxt = String(dlg.user || "");
+        const aTxt = String(dlg.assistant || "");
+        const amends = Array.isArray(ev.amendments) ? ev.amendments : [];
+        previewPanel.appendChild(
+          el(
+            "div",
+            { className: "flex-col gap-1" },
+            el(
+              "div",
+              { className: "flex items-center justify-between flex-wrap gap-2" },
+              el(
+                "div",
+                { className: "flex items-center gap-1" },
+                evidenceChip(ev.id, onOpenEvidence),
+                badge(ev.source_badge || ev.source_client || "L0", "badge-mono"),
+                amends.length > 0 ? badge(`修订 ×${amends.length}`, "badge-warn") : null
+              ),
+              el("span", { className: "text-xs muted mono", text: ev.timestamp || formatTimestamp(ev.timestamp_utc) })
+            ),
+            uTxt
+              ? el(
+                  "div",
+                  { className: "dialogue-turn user" },
+                  el("div", { className: "dialogue-speaker" }, el("span", { style: { color: "var(--sky)" }, text: "BOISER" })),
+                  el("div", { className: "dialogue-text text-xs", text: truncateText(uTxt, 360) })
+                )
+              : null,
+            aTxt
+              ? el(
+                  "div",
+                  { className: "dialogue-turn assistant" },
+                  el("div", { className: "dialogue-speaker" }, el("span", { style: { color: "var(--violet)" }, text: "哈基米" })),
+                  el("div", { className: "dialogue-text text-xs", text: truncateText(aTxt, 360) })
+                )
+              : null,
+            ...amends.map((am) =>
+              el(
+                "div",
+                { className: "triage-warning-banner" },
+                `[${am.kind || "note"}] ${am.content || ""}`
+              )
+            )
+          )
+        );
+      }
+
+      let previewOpen = false;
+      const previewToggleBtn =
+        evEvents.length > 0
+          ? el("button", {
+              type: "button",
+              className: "btn btn-xs btn-ghost",
+              "aria-expanded": "false",
+              "aria-controls": collapseId,
+              text: `展开原话对话预览 (${evEvents.length}) ▼`,
+              onClick: () => {
+                previewOpen = !previewOpen;
+                previewPanel.hidden = !previewOpen;
+                previewToggleBtn.setAttribute("aria-expanded", previewOpen ? "true" : "false");
+                previewToggleBtn.textContent = previewOpen
+                  ? `收起原话对话预览 (${evEvents.length}) ▲`
+                  : `展开原话对话预览 (${evEvents.length}) ▼`;
+              },
+            })
+          : null;
+
+      const cardEl = el(
+        "article",
+        { className: `card card-compact triage-card ${hasWarn ? "triage-card--warn" : ""} flex-col gap-2` },
+        el(
+          "div",
+          { className: "flex items-center justify-between flex-wrap gap-2" },
+          el(
+            "div",
+            { className: "flex items-center gap-1 flex-wrap" },
+            badge(candStatus.toUpperCase(), candStatus === "approved" ? "badge-ok" : candStatus === "skipped" ? "badge-error" : "badge-warn"),
+            badge(cand.category || "fact", "badge-accent"),
+            cand.batch_id ? badge(`batch:${cand.batch_id}`, "badge-mono") : null,
+            cand.source ? badge(cand.source, "badge-mono") : null,
+            cand.promoted_fact_id ? badge(`已晋升 → ${cand.promoted_fact_id}`, "badge-ok badge-mono") : null,
+            dupId ? badge(`⚠ 疑似重复活跃事实: ${dupId}`, "badge-warn") : null,
+            warnings.length > 0 ? badge(`⚠ 证据/修订告警 ×${warnings.length}`, "badge-error") : null
+          ),
+          el("div", { className: "flex items-center gap-1" }, approveBtn, skipBtn, resetBtn)
+        ),
+        warnings.length > 0
+          ? el(
+              "div",
+              { className: "flex-col gap-1" },
+              ...warnings.map((w) =>
+                el("div", { className: "triage-warning-banner", text: `告警: ${formatWarningText(w)}` })
+              )
+            )
+          : null,
+        el("div", { style: { fontWeight: "650", fontSize: "14.5px" }, text: cand.topic || "(无主题)" }),
+        el("div", { className: "text-sm", style: { whiteSpace: "pre-wrap" }, text: cand.text || "--" }),
+        tags.length || ents.length
+          ? el(
+              "div",
+              { className: "flex flex-wrap gap-1 items-center" },
+              ...tags.map((t) => badge(`#${t}`, "")),
+              ...ents.map((entName) =>
+                el("button", {
+                  type: "button",
+                  className: "badge badge-warn entity-jump-chip",
+                  title: `查看实体 @${entName} 演化时间线`,
+                  text: `@${entName} →`,
+                  onClick: () => jumpToEntityTimeline(entName),
+                })
+              )
+            )
+          : null,
+        el(
+          "div",
+          { className: "flex items-center justify-between flex-wrap gap-2" },
+          el(
+            "div",
+            { className: "flex flex-wrap items-center gap-1" },
+            el("span", { className: "text-xs muted", text: "原话证据:" }),
+            ...(evIds.length > 0
+              ? evIds.map((eid) => evidenceChip(eid, onOpenEvidence))
+              : evEvents.length > 0
+                ? evEvents.map((ev) => evidenceChip(ev.id, onOpenEvidence))
+                : [el("span", { className: "text-xs muted", text: "无" })]),
+            previewToggleBtn
+          ),
+          el(
+            "span",
+            { className: "text-xs muted mono" },
+            `${cid} · valid_from: ${formatTimestamp(cand.valid_from ?? cand.created_at)}`
+          )
+        ),
+        evEvents.length > 0 ? previewPanel : null
+      );
+
+      listWrap.appendChild(cardEl);
+    });
+
+    container.appendChild(listWrap);
+    container.appendChild(
+      buildPagination({
+        total,
+        limit: st.limit,
+        offset: st.offset,
+        onChange: (nextOffset) => {
+          st.offset = nextOffset;
+          loadCurrent();
+        },
+      })
+    );
+  }
+
+  return { loadCurrent, switchSubtab, jumpToFact, jumpToEntityTimeline, getActiveSubtab };
 }
 
 function parseOptionalActivityMs(value) {
