@@ -21,6 +21,7 @@ from .config import (
     LEGACY_FROZEN_DRIVE_FOLDER_NAME,
     source_badge_for,
 )
+from .storage.archive_plan import _active_turn_ids
 from .storage.episode_threads import EpisodeThreads
 from .storage.owner_events import _bump_cursor
 from .storage.session_store import RECENT_SLICE_WINDOW_DAYS, RECENT_SLICE_WINDOW_SECONDS
@@ -34,6 +35,8 @@ from .vault import (
 )
 
 _PUNCT_SPACE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_SEMVER_RE = re.compile(r"\bv?(\d+\.\d+(?:\.\d+)+)\b", re.IGNORECASE)
+_ISSUE_PR_RE = re.compile(r"(?:(?:\bpr|\bissue)\s*#?|#)(\d{2,})\b", re.IGNORECASE)
 _LOW_VALUE_TEXTS = frozenset(
     {
         "ok",
@@ -249,7 +252,7 @@ class MemoryDiagnostics:
                 self._check_graph_hygiene(conn, facts_by_id),
                 self._check_bitemporal_hygiene(facts_raw, facts_by_id),
                 self._check_embedding_coverage(conn),
-                self._check_archive_backlog(ts),
+                self._check_archive_backlog(ts, owner_conn=conn),
                 self._check_storage_security(conn),
             ]
         finally:
@@ -294,6 +297,50 @@ class MemoryDiagnostics:
             str(fact.get("id") or ""),
         )
 
+    @classmethod
+    def _orient_duplicate_pair(
+        cls, f1: dict[str, Any], f2: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        n1 = _normalize_dedupe_text(str(f1.get("topic") or ""), str(f1.get("text") or ""))
+        n2 = _normalize_dedupe_text(str(f2.get("topic") or ""), str(f2.get("text") or ""))
+        if n1 != n2:
+            vf1 = float(f1.get("valid_from") or f1.get("updated_at") or 0.0)
+            vf2 = float(f2.get("valid_from") or f2.get("updated_at") or 0.0)
+            if abs(vf1 - vf2) >= 300.0:
+                return (f1, f2) if vf1 > vf2 else (f2, f1)
+        if cls._canonical_rank_key(f1) >= cls._canonical_rank_key(f2):
+            return (f1, f2)
+        return (f2, f1)
+
+    @staticmethod
+    def _has_distinct_facet_conflict(f1: dict[str, Any], f2: dict[str, Any], sim: float) -> bool:
+        if sim >= 0.96:
+            return False
+        t1 = str(f1.get("topic") or "").strip().casefold()
+        t2 = str(f2.get("topic") or "").strip().casefold()
+        if t1 and t1 == t2:
+            return False
+
+        full1 = f"{f1.get('topic') or ''} {f1.get('text') or ''}"
+        full2 = f"{f2.get('topic') or ''} {f2.get('text') or ''}"
+
+        vers1 = {m.lower() for m in _SEMVER_RE.findall(full1)}
+        vers2 = {m.lower() for m in _SEMVER_RE.findall(full2)}
+        if (vers1 - vers2) and (vers2 - vers1):
+            return True
+
+        prs1 = set(_ISSUE_PR_RE.findall(full1))
+        prs2 = set(_ISSUE_PR_RE.findall(full2))
+        if (prs1 - prs2) and (prs2 - prs1):
+            return True
+
+        src1 = str(f1.get("source") or "").strip()
+        src2 = str(f2.get("source") or "").strip()
+        if src1 and src1 == src2 and src1.startswith("events:raw_") and sim < 0.945:
+            return True
+
+        return False
+
     def _check_duplicate_facts(
         self, active_facts: list[tuple[dict[str, Any], bytes | None, str]]
     ) -> dict[str, Any]:
@@ -306,10 +353,7 @@ class MemoryDiagnostics:
         def _record_pair(
             f1: dict[str, Any], f2: dict[str, Any], sim: float, match_type: str
         ) -> None:
-            if self._canonical_rank_key(f1) >= self._canonical_rank_key(f2):
-                canon, dup = f1, f2
-            else:
-                canon, dup = f2, f1
+            canon, dup = self._orient_duplicate_pair(f1, f2)
             prev = best_match.get(dup["id"])
             if prev is None or sim > prev[0]:
                 best_match[dup["id"]] = (sim, match_type, canon, dup)
@@ -351,6 +395,8 @@ class MemoryDiagnostics:
                         fj = aligned[j][0]
                         same_topic = bool(ti and ti == fj["topic"].strip().casefold())
                         if sim >= 0.90 or (same_topic and sim >= 0.86):
+                            if self._has_distinct_facet_conflict(fi, fj, sim):
+                                continue
                             _record_pair(fi, fj, min(1.0, sim), "semantic")
 
         # 3. Lexical Jaccard overlap using inverted index for speed
@@ -385,7 +431,11 @@ class MemoryDiagnostics:
                 union_sz = len(t_i | t_j)
                 jaccard = shared / union_sz if union_sz else 0.0
                 if jaccard >= 0.78:
-                    _record_pair(candidate_facts[idx][0], candidate_facts[j][0], jaccard, "lexical")
+                    fi_lex = candidate_facts[idx][0]
+                    fj_lex = candidate_facts[j][0]
+                    if self._has_distinct_facet_conflict(fi_lex, fj_lex, jaccard):
+                        continue
+                    _record_pair(fi_lex, fj_lex, jaccard, "lexical")
 
         items = [
             {
@@ -1036,26 +1086,54 @@ class MemoryDiagnostics:
             "can_autofix": False,
         }
 
-    def _check_archive_backlog(self, ts: float) -> dict[str, Any]:
+    def _check_archive_backlog(
+        self, ts: float, *, owner_conn: sqlite3.Connection | None = None
+    ) -> dict[str, Any]:
         ostats = self.owner.stats(now=ts)
         sessions = self.sessions.list_sessions(
             now=ts, recent_window_seconds=RECENT_SLICE_WINDOW_SECONDS
         )
         active_events = int(ostats["events_active"])
         threshold = int(self.s.archive_threshold)
-        pending_batches = int(ostats["archive_pending_count"])
+        batch_sz = max(1, int(self.s.archive_batch_size))
+        logical_active_turns = active_events
+        if not self.s.episodes_enabled and active_events > 0:
+            own_conn = owner_conn is None
+            db = self.owner._connect(readonly=True) if own_conn else owner_conn
+            assert db is not None
+            try:
+                logical_active_turns = len(_active_turn_ids(self.owner, db))
+            finally:
+                if own_conn:
+                    db.close()
+
+        effective_active = active_events if self.s.episodes_enabled else logical_active_turns
+        if self.s.episodes_enabled:
+            pending_batches = int(ostats["archive_pending_count"])
+        elif effective_active < threshold:
+            pending_batches = 0
+        else:
+            reserve = max(0, threshold - batch_sz)
+            pending_batches = max(1, (effective_active - reserve + batch_sz - 1) // batch_sz)
 
         items: list[dict[str, Any]] = []
-        if active_events >= threshold:
+        if effective_active >= threshold:
             items.append(
                 {
                     "kind": "owner_archive_backlog",
-                    "count": active_events,
+                    "count": effective_active,
+                    "events_active": active_events,
                     "threshold": threshold,
                     "pending_batches": pending_batches,
                     "detail": (
                         f"Zone 2 活跃事件数 ({active_events}) 已达到归档阈值 ({threshold})，"
                         f"待归档批次: {pending_batches}"
+                        if self.s.episodes_enabled
+                        else (
+                            f"Zone 2 活跃逻辑轮次 ({logical_active_turns}，"
+                            f"原始事件 {active_events}) 已达到归档阈值 ({threshold})，"
+                            f"待归档批次: {pending_batches}"
+                        )
                     ),
                 }
             )
@@ -1272,12 +1350,12 @@ class MemoryDiagnostics:
             )
 
         issue_count = (
-            (1 if active_events >= threshold else 0)
+            (1 if effective_active >= threshold else 0)
             + recent_failed_total
             + recent_unconfirmed_total
             + (1 if heavy_zone1_pending else 0)
         )
-        if recent_failed_total >= 10 or active_events >= threshold * 3:
+        if recent_failed_total >= 10 or effective_active >= threshold * 3:
             status = "critical"
             severity = "critical"
         elif issue_count > 0:
@@ -1289,7 +1367,7 @@ class MemoryDiagnostics:
 
         penalty = min(
             15,
-            (5 if active_events >= threshold else 0)
+            (5 if effective_active >= threshold else 0)
             + min(6, recent_failed_total * 2)
             + min(4, recent_unconfirmed_total)
             + (4 if heavy_zone1_pending else 0),
@@ -1302,6 +1380,14 @@ class MemoryDiagnostics:
             else ""
         )
         pending_note = f" / pending_due={zone1_pending_slices}" if heavy_zone1_pending else ""
+        zone2_label = (
+            f"Zone 2 活跃事件 {active_events}/{threshold}"
+            if self.s.episodes_enabled
+            else (
+                f"Zone 2 活跃逻辑轮次 {logical_active_turns}/{threshold}"
+                + (f"（原始事件 {active_events}）" if active_events != logical_active_turns else "")
+            )
+        )
         return {
             "id": "archive_backlog",
             "title": "归档积压与会话切片队列",
@@ -1311,17 +1397,18 @@ class MemoryDiagnostics:
             "count": issue_count,
             "score_penalty": penalty,
             "summary": (
-                f"归档管线通畅：Zone 2 活跃事件 {active_events}/{threshold}，"
+                f"归档管线通畅：{zone2_label}，"
                 f"Zone 1 近 {RECENT_SLICE_WINDOW_DAYS} 天无异常切片。{legacy_note}"
                 if issue_count == 0
                 else (
-                    f"检测到归档积压或近期异常切片：Zone 2 活跃事件 {active_events}/{threshold}，"
+                    f"检测到归档积压或近期异常切片：{zone2_label}，"
                     f"Zone 1 近 {RECENT_SLICE_WINDOW_DAYS} 天 failed={recent_failed_total} / "
                     f"unconfirmed={recent_unconfirmed_total}{pending_note}。{legacy_note}"
                 )
             ),
             "metrics": {
                 "events_active": active_events,
+                "logical_active_turns": logical_active_turns,
                 "archive_threshold": threshold,
                 "archive_pending_batches": pending_batches,
                 "sessions_count": len(sessions),
