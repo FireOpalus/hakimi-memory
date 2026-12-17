@@ -13,6 +13,9 @@ export const EXPLORER_SUBTABS = Object.freeze([
   "facts",
   ...(EPISODES ? ["episodes"] : []),
   "notebook_notes",
+  "workspaces",
+  "timeline",
+  "triage",
   "sessions_world",
 ]);
 
