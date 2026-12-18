@@ -758,6 +758,55 @@ code, pre, .mono {
   color: var(--pending-text);
 }
 
+@keyframes binaryCoreShimmer {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+.badge-binary-core {
+  background: linear-gradient(
+    115deg,
+    rgba(251, 191, 36, 0.22) 0%,
+    rgba(192, 132, 252, 0.25) 48%,
+    rgba(56, 189, 248, 0.20) 100%
+  );
+  background-size: 200% 100%;
+  border-color: rgba(251, 191, 36, 0.48);
+  color: #fef3c7;
+  box-shadow: 0 0 12px rgba(192, 132, 252, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  letter-spacing: 0.02em;
+  animation: binaryCoreShimmer 6.5s ease-in-out infinite;
+}
+
+.badge-binary-core::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #fbbf24, #c084fc);
+  box-shadow: 0 0 7px rgba(251, 191, 36, 0.72);
+  flex-shrink: 0;
+}
+
+[data-theme="light"] .badge-binary-core {
+  background: linear-gradient(
+    115deg,
+    rgba(180, 93, 20, 0.14) 0%,
+    rgba(126, 34, 206, 0.14) 52%,
+    rgba(2, 132, 199, 0.12) 100%
+  );
+  background-size: 200% 100%;
+  border-color: rgba(154, 72, 28, 0.42);
+  color: #6b21a8;
+  box-shadow: 0 1px 4px rgba(126, 34, 206, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+
+[data-theme="light"] .badge-binary-core::before {
+  background: linear-gradient(135deg, #b45d14, #7e22ce);
+  box-shadow: none;
+}
+
 .status-dot {
   width: 7px;
   height: 7px;
@@ -1770,9 +1819,18 @@ code, pre, .mono {
 /* ---------- Full-Viewport Constellation Shell ---------- */
 
 .constellation-shell {
-  --atlas-accent: #c1d6fa;
-  --atlas-glass: rgba(12, 22, 39, 0.68);
-  --atlas-edge: rgba(172, 196, 230, 0.19);
+  --atlas-accent: #cfe0ff;
+  --atlas-glass: rgba(9, 16, 32, 0.72);
+  --atlas-glass-strong: rgba(8, 14, 29, 0.89);
+  --atlas-edge: rgba(164, 196, 240, 0.22);
+  --atlas-inner-highlight: rgba(255, 255, 255, 0.08);
+  --atlas-aurora-hairline: linear-gradient(
+    90deg,
+    transparent 6%,
+    rgba(251, 191, 36, 0.30) 30%,
+    rgba(192, 132, 252, 0.36) 70%,
+    transparent 94%
+  );
   position: fixed;
   inset: 0;
   width: 100vw;
@@ -1782,9 +1840,18 @@ code, pre, .mono {
 }
 
 [data-theme="light"] .constellation-shell {
-  --atlas-accent: #365578;
-  --atlas-glass: rgba(253, 249, 239, 0.82);
-  --atlas-edge: rgba(90, 76, 49, 0.18);
+  --atlas-accent: #2c4a6e;
+  --atlas-glass: rgba(252, 248, 238, 0.84);
+  --atlas-glass-strong: rgba(253, 250, 242, 0.94);
+  --atlas-edge: rgba(92, 76, 48, 0.20);
+  --atlas-inner-highlight: rgba(255, 255, 255, 0.90);
+  --atlas-aurora-hairline: linear-gradient(
+    90deg,
+    transparent 8%,
+    rgba(180, 93, 20, 0.26) 32%,
+    rgba(126, 34, 206, 0.26) 68%,
+    transparent 92%
+  );
 }
 
 .hud-spotlight.hud-island,
@@ -1792,10 +1859,22 @@ code, pre, .mono {
 .hud-left-rail.hud-island,
 .hud-timeline.hud-island,
 .hud-camera-dock.hud-island {
-  background: var(--atlas-glass);
+  background-color: var(--atlas-glass);
+  background-image: var(--atlas-aurora-hairline);
+  background-repeat: no-repeat;
+  background-size: 100% 1px;
+  background-position: 0 0;
   border: 1px solid var(--atlas-edge);
-  box-shadow: 0 4px 16px rgba(4, 12, 25, 0.08);
-  border-radius: 13px;
+  box-shadow: 0 10px 30px rgba(2, 6, 18, 0.34), inset 0 1px 0 var(--atlas-inner-highlight);
+  border-radius: 14px;
+}
+
+[data-theme="light"] .hud-spotlight.hud-island,
+[data-theme="light"] .hud-actions-island.hud-island,
+[data-theme="light"] .hud-left-rail.hud-island,
+[data-theme="light"] .hud-timeline.hud-island,
+[data-theme="light"] .hud-camera-dock.hud-island {
+  box-shadow: 0 8px 24px rgba(32, 24, 12, 0.09), inset 0 1px 0 var(--atlas-inner-highlight);
 }
 
 .constellation-canvas {
@@ -2560,14 +2639,24 @@ code, pre, .mono {
   top: calc(var(--hud-top-h) + 10px);
   right: 14px;
   bottom: 72px;
-  width: min(392px, calc(100vw - 28px));
+  width: min(396px, calc(100vw - 28px));
   z-index: var(--z-hud-raised);
-  background: var(--glass-bg-strong);
+  background-color: var(--atlas-glass-strong, var(--glass-bg-strong));
+  background-image: var(--atlas-aurora-hairline, none);
+  background-repeat: no-repeat;
+  background-size: 100% 1px;
+  background-position: 0 0;
+  border-color: var(--atlas-edge, var(--glass-border));
+  box-shadow: 0 18px 46px rgba(2, 6, 20, 0.52), inset 0 1px 0 var(--atlas-inner-highlight, var(--glass-highlight));
   display: flex;
   flex-direction: column;
   overflow: hidden;
   user-select: text;
   animation: fadeIn 0.18s ease-out;
+}
+
+[data-theme="light"] .node-inspector {
+  box-shadow: 0 16px 40px rgba(32, 24, 12, 0.12), inset 0 1px 0 var(--atlas-inner-highlight, var(--glass-highlight));
 }
 
 .node-inspector[hidden] {
@@ -2578,8 +2667,8 @@ code, pre, .mono {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: var(--space-2_5);
-  padding: 14px var(--space-4) var(--space-3);
+  gap: var(--space-3);
+  padding: 16px 18px 14px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -2593,17 +2682,30 @@ code, pre, .mono {
   font-size: var(--fs-lg);
   font-weight: 700;
   line-height: 1.35;
+  letter-spacing: -0.01em;
   word-break: break-word;
 }
 
 .ni-body {
   flex: 1;
   overflow-y: auto;
-  padding: 14px var(--space-4) var(--space-5);
+  padding: 15px 18px 22px;
 }
 
 .ni-section {
-  margin-bottom: 14px;
+  margin-bottom: 15px;
+}
+
+.ni-binary-core-note {
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.08), rgba(192, 132, 252, 0.09));
+  border: 1px solid rgba(192, 132, 252, 0.28);
+}
+
+[data-theme="light"] .ni-binary-core-note {
+  background: linear-gradient(135deg, rgba(180, 93, 20, 0.07), rgba(126, 34, 206, 0.07));
+  border-color: rgba(154, 72, 28, 0.24);
 }
 
 .ni-label {
@@ -4254,12 +4356,20 @@ html[data-episodes="off"] :is(#episode-mode, [for="scale-max-episodes"], [data-l
   transform: translateX(-50%);
   z-index: calc(var(--z-hud) - 1);
   display: flex;
-  gap: 2px;
+  gap: 3px;
   padding: 4px;
-  border-radius: 12px;
+  border-radius: 13px;
   border: 1px solid var(--atlas-edge);
-  background: var(--atlas-glass);
-  box-shadow: 0 3px 16px #030b1b14;
+  background-color: var(--atlas-glass);
+  background-image: var(--atlas-aurora-hairline);
+  background-repeat: no-repeat;
+  background-size: 100% 1px;
+  background-position: 0 0;
+  box-shadow: 0 8px 24px rgba(3, 11, 27, 0.22), inset 0 1px 0 var(--atlas-inner-highlight);
+}
+
+[data-theme="light"] .map-layout {
+  box-shadow: 0 6px 18px rgba(32, 24, 12, 0.08), inset 0 1px 0 var(--atlas-inner-highlight);
 }
 .map-layout button,
 #topic-picker {
