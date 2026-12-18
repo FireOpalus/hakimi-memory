@@ -531,11 +531,218 @@ export function createGraphHudController({
     }
   }
 
+  function setTierLoading(active) {
+    const flag = Boolean(active);
+    scaleStatus?.classList.toggle("is-loading-tier", flag);
+    graphStatPill?.classList.toggle("is-loading-tier", flag);
+  }
+
   function showScaleStatus(data) {
     if (!scaleStatus) return;
     const count = data.nodes?.length || 0;
     const limited = Object.values(data.truncated || {}).some(Boolean);
     scaleStatus.textContent = `已载入 ${count.toLocaleString()} 个节点${limited ? " · 部分图层限量" : ""}`;
+  }
+
+  function patchConstellationWithCheckup(data, checkup) {
+    if (!data || !checkup || typeof checkup !== "object") return;
+    const issuesByNode = new Map();
+    const duplicatePairs = [];
+    const pushIssue = (nodeId, issue) => {
+      let bucket = issuesByNode.get(nodeId);
+      if (!bucket) {
+        bucket = [];
+        issuesByNode.set(nodeId, bucket);
+      }
+      if (bucket.length < 8) bucket.push(issue);
+    };
+
+    for (const chk of checkup.checks || []) {
+      const cid = String(chk?.id || "");
+      const sev = String(chk?.severity || "warn");
+      const items = Array.isArray(chk?.items) ? chk.items : [];
+      if (cid === "duplicate_facts") {
+        for (const it of items) {
+          const dupId = String(it?.duplicate_fact_id || "");
+          const canonId = String(it?.canonical_fact_id || "");
+          const sim = Number(it?.similarity || 0);
+          const mtype = String(it?.match_type || "semantic");
+          if (dupId && canonId) {
+            duplicatePairs.push({ ...it });
+            pushIssue(`fact:${dupId}`, {
+              check: cid,
+              severity: "warn",
+              label: `重复事实 (${Math.round(sim * 100)}%)`,
+              detail: `与主事实 ${canonId} 高度重复 (${mtype})`,
+              partner_id: `fact:${canonId}`,
+              duplicate_fact_id: dupId,
+              canonical_fact_id: canonId,
+              similarity: sim,
+              match_type: mtype,
+            });
+          }
+        }
+      } else if (cid === "fragmented_facts") {
+        for (const it of items) {
+          const fid = String(it?.fact_id || "");
+          if (fid) {
+            pushIssue(`fact:${fid}`, {
+              check: cid,
+              severity: sev,
+              label: "碎片/低信息量",
+              detail: Array.isArray(it?.reasons) ? it.reasons.join(", ") : "",
+            });
+          }
+        }
+      } else if (cid === "orphan_evidence") {
+        for (const it of items) {
+          const fid = String(it?.fact_id || "");
+          const epId = String(it?.episode_id || "");
+          if (fid) {
+            pushIssue(`fact:${fid}`, {
+              check: cid,
+              severity: sev,
+              label: "断链/缺失证据",
+              detail: String(it?.detail || ""),
+            });
+          } else if (epId) {
+            pushIssue(`episode:${epId}`, {
+              check: cid,
+              severity: sev,
+              label: "情景证据断链",
+              detail: String(it?.detail || ""),
+            });
+          }
+        }
+      } else if (cid === "graph_hygiene" || cid === "bitemporal_hygiene") {
+        for (const it of items) {
+          const fid = String(it?.fact_id || it?.src_id || "");
+          if (fid) {
+            pushIssue(`fact:${fid}`, {
+              check: cid,
+              severity: sev,
+              label: cid === "graph_hygiene" ? "图谱异常" : "双时态异常",
+              detail: String(it?.detail || ""),
+            });
+          }
+        }
+      } else if (cid === "embedding_coverage") {
+        const layerMap = { facts: "fact", episodes: "episode", events: "event" };
+        for (const it of items) {
+          const prefix = layerMap[String(it?.layer || "")];
+          const iid = String(it?.item_id || "");
+          if (prefix && iid) {
+            pushIssue(`${prefix}:${iid}`, {
+              check: cid,
+              severity: "warn",
+              label: "待补齐语义向量",
+              detail: String(it?.detail || ""),
+            });
+          }
+        }
+      }
+    }
+
+    data.checkup_pending = false;
+    data.checkup_failed = false;
+    data.health_score = checkup.health_score ?? null;
+    data.health_status = checkup.status || "healthy";
+    data.summary_counts = checkup.summary_counts || {};
+    data.duplicate_pairs = duplicatePairs;
+
+    const nodeIds = new Set();
+    let issueNodes = 0;
+    for (const node of data.nodes || []) {
+      if (!node || !node.id) continue;
+      nodeIds.add(node.id);
+      if (node.kind !== "session") {
+        node.issues = issuesByNode.get(node.id) || [];
+      }
+      if (Array.isArray(node.issues) && node.issues.length > 0) {
+        issueNodes += 1;
+      }
+    }
+
+    const baseEdges = Array.isArray(data.edges)
+      ? data.edges.filter((e) => !(e && e.kind === "duplicate" && e.xray_only))
+      : [];
+    const seenDup = new Set();
+    for (const dp of duplicatePairs) {
+      const src = `fact:${dp.duplicate_fact_id}`;
+      const dst = `fact:${dp.canonical_fact_id}`;
+      const edgeKey = `${src}|${dst}`;
+      if (!nodeIds.has(src) || !nodeIds.has(dst) || seenDup.has(edgeKey)) continue;
+      seenDup.add(edgeKey);
+      const sim = Number(dp.similarity || 0);
+      baseEdges.push({
+        id: `e:dup:${dp.duplicate_fact_id}:${dp.canonical_fact_id}`,
+        source: src,
+        target: dst,
+        kind: "duplicate",
+        relation: `重复 ${Math.round(sim * 100)}%`,
+        weight: Math.round(sim * 1000) / 1000,
+        directed: true,
+        xray_only: true,
+        meta: dp,
+      });
+    }
+    data.edges = baseEdges;
+    if (!data.counts || typeof data.counts !== "object") data.counts = {};
+    data.counts.edges = baseEdges.length;
+    data.counts.issue_nodes = issueNodes;
+    data.counts.duplicate_pairs = duplicatePairs.length;
+  }
+
+  function applyHealthUI(data) {
+    if (!data) return;
+    const score = data.health_score;
+    if (score !== null && score !== undefined) {
+      if (typeof onHealthUpdate === "function") {
+        onHealthUpdate({
+          health_score: score,
+          status: data.health_status,
+        });
+      }
+      if (xrayScoreText) {
+        xrayScoreText.textContent = `${score}分`;
+      }
+    }
+    updateXrayBanner();
+  }
+
+  async function runBackgroundCheckup(req, targetData, delayMs) {
+    try {
+      if (delayMs > 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+        if (req.isStale()) return;
+      }
+      const checkup = await api.get("/api/checkup", null, {
+        signal: req.signal,
+        timeoutMs: 120000,
+      });
+      if (req.isStale() || constellationData !== targetData) return;
+
+      patchConstellationWithCheckup(constellationData, checkup);
+      graph.applyCheckupOverlay?.(checkup);
+      applyHealthUI(constellationData);
+      updateGraphStats();
+      if (currentNode) {
+        const refreshed = graph.nodeById.get(currentNode.id);
+        if (refreshed) openNodeInspector(refreshed);
+      }
+      setTierLoading(false);
+      showScaleStatus(constellationData);
+    } catch (err) {
+      if (req.isStale() || isAbortError(err)) return;
+      setTierLoading(false);
+      if (constellationData === targetData) {
+        constellationData.checkup_pending = false;
+        constellationData.checkup_failed = true;
+        updateXrayBanner();
+        showScaleStatus(constellationData);
+      }
+      showToast(`后台健康体检暂未完成：${err?.message || "请稍后重试"}`, "info", 2600);
+    }
   }
 
   function chooseTopics(enabled, key = null) {
@@ -544,6 +751,7 @@ export function createGraphHudController({
       constellationReq.cancel();
       loadingTopics = false;
       topicHud.busy(false);
+      setTierLoading(false);
       if (!constellationData) {
         useTopics = false;
         load({ preservePositions: false });
@@ -574,10 +782,10 @@ export function createGraphHudController({
     rememberLayout();
   }
 
-  async function load({ preservePositions = true, silent = false } = {}) {
+  async function load({ preservePositions = true, silent = false, forceRefresh = false } = {}) {
     const req = constellationReq.begin();
     const scaleParams = sanitizeGraphScale(graphScale);
-    const query = {
+    const baseQuery = {
       include_superseded: String(scaleParams.include_superseded),
       compact_events: "true",
       include_topics: "true",
@@ -587,19 +795,69 @@ export function createGraphHudController({
     topicHud.busy(loadingTopics);
     if (scaleParams.mode === "custom") {
       for (const key of SCALE_KEYS) {
-        if (scaleParams[key]) query[key] = scaleParams[key];
+        if (scaleParams[key]) baseQuery[key] = scaleParams[key];
       }
     }
-    if (scaleStatus) scaleStatus.textContent = "正在加载星图…";
+    setTierLoading(true);
+    if (scaleStatus) scaleStatus.textContent = "第 1/3 层 · 正在点亮核心星系…";
+
+    let stage1Rendered = false;
     try {
-      const data = await api.get("/api/graph/constellation", query, {
+      // Stage 1: Core Galaxy (facts, entities, notebook, notes; no checkup)
+      const coreQuery = {
+        ...baseQuery,
+        tier: "core",
+        include_checkup: "false",
+        ...(forceRefresh ? { refresh: "1" } : {}),
+      };
+      const coreData = await api.get("/api/graph/constellation", coreQuery, {
         signal: req.signal,
-        timeoutMs: 120000, // Full archives can outlast the ordinary GET timeout on a remote link.
+        timeoutMs: 60000,
       });
       if (req.isStale()) return null;
-      constellationData = data;
+
+      const coreNodeCount = Array.isArray(coreData?.nodes) ? coreData.nodes.length : 0;
+      constellationData = coreData;
       syncViewportInsets();
-      graph.setData(data, { preservePositions, topics: useTopics });
+      graph.setData(coreData, { preservePositions, topics: useTopics });
+      stage1Rendered = true;
+      if (coreNodeCount > 0) {
+        hideGraphStateCard();
+      }
+      renderLayerFilters();
+      updateGraphStats();
+      updateXrayBanner();
+      if (!silent && !preservePositions && coreNodeCount > 0) {
+        syncViewportInsets();
+        graph.fitToView(false);
+      }
+
+      // Stage 2: Full Constellation (events, conversations, episodes, sessions; skip checkup)
+      let fullData = coreData;
+      if (coreData?.tier === "core") {
+        if (scaleStatus) {
+          scaleStatus.textContent = "第 2/3 层 · 核心星系已就绪，正在渐进载入原话星尘…";
+        }
+        const fullQuery = {
+          ...baseQuery,
+          tier: "full",
+          include_checkup: "false",
+        };
+        fullData = await api.get("/api/graph/constellation", fullQuery, {
+          signal: req.signal,
+          timeoutMs: 120000, // Full archives can outlast the ordinary GET timeout on a remote link.
+        });
+        if (req.isStale()) return null;
+
+        constellationData = fullData;
+        syncViewportInsets();
+        graph.setData(fullData, {
+          preservePositions: true,
+          topics: useTopics,
+          progressiveStage: "moons",
+        });
+      }
+
       if (useTopics && !graph.atlas.enabled) {
         useTopics = false;
         showToast("当前窗口没有可用于分组的有效事实向量，已显示星系", "info");
@@ -608,11 +866,10 @@ export function createGraphHudController({
       orbitLoading = false;
       topicHud.busy(false);
       rememberLayout();
-      conversations.update(data.conversations, asOfTs);
-      episodes.update(data.episode_threads, asOfTs);
-      dialogues.update(data.dialogue_turns, asOfTs);
-      const totalNodes = Array.isArray(data?.nodes) ? data.nodes.length : 0;
-      showScaleStatus(data);
+      conversations.update(fullData.conversations, asOfTs);
+      episodes.update(fullData.episode_threads, asOfTs);
+      dialogues.update(fullData.dialogue_turns, asOfTs);
+      const totalNodes = Array.isArray(fullData?.nodes) ? fullData.nodes.length : 0;
       if (totalNodes === 0) {
         showGraphEmptyCard();
       } else {
@@ -621,17 +878,6 @@ export function createGraphHudController({
       renderLayerFilters();
       syncTimelineBounds();
       updateGraphStats();
-
-      if (typeof onHealthUpdate === "function") {
-        onHealthUpdate({
-          health_score: data.health_score,
-          status: data.health_status,
-        });
-      }
-      if (xrayScoreText) {
-        xrayScoreText.textContent = `${data.health_score}分`;
-      }
-      updateXrayBanner();
 
       // If a node is currently selected, refresh its inspector card with fresh data
       if (currentNode) {
@@ -645,17 +891,43 @@ export function createGraphHudController({
           closeNodeInspector();
         }
       }
-      if (!silent && !preservePositions) {
+      if (!silent && !preservePositions && coreNodeCount === 0 && totalNodes > 0) {
         syncViewportInsets();
         graph.fitToView(false);
       }
-      return data;
+
+      // Stage 3: Health Checkup & X-Ray Overlay (inline if present, else non-blocking background)
+      const hasInlineHealth =
+        fullData?.checkup_pending !== true &&
+        fullData?.health_score !== null &&
+        fullData?.health_score !== undefined;
+
+      if (hasInlineHealth) {
+        applyHealthUI(fullData);
+        setTierLoading(false);
+        showScaleStatus(fullData);
+      } else {
+        updateXrayBanner();
+        if (scaleStatus) {
+          scaleStatus.textContent = "第 3/3 层 · 星图已载入，后台同步健康体检…";
+        }
+        const yieldMs = xrayActive || activeLens === "issues" ? 0 : 120;
+        void runBackgroundCheckup(req, fullData, yieldMs);
+      }
+
+      return fullData;
     } catch (err) {
       if (req.isStale() || isAbortError(err)) return null;
       loadingTopics = false;
       orbitLoading = false;
       useTopics = graph.atlas.enabled;
       topicHud.busy(false);
+      setTierLoading(false);
+      if (stage1Rendered && constellationData) {
+        if (scaleStatus) scaleStatus.textContent = "原话层加载失败，已保留核心星系";
+        showToast(`完整星图加载失败：${err.message}`, "error");
+        return constellationData;
+      }
       if (scaleStatus) scaleStatus.textContent = "加载失败，请刷新重试";
       showToast(`星图加载失败：${err.message}`, "error");
       showGraphErrorCard(err?.message);
@@ -668,7 +940,12 @@ export function createGraphHudController({
     topicHud.update();
     const vis = graph.getVisibleCounts();
     if (graphStatPill) {
-      graphStatPill.textContent = `${vis.nodes} 节点 · ${vis.edges} 连线`;
+      const expected = Number(constellationData.expected_node_count || 0);
+      if (constellationData.tier === "core" && expected > vis.nodes) {
+        graphStatPill.textContent = `${vis.nodes} / ${expected} 节点 · ${vis.edges} 连线`;
+      } else {
+        graphStatPill.textContent = `${vis.nodes} 节点 · ${vis.edges} 连线`;
+      }
     }
     if (timelineCount) {
       if (asOfTs === null) {
@@ -1016,6 +1293,17 @@ export function createGraphHudController({
       xrayBanner.hidden = true;
       return;
     }
+    if (
+      constellationData.checkup_pending ||
+      constellationData.health_score === null ||
+      constellationData.health_score === undefined
+    ) {
+      xrayBannerText.textContent = constellationData.checkup_failed
+        ? "体检透视已开启：后台健康体检暂未完成，可点击刷新重试"
+        : "体检透视已开启：正在后台同步健康分与重复事实告警…";
+      xrayBanner.hidden = false;
+      return;
+    }
     const issNodes = constellationData.counts?.issue_nodes ?? 0;
     const dupPairs = constellationData.counts?.duplicate_pairs ?? 0;
     xrayBannerText.textContent =
@@ -1361,8 +1649,8 @@ export function createGraphHudController({
   }
   if (camRefresh) {
     camRefresh.addEventListener("click", async () => {
-      await load({ preservePositions: true });
-      showToast("星图数据已刷新", "ok", 1800);
+      const refreshed = await load({ preservePositions: true, forceRefresh: true });
+      if (refreshed) showToast("星图数据已刷新", "ok", 1800);
     });
   }
 
@@ -2023,6 +2311,7 @@ export function createGraphHudController({
         scaleReloadTimer = null;
       }
       constellationReq.cancel();
+      setTierLoading(false);
       conversations.update([], null);
       episodes.update([], null);
       dialogues.reset();

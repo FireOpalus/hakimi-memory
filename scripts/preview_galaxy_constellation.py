@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import logging
 import math
 import mimetypes
@@ -23,10 +24,14 @@ import os
 import shutil
 import struct
 import time
-from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager, closing
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager, closing, suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 import numpy as np
@@ -36,7 +41,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import SecretStr
 
 from hakimi_memory.app import MemoryService
-from hakimi_memory.config import Settings
+from hakimi_memory.config import Settings, source_badge_for
 from hakimi_memory.inspector_app import CSP_HEADER, create_inspector_app
 from hakimi_memory.vault import SEMANTIC_MAGIC, Vault, pack_semantic_vector
 
@@ -80,6 +85,19 @@ _MIME_OVERRIDES: dict[str, str] = {
     ".png": "image/png",
     ".ico": "image/x-icon",
 }
+_PROXY_ONLY_QUERY_PARAMS = frozenset({"tier", "include_checkup", "refresh"})
+_CORE_NODE_KINDS = frozenset({"fact", "entity", "notebook", "note"})
+_SNAPSHOT_CACHE_MAX_ENTRIES = 4
+_SNAPSHOT_CACHE_TTL_SECONDS = 60.0
+_SYNTH_MAX_FACT_PAGES = 20
+_SCALE_QUERY_KEYS = (
+    "max_facts",
+    "max_events",
+    "max_episodes",
+    "max_notebook",
+    "max_notes",
+    "max_sessions",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -138,25 +156,803 @@ def _resolve_static_asset(static_root: Path, file_path: str) -> Path | None:
     return resolved
 
 
-def create_proxy_app(upstream: str, *, ui_dir: Path | None = None) -> FastAPI:
+@dataclass(slots=True)
+class _UpstreamFetchResult:
+    status_code: int
+    payload: dict[str, Any] | None = None
+    content: bytes = b""
+    headers: dict[str, str] | None = None
+    set_cookies: list[str] | None = None
+    error: str | None = None
+
+
+def _iso_utc_now(ts: float | None = None) -> str:
+    val = time.time() if ts is None else float(ts)
+    return datetime.fromtimestamp(val, UTC).isoformat().replace("+00:00", "Z")
+
+
+def _proxy_auth_cache_key(headers: Mapping[str, str]) -> str | None:
+    cookie = str(headers.get("cookie") or "")
+    authorization = str(headers.get("authorization") or "")
+    if not cookie.strip() and not authorization.strip():
+        return None
+    return hashlib.sha256(f"{cookie}\0{authorization}".encode()).hexdigest()
+
+
+def _canonical_constellation_query(request: Request) -> str:
+    filtered = [
+        (k, v)
+        for k, v in request.query_params.multi_items()
+        if k not in _PROXY_ONLY_QUERY_PARAMS
+    ]
+    filtered.sort()
+    return urlencode(filtered)
+
+
+def _parse_bool_param(val: str | None, *, default: bool) -> bool:
+    if val is None:
+        return default
+    low = val.strip().lower()
+    if low in {"1", "true", "yes", "on"}:
+        return True
+    if low in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _parse_optional_pos_int(val: str | None) -> tuple[bool, int | None]:
+    if val is None or val == "":
+        return True, None
+    try:
+        parsed = int(val)
+    except ValueError:
+        return False, None
+    if parsed < 1:
+        return False, None
+    return True, parsed
+
+
+def _extract_response_headers(upstream_resp: httpx.Response) -> tuple[dict[str, str], list[str]]:
+    out_headers: dict[str, str] = {}
+    for k, v in upstream_resp.headers.items():
+        if k.lower() in _HOP_BY_HOP_HEADERS:
+            continue
+        out_headers[k] = v
+    cookies = [
+        cleaned
+        for raw_cookie in upstream_resp.headers.get_list("set-cookie")
+        if (cleaned := strip_secure_from_set_cookie(raw_cookie))
+    ]
+    return out_headers, cookies
+
+
+def _result_to_response(res: _UpstreamFetchResult) -> Response:
+    if res.error is not None:
+        return JSONResponse(
+            {"error": "upstream_unavailable", "detail": res.error},
+            status_code=502,
+        )
+    response = Response(
+        content=res.content,
+        status_code=res.status_code,
+        headers=dict(res.headers or {}),
+    )
+    for cookie_hdr in res.set_cookies or ():
+        response.headers.append("set-cookie", cookie_hdr)
+    return response
+
+
+def _json_response_with_cookies(
+    payload: dict[str, Any], set_cookies: Sequence[str] = ()
+) -> Response:
+    response = JSONResponse(content=payload, status_code=200)
+    for cookie_hdr in set_cookies:
+        response.headers.append("set-cookie", cookie_hdr)
+    return response
+
+
+def _annotate_full_payload(full_payload: dict[str, Any]) -> dict[str, Any]:
+    out = dict(full_payload)
+    full_nodes = out.get("nodes") or []
+    out["tier"] = "full"
+    out["expected_node_count"] = max(len(full_nodes), int(out.get("expected_node_count") or 0))
+    out["checkup_pending"] = bool(out.get("checkup_pending", out.get("health_score") is None))
+    return out
+
+
+def _slice_core_from_full_payload(
+    full_payload: dict[str, Any], *, include_checkup: bool
+) -> dict[str, Any]:
+    full_nodes = full_payload.get("nodes") or []
+    core_nodes = [
+        n
+        for n in full_nodes
+        if isinstance(n, dict) and str(n.get("kind") or "") in _CORE_NODE_KINDS
+    ]
+    core_ids = {str(n["id"]) for n in core_nodes if "id" in n}
+
+    checkup_pending = bool(
+        full_payload.get("checkup_pending", full_payload.get("health_score") is None)
+    )
+    keep_xray = not checkup_pending
+    core_edges = [
+        e
+        for e in (full_payload.get("edges") or [])
+        if isinstance(e, dict)
+        and e.get("source") in core_ids
+        and e.get("target") in core_ids
+        and (keep_xray or include_checkup or not e.get("xray_only"))
+    ]
+
+    by_kind: dict[str, int] = {}
+    issue_nodes = 0
+    for n in core_nodes:
+        k = str(n.get("kind") or "fact")
+        by_kind[k] = by_kind.get(k, 0) + 1
+        if n.get("issues"):
+            issue_nodes += 1
+
+    raw_dups = full_payload.get("duplicate_pairs") or []
+    dup_pairs = (
+        [
+            dp
+            for dp in raw_dups
+            if isinstance(dp, dict)
+            and f"fact:{dp.get('duplicate_fact_id')}" in core_ids
+            and f"fact:{dp.get('canonical_fact_id')}" in core_ids
+        ]
+        if keep_xray
+        else []
+    )
+
+    out: dict[str, Any] = {
+        "generated_at": full_payload.get("generated_at") or _iso_utc_now(),
+        "tier": "core",
+        "checkup_pending": checkup_pending,
+        "expected_node_count": max(
+            len(full_nodes), int(full_payload.get("expected_node_count") or 0)
+        ),
+        "health_score": None if checkup_pending else full_payload.get("health_score"),
+        "health_status": (
+            "pending" if checkup_pending else full_payload.get("health_status", "healthy")
+        ),
+        "summary_counts": {} if checkup_pending else dict(full_payload.get("summary_counts") or {}),
+        "time_range": dict(full_payload.get("time_range") or {}),
+        "counts": {
+            "nodes": len(core_nodes),
+            "edges": len(core_edges),
+            "by_kind": by_kind,
+            "issue_nodes": issue_nodes,
+            "duplicate_pairs": len(dup_pairs),
+        },
+        "nodes": core_nodes,
+        "edges": core_edges,
+        "dialogue_turns": [],
+        "episode_threads": [],
+        "conversations": [],
+        "duplicate_pairs": dup_pairs,
+        "truncated": dict(full_payload.get("truncated") or {}),
+    }
+
+    raw_tm = full_payload.get("topic_map")
+    if isinstance(raw_tm, dict):
+        sliced_tm = dict(raw_tm)
+        if isinstance(raw_tm.get("by_node"), dict):
+            sliced_tm["by_node"] = {
+                nid: groups for nid, groups in raw_tm["by_node"].items() if nid in core_ids
+            }
+        if isinstance(raw_tm.get("node_coords"), dict):
+            sliced_tm["node_coords"] = {
+                nid: coords for nid, coords in raw_tm["node_coords"].items() if nid in core_ids
+            }
+        out["topic_map"] = sliced_tm
+    return out
+
+
+def _build_synthesized_core_payload(
+    overview: dict[str, Any],
+    facts_items: list[dict[str, Any]],
+    notebook_entries: list[dict[str, Any]],
+    note_items: list[dict[str, Any]],
+    *,
+    limits: Mapping[str, int | None],
+) -> dict[str, Any]:
+    ts = time.time()
+    truncated = {
+        "facts": False,
+        "events": False,
+        "episodes": False,
+        "notebook": False,
+        "notes": False,
+        "sessions": False,
+    }
+
+    # Match build_constellation_graph ordering (heat DESC, updated_at DESC)
+    sorted_facts = sorted(
+        facts_items,
+        key=lambda f: (int(f.get("heat") or 1), float(f.get("updated_at") or 0.0)),
+        reverse=True,
+    )
+    max_facts = limits.get("facts")
+    if max_facts is not None and len(sorted_facts) > max_facts:
+        truncated["facts"] = True
+        kept_facts = sorted_facts[:max_facts]
+    else:
+        kept_facts = sorted_facts
+
+    nodes_map: dict[str, dict[str, Any]] = {}
+    edges: list[dict[str, Any]] = []
+    seen_edges: set[tuple[str, str, str]] = set()
+    timestamps: list[float] = []
+
+    def _track_ts(val: Any) -> None:
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return
+        if fval > 0:
+            timestamps.append(fval)
+
+    def _add_edge(
+        src: str,
+        dst: str,
+        kind: str,
+        relation: str,
+        weight: float = 1.0,
+        *,
+        directed: bool = False,
+    ) -> None:
+        if src == dst:
+            return
+        key = (src, dst, f"{kind}:{relation}")
+        if key in seen_edges:
+            return
+        seen_edges.add(key)
+        edges.append(
+            {
+                "id": f"e:{len(edges)}",
+                "source": src,
+                "target": dst,
+                "kind": kind,
+                "relation": relation,
+                "weight": round(float(weight), 3),
+                "directed": directed,
+                "xray_only": False,
+                "meta": {},
+            }
+        )
+
+    entity_label_by_norm: dict[str, str] = {}
+    entity_fact_ids: dict[str, list[str]] = {}
+    fact_tag_index: dict[str, list[tuple[int, str]]] = {}
+    entity_name_to_node: dict[str, str] = {}
+    kept_fact_ids = {str(f["id"]) for f in kept_facts if f.get("id")}
+
+    for fact in kept_facts:
+        fid = str(fact.get("id") or "")
+        if not fid:
+            continue
+        nid = f"fact:{fid}"
+        created_at = float(fact.get("created_at") or ts)
+        updated_at = float(fact.get("updated_at") or created_at)
+        valid_from = float(fact.get("valid_from") or created_at)
+        valid_until = fact.get("valid_until")
+        _track_ts(valid_from)
+        _track_ts(created_at)
+        _track_ts(updated_at)
+        if valid_until is not None:
+            _track_ts(valid_until)
+
+        text = str(fact.get("text") or "")
+        topic = str(fact.get("topic") or fid)
+        category = str(fact.get("category") or "fact")
+        source = str(fact.get("source") or "memory")
+        heat = int(fact.get("heat") or 1)
+        tags = list(fact.get("tags") or ())
+        entities = list(fact.get("entities") or ())
+
+        for tg in tags:
+            tkey = str(tg).strip().casefold()
+            if tkey:
+                fact_tag_index.setdefault(tkey, []).append((heat, nid))
+
+        nodes_map[nid] = {
+            "id": nid,
+            "raw_id": fid,
+            "kind": "fact",
+            "zone": 2,
+            "label": topic,
+            "subtitle": f"{category} · {source_badge_for(source)}",
+            "preview": text[:260],
+            "text": text,
+            "category": category,
+            "source": source,
+            "source_badge": source_badge_for(source),
+            "tags": tags,
+            "entities": entities,
+            "heat": heat,
+            "pinned": False,
+            "vector_kind": str(fact.get("vector_kind") or "none"),
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "valid_from": valid_from,
+            "valid_until": valid_until,
+            "superseded_by": fact.get("superseded_by"),
+            "is_active": bool(fact.get("is_active", fact.get("superseded_by") is None)),
+            "evidence_event_ids": list(fact.get("evidence_event_ids") or ()),
+            "issues": [],
+            "meta": {},
+        }
+
+        for raw_ent in entities:
+            elabel = str(raw_ent or "").strip()
+            if not elabel:
+                continue
+            enorm = elabel.casefold()
+            ehash = hashlib.sha256(enorm.encode("utf-8")).hexdigest()[:16]
+            enid = f"entity:{ehash}"
+            entity_label_by_norm.setdefault(enorm, elabel)
+            entity_fact_ids.setdefault(enorm, []).append(fid)
+            _add_edge(nid, enid, "has_entity", "mentions", 0.85)
+
+    for enorm, fids in entity_fact_ids.items():
+        ehash = hashlib.sha256(enorm.encode("utf-8")).hexdigest()[:16]
+        enid = f"entity:{ehash}"
+        elabel = entity_label_by_norm.get(enorm, enorm)
+        uniq_fids = sorted(set(fids))
+        e_times = [
+            float(nodes_map[f"fact:{fid}"]["valid_from"])
+            for fid in uniq_fids
+            if f"fact:{fid}" in nodes_map
+        ]
+        e_birth = min(e_times) if e_times else ts
+        entity_name_to_node[enorm] = enid
+        nodes_map[enid] = {
+            "id": enid,
+            "raw_id": ehash,
+            "kind": "entity",
+            "zone": 2,
+            "label": f"@{elabel}",
+            "subtitle": f"实体枢纽 · 关联 {len(uniq_fids)} 条事实",
+            "preview": f"共享实体 @{elabel}，连接 {len(uniq_fids)} 条语义事实。",
+            "text": elabel,
+            "category": "entity",
+            "source": "graph",
+            "source_badge": "[Entity]",
+            "tags": [],
+            "entities": [elabel],
+            "heat": min(10, 2 + len(uniq_fids)),
+            "pinned": False,
+            "vector_kind": "none",
+            "created_at": e_birth,
+            "updated_at": ts,
+            "valid_from": e_birth,
+            "valid_until": None,
+            "superseded_by": None,
+            "is_active": True,
+            "evidence_event_ids": [],
+            "issues": [],
+            "meta": {
+                "entity_name": elabel,
+                "fact_count": len(uniq_fids),
+                "fact_ids": uniq_fids,
+            },
+        }
+
+    for fact in kept_facts:
+        fid = str(fact.get("id") or "")
+        sup = fact.get("superseded_by")
+        if fid and sup and str(sup) in kept_fact_ids:
+            _add_edge(f"fact:{sup}", f"fact:{fid}", "supersedes", "supersedes", 1.0, directed=True)
+
+    def _bridge_by_tags(node_id: str, tags: list[str]) -> None:
+        linked = 0
+        for tg in tags:
+            tkey = str(tg).strip().casefold()
+            if not tkey:
+                continue
+            if tkey in entity_name_to_node:
+                _add_edge(node_id, entity_name_to_node[tkey], "tag_affinity", f"#{tkey}", 0.42)
+                linked += 1
+            elif tkey in fact_tag_index:
+                best_fnid = sorted(fact_tag_index[tkey], reverse=True)[0][1]
+                _add_edge(node_id, best_fnid, "tag_affinity", f"#{tkey}", 0.35)
+                linked += 1
+            if linked >= 2:
+                break
+
+    max_nb = limits.get("notebook")
+    if max_nb is not None and len(notebook_entries) > max_nb:
+        truncated["notebook"] = True
+        kept_nb = notebook_entries[:max_nb]
+    else:
+        kept_nb = notebook_entries
+
+    for nb in kept_nb:
+        raw_id = str(nb.get("id") or "")
+        if not raw_id:
+            continue
+        nbid = f"notebook:{raw_id}"
+        created_at = float(nb.get("created_at") or ts)
+        updated_at = float(nb.get("updated_at") or created_at)
+        _track_ts(created_at)
+        _track_ts(updated_at)
+        section = str(nb.get("section") or "general")
+        content = str(nb.get("content") or "")
+        pinned = bool(nb.get("pinned"))
+        src = str(nb.get("source_client") or "notebook")
+        tags = list(nb.get("tags") or ())
+        revs = list(nb.get("revisions") or ())
+        nodes_map[nbid] = {
+            "id": nbid,
+            "raw_id": raw_id,
+            "kind": "notebook",
+            "zone": 2,
+            "label": str(nb.get("title") or section),
+            "subtitle": f"小本本 · {section}" + (" · 置顶" if pinned else ""),
+            "preview": content[:260],
+            "text": content,
+            "category": section,
+            "source": src,
+            "source_badge": source_badge_for(src),
+            "tags": tags,
+            "entities": [],
+            "heat": 9 if pinned else 4,
+            "pinned": pinned,
+            "vector_kind": "legacy_hash",
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "valid_from": created_at,
+            "valid_until": None,
+            "superseded_by": None,
+            "is_active": True,
+            "evidence_event_ids": [],
+            "issues": [],
+            "meta": {
+                "section": section,
+                "revisions_count": len(revs),
+                "revisions": revs,
+            },
+        }
+        _bridge_by_tags(nbid, tags)
+
+    max_notes = limits.get("notes")
+    if max_notes is not None and len(note_items) > max_notes:
+        truncated["notes"] = True
+        kept_notes = note_items[:max_notes]
+    else:
+        kept_notes = note_items
+
+    for doc in kept_notes:
+        slug = str(doc.get("slug") or "")
+        if not slug:
+            continue
+        docid = f"note:{slug}"
+        created_at = float(doc.get("created_at") or ts)
+        updated_at = float(doc.get("updated_at") or created_at)
+        _track_ts(created_at)
+        _track_ts(updated_at)
+        content = str(doc.get("content") or "")
+        category = str(doc.get("category") or "general")
+        src = str(doc.get("source_client") or "notes")
+        tags = list(doc.get("tags") or ())
+        nodes_map[docid] = {
+            "id": docid,
+            "raw_id": slug,
+            "kind": "note",
+            "zone": 2,
+            "label": str(doc.get("title") or slug),
+            "subtitle": f"笔记 · {category}",
+            "preview": content[:260],
+            "text": content,
+            "category": category,
+            "source": src,
+            "source_badge": source_badge_for(src),
+            "tags": tags,
+            "entities": [],
+            "heat": 5,
+            "pinned": False,
+            "vector_kind": "legacy_hash",
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "valid_from": created_at,
+            "valid_until": None,
+            "superseded_by": None,
+            "is_active": True,
+            "evidence_event_ids": [],
+            "issues": [],
+            "meta": {"slug": slug, "chars": len(content)},
+        }
+        _bridge_by_tags(docid, tags)
+
+    degree_counts: dict[str, int] = {}
+    for e in edges:
+        degree_counts[e["source"]] = degree_counts.get(e["source"], 0) + 1
+        degree_counts[e["target"]] = degree_counts.get(e["target"], 0) + 1
+
+    by_kind: dict[str, int] = {}
+    for nid, node in nodes_map.items():
+        node["degree"] = degree_counts.get(nid, 0)
+        k = str(node["kind"])
+        by_kind[k] = by_kind.get(k, 0) + 1
+
+    owner_stats = overview.get("owner") if isinstance(overview.get("owner"), dict) else {}
+    sessions_stats = overview.get("sessions") if isinstance(overview.get("sessions"), dict) else {}
+    pending_events = int(owner_stats.get("events_total") or 0)
+    if limits.get("events") is not None:
+        pending_events = min(pending_events, int(limits["events"]))
+    pending_episodes = int(owner_stats.get("episodes_count") or 0)
+    if limits.get("episodes") is not None:
+        pending_episodes = min(pending_episodes, int(limits["episodes"]))
+    pending_sessions = int(sessions_stats.get("count") or 0)
+    if limits.get("sessions") is not None:
+        pending_sessions = min(pending_sessions, int(limits["sessions"]))
+    expected_node_count = len(nodes_map) + pending_events + pending_episodes + pending_sessions
+
+    min_ts = min(timestamps) if timestamps else ts - 86400.0
+    max_ts = max(max(timestamps), ts) if timestamps else ts
+
+    return {
+        "generated_at": _iso_utc_now(ts),
+        "tier": "core",
+        "checkup_pending": True,
+        "expected_node_count": expected_node_count,
+        "health_score": None,
+        "health_status": "pending",
+        "summary_counts": {},
+        "time_range": {
+            "min_ts": round(min_ts, 3),
+            "max_ts": round(max_ts, 3),
+            "now_ts": round(ts, 3),
+        },
+        "counts": {
+            "nodes": len(nodes_map),
+            "edges": len(edges),
+            "by_kind": by_kind,
+            "issue_nodes": 0,
+            "duplicate_pairs": 0,
+        },
+        "nodes": list(nodes_map.values()),
+        "edges": edges,
+        "dialogue_turns": [],
+        "episode_threads": [],
+        "conversations": [],
+        "duplicate_pairs": [],
+        "truncated": truncated,
+    }
+
+
+async def _synthesize_core_from_upstream(
+    client: httpx.AsyncClient,
+    auth_headers: dict[str, str],
+    *,
+    include_superseded: bool,
+    limits: Mapping[str, int | None],
+) -> _UpstreamFetchResult | None:
+    fact_status = "all" if include_superseded else "active"
+    try:
+        ov_resp, facts_p0_resp, nb_resp, notes_resp = await asyncio.gather(
+            client.get("/api/overview", headers=auth_headers),
+            client.get(
+                "/api/explore/facts",
+                params={"status": fact_status, "limit": 200, "offset": 0},
+                headers=auth_headers,
+            ),
+            client.get(
+                "/api/explore/notebook",
+                params={"include_revisions": "false"},
+                headers=auth_headers,
+            ),
+            client.get("/api/explore/notes", headers=auth_headers),
+        )
+    except httpx.HTTPError:
+        return None
+
+    for resp in (ov_resp, facts_p0_resp, nb_resp, notes_resp):
+        if resp.status_code in {401, 403}:
+            hdrs, cookies = _extract_response_headers(resp)
+            return _UpstreamFetchResult(
+                status_code=resp.status_code,
+                content=resp.content,
+                headers=hdrs,
+                set_cookies=cookies,
+            )
+    if any(resp.status_code != 200 for resp in (ov_resp, facts_p0_resp, nb_resp, notes_resp)):
+        return None
+
+    try:
+        overview = ov_resp.json()
+        facts_p0 = facts_p0_resp.json()
+        notebook_data = nb_resp.json()
+        notes_data = notes_resp.json()
+    except ValueError:
+        return None
+
+    if not all(isinstance(d, dict) for d in (overview, facts_p0, notebook_data, notes_data)):
+        return None
+
+    facts_items = list(facts_p0.get("items") or ())
+    total_facts = int(facts_p0.get("total") or len(facts_items))
+    if total_facts > len(facts_items) and len(facts_items) > 0:
+        offsets = list(range(len(facts_items), min(total_facts, _SYNTH_MAX_FACT_PAGES * 200), 200))
+        if offsets:
+            try:
+                page_resps = await asyncio.gather(
+                    *(
+                        client.get(
+                            "/api/explore/facts",
+                            params={"status": fact_status, "limit": 200, "offset": off},
+                            headers=auth_headers,
+                        )
+                        for off in offsets
+                    )
+                )
+            except httpx.HTTPError:
+                return None
+            for p_resp in page_resps:
+                if p_resp.status_code in {401, 403}:
+                    hdrs, cookies = _extract_response_headers(p_resp)
+                    return _UpstreamFetchResult(
+                        status_code=p_resp.status_code,
+                        content=p_resp.content,
+                        headers=hdrs,
+                        set_cookies=cookies,
+                    )
+                if p_resp.status_code != 200:
+                    return None
+                try:
+                    p_json = p_resp.json()
+                except ValueError:
+                    return None
+                if isinstance(p_json, dict) and isinstance(p_json.get("items"), list):
+                    facts_items.extend(p_json["items"])
+
+    notebook_entries = (
+        list(notebook_data.get("entries") or ())
+        if isinstance(notebook_data.get("entries"), list)
+        else []
+    )
+    note_items = (
+        list(notes_data.get("items") or ()) if isinstance(notes_data.get("items"), list) else []
+    )
+
+    payload = _build_synthesized_core_payload(
+        overview,
+        facts_items,
+        notebook_entries,
+        note_items,
+        limits=limits,
+    )
+    return _UpstreamFetchResult(status_code=200, payload=payload)
+
+
+def create_proxy_app(
+    upstream: str,
+    *,
+    ui_dir: Path | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
     """Serve worktree inspector_ui/ statically and proxy only safe read-only + auth APIs."""
     upstream_base = str(upstream).strip().rstrip("/")
     if not upstream_base.startswith(("http://", "https://")):
         raise ValueError(f"Invalid upstream URL: {upstream!r}")
     static_root = (Path(ui_dir) if ui_dir is not None else WORKTREE_UI_DIR).resolve()
 
+    snapshot_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+    inflight_fetches: dict[tuple[str, str], asyncio.Task[_UpstreamFetchResult]] = {}
+    cache_generation: dict[tuple[str, str], int] = {}
+
+    def _prune_cache() -> None:
+        now_m = time.monotonic()
+        expired = [
+            k
+            for k, (cached_at, _) in snapshot_cache.items()
+            if (now_m - cached_at) >= _SNAPSHOT_CACHE_TTL_SECONDS
+        ]
+        for k in expired:
+            snapshot_cache.pop(k, None)
+
+    def _get_cached_snapshot(cache_key: tuple[str, str]) -> dict[str, Any] | None:
+        _prune_cache()
+        entry = snapshot_cache.get(cache_key)
+        if entry is None:
+            return None
+        snapshot_cache.move_to_end(cache_key)
+        return entry[1]
+
+    def _put_cached_snapshot(cache_key: tuple[str, str], payload: dict[str, Any]) -> None:
+        _prune_cache()
+        snapshot_cache[cache_key] = (time.monotonic(), payload)
+        snapshot_cache.move_to_end(cache_key)
+        while len(snapshot_cache) > _SNAPSHOT_CACHE_MAX_ENTRIES:
+            snapshot_cache.popitem(last=False)
+
+    def _evict_auth_cache(auth_key: str | None) -> None:
+        if not auth_key:
+            return
+        for k in [key for key in snapshot_cache if key[0] == auth_key]:
+            snapshot_cache.pop(k, None)
+            cache_generation[k] = cache_generation.get(k, 0) + 1
+
+    async def _fetch_full_upstream(
+        client: httpx.AsyncClient,
+        cache_key: tuple[str, str],
+        base_query: str,
+        fwd_headers: dict[str, str],
+        gen: int,
+    ) -> _UpstreamFetchResult:
+        target = (
+            f"/api/graph/constellation?{base_query}" if base_query else "/api/graph/constellation"
+        )
+        try:
+            upstream_resp = await client.get(target, headers=fwd_headers)
+        except httpx.HTTPError as exc:
+            return _UpstreamFetchResult(status_code=502, error=str(exc))
+        finally:
+            if inflight_fetches.get(cache_key) is asyncio.current_task():
+                inflight_fetches.pop(cache_key, None)
+
+        out_headers, cookies = _extract_response_headers(upstream_resp)
+        payload: dict[str, Any] | None = None
+        if upstream_resp.status_code == 200:
+            try:
+                parsed = upstream_resp.json()
+                if isinstance(parsed, dict):
+                    payload = parsed
+                    if cache_generation.get(cache_key, 0) == gen:
+                        _put_cached_snapshot(cache_key, parsed)
+            except ValueError:
+                payload = None
+        return _UpstreamFetchResult(
+            status_code=upstream_resp.status_code,
+            payload=payload,
+            content=upstream_resp.content,
+            headers=out_headers,
+            set_cookies=cookies,
+        )
+
+    def _start_or_join_full_fetch(
+        client: httpx.AsyncClient,
+        cache_key: tuple[str, str],
+        base_query: str,
+        fwd_headers: dict[str, str],
+        *,
+        force_new: bool,
+    ) -> asyncio.Task[_UpstreamFetchResult]:
+        if force_new:
+            snapshot_cache.pop(cache_key, None)
+            cache_generation[cache_key] = cache_generation.get(cache_key, 0) + 1
+        else:
+            existing = inflight_fetches.get(cache_key)
+            if existing is not None and not existing.done():
+                return existing
+        gen = cache_generation.get(cache_key, 0)
+        task = asyncio.create_task(
+            _fetch_full_upstream(client, cache_key, base_query, dict(fwd_headers), gen)
+        )
+        inflight_fetches[cache_key] = task
+        return task
+
     @asynccontextmanager
     async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         client = httpx.AsyncClient(
             base_url=upstream_base,
-            timeout=httpx.Timeout(30.0, connect=6.0),
+            timeout=httpx.Timeout(60.0, connect=6.0),
             follow_redirects=False,
             trust_env=False,
+            transport=transport,
         )
         app.state.upstream_client = client
         try:
             yield
         finally:
+            pending = list(inflight_fetches.values())
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            inflight_fetches.clear()
             await client.aclose()
 
     app = FastAPI(
@@ -214,12 +1010,131 @@ def create_proxy_app(upstream: str, *, ui_dir: Path | None = None) -> FastAPI:
             if val is not None:
                 fwd_headers[header_name] = val
 
+        client: httpx.AsyncClient = request.app.state.upstream_client
+
+        if method == "POST" and full_path == "/api/auth/logout":
+            _evict_auth_cache(_proxy_auth_cache_key(request.headers))
+
+        # Accelerated read-only tiered constellation proxy against untouched DX4600
+        if method == "GET" and full_path == "/api/graph/constellation":
+            auth_key = _proxy_auth_cache_key(request.headers)
+            tier_param = request.query_params.get("tier", "full")
+            parsed_limits: dict[str, int | None] = {}
+            valid_limits = True
+            for scale_key in _SCALE_QUERY_KEYS:
+                ok, parsed_val = _parse_optional_pos_int(request.query_params.get(scale_key))
+                if not ok:
+                    valid_limits = False
+                    break
+                parsed_limits[scale_key.removeprefix("max_")] = parsed_val
+
+            if auth_key is not None and valid_limits and tier_param in {"core", "full"}:
+                base_query = _canonical_constellation_query(request)
+                cache_key = (auth_key, base_query)
+                force_refresh = _parse_bool_param(
+                    request.query_params.get("refresh"), default=False
+                )
+                include_checkup = _parse_bool_param(
+                    request.query_params.get("include_checkup"), default=True
+                )
+                include_superseded = _parse_bool_param(
+                    request.query_params.get("include_superseded"), default=True
+                )
+                get_headers = {k: v for k, v in fwd_headers.items() if k != "content-type"}
+
+                if tier_param == "core":
+                    if not force_refresh:
+                        cached = _get_cached_snapshot(cache_key)
+                        if cached is not None:
+                            return _json_response_with_cookies(
+                                _slice_core_from_full_payload(
+                                    cached, include_checkup=include_checkup
+                                )
+                            )
+
+                    full_task = _start_or_join_full_fetch(
+                        client,
+                        cache_key,
+                        base_query,
+                        get_headers,
+                        force_new=force_refresh,
+                    )
+                    synth_task = asyncio.create_task(
+                        _synthesize_core_from_upstream(
+                            client,
+                            get_headers,
+                            include_superseded=include_superseded,
+                            limits=parsed_limits,
+                        )
+                    )
+                    try:
+                        done, _ = await asyncio.wait(
+                            {full_task, synth_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    except BaseException:
+                        if not synth_task.done():
+                            synth_task.cancel()
+                        raise
+
+                    if full_task in done:
+                        if not synth_task.done():
+                            synth_task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await synth_task
+                        res = full_task.result()
+                        if res.status_code == 200 and isinstance(res.payload, dict):
+                            return _json_response_with_cookies(
+                                _slice_core_from_full_payload(
+                                    res.payload, include_checkup=include_checkup
+                                ),
+                                res.set_cookies or (),
+                            )
+                        return _result_to_response(res)
+
+                    synth_res = synth_task.result()
+                    if synth_res is not None:
+                        if synth_res.status_code == 200 and isinstance(synth_res.payload, dict):
+                            return _json_response_with_cookies(synth_res.payload)
+                        if synth_res.status_code in {401, 403}:
+                            return _result_to_response(synth_res)
+
+                    res = await asyncio.shield(full_task)
+                    if res.status_code == 200 and isinstance(res.payload, dict):
+                        return _json_response_with_cookies(
+                            _slice_core_from_full_payload(
+                                res.payload, include_checkup=include_checkup
+                            ),
+                            res.set_cookies or (),
+                        )
+                    return _result_to_response(res)
+
+                # tier == "full"
+                if not force_refresh:
+                    cached = _get_cached_snapshot(cache_key)
+                    if cached is not None:
+                        return _json_response_with_cookies(_annotate_full_payload(cached))
+
+                full_task = _start_or_join_full_fetch(
+                    client,
+                    cache_key,
+                    base_query,
+                    get_headers,
+                    force_new=force_refresh,
+                )
+                res = await asyncio.shield(full_task)
+                if res.status_code == 200 and isinstance(res.payload, dict):
+                    return _json_response_with_cookies(
+                        _annotate_full_payload(res.payload),
+                        res.set_cookies or (),
+                    )
+                return _result_to_response(res)
+
         body = await request.body() if method == "POST" else None
         target = full_path
         if request.url.query:
             target = f"{full_path}?{request.url.query}"
 
-        client: httpx.AsyncClient = request.app.state.upstream_client
         try:
             upstream_resp = await client.request(
                 method,
@@ -233,21 +1148,14 @@ def create_proxy_app(upstream: str, *, ui_dir: Path | None = None) -> FastAPI:
                 status_code=502,
             )
 
-        out_headers: dict[str, str] = {}
-        for k, v in upstream_resp.headers.items():
-            if k.lower() in _HOP_BY_HOP_HEADERS:
-                continue
-            out_headers[k] = v
-
+        out_headers, cookies = _extract_response_headers(upstream_resp)
         response = Response(
             content=upstream_resp.content,
             status_code=upstream_resp.status_code,
             headers=out_headers,
         )
-        for raw_cookie in upstream_resp.headers.get_list("set-cookie"):
-            cleaned = strip_secure_from_set_cookie(raw_cookie)
-            if cleaned:
-                response.headers.append("set-cookie", cleaned)
+        for cleaned in cookies:
+            response.headers.append("set-cookie", cleaned)
         return response
 
     @app.api_route(

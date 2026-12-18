@@ -11,7 +11,7 @@ import unicodedata
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -3410,9 +3410,13 @@ class MemoryDiagnostics:
         max_sessions: int | None = None,
         compact_events: bool = False,
         include_topics: bool = False,
+        tier: Literal["core", "full"] = "full",
+        include_checkup: bool = True,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Load every eligible node by default. Explicit limits apply only to that layer."""
+        if tier not in ("core", "full"):
+            raise ValueError(f"Unsupported constellation tier: {tier!r}")
         limits = {
             "facts": max_facts,
             "events": max_events,
@@ -3437,7 +3441,7 @@ class MemoryDiagnostics:
         self.world.initialize()
         ts = float(self.owner._now() if now is None else now)
 
-        checkup = self.run_checkup(now=ts)
+        checkup: dict[str, Any] | None = self.run_checkup(now=ts) if include_checkup else None
         issues_by_node: dict[str, list[dict[str, Any]]] = {}
         duplicate_pairs: list[dict[str, Any]] = []
 
@@ -3446,7 +3450,7 @@ class MemoryDiagnostics:
             if len(bucket) < 8:
                 bucket.append(issue)
 
-        for chk in checkup.get("checks") or ():
+        for chk in (checkup.get("checks") or ()) if checkup is not None else ():
             cid = str(chk.get("id") or "")
             sev = str(chk.get("severity") or "warn")
             items = chk.get("items") or ()
@@ -3588,6 +3592,11 @@ class MemoryDiagnostics:
         fact_tag_index: dict[str, list[tuple[int, str]]] = {}
         entity_name_to_node: dict[str, str] = {}
         referenced_event_ids: set[str] = set()
+        episode_threads: list[dict[str, Any]] = []
+        conversations: list[dict[str, Any]] = []
+        pending_events = 0
+        pending_episodes = 0
+        pending_sessions = 0
 
         conn = self.owner._connect(readonly=True)
         try:
@@ -3749,257 +3758,276 @@ class MemoryDiagnostics:
                         directed=True,
                     )
 
-            # 3. Layer 2 Episodes
-            paths = EpisodeThreads(conn, self.owner, ts, episodes=self.s.episodes_enabled)
-            visible_episodes: set[str] = set()
-            ep_rows = (
-                conn.execute("SELECT * FROM episodes ORDER BY end_ts DESC")
-                if self.s.episodes_enabled
-                else ()
-            )
-            for er in window("episodes", ep_rows):
-                ep = self.owner._decode_episode_row(conn, er, include_events=False)
-                visible_episodes.add(ep["id"])
-                eid = f"episode:{ep['id']}"
-                _track_ts(ep["start_ts"])
-                _track_ts(ep["end_ts"])
-                ev_ids = list(ep.get("evidence_event_ids") or ())
-                referenced_event_ids.update(ev_ids)
-                nodes_map[eid] = {
-                    "id": eid,
-                    "raw_id": ep["id"],
-                    "kind": "episode",
-                    "zone": 2,
-                    "label": ep["period"] or ep["id"],
-                    "subtitle": f"情景归档 · {len(ev_ids)} 条原话",
-                    "preview": ep["overview"][:260],
-                    "text": ep["overview"],
-                    "category": ep["month"],
-                    "source": "episode_archive",
-                    "source_badge": "[Episode]",
-                    "tags": list(ep.get("tags") or ()),
-                    "entities": [],
-                    "heat": 5,
-                    "pinned": False,
-                    "vector_kind": str(ep.get("vector_kind") or "none"),
-                    "created_at": ep["created_at"],
-                    "updated_at": ep["end_ts"],
-                    "valid_from": ep["start_ts"],
-                    "valid_until": None,
-                    "superseded_by": None,
-                    "is_active": True,
-                    "evidence_event_ids": ev_ids,
-                    "issues": issues_by_node.get(eid, []),
-                    "meta": {
-                        "batch_id": ep["batch_id"],
-                        "period": ep["period"],
-                        "month": ep["month"],
-                        "bullets": list(ep.get("bullets") or ()),
-                    },
-                }
-
-            # 4. Stream full history. A finite window prefers referenced, then recent turns.
-            def event_rows() -> Iterator[sqlite3.Row]:
-                if max_events is None:
-                    yield from conn.execute(
-                        "SELECT * FROM events ORDER BY timestamp_utc DESC, seq DESC"
+            if tier == "core":
+                pending_events = int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+                if max_events is not None:
+                    pending_events = min(pending_events, max_events)
+                if self.s.episodes_enabled:
+                    pending_episodes = int(
+                        conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
                     )
-                    return
-                ids = [
-                    r[0]
-                    for r in conn.execute(
-                        "SELECT id FROM events ORDER BY timestamp_utc DESC, seq DESC"
-                    )
-                ]
-                ids.sort(key=lambda eid: eid not in referenced_event_ids)
-                for eid in window("events", ids):
-                    yield conn.execute("SELECT * FROM events WHERE id=?", (eid,)).fetchone()
-
-            amendments = dict(
-                conn.execute("SELECT event_id, COUNT(*) FROM event_amendments GROUP BY event_id")
-            )
-            for r in event_rows():
-                ev = self.owner._decode_event_row(conn, r, include_amendments=False)
-                paths.add(ev)
-                evid = f"event:{ev['id']}"
-                if include_topics and r["vector_blob"]:
-                    vector = try_open_vector_blob(
-                        self.owner.vault, f"owner:event_vec:{ev['id']}", r["vector_blob"]
-                    )
-                    if vector:
-                        topic_vectors[evid] = vector
-                _track_ts(ev["timestamp_epoch"])
-                user_txt = str(ev["dialogue"].get("user") or "").strip()
-                asst_txt = str(ev["dialogue"].get("assistant") or "").strip()
-                short_lbl = (user_txt[:22] + ("…" if len(user_txt) > 22 else "")) or ev["tag"]
-                nodes_map[evid] = {
-                    "id": evid,
-                    "raw_id": ev["id"],
-                    "kind": "event",
-                    "zone": 2,
-                    "label": short_lbl,
-                    "subtitle": f"{ev['source_badge']} · #{ev['seq']} · {ev['archive_state']}",
-                    "preview": f"BOISER: {user_txt[:140]}\n哈基米: {asst_txt[:140]}",
-                    "text": user_txt[:140] if compact_events else user_txt,
-                    "category": ev["archive_state"],
-                    "source": ev["source_client"],
-                    "source_badge": ev["source_badge"],
-                    "tags": [ev["tag"]] if ev["tag"] else [],
-                    "entities": [],
-                    "heat": 3 if ev["archive_state"] == "active" else 2,
-                    "pinned": False,
-                    "vector_kind": str(ev.get("vector_kind") or "none"),
-                    "created_at": ev["timestamp_epoch"],
-                    "updated_at": ev["timestamp_epoch"],
-                    "valid_from": ev["timestamp_epoch"],
-                    "valid_until": None,
-                    "superseded_by": None,
-                    "is_active": True,
-                    "evidence_event_ids": [ev["id"]],
-                    "issues": issues_by_node.get(evid, []),
-                    "meta": {
-                        "seq": ev["seq"],
-                        "timestamp_iso": ev.get("timestamp") or _iso_utc(ev["timestamp_epoch"]),
-                        "archive_state": ev["archive_state"],
-                        "amendments_count": amendments.get(ev["id"], 0),
-                        **({"compact": True} if compact_events else {"dialogue": ev["dialogue"]}),
-                    },
-                }
-
-            # A window only changes rendered nodes. Resolve the remaining archive evidence
-            # in this same snapshot, so a hidden middle segment never becomes a shortcut.
-            if truncated["events"]:
-                paths.complete_window(conn, nodes_map)
-            episode_threads, thread_edges = (
-                paths.project(visible_episodes) if visible_episodes else ([], [])
-            )
-            for edge in thread_edges:
-                _add_edge(**edge)
-
-            # Each private conversation anchors its contiguous runs. The remaining
-            # links go from one original turn to the next, never through a summary.
-            conversations = paths.conversations(nodes_map)
-            for convo in conversations:
-                members = convo["turns"]
-                hub = f"conversation:{convo['id']}"
-                # A time slider can stop between the first saved response and
-                # its revision. Only versions inside the current window count.
-                first = min(
-                    (t for m in members for t in (m, *m.get("earlier_replies", ()))),
-                    key=lambda t: t["created_at"],
+                    if max_episodes is not None:
+                        pending_episodes = min(pending_episodes, max_episodes)
+            else:
+                # 3. Layer 2 Episodes
+                paths = EpisodeThreads(conn, self.owner, ts, episodes=self.s.episodes_enabled)
+                visible_episodes: set[str] = set()
+                ep_rows = (
+                    conn.execute("SELECT * FROM episodes ORDER BY end_ts DESC")
+                    if self.s.episodes_enabled
+                    else ()
                 )
-                root = nodes_map[f"event:{first['id']}"]
-                nodes_map[hub] = {
-                    "id": hub,
-                    "raw_id": convo["id"],
-                    "kind": "conversation",
-                    "zone": 2,
-                    "label": root["label"],
-                    "subtitle": f"{convo['source_badge']} · 原话会话",
-                    "preview": root["preview"],
-                    "text": root["text"],
-                    "category": "conversation",
-                    "source": root["source"],
-                    "source_badge": convo["source_badge"],
-                    "tags": [],
-                    "entities": [],
-                    "heat": 4,
-                    "pinned": False,
-                    "vector_kind": "none",
-                    "created_at": first["created_at"],
-                    "valid_from": first["created_at"],
-                    "updated_at": max(m["created_at"] for m in members),
-                    "valid_until": None,
-                    "superseded_by": None,
-                    "is_active": True,
-                    "evidence_event_ids": [],
-                    "issues": [],
-                    "meta": {"order": convo["order"], "turn_count": len(members)},
-                }
-                for i, member in enumerate(members):
-                    target = f"event:{member['id']}"
-                    nodes_map[target]["meta"].update(
-                        conversation_key=convo["id"],
-                        conversation_index=i,
+                for er in window("episodes", ep_rows):
+                    ep = self.owner._decode_episode_row(conn, er, include_events=False)
+                    visible_episodes.add(ep["id"])
+                    eid = f"episode:{ep['id']}"
+                    _track_ts(ep["start_ts"])
+                    _track_ts(ep["end_ts"])
+                    ev_ids = list(ep.get("evidence_event_ids") or ())
+                    referenced_event_ids.update(ev_ids)
+                    nodes_map[eid] = {
+                        "id": eid,
+                        "raw_id": ep["id"],
+                        "kind": "episode",
+                        "zone": 2,
+                        "label": ep["period"] or ep["id"],
+                        "subtitle": f"情景归档 · {len(ev_ids)} 条原话",
+                        "preview": ep["overview"][:260],
+                        "text": ep["overview"],
+                        "category": ep["month"],
+                        "source": "episode_archive",
+                        "source_badge": "[Episode]",
+                        "tags": list(ep.get("tags") or ()),
+                        "entities": [],
+                        "heat": 5,
+                        "pinned": False,
+                        "vector_kind": str(ep.get("vector_kind") or "none"),
+                        "created_at": ep["created_at"],
+                        "updated_at": ep["end_ts"],
+                        "valid_from": ep["start_ts"],
+                        "valid_until": None,
+                        "superseded_by": None,
+                        "is_active": True,
+                        "evidence_event_ids": ev_ids,
+                        "issues": issues_by_node.get(eid, []),
+                        "meta": {
+                            "batch_id": ep["batch_id"],
+                            "period": ep["period"],
+                            "month": ep["month"],
+                            "bullets": list(ep.get("bullets") or ()),
+                        },
+                    }
+
+                # 4. Stream full history. A finite window prefers referenced, then recent turns.
+                def event_rows() -> Iterator[sqlite3.Row]:
+                    if max_events is None:
+                        yield from conn.execute(
+                            "SELECT * FROM events ORDER BY timestamp_utc DESC, seq DESC"
+                        )
+                        return
+                    ids = [
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT id FROM events ORDER BY timestamp_utc DESC, seq DESC"
+                        )
+                    ]
+                    ids.sort(key=lambda eid: eid not in referenced_event_ids)
+                    for eid in window("events", ids):
+                        yield conn.execute("SELECT * FROM events WHERE id=?", (eid,)).fetchone()
+
+                amendments = dict(
+                    conn.execute(
+                        "SELECT event_id, COUNT(*) FROM event_amendments GROUP BY event_id"
                     )
-                    # Keep original evidence nodes and citations intact. Earlier
-                    # Stop replies are siblings within a turn, never its neighbors.
-                    for version_index, reply in enumerate(member.get("earlier_replies", [])):
-                        earlier = f"event:{reply['id']}"
-                        nodes_map[earlier]["meta"].update(
+                )
+                for r in event_rows():
+                    ev = self.owner._decode_event_row(conn, r, include_amendments=False)
+                    paths.add(ev)
+                    evid = f"event:{ev['id']}"
+                    if include_topics and r["vector_blob"]:
+                        vector = try_open_vector_blob(
+                            self.owner.vault, f"owner:event_vec:{ev['id']}", r["vector_blob"]
+                        )
+                        if vector:
+                            topic_vectors[evid] = vector
+                    _track_ts(ev["timestamp_epoch"])
+                    user_txt = str(ev["dialogue"].get("user") or "").strip()
+                    asst_txt = str(ev["dialogue"].get("assistant") or "").strip()
+                    short_lbl = (user_txt[:22] + ("…" if len(user_txt) > 22 else "")) or ev["tag"]
+                    nodes_map[evid] = {
+                        "id": evid,
+                        "raw_id": ev["id"],
+                        "kind": "event",
+                        "zone": 2,
+                        "label": short_lbl,
+                        "subtitle": f"{ev['source_badge']} · #{ev['seq']} · {ev['archive_state']}",
+                        "preview": f"BOISER: {user_txt[:140]}\n哈基米: {asst_txt[:140]}",
+                        "text": user_txt[:140] if compact_events else user_txt,
+                        "category": ev["archive_state"],
+                        "source": ev["source_client"],
+                        "source_badge": ev["source_badge"],
+                        "tags": [ev["tag"]] if ev["tag"] else [],
+                        "entities": [],
+                        "heat": 3 if ev["archive_state"] == "active" else 2,
+                        "pinned": False,
+                        "vector_kind": str(ev.get("vector_kind") or "none"),
+                        "created_at": ev["timestamp_epoch"],
+                        "updated_at": ev["timestamp_epoch"],
+                        "valid_from": ev["timestamp_epoch"],
+                        "valid_until": None,
+                        "superseded_by": None,
+                        "is_active": True,
+                        "evidence_event_ids": [ev["id"]],
+                        "issues": issues_by_node.get(evid, []),
+                        "meta": {
+                            "seq": ev["seq"],
+                            "timestamp_iso": ev.get("timestamp") or _iso_utc(ev["timestamp_epoch"]),
+                            "archive_state": ev["archive_state"],
+                            "amendments_count": amendments.get(ev["id"], 0),
+                            **(
+                                {"compact": True}
+                                if compact_events
+                                else {"dialogue": ev["dialogue"]}
+                            ),
+                        },
+                    }
+
+                # A window only changes rendered nodes. Resolve the remaining archive evidence
+                # in this same snapshot, so a hidden middle segment never becomes a shortcut.
+                if truncated["events"]:
+                    paths.complete_window(conn, nodes_map)
+                episode_threads, thread_edges = (
+                    paths.project(visible_episodes) if visible_episodes else ([], [])
+                )
+                for edge in thread_edges:
+                    _add_edge(**edge)
+
+                # Each private conversation anchors its contiguous runs. The remaining
+                # links go from one original turn to the next, never through a summary.
+                conversations = paths.conversations(nodes_map)
+                for convo in conversations:
+                    members = convo["turns"]
+                    hub = f"conversation:{convo['id']}"
+                    # A time slider can stop between the first saved response and
+                    # its revision. Only versions inside the current window count.
+                    first = min(
+                        (t for m in members for t in (m, *m.get("earlier_replies", ()))),
+                        key=lambda t: t["created_at"],
+                    )
+                    root = nodes_map[f"event:{first['id']}"]
+                    nodes_map[hub] = {
+                        "id": hub,
+                        "raw_id": convo["id"],
+                        "kind": "conversation",
+                        "zone": 2,
+                        "label": root["label"],
+                        "subtitle": f"{convo['source_badge']} · 原话会话",
+                        "preview": root["preview"],
+                        "text": root["text"],
+                        "category": "conversation",
+                        "source": root["source"],
+                        "source_badge": convo["source_badge"],
+                        "tags": [],
+                        "entities": [],
+                        "heat": 4,
+                        "pinned": False,
+                        "vector_kind": "none",
+                        "created_at": first["created_at"],
+                        "valid_from": first["created_at"],
+                        "updated_at": max(m["created_at"] for m in members),
+                        "valid_until": None,
+                        "superseded_by": None,
+                        "is_active": True,
+                        "evidence_event_ids": [],
+                        "issues": [],
+                        "meta": {"order": convo["order"], "turn_count": len(members)},
+                    }
+                    for i, member in enumerate(members):
+                        target = f"event:{member['id']}"
+                        nodes_map[target]["meta"].update(
                             conversation_key=convo["id"],
                             conversation_index=i,
-                            reply_index=version_index,
-                            reply_to=member["id"],
                         )
-                        _add_edge(
-                            target,
-                            earlier,
-                            "reply_version",
-                            "同轮较早回复",
-                            0.42,
-                            meta={"conversation_key": convo["id"]},
-                        )
-                    if member["linked"]:
-                        meta = {"conversation_key": convo["id"]}
-                        relation = "下一轮" if convo["order"] == "steps" else "时间相邻"
-                        if member.get("archive_only"):
-                            meta["archived"] = True
-                            relation = "后续存档"
-                        _add_edge(
-                            f"event:{members[i - 1]['id']}",
-                            target,
-                            "next_turn",
-                            relation,
-                            0.66,
-                            directed=True,
-                            meta=meta,
-                        )
-                    else:
-                        _add_edge(
-                            hub,
-                            target,
-                            "conversation_start",
-                            "会话片段",
-                            0.76,
-                            meta={"conversation_key": convo["id"]},
-                        )
+                        # Keep original evidence nodes and citations intact. Earlier
+                        # Stop replies are siblings within a turn, never its neighbors.
+                        for version_index, reply in enumerate(member.get("earlier_replies", [])):
+                            earlier = f"event:{reply['id']}"
+                            nodes_map[earlier]["meta"].update(
+                                conversation_key=convo["id"],
+                                conversation_index=i,
+                                reply_index=version_index,
+                                reply_to=member["id"],
+                            )
+                            _add_edge(
+                                target,
+                                earlier,
+                                "reply_version",
+                                "同轮较早回复",
+                                0.42,
+                                meta={"conversation_key": convo["id"]},
+                            )
+                        if member["linked"]:
+                            meta = {"conversation_key": convo["id"]}
+                            relation = "下一轮" if convo["order"] == "steps" else "时间相邻"
+                            if member.get("archive_only"):
+                                meta["archived"] = True
+                                relation = "后续存档"
+                            _add_edge(
+                                f"event:{members[i - 1]['id']}",
+                                target,
+                                "next_turn",
+                                relation,
+                                0.66,
+                                directed=True,
+                                meta=meta,
+                            )
+                        else:
+                            _add_edge(
+                                hub,
+                                target,
+                                "conversation_start",
+                                "会话片段",
+                                0.76,
+                                meta={"conversation_key": convo["id"]},
+                            )
 
-            # Link facts & episodes -> kept Layer 0 events
-            for fact in kept_facts:
-                fnid = f"fact:{fact['id']}"
-                for ev_id in fact.get("evidence_event_ids") or ():
-                    evnid = f"event:{ev_id}"
-                    if evnid in nodes_map:
-                        _add_edge(fnid, evnid, "evidence", "evidenced_by", 0.58, directed=True)
-
-            for nid, node in list(nodes_map.items()):
-                if node["kind"] == "episode":
-                    for ev_id in node.get("evidence_event_ids") or ():
+                # Link facts & episodes -> kept Layer 0 events
+                for fact in kept_facts:
+                    fnid = f"fact:{fact['id']}"
+                    for ev_id in fact.get("evidence_event_ids") or ():
                         evnid = f"event:{ev_id}"
                         if evnid in nodes_map:
-                            _add_edge(nid, evnid, "evidence", "summarizes", 0.68, directed=True)
+                            _add_edge(fnid, evnid, "evidence", "evidenced_by", 0.58, directed=True)
+
+                for nid, node in list(nodes_map.items()):
+                    if node["kind"] == "episode":
+                        for ev_id in node.get("evidence_event_ids") or ():
+                            evnid = f"event:{ev_id}"
+                            if evnid in nodes_map:
+                                _add_edge(nid, evnid, "evidence", "summarizes", 0.68, directed=True)
 
         finally:
             conn.close()
 
         # Only connect nodes already in the graph window. The inspector uses the compact
         # turn list to follow a conversation across the window without adding every event.
-        dialogue = self.svc.agy.graph_turns(ts) if self.svc.agy is not None else []
-        for turn in dialogue:
-            if "previous_id" not in turn:
-                continue
-            src, dst = f"event:{turn['previous_id']}", f"event:{turn['id']}"
-            if src in nodes_map and dst in nodes_map:
-                _add_edge(
-                    src,
-                    dst,
-                    "followup",
-                    "存档跟进" if turn["archived"] else "后续对话",
-                    0.75,
-                    directed=True,
-                    meta={"archived": turn["archived"]},
-                )
+        dialogue: list[dict[str, Any]] = []
+        if tier == "full":
+            dialogue = self.svc.agy.graph_turns(ts) if self.svc.agy is not None else []
+            for turn in dialogue:
+                if "previous_id" not in turn:
+                    continue
+                src, dst = f"event:{turn['previous_id']}", f"event:{turn['id']}"
+                if src in nodes_map and dst in nodes_map:
+                    _add_edge(
+                        src,
+                        dst,
+                        "followup",
+                        "存档跟进" if turn["archived"] else "后续对话",
+                        0.75,
+                        directed=True,
+                        meta={"archived": turn["archived"]},
+                    )
 
         # 5. Layer 1 Notebook entries & Notes docs
         def _bridge_by_tags(node_id: str, tags: list[str]) -> None:
@@ -4096,75 +4124,93 @@ class MemoryDiagnostics:
             _bridge_by_tags(docid, list(doc.get("tags") or ()))
 
         # 6. Zone 1 Isolated Sessions (outer-orbit isolated nodes)
-        sessions = self.sessions.list_sessions(
-            now=ts, recent_window_seconds=RECENT_SLICE_WINDOW_SECONDS
-        )
-        for sess in window("sessions", sessions):
-            scope = str(sess["scope"])
-            shash = str(sess.get("scope_hash") or scope)
-            sid = f"session:{shash[:16]}"
-            parts = scope.split(":")
-            short_scope = f"{parts[1]}:{parts[-1]}" if len(parts) >= 2 else scope
-            s_issues: list[dict[str, Any]] = []
-            f_cnt = int(sess.get("archive_failed_slices") or 0)
-            u_cnt = int(sess.get("archive_unconfirmed_slices") or 0)
-            rf_cnt = int(sess["recent_failed_slices"] if "recent_failed_slices" in sess else f_cnt)
-            ru_cnt = int(
-                sess["recent_unconfirmed_slices"] if "recent_unconfirmed_slices" in sess else u_cnt
+        if tier == "core":
+            if (
+                self.sessions.sessions_dir.exists()
+                and not self.sessions.sessions_dir.is_symlink()
+            ):
+                pending_sessions = sum(
+                    1
+                    for p in self.sessions.sessions_dir.glob("*.sqlite3")
+                    if not p.is_symlink()
+                )
+            if max_sessions is not None:
+                pending_sessions = min(pending_sessions, max_sessions)
+        else:
+            sessions = self.sessions.list_sessions(
+                now=ts, recent_window_seconds=RECENT_SLICE_WINDOW_SECONDS
             )
-            if rf_cnt > 0:
-                s_issues.append(
-                    {
-                        "check": "archive_backlog",
-                        "severity": "warn",
-                        "label": f"近期失败切片 {rf_cnt}",
-                        "detail": (
-                            f"Zone 1 会话近 {RECENT_SLICE_WINDOW_DAYS} 天存在 "
-                            f"{rf_cnt} 个归档失败切片"
-                        ),
-                    }
+            for sess in window("sessions", sessions):
+                scope = str(sess["scope"])
+                shash = str(sess.get("scope_hash") or scope)
+                sid = f"session:{shash[:16]}"
+                parts = scope.split(":")
+                short_scope = f"{parts[1]}:{parts[-1]}" if len(parts) >= 2 else scope
+                s_issues: list[dict[str, Any]] = []
+                f_cnt = int(sess.get("archive_failed_slices") or 0)
+                u_cnt = int(sess.get("archive_unconfirmed_slices") or 0)
+                rf_cnt = int(
+                    sess["recent_failed_slices"] if "recent_failed_slices" in sess else f_cnt
                 )
-            if ru_cnt > 0:
-                s_issues.append(
-                    {
-                        "check": "archive_backlog",
-                        "severity": "warn",
-                        "label": f"近期待确认切片 {ru_cnt}",
-                        "detail": (
-                            f"Zone 1 会话近 {RECENT_SLICE_WINDOW_DAYS} 天存在 {ru_cnt} 个未确认切片"
-                        ),
-                    }
+                ru_cnt = int(
+                    sess["recent_unconfirmed_slices"]
+                    if "recent_unconfirmed_slices" in sess
+                    else u_cnt
                 )
-            nodes_map[sid] = {
-                "id": sid,
-                "raw_id": scope,
-                "kind": "session",
-                "zone": 1,
-                "label": f"群 {short_scope}",
-                "subtitle": f"Zone 1 独立会话 · {sess['dual_entries_count']} 条 DualMemory",
-                "preview": (
-                    f"物理隔离会话库 {scope} (E{sess['epoch']}/V{sess['version']}，"
-                    f"failed={f_cnt}，unconfirmed={u_cnt})"
-                ),
-                "text": scope,
-                "category": "zone1_session",
-                "source": parts[1] if len(parts) >= 2 else "session",
-                "source_badge": "[Z1]",
-                "tags": [],
-                "entities": [],
-                "heat": 4,
-                "pinned": False,
-                "vector_kind": "none",
-                "created_at": ts,
-                "updated_at": ts,
-                "valid_from": min(timestamps) if timestamps else ts,
-                "valid_until": None,
-                "superseded_by": None,
-                "is_active": True,
-                "evidence_event_ids": [],
-                "issues": s_issues,
-                "meta": dict(sess),
-            }
+                if rf_cnt > 0:
+                    s_issues.append(
+                        {
+                            "check": "archive_backlog",
+                            "severity": "warn",
+                            "label": f"近期失败切片 {rf_cnt}",
+                            "detail": (
+                                f"Zone 1 会话近 {RECENT_SLICE_WINDOW_DAYS} 天存在 "
+                                f"{rf_cnt} 个归档失败切片"
+                            ),
+                        }
+                    )
+                if ru_cnt > 0:
+                    s_issues.append(
+                        {
+                            "check": "archive_backlog",
+                            "severity": "warn",
+                            "label": f"近期待确认切片 {ru_cnt}",
+                            "detail": (
+                                f"Zone 1 会话近 {RECENT_SLICE_WINDOW_DAYS} 天存在 "
+                                f"{ru_cnt} 个未确认切片"
+                            ),
+                        }
+                    )
+                nodes_map[sid] = {
+                    "id": sid,
+                    "raw_id": scope,
+                    "kind": "session",
+                    "zone": 1,
+                    "label": f"群 {short_scope}",
+                    "subtitle": f"Zone 1 独立会话 · {sess['dual_entries_count']} 条 DualMemory",
+                    "preview": (
+                        f"物理隔离会话库 {scope} (E{sess['epoch']}/V{sess['version']}，"
+                        f"failed={f_cnt}，unconfirmed={u_cnt})"
+                    ),
+                    "text": scope,
+                    "category": "zone1_session",
+                    "source": parts[1] if len(parts) >= 2 else "session",
+                    "source_badge": "[Z1]",
+                    "tags": [],
+                    "entities": [],
+                    "heat": 4,
+                    "pinned": False,
+                    "vector_kind": "none",
+                    "created_at": ts,
+                    "updated_at": ts,
+                    "valid_from": min(timestamps) if timestamps else ts,
+                    "valid_until": None,
+                    "superseded_by": None,
+                    "is_active": True,
+                    "evidence_event_ids": [],
+                    "issues": s_issues,
+                    "meta": dict(sess),
+                }
 
         # 7. Checkup X-Ray Duplicate Arcs
         for dp in duplicate_pairs:
@@ -4205,11 +4251,20 @@ class MemoryDiagnostics:
         min_ts = min(timestamps) if timestamps else ts - 86400.0
         max_ts = max(max(timestamps), ts) if timestamps else ts
 
+        expected_node_count = (
+            len(nodes_map) + pending_events + pending_episodes + pending_sessions
+            if tier == "core"
+            else len(nodes_map)
+        )
+
         return {
             "generated_at": _iso_utc(ts),
-            "health_score": checkup["health_score"],
-            "health_status": checkup["status"],
-            "summary_counts": checkup["summary_counts"],
+            "tier": tier,
+            "checkup_pending": not include_checkup,
+            "expected_node_count": expected_node_count,
+            "health_score": checkup["health_score"] if checkup is not None else None,
+            "health_status": checkup["status"] if checkup is not None else "pending",
+            "summary_counts": checkup["summary_counts"] if checkup is not None else {},
             "time_range": {
                 "min_ts": round(min_ts, 3),
                 "max_ts": round(max_ts, 3),
