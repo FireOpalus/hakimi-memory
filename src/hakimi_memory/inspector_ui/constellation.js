@@ -5028,11 +5028,20 @@ export class ConstellationGraph {
       let curveDir = e.curveSign || 1;
       if (isWarpArc) {
         const coreExcl = this.galaxyState?.core?.exclusionRadius || 220;
-        const midDist = Math.hypot(mx, my);
-        const cross = mx * (-dy) + my * dx;
-        bend = clamp(dist * 0.16, 12, 110);
-        if (coreIds?.size && midDist < coreExcl * 0.85 && dist > coreExcl) {
-          bend = Math.min(coreExcl * 1.25, Math.max(bend, (coreExcl * 0.85 - midDist) * 1.35));
+        const maxWarpBend = Math.max(180, (this.chartRadius || 1200) * 0.36);
+        const tNear = clamp(-(src.x * dx + src.y * dy) / Math.max(dist * dist, 1), 0, 1);
+        const nearX = src.x + dx * tNear;
+        const nearY = src.y + dy * tNear;
+        const nearDist = Math.hypot(nearX, nearY);
+        const refX = nearDist > 1e-3 ? nearX : mx;
+        const refY = nearDist > 1e-3 ? nearY : my;
+        const cross = refX * (-dy) + refY * dx;
+        bend = clamp(dist * 0.24, 18, maxWarpBend);
+        if (coreIds?.size && nearDist < coreExcl * 1.2 && dist > coreExcl) {
+          bend = Math.min(
+            Math.max(maxWarpBend, coreExcl * 2.4),
+            Math.max(bend, (coreExcl * 1.28 - nearDist) * 2.15)
+          );
         }
         curveDir = Math.abs(cross) > 1e-3 ? (cross > 0 ? 1 : -1) : (e.curveSign || 1);
       } else {
