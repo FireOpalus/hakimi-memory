@@ -2618,10 +2618,10 @@ export class ConstellationGraph {
     } else if (!this.atlas?.enabled && visible.length === this.nodes.length && !visible.some(n => n.pinnedPos)) {
       if (this.galaxyState?.nebulae?.length) {
         for (const neb of this.galaxyState.nebulae) {
-          minX = Math.min(minX, neb.x - (neb.rx || 160) - 24);
-          maxX = Math.max(maxX, neb.x + (neb.rx || 160) + 24);
-          minY = Math.min(minY, neb.y - (neb.ry || 140) - 44);
-          maxY = Math.max(maxY, neb.y + (neb.ry || 140) + 24);
+          minX = Math.min(minX, neb.x - (neb.rx || 160) - 32);
+          maxX = Math.max(maxX, neb.x + (neb.rx || 160) + 32);
+          minY = Math.min(minY, neb.y - (neb.ry || 140) - 64);
+          maxY = Math.max(maxY, neb.y + (neb.ry || 140) + 48);
         }
         const halfX = Math.max(this.chartRadius * 1.02, -minX, maxX);
         const halfY = Math.max(this.chartRadius * 1.02, -minY, maxY);
@@ -3543,9 +3543,9 @@ export class ConstellationGraph {
           ctx.save();
           ctx.scale(rx * 1.26, ry * 1.26);
           const gMain = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-          gMain.addColorStop(0, `hsla(${hue}, 76%, 56%, ${(0.095 * hoverBoost).toFixed(4)})`);
-          gMain.addColorStop(0.42, `hsla(${hue}, 74%, 52%, ${(0.056 * hoverBoost).toFixed(4)})`);
-          gMain.addColorStop(0.74, `hsla(${(hue + 8) % 360}, 68%, 46%, ${(0.018 * hoverBoost).toFixed(4)})`);
+          gMain.addColorStop(0, `hsla(${hue}, 76%, 56%, ${(0.13 * hoverBoost).toFixed(4)})`);
+          gMain.addColorStop(0.42, `hsla(${hue}, 74%, 52%, ${(0.076 * hoverBoost).toFixed(4)})`);
+          gMain.addColorStop(0.74, `hsla(${(hue + 8) % 360}, 68%, 46%, ${(0.025 * hoverBoost).toFixed(4)})`);
           gMain.addColorStop(1, `hsla(${hue}, 64%, 42%, 0)`);
           ctx.fillStyle = gMain;
           ctx.beginPath();
@@ -3561,8 +3561,8 @@ export class ConstellationGraph {
           ctx.translate(ox1, oy1);
           ctx.scale(rx * 0.86, ry * 0.72);
           const gWisp1 = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-          gWisp1.addColorStop(0, `hsla(${hue2}, 70%, 50%, ${(0.058 * hoverBoost).toFixed(4)})`);
-          gWisp1.addColorStop(0.55, `hsla(${hue2}, 68%, 46%, ${(0.022 * hoverBoost).toFixed(4)})`);
+          gWisp1.addColorStop(0, `hsla(${hue2}, 70%, 50%, ${(0.078 * hoverBoost).toFixed(4)})`);
+          gWisp1.addColorStop(0.55, `hsla(${hue2}, 68%, 46%, ${(0.030 * hoverBoost).toFixed(4)})`);
           gWisp1.addColorStop(1, `hsla(${hue2}, 64%, 42%, 0)`);
           ctx.fillStyle = gWisp1;
           ctx.beginPath();
@@ -3576,8 +3576,8 @@ export class ConstellationGraph {
           ctx.translate(-ox1 * 0.82, -oy1 * 0.82);
           ctx.scale(rx * 0.72, ry * 0.60);
           const gWisp2 = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-          gWisp2.addColorStop(0, `hsla(${hue3}, 72%, 52%, ${(0.042 * hoverBoost).toFixed(4)})`);
-          gWisp2.addColorStop(0.6, `hsla(${hue3}, 66%, 45%, ${(0.014 * hoverBoost).toFixed(4)})`);
+          gWisp2.addColorStop(0, `hsla(${hue3}, 72%, 52%, ${(0.056 * hoverBoost).toFixed(4)})`);
+          gWisp2.addColorStop(0.6, `hsla(${hue3}, 66%, 45%, ${(0.020 * hoverBoost).toFixed(4)})`);
           gWisp2.addColorStop(1, `hsla(${hue3}, 62%, 40%, 0)`);
           ctx.fillStyle = gWisp2;
           ctx.beginPath();
@@ -3586,7 +3586,7 @@ export class ConstellationGraph {
           ctx.restore();
 
           // 4. Subtle observatory inner ring glow + directional arc ticks
-          ctx.strokeStyle = `hsla(${hue}, 76%, 72%, ${(isHov ? 0.34 : 0.12).toFixed(3)})`;
+          ctx.strokeStyle = `hsla(${hue}, 76%, 72%, ${(isHov ? 0.38 : 0.145).toFixed(3)})`;
           ctx.lineWidth = (isHov ? 1.45 : 0.85) / scaleSqrt;
           ctx.beginPath();
           ctx.ellipse(0, 0, rx * 1.02, ry * 1.02, 0, 0, Math.PI * 2);
@@ -3634,10 +3634,16 @@ export class ConstellationGraph {
         ctx.restore();
 
         if (neb.name) {
+          const effRx = Math.max(rx, Math.hypot(rx * Math.cos(rot), ry * Math.sin(rot)));
+          const effRy = Math.max(ry, Math.hypot(rx * Math.sin(rot), ry * Math.cos(rot)));
           nebulaHeaders.push({
             nebula: neb,
             wx: neb.x,
-            wy: neb.y - ry * 0.88 - 10,
+            wy: neb.y,
+            effRx,
+            effRy,
+            topWy: neb.y - effRy * 1.06 - 12,
+            bottomWy: neb.y + effRy * 1.06 + 12,
             hue,
             isHov,
           });
@@ -4397,11 +4403,32 @@ export class ConstellationGraph {
       const titleFont = isDark ? `600 12.5px ${FONT_SANS}` : `600 13px ${FONT_SERIF}`;
       const subFont = `400 10.5px ${FONT_SANS}`;
       const placedHeaders = [];
+      const blockedRects = placedLabelRects ? placedLabelRects.slice() : [];
+      const overlapsRects = (bx, by, bw, bh) => {
+        for (const r of placedHeaders) {
+          if (bx < r.x + r.w + 8 && bx + bw + 8 > r.x && by < r.y + r.h + 6 && by + bh + 6 > r.y) {
+            return true;
+          }
+        }
+        for (const r of blockedRects) {
+          if (bx < r.x + r.w + 8 && bx + bw + 8 > r.x && by < r.y + r.h + 6 && by + bh + 6 > r.y) {
+            return true;
+          }
+        }
+        return false;
+      };
 
       for (const item of nebulaHeaders) {
         const neb = item.nebula;
-        const sc = this.worldToScreen(item.wx, item.wy);
-        if (sc.x < bounds.left - 80 || sc.x > bounds.right + 80 || sc.y < bounds.top - 40 || sc.y > bounds.bottom + 40) {
+        const midSc = this.worldToScreen(item.wx, item.wy);
+        const topSc = this.worldToScreen(item.wx, item.topWy);
+        const botSc = this.worldToScreen(item.wx, item.bottomWy);
+        if (
+          midSc.x < bounds.left - 140 ||
+          midSc.x > bounds.right + 140 ||
+          (topSc.y > bounds.bottom + 80 && botSc.y > bounds.bottom + 80) ||
+          (topSc.y < bounds.top - 80 && botSc.y < bounds.top - 80)
+        ) {
           continue;
         }
         const titleTxt = shortLabel(neb.name, 16);
@@ -4415,15 +4442,50 @@ export class ConstellationGraph {
         const subW = subTxt ? this._measureTextWidth(ctx, subFont, subTxt) : 0;
         const boxW = Math.max(titleW + 24, subW + 16);
         const boxH = subTxt ? 34 : 21;
-        const cx = clamp(sc.x, bounds.left + boxW * 0.5 + 6, bounds.right - boxW * 0.5 - 6);
-        const cy = clamp(sc.y, bounds.top + boxH * 0.5 + 4, bounds.bottom - boxH * 0.5 - 4);
-        const bx = cx - boxW * 0.5;
-        const by = cy - boxH * 0.5;
 
-        const collides = placedHeaders.some(
-          (r) => bx < r.x + r.w + 8 && bx + boxW + 8 > r.x && by < r.y + r.h + 6 && by + boxH + 6 > r.y
-        );
-        if (collides && !item.isHov) continue;
+        const sideDir = item.wx >= 0 ? 1 : -1;
+        const latOutSc = this.worldToScreen(item.wx + sideDir * (item.effRx * 1.06 + 12), item.wy);
+        const latOutCx = sideDir > 0 ? latOutSc.x + boxW * 0.5 + 4 : latOutSc.x - boxW * 0.5 - 4;
+        const shiftX = boxW * 0.55 + 16;
+
+        // Candidate slots strictly outside the nebula ellipse rim (top-rim first, then clean fallbacks)
+        const candidates = [
+          { cx: topSc.x, by: topSc.y - boxH - 4, kind: "top" },
+          { cx: topSc.x, by: topSc.y - boxH - 18, kind: "top" },
+          { cx: botSc.x, by: botSc.y + 4, kind: "bottom" },
+          { cx: topSc.x + sideDir * shiftX, by: topSc.y - boxH - 4, kind: "top" },
+          { cx: topSc.x - sideDir * shiftX, by: topSc.y - boxH - 4, kind: "top" },
+          { cx: botSc.x, by: botSc.y + 18, kind: "bottom" },
+          { cx: botSc.x + sideDir * shiftX, by: botSc.y + 4, kind: "bottom" },
+          { cx: botSc.x - sideDir * shiftX, by: botSc.y + 4, kind: "bottom" },
+          { cx: latOutCx, by: latOutSc.y - boxH * 0.5, kind: "side" },
+          { cx: latOutCx, by: latOutSc.y - boxH - 14, kind: "side" },
+          { cx: latOutCx, by: latOutSc.y + 14, kind: "side" },
+        ];
+
+        let chosen = null;
+        for (let pass = 0; pass < 2 && !chosen; pass += 1) {
+          for (const cand of candidates) {
+            if (pass === 0) {
+              if (cand.kind === "top" && cand.by < bounds.top + 2) continue;
+              if (cand.kind === "bottom" && cand.by + boxH > bounds.bottom - 2) continue;
+            }
+            const cx = clamp(cand.cx, bounds.left + boxW * 0.5 + 6, bounds.right - boxW * 0.5 - 6);
+            const bx = cx - boxW * 0.5;
+            const by = clamp(cand.by, bounds.top + 4, bounds.bottom - boxH - 4);
+            if (!overlapsRects(bx, by, boxW, boxH)) {
+              chosen = { cx, bx, by, cy: by + boxH * 0.5 };
+              break;
+            }
+          }
+        }
+        if (!chosen) {
+          if (!item.isHov) continue;
+          const cx = clamp(topSc.x, bounds.left + boxW * 0.5 + 6, bounds.right - boxW * 0.5 - 6);
+          const by = clamp(topSc.y - boxH - 4, bounds.top + 4, bounds.bottom - boxH - 4);
+          chosen = { cx, bx: cx - boxW * 0.5, by, cy: by + boxH * 0.5 };
+        }
+        const { cx, bx, by, cy } = chosen;
         placedHeaders.push({ x: bx, y: by, w: boxW, h: boxH });
 
         const hue = item.hue;
