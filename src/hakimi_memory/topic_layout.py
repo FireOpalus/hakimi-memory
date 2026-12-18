@@ -14,6 +14,13 @@ from .vault import semantic_blob_to_numpy
 
 SECOND_RATIO = 0.55
 _BLOCK_SIZE = 512
+_VECTOR_KINDS = frozenset({"fact", "event", "notebook", "note"})
+_TOPIC_R_MIN = 0.48
+_TOPIC_R_MAX = 0.96
+_TOPIC_MIN_DIST = 0.38
+_TOPIC_RELAX_STEPS = 48
+_NODE_TOPIC_BLEND = 0.64
+_NODE_SVD_BLEND = 0.36
 
 
 def unit(rows):
@@ -165,6 +172,329 @@ def _project_links(nodes, edges, membership):
             membership[key] = groups
 
 
+def _round_coord(value: float) -> float:
+    clamped = max(-1.0, min(1.0, float(value)))
+    if not math.isfinite(clamped):
+        return 0.0
+    return round(clamped, 4) + 0.0
+
+
+def _canonicalize_direction(vec: np.ndarray) -> np.ndarray:
+    if vec.size == 0:
+        return vec
+    idx = int(np.argmax(np.abs(vec)))
+    return -vec if vec[idx] < 0 else vec
+
+
+def _svd_flip(u: np.ndarray, vt: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    for j in range(vt.shape[0]):
+        idx = int(np.argmax(np.abs(vt[j])))
+        if vt[j, idx] < 0:
+            vt[j] *= -1.0
+            if j < u.shape[1]:
+                u[:, j] *= -1.0
+    return u, vt
+
+
+def _compute_topic_affinity(centers: np.ndarray | None) -> list[list[float]]:
+    if centers is None or len(centers) <= 1:
+        return [[1.0]]
+    u = unit(np.asarray(centers, dtype=np.float64))
+    sim = u @ u.T
+    sim = 0.5 * (sim + sim.T)
+    np.fill_diagonal(sim, 1.0)
+    return [[round(max(0.0, min(1.0, float(v))), 4) + 0.0 for v in row] for row in sim]
+
+
+def _compute_topic_coords(
+    centers: np.ndarray | None,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Deterministic 2D SVD/PCA of centered topic centroids on an annular band with repulsion."""
+    if centers is None or len(centers) <= 1:
+        return np.array([[0.0, 0.0]], dtype=np.float64), []
+
+    c = np.asarray(centers, dtype=np.float64)
+    k = len(c)
+    c_centered = c - c.mean(axis=0, keepdims=True)
+    u, s, vt = np.linalg.svd(c_centered, full_matrices=False)
+    u, vt = _svd_flip(u, vt)
+
+    basis: list[np.ndarray] = []
+    for j in range(min(2, len(s))):
+        if s[j] > 1e-9:
+            basis.append(vt[j].copy())
+
+    if k == 2:
+        if len(s) >= 1 and s[0] > 1e-9 and abs(float(u[0, 0] - u[1, 0])) > 1e-9:
+            signs = np.where(u[:, 0] >= 0.0, 1.0, -1.0)
+            if signs[0] == signs[1]:
+                signs = np.array([1.0, -1.0], dtype=np.float64)
+            pts = np.column_stack([0.72 * signs, np.zeros(2, dtype=np.float64)])
+        else:
+            pts = np.array([[0.72, 0.0], [-0.72, 0.0]], dtype=np.float64)
+        return pts, basis
+
+    pts = np.zeros((k, 2), dtype=np.float64)
+    if len(s) >= 1 and s[0] > 1e-9:
+        pts[:, 0] = u[:, 0] * s[0]
+    if len(s) >= 2 and s[1] > 1e-9:
+        pts[:, 1] = u[:, 1] * s[1]
+    pts -= pts.mean(axis=0, keepdims=True)
+
+    radii = np.linalg.norm(pts, axis=1)
+    r_min = float(radii.min())
+    r_max = float(radii.max())
+    for i in range(k):
+        r = float(radii[i])
+        if r < 1e-6:
+            ang = (2.0 * math.pi * i) / k
+        else:
+            ang = math.atan2(float(pts[i, 1]), float(pts[i, 0]))
+        if r_max - r_min > 1e-6:
+            target_r = 0.56 + 0.34 * (r - r_min) / (r_max - r_min)
+        else:
+            target_r = 0.76
+        pts[i, 0] = target_r * math.cos(ang)
+        pts[i, 1] = target_r * math.sin(ang)
+
+    anchor = pts.copy()
+    for step in range(_TOPIC_RELAX_STEPS):
+        disp = np.zeros_like(pts)
+        for i in range(k):
+            for j in range(i + 1, k):
+                dx = float(pts[i, 0] - pts[j, 0])
+                dy = float(pts[i, 1] - pts[j, 1])
+                dist = math.hypot(dx, dy)
+                if dist >= _TOPIC_MIN_DIST:
+                    continue
+                mx = 0.5 * float(pts[i, 0] + pts[j, 0])
+                my = 0.5 * float(pts[i, 1] + pts[j, 1])
+                mr = math.hypot(mx, my)
+                if dist < 1e-9:
+                    if mr > 1e-6:
+                        ux, uy = -my / mr, mx / mr
+                    else:
+                        ang = (2.0 * math.pi * (i + 0.5)) / k
+                        ux, uy = math.cos(ang), math.sin(ang)
+                else:
+                    ux, uy = dx / dist, dy / dist
+                    if mr > 1e-6:
+                        tx, ty = -my / mr, mx / mr
+                        radial_align = abs((ux * mx + uy * my) / mr)
+                        if radial_align > 0.75:
+                            tang_proj = ux * tx + uy * ty
+                            if abs(tang_proj) < 1e-4:
+                                tang_sign = 1.0 if ((i + j) % 2 == 0) else -1.0
+                            else:
+                                tang_sign = 1.0 if tang_proj >= 0.0 else -1.0
+                            ux += 0.65 * tang_sign * tx
+                            uy += 0.65 * tang_sign * ty
+                            un = math.hypot(ux, uy)
+                            if un > 1e-9:
+                                ux /= un
+                                uy /= un
+                push = 0.55 * (_TOPIC_MIN_DIST - dist)
+                disp[i, 0] += ux * push
+                disp[i, 1] += uy * push
+                disp[j, 0] -= ux * push
+                disp[j, 1] -= uy * push
+        tether = 0.02 if step < 24 else 0.0
+        pts = pts + disp + tether * (anchor - pts)
+        for i in range(k):
+            r = math.hypot(float(pts[i, 0]), float(pts[i, 1]))
+            if r < 1e-9:
+                ang = (2.0 * math.pi * i) / k
+                pts[i, 0] = _TOPIC_R_MIN * math.cos(ang)
+                pts[i, 1] = _TOPIC_R_MIN * math.sin(ang)
+            elif r < _TOPIC_R_MIN:
+                pts[i] *= _TOPIC_R_MIN / r
+            elif r > _TOPIC_R_MAX:
+                pts[i] *= _TOPIC_R_MAX / r
+    return pts, basis
+
+
+def _event_mean_info(events: list[str], rows, fact_mean: np.ndarray) -> tuple[np.ndarray, bool]:
+    if not events:
+        return fact_mean, False
+    ev_mean = np.zeros_like(fact_mean)
+    for start in range(0, len(events), _BLOCK_SIZE):
+        ev_mean += rows(events[start : start + _BLOCK_SIZE]).sum(axis=0, keepdims=True)
+    ev_mean /= len(events)
+    varies = False
+    for start in range(0, len(events), _BLOCK_SIZE):
+        block = rows(events[start : start + _BLOCK_SIZE]) - ev_mean
+        if bool(np.any(np.abs(block) > 1e-9)):
+            varies = True
+            break
+    return ev_mean, varies
+
+
+def _centered_node_block(
+    ids: list[str],
+    event_set: set[str],
+    rows,
+    fact_mean: np.ndarray,
+    event_mean: np.ndarray,
+    event_varies: bool,
+    c_mean: np.ndarray,
+) -> np.ndarray:
+    raw = rows(ids)
+    if event_varies and event_set:
+        ev_mask = np.array([key in event_set for key in ids], dtype=bool)
+        if bool(np.any(ev_mask)):
+            means = np.where(ev_mask[:, None], event_mean, fact_mean)
+        else:
+            means = fact_mean
+    else:
+        means = fact_mean
+    shifted = raw - means
+    norms = np.linalg.norm(shifted, axis=1, keepdims=True)
+    centered = np.where(norms > 1e-9, shifted / np.maximum(1e-9, norms), 0.0)
+    return centered - c_mean
+
+
+def _complete_basis_2d(
+    all_ids: list[str],
+    event_set: set[str],
+    rows,
+    fact_mean: np.ndarray,
+    event_mean: np.ndarray,
+    event_varies: bool,
+    c_mean: np.ndarray,
+    initial_basis: list[np.ndarray],
+) -> np.ndarray:
+    dim = fact_mean.shape[1]
+    basis = [b.copy() for b in initial_basis[:2]]
+    if len(basis) >= 2:
+        return np.stack(basis[:2])
+
+    def iter_residual_blocks():
+        for start in range(0, len(all_ids), _BLOCK_SIZE):
+            block = _centered_node_block(
+                all_ids[start : start + _BLOCK_SIZE],
+                event_set,
+                rows,
+                fact_mean,
+                event_mean,
+                event_varies,
+                c_mean,
+            )
+            for b in basis:
+                block = block - np.outer(block @ b, b)
+            yield block
+
+    if len(all_ids) <= _BLOCK_SIZE:
+        mat = next(iter_residual_blocks(), np.zeros((0, dim), dtype=np.float64))
+        if mat.shape[0] > 0:
+            _, s, vt = np.linalg.svd(mat, full_matrices=False)
+            for j in range(len(s)):
+                if len(basis) >= 2 or s[j] <= 1e-9:
+                    break
+                vec = vt[j].copy()
+                for b in basis:
+                    vec -= float(vec @ b) * b
+                nrm = float(np.linalg.norm(vec))
+                if nrm > 1e-9:
+                    basis.append(_canonicalize_direction(vec / nrm))
+    else:
+        while len(basis) < 2:
+            seed_vec: np.ndarray | None = None
+            best_norm = 0.0
+            for block in iter_residual_blocks():
+                rn = np.linalg.norm(block, axis=1)
+                idx = int(np.argmax(rn))
+                if float(rn[idx]) > best_norm:
+                    best_norm = float(rn[idx])
+                    seed_vec = block[idx].copy()
+            if seed_vec is None or best_norm <= 1e-9:
+                break
+            v = seed_vec / best_norm
+            for _ in range(16):
+                acc = np.zeros(dim, dtype=np.float64)
+                for block in iter_residual_blocks():
+                    acc += block.T @ (block @ v)
+                for b in basis:
+                    acc -= float(acc @ b) * b
+                nrm = float(np.linalg.norm(acc))
+                if nrm <= 1e-9:
+                    v = np.zeros(dim, dtype=np.float64)
+                    break
+                v = acc / nrm
+            if float(np.linalg.norm(v)) <= 1e-9:
+                break
+            basis.append(_canonicalize_direction(v))
+
+    while len(basis) < 2:
+        basis.append(np.zeros(dim, dtype=np.float64))
+    return np.stack(basis[:2])
+
+
+def _compute_node_coords(
+    all_ids: list[str],
+    event_set: set[str],
+    rows,
+    fact_mean: np.ndarray,
+    event_mean: np.ndarray,
+    event_varies: bool,
+    centers: np.ndarray | None,
+    topic_pts: np.ndarray,
+    initial_basis: list[np.ndarray],
+    membership: dict[str, list[int]],
+) -> dict[str, list[float]]:
+    if not all_ids:
+        return {}
+    dim = fact_mean.shape[1]
+    c_mean = (
+        np.asarray(centers, dtype=np.float64).mean(axis=0, keepdims=True)
+        if centers is not None and len(centers) > 0
+        else np.zeros((1, dim), dtype=np.float64)
+    )
+    basis_2d = _complete_basis_2d(
+        all_ids,
+        event_set,
+        rows,
+        fact_mean,
+        event_mean,
+        event_varies,
+        c_mean,
+        initial_basis,
+    )
+
+    raw_proj = np.empty((len(all_ids), 2), dtype=np.float64)
+    for start in range(0, len(all_ids), _BLOCK_SIZE):
+        chunk_ids = all_ids[start : start + _BLOCK_SIZE]
+        block = _centered_node_block(
+            chunk_ids,
+            event_set,
+            rows,
+            fact_mean,
+            event_mean,
+            event_varies,
+            c_mean,
+        )
+        raw_proj[start : start + len(chunk_ids)] = block @ basis_2d.T
+
+    norms = np.linalg.norm(raw_proj, axis=1)
+    scale = float(np.percentile(norms, 95)) if len(norms) >= 20 else float(norms.max())
+    if scale > 1e-9:
+        global_2d = np.clip((raw_proj / scale) * 0.92, -1.0, 1.0)
+    else:
+        global_2d = np.zeros_like(raw_proj)
+
+    k = len(topic_pts)
+    coords: dict[str, list[float]] = {}
+    for i, key in enumerate(all_ids):
+        groups = [g for g in membership.get(key, ()) if 0 <= g < k]
+        if groups:
+            weights = np.array([2.0 if rank == 0 else 1.0 for rank in range(len(groups))])
+            topic_part = (weights[:, None] * topic_pts[groups]).sum(axis=0) / weights.sum()
+        else:
+            topic_part = np.zeros(2, dtype=np.float64)
+        blended = _NODE_TOPIC_BLEND * topic_part + _NODE_SVD_BLEND * global_2d[i]
+        coords[key] = [_round_coord(float(blended[0])), _round_coord(float(blended[1]))]
+    return coords
+
+
 def build_topic_map(
     nodes: dict[str, dict[str, Any]],
     edges: list[dict[str, Any]],
@@ -172,7 +502,7 @@ def build_topic_map(
 ) -> dict[str, Any]:
     """Use only the owner data in this graph window. Never serialize vectors or per-turn text."""
     membership: dict[str, list[int]] = {}
-    output = {
+    output: dict[str, Any] = {
         "version": 1,
         "group_count": 0,
         "secondary_ratio": SECOND_RATIO,
@@ -182,7 +512,7 @@ def build_topic_map(
     dims = Counter()
     for key in sorted(vectors):
         node = nodes.get(key)
-        if not node or node["zone"] != 2 or node["kind"] not in ("fact", "event"):
+        if not node or node["zone"] != 2 or node["kind"] not in _VECTOR_KINDS:
             continue
         v = semantic_blob_to_numpy(vectors[key])
         if v is None or not np.any(v):
@@ -193,13 +523,15 @@ def build_topic_map(
     if not dims:
         return output
     dim = dims.most_common(1)[0][0]
-    facts, old, events = [], [], []
+    facts, old, events, docs = [], [], [], []
     for key, v in valid.items():
         if len(v) != dim:
             continue
         n = nodes[key]
         if n["kind"] == "event":
             events.append(key)
+        elif n["kind"] in ("notebook", "note"):
+            docs.append(key)
         elif n["is_active"]:
             facts.append(key)
         else:
@@ -234,4 +566,36 @@ def build_topic_map(
                 if both[i]:
                     membership[key].append(int(second[i]))
     _project_links(nodes, edges, membership)
+    if centers is not None and docs:
+        unassigned_docs = [key for key in docs if key not in membership]
+        if unassigned_docs:
+            doc_scores = unit(rows(unassigned_docs) - mean) @ centers.T
+            for key, row in zip(unassigned_docs, doc_scores, strict=True):
+                if row.max() > 0:
+                    order = (-row).argsort()
+                    best_idx = int(order[0])
+                    groups = [best_idx]
+                    if len(order) > 1 and row[order[1]] >= SECOND_RATIO * row[best_idx]:
+                        groups.append(int(order[1]))
+                    membership[key] = groups
+
+    topic_pts, basis = _compute_topic_coords(centers)
+    output["topic_affinity"] = _compute_topic_affinity(centers)
+    output["topic_coords"] = [
+        [_round_coord(float(pt[0])), _round_coord(float(pt[1]))] for pt in topic_pts
+    ]
+    all_vec_ids = sorted([*facts, *old, *events, *docs])
+    event_mean, event_varies = _event_mean_info(events, rows, mean)
+    output["node_coords"] = _compute_node_coords(
+        all_vec_ids,
+        set(events),
+        rows,
+        mean,
+        event_mean,
+        event_varies,
+        centers,
+        topic_pts,
+        basis,
+        membership,
+    )
     return output
