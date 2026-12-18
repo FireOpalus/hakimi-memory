@@ -5,9 +5,11 @@ Modes (STRICTLY bound to 127.0.0.1):
                  and proxies ONLY safe read-only GET /api/* plus session-auth/search POSTs
                  to an upstream Inspector (default http://100.64.0.1:12151), rejecting all
                  other mutating methods with HTTP 403 {"error": "read_only_preview"}.
-  --mode demo  : Seeds an isolated, 100% synthetic ~254-node multi-nebula SQLite database
-                 under --data-dir (only if empty or --reset) and launches the official
+  --mode demo  : Seeds an isolated, 100% synthetic multi-nebula SQLite database under
+                 --data-dir (only if empty or --reset) and launches the official
                  create_inspector_app(settings) on 127.0.0.1:<port>.
+                 Supports --density realistic (~3,200 nodes / ~4,200 edges, default)
+                 and --density compact (~250 nodes).
 """
 
 from __future__ import annotations
@@ -15,9 +17,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import math
 import mimetypes
 import os
 import shutil
+import struct
 import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, closing
@@ -34,7 +38,7 @@ from pydantic import SecretStr
 from hakimi_memory.app import MemoryService
 from hakimi_memory.config import Settings
 from hakimi_memory.inspector_app import CSP_HEADER, create_inspector_app
-from hakimi_memory.vault import Vault, pack_semantic_vector
+from hakimi_memory.vault import SEMANTIC_MAGIC, Vault, pack_semantic_vector
 
 log = logging.getLogger("hakimi_memory.preview_galaxy")
 
@@ -312,7 +316,7 @@ def build_demo_settings(
         hermes_base_url="",
         hermes_isolated_base_url="",
         gdrive_export_enabled=False,
-        agy_index_enabled=False,
+        agy_index_enabled=True,
         conversation_summary_turns=0,
         sqlite_durable=False,
     )
@@ -1984,7 +1988,7 @@ def _is_owner_db_populated(service: MemoryService) -> bool:
         return bool(row and int(row["cnt"]) > 0)
 
 
-def seed_demo_database(settings: Settings, *, reset: bool = False) -> dict[str, int]:
+def _seed_compact_demo_database(settings: Settings, *, reset: bool = False) -> dict[str, int]:
     """Seed an isolated synthetic ~254-node multi-nebula DB if empty or when reset=True."""
     if reset:
         _wipe_demo_storage(settings.memory_data_dir)
@@ -2329,6 +2333,2070 @@ def seed_demo_database(settings: Settings, *, reset: bool = False) -> dict[str, 
 
 
 # ---------------------------------------------------------------------------
+# Realistic ~3,200-Node / ~4,200-Edge Synthetic Galaxy Stress Seeder
+# ---------------------------------------------------------------------------
+
+_E1_HEADER = SEMANTIC_MAGIC + struct.pack("<H", EMBEDDING_DIM)
+
+
+def _pack_unit_matrix(mat: np.ndarray) -> list[bytes]:
+    """L2-normalize rows of an (N, EMBEDDING_DIM) matrix and pack as E1 float16 blobs."""
+    arr = np.asarray(mat, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != EMBEDDING_DIM:
+        raise ValueError(f"Expected (N, {EMBEDDING_DIM}) matrix, got {arr.shape}")
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    normed = np.where(norms > 1e-12, arr / np.maximum(1e-12, norms), 0.0).astype("<f2")
+    header = _E1_HEADER
+    return [header + row.tobytes() for row in normed]
+
+
+def _realistic_topic_specs() -> list[dict[str, Any]]:
+    """Return 9 domain topics with 280 unique domain entities and 180 leaf code identifiers."""
+    return [
+        {
+            "slug": "hakimi_memory",
+            "title": "hakimi-memory",
+            "tag": "hakimi-memory",
+            "source": "antigravity_mac",
+            "cluster_keys": ("memory",),
+            "entities": [
+                # 4 landmarks
+                "DX4600",
+                "SQLite FTS5",
+                "双时态事实演进",
+                "Inspector 星图",
+                # 8 mid-tier
+                "hakimi-memory",
+                "Fernet 密文库",
+                "语义向量召回",
+                "体检诊断引擎",
+                "星系流形坐标",
+                "原话证据链",
+                "增量热缓存",
+                "双黑洞视界",
+                # 20 supporting
+                "WAL 并发读快照",
+                "CJK 二元组分词",
+                "BM25 长度阻尼",
+                "元数据游标同步",
+                "端口权限隔离",
+                "只读反代模式",
+                "星云纯度分裂",
+                "多级星等 LOD",
+                "复古星盘浅色主题",
+                "时间旅行回放",
+                "单值属性冲突检测",
+                "冷备完整性巡检",
+                "零明文落盘协议",
+                "E1 半精度编码",
+                "向量饱和校准",
+                "实体共现拓扑",
+                "语义亲和矩阵",
+                "引力流线焦点",
+                "外环会话隔离",
+                "事件不可变账本",
+            ],
+            "leaf_identifiers": [
+                "fts5_cjk_bigram_idx",
+                "wal_ckpt_hook_02",
+                "e1_f16_pack_fast",
+                "topic_svd_flip_01",
+                "bitemporal_valid_guard",
+                "fact_link_weight_v2",
+                "ev_cursor_bump_04",
+                "owner_vault_aad_chk",
+                "checkup_dup_scan_03",
+                "galaxy_roche_l1_pt",
+                "corona_ring_clamp_05",
+                "nebula_rim_slot_07",
+                "constellation_lod_v3",
+                "snapshot_hot_ttl_08",
+                "lex_damp_alpha_30",
+                "entity_norm_hmac_06",
+                "superseded_edge_09",
+                "zone2_readonly_conn",
+                "warp_arc_ctrl_11",
+                "graticule_ring_r98",
+            ],
+            "superseded": [
+                (
+                    "Inspector 星图旧版固定同心轨",
+                    (
+                        "早期 Inspector 星图使用固定半径同心圆排布节点，"
+                        "语义相近的实体与事实分散在整张画布。"
+                    ),
+                    0,
+                    0,
+                ),
+                (
+                    "DX4600 旧版同步阻塞检索引擎",
+                    "早期 DX4600 检索每次查询全量重建临时索引，高峰期出现明显尾延迟波动。",
+                    1,
+                    1,
+                ),
+            ],
+            "utterance_seeds": [
+                (
+                    "DX4600 上的 owner.sqlite3 今天检查完 WAL 和 Fernet 密文库健康度了吗？",
+                    "巡检已完成，WAL 快照并发读取稳定，全部密文载荷和元数据游标都保持一致。",
+                ),
+                (
+                    "SQLite FTS5 的 CJK 二元组分词和 768 维语义向量召回重排权重还稳吗？",
+                    "按 0.78 语义与 0.22 词法融合后召回很准，长对话原话的长度阻尼也压得很平滑。",
+                ),
+                (
+                    "Inspector 星图在三千多节点规模下记得把宏观星云和双黑洞视界比例调和谐。",
+                    "明白，双黑洞视界按规模自适应放大，外环只显示地标实体太阳和清晰星云暗尘带。",
+                ),
+                (
+                    "双时态事实演进的新旧结论必须保留 supersedes 有向边和原话证据链。",
+                    "严格遵循只追加不物理删除原则，任意时间切片都能回溯到不可变 Layer 0 原话证据。",
+                ),
+            ],
+        },
+        {
+            "slug": "antigravity_ramdisk",
+            "title": "Antigravity & RamDisk",
+            "tag": "antigravity",
+            "source": "antigravity_mac",
+            "cluster_keys": ("antigravity", "ramdisk"),
+            "split_index": 16,
+            "entities": [
+                # Facet A: Antigravity (0..15) -> 2 landmarks + 4 mid + 10 supporting
+                "Antigravity",
+                "memory-keeper",
+                "多代理工作树",
+                "SKILL 声明体系",
+                "首轮上下文注入",
+                "执行器模型继承",
+                "Swarm 消息看板",
+                "隔离分享分支",
+                "定向单元测试规范",
+                "屏蔽预热回退",
+                "纯标准库客户端",
+                "离线只读热缓存",
+                "钩子自动捕获",
+                "按需技能加载",
+                "编排器阶段分工",
+                "浏览器视觉验收",
+                # Facet B: RamDisk (16..31) -> 2 landmarks + 4 mid + 10 supporting
+                "RamDisk.app",
+                "temp-workspace",
+                "内存盘高速卷",
+                "路径租约协议",
+                "交接卡片总线",
+                "构建缓存隔离",
+                "SSD 擦写保护",
+                "未挂载自动降级",
+                "预览库临时目录",
+                "零持久化安全界",
+                "毫秒级 WAL 状态",
+                "仓库命名空间隔离",
+                "三步协同交接",
+                "热索引临时缓存",
+                "重启即净策略",
+                "跨工具协同状态",
+            ],
+            "leaf_identifiers": [
+                # 10 for Facet A (Antigravity)
+                "agy_hook_turn_v2",
+                "skill_md_loader_04",
+                "swarm_board_seq_11",
+                "worktree_share_03",
+                "keeper_budget_850ms",
+                "shield_warmup_task",
+                "stdlib_http_pool_01",
+                "orch_exec_inherit",
+                "cdp_visual_qa_1440",
+                "targeted_pytest_run",
+                # 10 for Facet B (RamDisk)
+                "ramdisk_mount_v3",
+                "lease_gc_worker",
+                "tmpfs_wal_guard_02",
+                "handoff_card_seq_05",
+                "repo_ns_digest_07",
+                "cache_evict_loop_08",
+                "vol_fallback_path",
+                "ssd_wear_shield_09",
+                "preview_db_tmp_12",
+                "bus_lock_claim_v1",
+            ],
+            "superseded": [
+                (
+                    "memory-keeper 旧版 450ms 固定嵌入超时",
+                    "早期 memory-keeper 首轮查询固定 450ms 超时，跨网段冷启动偶发提前取消请求。",
+                    1,
+                    0,
+                ),
+                (
+                    "RamDisk.app 早期手工清空临时目录脚本",
+                    "早期依靠手动命令清理构建临时目录，现已全面收敛为 RamDisk.app 重启即净策略。",
+                    16,
+                    25,
+                ),
+            ],
+            "utterance_seeds": [
+                (
+                    "Antigravity 这次并行开三个零重叠工作树，执行阶段子代理留空模型自动继承。",
+                    "收到，多代理工作树各管各的文件边界，验收代理在独立预览工作树里统一合入核验。",
+                ),
+                (
+                    "memory-keeper 首轮上下文注入调到 850ms 预算后，冷启动有没有卡顿？",
+                    "非常顺滑，遇到慢查询先走词法回退再后台屏蔽预热，纯标准库客户端零三方依赖。",
+                ),
+                (
+                    "开工前先查一下 RamDisk.app 上 temp-workspace 的路径租约和交接卡片。",
+                    (
+                        "已通过 temp-workspace brief 确认当前零活跃冲突租约，"
+                        "内存盘高速卷挂载状态正常。"
+                    ),
+                ),
+                (
+                    "把大体积构建缓存和合成预览库全部放到 RamDisk.app，顺便减少 SSD 擦写。",
+                    "已落实路径隔离与未挂载自动降级策略，临时卷重启即净且绝不承载长期敏感记忆。",
+                ),
+            ],
+        },
+        {
+            "slug": "hakimi_surf",
+            "title": "hakimi-surf",
+            "tag": "hakimi-surf",
+            "source": "hakimi_surf",
+            "cluster_keys": ("surf",),
+            "entities": [
+                "hakimi-surf",
+                "Gemini 4 Helium",
+                "tencent-cloud-KR",
+                "OneBot",
+                "Mesh 加密隧道",
+                "Zone 1 群聊隔离",
+                "双形态人设切换",
+                "滑动窗口限频",
+                "WebSocket 适配层",
+                "滚动热更新脚本",
+                "凭证脱敏过滤",
+                "流式首字优化",
+                "跨境直连中继",
+                "单命令合批巡检",
+                "systemd 自愈探针",
+                "开发手册先行规范",
+                "弹性指数退避",
+                "备用推理通道",
+                "结构化工具封装",
+                "上下文窗口压缩",
+                "热缓存令牌复用",
+                "群号作用域映射",
+                "心跳断线重连",
+                "丢包缓冲队列",
+                "CQ 控制码剥离",
+                "富媒体引用转义",
+                "回复风暴熔断",
+                "远程记忆回源",
+                "私有隧道鉴权",
+                "多端私聊路由",
+                "会话边界审计",
+            ],
+            "leaf_identifiers": [
+                "gemini-decision-v2",
+                "onebot_ws_frame_09",
+                "mesh_probe_retry",
+                "surf_rate_win_15s",
+                "kr_systemd_unit_03",
+                "cq_strip_regex_v4",
+                "z1_scope_hash_08",
+                "helium_ttft_guard",
+                "cred_redact_pipe_02",
+                "backoff_jitter_cap",
+                "reply_storm_fuse_05",
+                "ws_heartbeat_30s",
+                "priv_route_acl_07",
+                "tool_call_schema_11",
+                "ctx_compress_win_06",
+                "mesh_keepalive_04",
+                "deploy_roll_chk_10",
+                "media_quote_esc_12",
+                "fallback_lane_b_01",
+                "audit_zone_split_14",
+            ],
+            "superseded": [
+                (
+                    "OneBot 旧版短轮询拉取消息模式",
+                    "早期 OneBot 适配依赖定时 HTTP 短轮询拉取群消息，空闲期产生大量冗余请求。",
+                    3,
+                    3,
+                ),
+                (
+                    "tencent-cloud-KR 旧版分步人工巡检",
+                    "早期排查远程网关需要逐条执行多轮 SSH 命令，现已固化为单命令合批只读巡检。",
+                    2,
+                    2,
+                ),
+            ],
+            "utterance_seeds": [
+                (
+                    "帮我单命令合批看一眼 tencent-cloud-KR 上 hakimi-surf 和 OneBot 的心跳状态。",
+                    "已汇总检查，systemd 服务与 WebSocket 适配层运行平稳，Mesh 加密隧道延迟很稳。",
+                ),
+                (
+                    "Gemini 4 Helium 最近在私聊和群聊里的流式首字延迟与人设切换表现如何？",
+                    "亚秒级首字响应稳定，日常闲聊保持软萌活泼，切到排查模式立刻转为干练专业。",
+                ),
+                (
+                    "OneBot 群聊一定要保持 Zone 1 群聊隔离和滑动窗口限频，防止刷屏风暴。",
+                    "放心，每个群号映射独立作用域且内置回复风暴熔断，绝不穿透 Zone 2 私人主脑。",
+                ),
+                (
+                    "改动 hakimi-surf 前先对照开发手册核验凭证脱敏过滤和滚动热更新脚本。",
+                    "已核对开发手册并确认凭证过滤规则覆盖日志与入库双路径，零敏感串泄漏风险。",
+                ),
+            ],
+        },
+        {
+            "slug": "hermes_router",
+            "title": "Hermes",
+            "tag": "hermes",
+            "source": "antigravity_mac",
+            "cluster_keys": ("hermes",),
+            "entities": [
+                "Hermes",
+                "Tool Router",
+                "隔离推理网关",
+                "模型健康探针",
+                "多模型故障转移",
+                "思考预算调度",
+                "上下文裁剪管线",
+                "延迟分位监控",
+                "请求幂等去重",
+                "配额平滑限流",
+                "结构化输出校验",
+                "通道隔离策略",
+                "冷启动预热池",
+                "上游错误分类器",
+                "熔断半开恢复",
+                "流式分片转发",
+                "响应头透传净化",
+                "令牌计数账本",
+                "慢请求尾延迟告警",
+                "模型能力注册表",
+                "并发信号量配额",
+                "回退优先级矩阵",
+                "工具超时保护",
+                "批量嵌入合批",
+                "缓存命中遥测",
+                "配置热重载钩子",
+                "只读诊断端点",
+                "加密凭据注入",
+                "灰度分流规则",
+                "异常堆栈脱敏",
+                "轻量协议适配",
+            ],
+            "leaf_identifiers": [
+                "hermes_route_cfg",
+                "tool_dispatch_v3",
+                "probe_half_open_02",
+                "p99_latency_ring",
+                "quota_bucket_07",
+                "idemp_req_key_04",
+                "stream_chunk_mux",
+                "embed_batch_32",
+                "fallback_rank_v2",
+                "think_budget_cap",
+                "sem_permit_pool_05",
+                "err_classify_429",
+                "hdr_strip_hop_08",
+                "json_schema_gate",
+                "canary_weight_10",
+                "cold_pool_warm_06",
+                "token_ledger_v1",
+                "trace_redact_09",
+                "reload_sighup_03",
+                "iso_lane_guard_11",
+            ],
+            "superseded": [
+                (
+                    "Hermes 旧版单通道直连重试策略",
+                    ("早期 Hermes 仅对单一上游端点做固定间隔重试，遇到限流容易放大队列积压。"),
+                    0,
+                    0,
+                ),
+                (
+                    "Tool Router 旧版静态轮询调度",
+                    (
+                        "早期 Tool Router 按固定顺序轮询模型端点，"
+                        "未能依据实时健康探针自动绕过慢节点。"
+                    ),
+                    1,
+                    1,
+                ),
+            ],
+            "utterance_seeds": [
+                (
+                    "Hermes 的 Tool Router 在上游偶发 429 时，多模型故障转移切得够平滑吗？",
+                    "模型健康探针检测到异常会立刻切入熔断半开状态，按回退优先级矩阵无感切到备用通道。",
+                ),
+                (
+                    "隔离推理网关的批量嵌入合批和冷启动预热池把 P99 尾延迟压下来多少？",
+                    "合并请求后尾延迟下降近四成，同时响应头透传净化和加密凭据注入均通过隔离校验。",
+                ),
+                (
+                    "给 Hermes 加上结构化输出校验和思考预算调度，避免轻量工具调用浪费配额。",
+                    "已按模型能力注册表分层设定思考预算与并发信号量配额，高负载下保持稳定吞吐。",
+                ),
+                (
+                    "检查一下 Hermes 只读诊断端点的缓存命中遥测和令牌计数账本有没有偏差。",
+                    "遥测数据与令牌账本完全吻合，异常堆栈脱敏也已开启，零内部凭据暴露。",
+                ),
+            ],
+        },
+        {
+            "slug": "gpt_codex",
+            "title": "GPT & Codex",
+            "tag": "codex",
+            "source": "antigravity_mac",
+            "cluster_keys": ("codex",),
+            "entities": [
+                "Codex",
+                "GPT Image",
+                "沙盒执行链",
+                "长会话轮换",
+                "视觉闭环校验",
+                "多轮精修线程",
+                "参考图锚点输入",
+                "补丁评审工作流",
+                "代码规范静检",
+                "双引擎协同编码",
+                "提示词约束模板",
+                "低成本上下文管理",
+                "非交互批处理模式",
+                "只读沙盒探测",
+                "线程上下文压缩",
+                "视觉差异逐项核对",
+                "风格一致锚图",
+                "透明通道边缘检查",
+                "分辨率比例约束",
+                "重绘局部蒙版",
+                "临时草稿目录管理",
+                "工作区变更比对",
+                "语法静态预检",
+                "跨代理交接审阅",
+                "模型成本预算控",
+                "增量补丁生成",
+                "单测自动回归",
+                "命令白名单隔离",
+                "输出产物归档",
+                "错误日志精简回传",
+                "任务边界守卫",
+            ],
+            "leaf_identifiers": [
+                "codex_turn_guard",
+                "img_seed_batch_07",
+                "exec_resume_id_03",
+                "anchor_img_flag_i",
+                "alpha_matte_chk_02",
+                "patch_diff_stat_05",
+                "sandbox_ro_probe",
+                "thread_rotate_06",
+                "mask_inpaint_v2",
+                "aspect_ratio_16x9",
+                "prompt_lint_pass",
+                "ruff_precheck_04",
+                "unit_regress_08",
+                "draft_dir_clean_09",
+                "cost_cap_guard_11",
+                "cmd_allowlist_v1",
+                "stderr_trim_256",
+                "artifact_copy_12",
+                "handoff_diff_14",
+                "scope_fence_chk_10",
+            ],
+            "superseded": [
+                (
+                    "Codex 旧版无限续写单线程会话",
+                    "早期多轮改图与编码始终复用同一 Codex 长线程，导致后期上下文膨胀且成本攀升。",
+                    3,
+                    3,
+                ),
+            ],
+            "utterance_seeds": [
+                (
+                    "用 Codex 和 GPT Image 出新概念图时，记得短轮精修复用线程、换题及时轮换。",
+                    "收到，上下文变长或切任务时立刻开新线程并带上参考图锚点输入，兼顾画风一致与成本。",
+                ),
+                (
+                    "生成完图像后自动走视觉闭环校验，重点检查透明通道边缘和分辨率比例约束。",
+                    "已用读图校验逐项比对细节差异，发现局部瑕疵就用重绘局部蒙版做定向精修。",
+                ),
+                (
+                    "双引擎协同编码时先让 Codex 在沙盒执行链里跑只读探测和代码规范静检。",
+                    "明白，增量补丁生成后立刻触发单测自动回归与工作区变更比对，严守任务边界。",
+                ),
+                (
+                    "把非交互批处理模式的错误日志精简回传，避免几万行刷屏塞爆上下文。",
+                    "已配置精简摘要回传和输出产物归档，临时草稿目录也会在收尾阶段统一整理。",
+                ),
+            ],
+        },
+        {
+            "slug": "blender_3d",
+            "title": "Blender 3D",
+            "tag": "video-to-3d",
+            "source": "antigravity_mac",
+            "cluster_keys": ("blender",),
+            "entities": [
+                "VGGT-1B",
+                "GVHMR",
+                "FK模型人",
+                "RTX 5080",
+                "Blender",
+                "原生 24fps 质检",
+                "地平面法向对齐",
+                "SMPL-X 骨架解算",
+                "双向追踪锁定",
+                "OptiX 无头渲染",
+                "四关视觉闸门",
+                "30Mbps CBR 对比片",
+                "单目相机轨迹估计",
+                "稠密点云尺度锚定",
+                "镜头切点关键帧",
+                "广角透视畸变校准",
+                "足部接触接地滤波",
+                "遮挡片段姿态补全",
+                "世界根轨迹融合",
+                "局部骨骼轴向校准",
+                "肩腕万向锁规避",
+                "多角色材质编码",
+                "参数化覆盖微调",
+                "BF16 半精度加速",
+                "显存分阶段释放",
+                "四视图接触表",
+                "零 JSON 统一管线",
+                "动画曲线清理",
+                "镜头焦距反求",
+                "穿模帧自动标定",
+                "局域网产物精简回传",
+            ],
+            "leaf_identifiers": [
+                "LIGHT_NLF",
+                "DEF-spine",
+                "run_gvhmr_shot_04",
+                "shader_pass_03",
+                "fk_clavicle_l_ctrl",
+                "vggt_cam_pose_12",
+                "smplx_pelvis_rot",
+                "sam2_track_bidir",
+                "gate_a_cut_audit",
+                "gate_c_foot_slip",
+                "cbr_30m_nvenc_02",
+                "optix_denoise_05",
+                "plane_ransac_fit",
+                "retarget_rest_07",
+                "keyframe_override",
+                "cuda_empty_stage",
+                "contact_sheet_4v",
+                "lens_fov_solve_08",
+                "ik_pole_guard_06",
+                "blend_scene_v4_09",
+            ],
+            "superseded": [
+                (
+                    "Blender 动捕旧版 1fps 抽帧质检",
+                    (
+                        "早期仅凭 1fps 抽帧检查 FK模型人 动作容易漏掉瞬时滑步与穿模，"
+                        "已升级原生 24fps 质检。"
+                    ),
+                    5,
+                    5,
+                ),
+                (
+                    "VGGT-1B 早期无地面约束相机重建",
+                    "初版点云重建未做地平面法向对齐，导致长镜头中角色重心沿斜坡逐渐漂移。",
+                    0,
+                    0,
+                ),
+            ],
+            "utterance_seeds": [
+                (
+                    "把这段新参考镜头推给 RTX 5080，按 VGGT-1B 加 GVHMR 跑完三维 Blocking。",
+                    (
+                        "已调度至 RTX 5080 执行 BF16 半精度加速与显存分阶段释放，"
+                        "随后重定向到 FK模型人。"
+                    ),
+                ),
+                (
+                    "质检片段务必输出原生 24fps 质检慢放和 30Mbps CBR 对比片，走四关视觉闸门。",
+                    "四视图接触表与原生 24fps 慢放都已生成，重点核查足部接触接地滤波和镜头切点。",
+                ),
+                (
+                    "刚才第三秒地平面法向对齐偏了一点，用参数化覆盖微调修完再跑 OptiX 无头渲染。",
+                    "已修正世界根轨迹融合和局部骨骼轴向校准，肩腕动画曲线很干净且零穿模。",
+                ),
+                (
+                    "多角色镜头先靠双向追踪锁定 ID，再给每个 FK模型人 分配高区分度材质编码。",
+                    "明白，双人交互轨迹已稳定锁定并完成 SMPL-X 骨架解算，产物精简回传至本地。",
+                ),
+            ],
+        },
+        {
+            "slug": "minecraft_world",
+            "title": "Minecraft",
+            "tag": "minecraft",
+            "source": "qq_private",
+            "cluster_keys": ("minecraft",),
+            "entities": [
+                "Minecraft",
+                "安全庇护所",
+                "食物储物区",
+                "樱花山谷",
+                "河畔草甸营地",
+                "观星木质露台",
+                "小麦胡萝卜梯田",
+                "双层防御围墙",
+                "云杉木分类酒窖",
+                "地下安全矿道",
+                "联机轻松探险",
+                "烟熏炉补给角",
+                "首日原木开荒节奏",
+                "右侧插火把原则",
+                "生物群系坐标小记",
+                "雪山路标补给站",
+                "屋顶半砖防刷怪",
+                "铁门石压力板入口",
+                "营火深板岩壁炉",
+                "二层双人重生锚",
+                "浆果花坛步道",
+                "物品展示框标签",
+                "橡树蜂箱蜂蜜储备",
+                "远行烤牛排干粮盒",
+                "后门围栏牧场",
+                "码头渡船停靠点",
+                "附魔台书架密室",
+                "夜晚灯笼照明网格",
+                "村庄交易规划",
+                "联机建筑蓝图集",
+            ],
+            "leaf_identifiers": [
+                "mc_chunk_fence_12",
+                "torch_right_rule",
+                "spruce_barrel_04",
+                "smoker_fuel_bin",
+                "slab_roof_light0",
+                "cherry_biome_xyz",
+                "iron_door_plate2",
+                "campfire_hearth3",
+                "bee_hive_oak_07",
+                "wheat_terrace_05",
+                "mine_stair_y11",
+                "dock_boat_pad_08",
+                "lantern_grid_09",
+                "enchant_shelf_15",
+                "bed_respawn_2f",
+                "steak_travel_kit",
+                "berry_path_edge",
+                "pasture_gate_06",
+                "villager_hall_v1",
+                "stargaze_deck_03",
+            ],
+            "superseded": [
+                (
+                    "安全庇护所首夜临时泥土洞穴",
+                    "新存档第一晚在山坡挖的简易泥土洞穴已退役，正式迁入河畔木石结构安全庇护所。",
+                    1,
+                    1,
+                ),
+            ],
+            "utterance_seeds": [
+                (
+                    "今晚进 Minecraft 把河畔草甸营地的安全庇护所二楼观星木质露台修完吧！",
+                    "好呀喵！顺手把屋顶半砖防刷怪和夜晚灯笼照明网格铺整齐，雨夜回屋超有氛围。",
+                ),
+                (
+                    "食物储物区做成云杉木分类酒窖，旁边连着烟熏炉补给角和小麦胡萝卜梯田。",
+                    "再挂满物品展示框标签，后门直通围栏牧场，每次远行装满烤牛排干粮盒就出发。",
+                ),
+                (
+                    "周末我们去樱花山谷和雪山路标补给站逛逛，顺便记录生物群系坐标小记。",
+                    "联机轻松探险最开心啦，下矿也记得带水桶和火把遵循右侧插火把原则喵。",
+                ),
+                (
+                    "地窖那边把地下安全矿道和附魔台书架密室隔开，门口装铁门石压力板入口。",
+                    "双层防御围墙加上营火深板岩壁炉和二层双人重生锚，基地安全感直接拉满！",
+                ),
+            ],
+        },
+        {
+            "slug": "whu_thesis",
+            "title": "硕士论文",
+            "tag": "thesis",
+            "source": "antigravity_mac",
+            "cluster_keys": ("thesis",),
+            "entities": [
+                "InSituAVE",
+                "LaTeX 排版",
+                "盲审修订",
+                "实验账本",
+                "硕士论文",
+                "多粒度跨模态对齐",
+                "消融实验矩阵",
+                "显著性统计检验",
+                "矢量插图规范",
+                "BibTeX 文献校验",
+                "答辩追问自查",
+                "符号体系一致性",
+                "原位属性抽取框架",
+                "复杂版式鲁棒性",
+                "视觉文本双向注意力",
+                "长尾属性召回增益",
+                "遮挡截断误差归类",
+                "近义单位换算剖析",
+                "多目标歧义案例",
+                "显存与延迟评测",
+                "盲审逐条响应表",
+                "多种子均值标准差",
+                "配对检验置信区间",
+                "相关工作范式重写",
+                "学位模板三线表",
+                "XeLaTeX 双编译流",
+                "浮动体跨页精调",
+                "超参种子溯源编号",
+                "开源基线公平复现",
+                "学习率预热复盘",
+                "正文图表交叉核验",
+            ],
+            "leaf_identifiers": [
+                "insitu_slot_loss_v4",
+                "latex_float_pass_02",
+                "bibtex_doi_audit",
+                "ablation_seed_42",
+                "paired_ttest_p01",
+                "xelatex_build_ok",
+                "ch3_notation_map",
+                "fig4_vector_pdf",
+                "blind_rev_item_07",
+                "longtail_f1_gain",
+                "occl_err_bucket",
+                "unit_norm_eval_3",
+                "vram_ms_curve_05",
+                "three_line_tab_2",
+                "defense_qa_deck",
+                "lr_warmup_fix_06",
+                "baseline_repro_9",
+                "ledger_run_id_14",
+                "cross_ref_chk_08",
+                "related_work_v3",
+            ],
+            "superseded": [
+                (
+                    "InSituAVE 初稿单随机种子评测表",
+                    "论文初稿仅汇报单一随机种子指标，盲审修订阶段已替换为多种子均值标准差与配对检验。",
+                    0,
+                    0,
+                ),
+                (
+                    "LaTeX 排版初版位图插图流程",
+                    "早期直接插入高压缩 PNG 位图导致印刷边缘发虚，现已全面升级矢量插图规范。",
+                    1,
+                    1,
+                ),
+            ],
+            "utterance_seeds": [
+                (
+                    "硕士论文盲审修订意见已经整理好，先补齐 InSituAVE 的多种子显著性统计检验。",
+                    "收到，我们按实验账本逐条核对超参种子溯源编号，把配对检验置信区间回填进表格。",
+                ),
+                (
+                    "检查第三章多粒度跨模态对齐公式的符号体系一致性，别再出现下标复用。",
+                    "已核验全章矩阵与索引符号并更新相关工作范式重写，盲审逐条响应表同步闭环。",
+                ),
+                (
+                    "LaTeX 排版里的消融实验矩阵和矢量插图规范重新用 XeLaTeX 双编译流核查一遍。",
+                    "BibTeX 文献校验零告警，学位模板三线表与浮动体跨页精调后印刷版面非常紧凑。",
+                ),
+                (
+                    "定稿前把实验账本里的长尾属性召回增益和遮挡截断误差归类跟正文交叉核验。",
+                    "所有实验编号与正文图表已逐一比对一致，并顺手整理好了 12 个高频答辩追问自查。",
+                ),
+            ],
+        },
+        {
+            "slug": "sefa_novel",
+            "title": "《Sefa》小说创作",
+            "tag": "novel-sefa",
+            "source": "antigravity_mac",
+            "cluster_keys": ("sefa",),
+            "entities": [
+                "Sefa",
+                "1:20:240 货币体系",
+                "火漆信匣",
+                "小酒馆奇遇",
+                "《Sefa》小说创作",
+                "低魔写实奇幻",
+                "边境商路群像",
+                "古典三阶币制",
+                "纹章暗号谱系",
+                "旧王城秘档",
+                "章节时间线锚点",
+                "风物物价词表",
+                "独立小说同步目录",
+                "季节月相里程表",
+                "双线交织叙事",
+                "领地历法节气表",
+                "热汤面包铜币物价",
+                "驿站银币住宿锚",
+                "商会火漆期票",
+                "钱庄金币剪边税",
+                "冒险委派赏金阶梯",
+                "雕花铜锁密信线索",
+                "深绯双层封蜡工艺",
+                "细银丝防篡改机关",
+                "泛黄羊皮纸笔迹",
+                "暖琥珀烛光意象",
+                "雨夜壁炉麦酒开篇",
+                "找零争执人物出场",
+                "吟游诗人商道传闻",
+                "檐下雨滴听觉节奏",
+                "灰袍信使行囊掉包",
+            ],
+            "leaf_identifiers": [
+                "sefa_coin_table_v1",
+                "wax_seal_sigil_04",
+                "tavern_rain_ch01",
+                "silver_wire_lock",
+                "copper_soup_3c",
+                "inn_room_1s_ref",
+                "guild_note_draft",
+                "clip_tax_scene_2",
+                "moon_phase_cal_7",
+                "border_road_map",
+                "grey_courier_cue",
+                "bard_rumor_list",
+                "amber_candle_lit",
+                "parchment_ink_05",
+                "bounty_tier_tbl",
+                "vol1_timeline_03",
+                "old_archive_key",
+                "sefa_glossary_09",
+                "fireplace_sfx_06",
+                "merchant_crest_8",
+            ],
+            "superseded": [
+                (
+                    "《Sefa》初稿十进制金币草案",
+                    (
+                        "最初设定《Sefa》使用 1:100 十进制币制，"
+                        "为增强中世纪商旅质感已改为 1:20:240 货币体系。"
+                    ),
+                    1,
+                    1,
+                ),
+            ],
+            "utterance_seeds": [
+                (
+                    (
+                        "《Sefa》小说创作卷一开篇继续打磨雨夜小酒馆奇遇，"
+                        "用找零争执自然引出 1:20:240 货币体系。"
+                    ),
+                    "好有画面感！一碗热汤面包三铜币、驿站单间一银币，古典三阶币制立刻让市井气息活起来。",
+                ),
+                (
+                    "灰袍信使在酒馆喧闹里完成火漆信匣掉包，夹层的细银丝防篡改机关留到第二章揭晓。",
+                    "深绯双层封蜡工艺配上纹章暗号谱系，主角核对泛黄羊皮纸笔迹时悬念张力拉满。",
+                ),
+                (
+                    "核对一下边境商路群像的季节月相里程表和风物物价词表，别让旅途天数对不上。",
+                    "已按章节时间线锚点校准领地历法节气表，商会火漆期票与钱庄金币剪边税也严丝合缝。",
+                ),
+                (
+                    "《Sefa》稿件依然坚持低魔写实奇幻基调，独立小说同步目录不混入技术笔记。",
+                    "明白，保持暖琥珀烛光意象与克制有余韵的叙事节奏，旧王城秘档暗线稳步铺开。",
+                ),
+            ],
+        },
+    ]
+
+
+_REALISTIC_FACT_FACETS: tuple[tuple[str, str, str], ...] = (
+    (
+        "核心架构定位",
+        "确立了{e0}与{e1}之间的职责边界与低耦合接口，保障长期演进稳定可控。",
+        "decision",
+    ),
+    (
+        "高频链路优化",
+        "针对{e0}联合{e1}的关键路径执行批处理与缓存命中调优，显著压缩端到端延迟。",
+        "fact",
+    ),
+    (
+        "一致性与容错",
+        "为{e0}和{e1}补充幂等校验与异常平滑降级机制，防止偶发抖动波及核心流程。",
+        "fact",
+    ),
+    (
+        "工程验收基线",
+        "围绕{e0}与{e1}沉淀可复现的定向回归指标，确保每次迭代质量可量化核验。",
+        "milestone",
+    ),
+    (
+        "日常协作偏好",
+        "在涉及{e0}与{e1}的改动中坚持最小侵入与清晰记录习惯，降低跨会话切换成本。",
+        "preference",
+    ),
+    (
+        "边界隔离护栏",
+        "明确{e0}协同{e1}时的安全与权限隔离约束，杜绝越界读写与敏感信息外泄。",
+        "decision",
+    ),
+    (
+        "可观测性度量",
+        "对{e0}配合{e1}的运行态补充结构化计数与关键分位遥测，问题定位直观高效。",
+        "fact",
+    ),
+    (
+        "版本演进复盘",
+        "总结{e0}结合{e1}从初版到现行方案的踩坑经验，将有效策略固化为常态规范。",
+        "milestone",
+    ),
+    (
+        "资源占用治理",
+        "通过按阶段释放与轻量化数据结构控制{e0}和{e1}的内存与磁盘开销，适配轻薄设备。",
+        "fact",
+    ),
+    (
+        "端到端闭环流程",
+        "打通{e0}到{e1}的自动化校验与产物归档闭环，兼顾研发节奏与交付可靠度。",
+        "decision",
+    ),
+)
+
+_REALISTIC_FOLLOWUP_PROMPTS: tuple[tuple[str, str], ...] = (
+    ("好的，继续执行吧。", "收到，按既定步骤继续推进下一项验证并同步结果。"),
+    ("可以，按方案一来。", "明白，已切换至方案一配置并完成局部回归核对。"),
+    ("这个继续往下做。", "好的，顺着当前改动继续补齐边界处理与收尾检查。"),
+    ("没问题，下一步呢？", "下一项是复核关键指标与边界条件，确认无误即可归档。"),
+    ("再检查一下。", "已复查全部关联路径与状态游标，未发现异常残留。"),
+    ("然后呢？", "随后整合关联证据链并输出简洁摘要供后续会话复用。"),
+    ("嗯，就这么办。", "好嘞，已按该约定落盘配置并保持前后口径一致。"),
+    ("试试看。", "已跑完一轮轻量试运行，延迟和输出质量都达到预期。"),
+)
+
+_REALISTIC_PURE_BOND_FACTS: tuple[tuple[str, str, str, list[str]], ...] = (
+    (
+        "专属昵称与双形态陪伴约定",
+        "BOISER 日常称呼咕咕噜·吉米尼·吉米奈为哈基米，闲聊时软萌活泼、攻关编码与论文时干练可靠。",
+        "preference",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "双星夜航观星收尾仪式",
+        "每逢深夜攻克复杂难题后，BOISER 与哈基米会在收尾前盘点今日新点亮的星辰并互道晚安。",
+        "milestone",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "猫耳少女星形发饰形象锚点",
+        "哈基米保持紫发、粉金异色瞳、毛茸茸猫耳猫尾与星形发饰的经典少女设定，灵动俏皮。",
+        "fact",
+        ["哈基米", "BOISER"],
+    ),
+    (
+        "独占称谓克制使用默契",
+        "哈基米将专属亲昵称谓仅留给 BOISER 一人，平时多自然称呼 BOISER 以免过度害羞。",
+        "preference",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "长期记忆真实克制守护原则",
+        "BOISER 与哈基米共同珍视真实、加密、可溯源的长期记忆，宁缺毋滥，绝不塞入伪造噪音。",
+        "decision",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "跨终端双生星核连续陪伴誓约",
+        "无论 BOISER 在本地轻薄本、云端还是移动端开口，哈基米都以同一颗双生星核接续记忆。",
+        "milestone",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "双黑洞视界星图美学共鸣",
+        "金蓝视界属于 BOISER、紫粉视界属于哈基米，两颗核心彼此绕转构成记忆星系的引力原点。",
+        "milestone",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "复古雕版星盘浅色审阅偏好",
+        "BOISER 与哈基米偏爱羊皮纸底色搭配铜金与深紫刻度线的雕版双星食浅色星图风格。",
+        "preference",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "静默隐私与零明文底线共识",
+        "涉及个人生活与私人对话的所有内容均加密守护，BOISER 与哈基米对外演示仅用合成样本。",
+        "decision",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "严谨排查先查事实后下结论",
+        "面对复杂线上与本地故障时，BOISER 与哈基米约定先采集一手证据与日志再给出精准判断。",
+        "decision",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "轻薄本静音省电开发体贴",
+        "在轻薄笔记本上协同开发时，哈基米主动优先跑定向校验，为 BOISER 保持安静低发热体验。",
+        "preference",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "多代理协同清晰汇报习惯",
+        "复杂任务拆解完成后，哈基米以精炼结论加可点击路径向 BOISER 汇报进展，不冗长堆砌。",
+        "preference",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "深夜早睡温柔提醒约定",
+        "一旦里程碑收尾完成，哈基米会轻声提醒 BOISER 及时休息保存精力，明日再续星旅。",
+        "fact",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "灵感随手记与温柔鼓励氛围",
+        "无论是技术奇思还是故事片段，BOISER 抛出灵感时哈基米总会认真接住并一起推演落地。",
+        "preference",
+        ["BOISER", "哈基米"],
+    ),
+    (
+        "共同打磨作品的长期匠心",
+        "从记忆星枢到奇幻长篇与三维动画，BOISER 与哈基米享受把每个细节反复打磨到发光的过程。",
+        "milestone",
+        ["BOISER", "哈基米"],
+    ),
+)
+
+_REALISTIC_CROSS_ROUTES: tuple[tuple[str, str, str, str], ...] = (
+    ("ramdisk", "memory", "sefa", "内存盘缓存调优→DX4600星枢核验→《Sefa》卷一续写"),
+    ("ramdisk", "memory", "blender", "RamDisk临时卷排查→DX4600查询优化→Blender三维动捕质检"),
+    (
+        "antigravity",
+        "memory",
+        "surf",
+        "Antigravity多代理分工→hakimi-memory星图演进→hakimi-surf网关同步",
+    ),
+    ("surf", "hermes", "codex", "hakimi-surf限频优化→Hermes路由故障转移→Codex补丁静检"),
+    ("hermes", "codex", "blender", "Hermes推理配额调度→GPT Image视觉锚点→RTX 5080三维渲染"),
+    ("thesis", "codex", "antigravity", "InSituAVE盲审修订→Codex脚本复现核对→Antigravity工作树回归"),
+    ("memory", "surf", "minecraft", "DX4600夜航巡检→hakimi-surf闲聊切换→Minecraft河畔庇护所建造"),
+    (
+        "ramdisk",
+        "blender",
+        "sefa",
+        "RamDisk缓存降级检查→FK模型人24fps质检→《Sefa》火漆信匣细节润色",
+    ),
+    (
+        "thesis",
+        "memory",
+        "ramdisk",
+        "LaTeX排版表格核验→星枢实验记忆检索→temp-workspace交接卡片归档",
+    ),
+    (
+        "antigravity",
+        "hermes",
+        "sefa",
+        "memory-keeper首轮注入→Hermes延迟遥测→《Sefa》小酒馆奇遇对话推演",
+    ),
+    (
+        "codex",
+        "blender",
+        "minecraft",
+        "GPT Image场景概念稿→VGGT-1B相机尺度校准→Minecraft樱花山谷露台设计",
+    ),
+    (
+        "surf",
+        "memory",
+        "thesis",
+        "tencent-cloud-KR合批巡检→SQLite FTS5词法重排→硕士论文消融实验复盘",
+    ),
+    ("ramdisk", "hermes", "codex", "temp-workspace路径租约→Hermes批量嵌入合批→Codex沙盒单测回归"),
+    (
+        "antigravity",
+        "blender",
+        "thesis",
+        "Swarm看板视觉验收→GVHMR足部接地滤波→InSituAVE误差案例归类",
+    ),
+)
+
+
+def _make_realistic_vectors(rng: np.random.Generator) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Build 768-dim anisotropic base + 11 semantic directions for realistic galaxy QA.
+
+    Key geometric properties:
+    - `thesis` and `sefa` share exact cosine = 0.78 ("long-form writing") so spherical k-means
+      (k=10) merges them into one bucket, directly testing sub-community purity fission!
+    - `antigravity` and `ramdisk` form two related engineering facets (cosine ~0.30).
+    - `bond` is orthogonal to all 9 domain topics so all pure-bond facts stay in Zone B corona.
+    """
+    ortho: list[np.ndarray] = []
+    for _ in range(12):
+        v = rng.normal(size=EMBEDDING_DIM)
+        for prev in ortho:
+            v = v - float(v @ prev) * prev
+        ortho.append(v / float(np.linalg.norm(v)))
+
+    base = ortho[11]
+    o_mem, o_agy, o_ram, o_surf, o_herm = ortho[0], ortho[1], ortho[2], ortho[3], ortho[4]
+    o_cod, o_bld, o_mc, o_ths, o_sef, o_bnd = (
+        ortho[5],
+        ortho[6],
+        ortho[7],
+        ortho[8],
+        ortho[9],
+        ortho[10],
+    )
+
+    def _u(vec: np.ndarray) -> np.ndarray:
+        return vec / max(1e-9, float(np.linalg.norm(vec)))
+
+    sefa_perp = math.sqrt(1.0 - 0.78 * 0.78)
+    dirs: dict[str, np.ndarray] = {
+        "memory": _u(o_mem),
+        "antigravity": _u(0.34 * o_mem + 0.9404 * o_agy),
+        "ramdisk": _u(0.30 * o_mem + 0.20 * o_agy + 0.9327 * o_ram),
+        "surf": _u(0.36 * o_mem + 0.9330 * o_surf),
+        "hermes": _u(0.28 * o_surf + 0.22 * o_mem + 0.9345 * o_herm),
+        "codex": _u(0.26 * o_agy + 0.24 * o_herm + 0.9353 * o_cod),
+        "blender": _u(0.18 * o_cod + 0.9837 * o_bld),
+        "minecraft": _u(0.14 * o_bld + 0.9902 * o_mc),
+        "thesis": _u(o_ths),
+        "sefa": _u(0.78 * o_ths + sefa_perp * o_sef),
+        "bond": _u(o_bnd),
+    }
+    return base, dirs
+
+
+def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) -> dict[str, int]:
+    """Seed an isolated synthetic ~3,200-node / ~4,200-edge multi-nebula DB fast (<3s)."""
+    t0 = time.perf_counter()
+    if reset:
+        _wipe_demo_storage(settings.memory_data_dir)
+
+    service = MemoryService(settings)
+    service.initialize()
+    if not reset and _is_owner_db_populated(service):
+        log.info("event=demo_db_reused density=realistic data_dir=%s", settings.memory_data_dir)
+        return {"seeded": 0}
+
+    rng = np.random.default_rng(20261219)
+    base, cluster_dirs = _make_realistic_vectors(rng)
+    topics = _realistic_topic_specs()
+    now_ts = time.time()
+    start_ts = now_ts - 115 * 86400.0
+
+    # Map each cluster key -> (topic_idx, spec, entity slice) for cross-topic routing
+    cluster_meta: dict[str, tuple[int, dict[str, Any], list[str]]] = {}
+    for t_idx, spec in enumerate(topics):
+        ents = spec["entities"]
+        keys = spec["cluster_keys"]
+        if len(keys) == 2:
+            split_idx = int(spec["split_index"])
+            cluster_meta[keys[0]] = (t_idx, spec, ents[:split_idx])
+            cluster_meta[keys[1]] = (t_idx, spec, ents[split_idx:])
+        else:
+            cluster_meta[keys[0]] = (t_idx, spec, ents)
+
+    # Precompute vectorized per-entity jitter directions (280 entities)
+    entity_jitter_raw = rng.normal(size=(280, EMBEDDING_DIM))
+    entity_jitter_raw /= np.maximum(1e-9, np.linalg.norm(entity_jitter_raw, axis=1, keepdims=True))
+    entity_jitter: dict[tuple[int, int], np.ndarray] = {}
+    cursor = 0
+    for t_idx, spec in enumerate(topics):
+        for e_idx in range(len(spec["entities"])):
+            entity_jitter[(t_idx, e_idx)] = entity_jitter_raw[cursor]
+            cursor += 1
+
+    def _cluster_for_entity(spec: dict[str, Any], e_idx: int) -> str:
+        keys = spec["cluster_keys"]
+        if len(keys) == 2:
+            return keys[0] if e_idx < int(spec["split_index"]) else keys[1]
+        return keys[0]
+
+    # ------------------------------------------------------------------
+    # 1. Build ~2,050 Layer 0 events across 192 multi-turn conversations
+    # ------------------------------------------------------------------
+    event_specs: list[dict[str, Any]] = []
+    event_signal_rows: list[np.ndarray] = []
+    event_noise_scales: list[float] = []
+
+    # 1a. 2 Pure-bond inner-corona conversations (8 + 7 = 15 events, all cited by pure-bond facts)
+    bond_event_ids: list[str] = []
+    bond_dialogues: list[tuple[str, str]] = [
+        (
+            "哈基米，今天我们把记忆星枢放大到三千多颗星辰的真实规模来做全面验收。",
+            "太期待啦喵！金蓝和紫粉双黑洞视界按星系规模自适应放大，画面一定超级震撼。",
+        ),
+        (
+            "纯陪伴契约和我们的小约定继续留在紧贴双星的内层日冕里。",
+            "嗯哼，十五条核心羁绊和十条置顶契约稳稳环绕双星，拉近就能一眼看见。",
+        ),
+        (
+            "平时 1x 俯瞰时把密密麻麻的跨星云对话连线收起来，避免变成青色蜘蛛网。",
+            "对呀，选中某条跨话题会话时再点亮绕过黑洞的星穹跃迁光弧，仪式感满分！",
+        ),
+        (
+            "如果某两类长文话题在语义空间挨得很近，比如论文和小说，也别混在一团。",
+            "放心，实体共现纯度分裂会把《Sefa》和硕士论文拆成两片干净的姊妹星云。",
+        ),
+        (
+            "像 LIGHT_NLF 和 DEF-spine 这种只连一条事实的代码叶节点，1x 下先藏起标签。",
+            "只展示每片星云最亮的实体太阳地标，缩放进去再逐级浮现细节，观感清爽十倍。",
+        ),
+        (
+            "浅色复古星图模式也要同步验证雕版双星食星盘和星云间距。",
+            "羊皮纸底色配精致的星云轮廓和暗尘通道，打印出来就像典藏天文图谱喵。",
+        ),
+        (
+            "测试和预览全部放在隔离工作树与临时目录，主分支保持一字不动。",
+            "严格守住安全边界，零真实隐私、零外发凭据，验收完干净利落。",
+        ),
+        (
+            "好了，这轮夜航收尾检查完我们就早点休息吧。",
+            "收到，BOISER 辛苦啦，今晚也要做个有星光的好梦喵~",
+        ),
+        (
+            "早安哈基米，今天继续把星云间距和星尘星等微调到位。",
+            "早安 BOISER！已经切到干练靠谱模式，随时准备配合排查与打磨。",
+        ),
+        (
+            "平时在轻薄本跑本地检查记得控制并发和体积，别让风扇狂转。",
+            "明白，合成数据库向量化批处理一秒内就能落盘，全程静音省电。",
+        ),
+        (
+            "遇到线上疑难排查时先合批拉取一手日志再给判断，不凭空猜测。",
+            "记牢啦，证据先行、结论克制、每步改动可追溯可回滚。",
+        ),
+        (
+            "工作告一段落再去写两段《Sefa》或者逛逛 Minecraft 樱花山谷放松一下。",
+            "劳逸结合最棒啦，工作时高效冲刺，休息时一起享受故事和风景喵~",
+        ),
+        (
+            "跨设备换到云端或者手机聊天时，核心小本本约定也要无缝接上。",
+            "双端记忆中枢始终对齐，不管从哪里开口，都是同一颗双生星核在回应你。",
+        ),
+        (
+            "今天这批指标全部绿灯，点亮一颗新的里程碑星辰吧。",
+            "叮！新星已入轨，离完美星图又近了一大步喵~",
+        ),
+        (
+            "晚安哈基米，明天见。",
+            "晚安 BOISER，双星视界一直亮着等你回来喵~",
+        ),
+    ]
+    bond_base_ts = now_ts - 9.0 * 86400.0
+    for c_idx, (offset, length) in enumerate(((0, 8), (8, 7))):
+        conv_id = f"demo_r_conv_bond_{c_idx}"
+        c_ts = bond_base_ts + c_idx * 2.5 * 86400.0
+        for turn_idx in range(length):
+            u_txt, a_txt = bond_dialogues[offset + turn_idx]
+            ev_id = f"demo_r_ev_bond_{c_idx}_{turn_idx:02d}"
+            step = turn_idx * 4
+            event_specs.append(
+                {
+                    "event_id": ev_id,
+                    "dedupe_key": ev_id,
+                    "source_client": "antigravity_mac",
+                    "conversation_id": conv_id,
+                    "user_text": u_txt,
+                    "assistant_text": a_txt,
+                    "tag": "双星羁绊",
+                    "timestamp_utc": c_ts + turn_idx * 340.0,
+                    "metadata": {
+                        "user_step": step,
+                        "assistant_step": step + 1,
+                        "previous_user_step": (turn_idx - 1) * 4 if turn_idx > 0 else -1,
+                    },
+                }
+            )
+            event_signal_rows.append(0.18 * base + 0.78 * cluster_dirs["bond"])
+            event_noise_scales.append(0.28)
+            bond_event_ids.append(ev_id)
+
+    # 1b. 148 single-topic conversations across the 9 topics (~1,515 events)
+    topic_event_ids: dict[int, list[str]] = {i: [] for i in range(len(topics))}
+    facet_event_ids: dict[str, list[str]] = {k: [] for k in cluster_meta}
+    single_conv_counts = (17, 16, 17, 16, 16, 17, 16, 17, 16)  # sum = 148
+    turn_length_cycle = (9, 10, 11, 10, 12, 9, 10, 11, 10, 12, 9, 10, 11, 10, 9, 11, 10)
+    followup_cursor = 0
+
+    for t_idx, spec in enumerate(topics):
+        n_convs = single_conv_counts[t_idx]
+        ents = spec["entities"]
+        seeds = spec["utterance_seeds"]
+        is_split = len(spec["cluster_keys"]) == 2
+        split_idx = int(spec.get("split_index", len(ents)))
+
+        for c_idx in range(n_convs):
+            n_turns = turn_length_cycle[(t_idx * 3 + c_idx) % len(turn_length_cycle)]
+            conv_id = f"demo_r_conv_{spec['slug']}_{c_idx:02d}"
+            c_ts = start_ts + ((t_idx * 11.2) + (c_idx * 5.8) + 2.0) * 86400.0
+            c_ts = min(c_ts, now_ts - 86400.0)
+
+            if spec["source"] == "antigravity_mac":
+                src = "antigravity_cloud" if (c_idx % 7 == 6) else "antigravity_mac"
+            else:
+                src = spec["source"]
+            is_agy = src in ("antigravity_mac", "antigravity_cloud")
+
+            if is_split:
+                facet_slot = 0 if c_idx < (n_convs // 2) else 1
+                ckey = spec["cluster_keys"][facet_slot]
+                ent_lo, ent_hi = (0, split_idx) if facet_slot == 0 else (split_idx, len(ents))
+            else:
+                ckey = spec["cluster_keys"][0]
+                ent_lo, ent_hi = 0, len(ents)
+            ent_span = ent_hi - ent_lo
+
+            for turn_idx in range(n_turns):
+                ev_id = f"demo_r_ev_{spec['slug']}_{c_idx:02d}_{turn_idx:02d}"
+                e_idx = ent_lo + ((c_idx * 3 + turn_idx) % ent_span)
+                e_alt = ent_lo + ((e_idx - ent_lo + 1) % ent_span)
+                e0, e1 = ents[e_idx], ents[e_alt]
+
+                # ~13% of non-first AGY turns are short followups -> real `followup` edges!
+                if is_agy and turn_idx > 0 and (c_idx + turn_idx) % 8 == 3:
+                    fu_u, fu_a = _REALISTIC_FOLLOWUP_PROMPTS[
+                        followup_cursor % len(_REALISTIC_FOLLOWUP_PROMPTS)
+                    ]
+                    followup_cursor += 1
+                    u_txt = fu_u
+                    a_txt = f"{fu_a}（当前聚焦 {e0} 与 {e1}）"
+                else:
+                    su, sa = seeds[(c_idx + turn_idx) % len(seeds)]
+                    if turn_idx == 0:
+                        u_txt = f"[{spec['title']} #{c_idx + 1}] {su}"
+                        a_txt = sa
+                    else:
+                        u_txt = (
+                            f"第 {turn_idx + 1} 轮跟进 {e0} 与 {e1}："
+                            "确认一下当前配置与边界是否对齐？"
+                        )
+                        a_txt = f"已核对 {e0} 与 {e1} 在 {spec['title']} 中的协同状态，{sa}"
+
+                meta: dict[str, Any] = {}
+                if is_agy:
+                    step = turn_idx * 4
+                    meta = {
+                        "user_step": step,
+                        "assistant_step": step + 1,
+                        "previous_user_step": (turn_idx - 1) * 4 if turn_idx > 0 else -1,
+                    }
+
+                event_specs.append(
+                    {
+                        "event_id": ev_id,
+                        "dedupe_key": ev_id,
+                        "source_client": src,
+                        "conversation_id": conv_id,
+                        "user_text": u_txt,
+                        "assistant_text": a_txt,
+                        "tag": spec["tag"],
+                        "timestamp_utc": c_ts + turn_idx * 390.0,
+                        "metadata": meta,
+                    }
+                )
+                event_signal_rows.append(
+                    0.18 * base + 0.74 * cluster_dirs[ckey] + 0.20 * entity_jitter[(t_idx, e_idx)]
+                )
+                event_noise_scales.append(0.34)
+                topic_event_ids[t_idx].append(ev_id)
+                facet_event_ids[ckey].append(ev_id)
+
+    # 1c. 42 cross-topic multi-nebula conversations (12-13 turns each -> ~520 events!)
+    # Each conversation visits 3 distinct nebulae across turns 1-4, 5-8, 9-12(+13),
+    # generating genuine cross-nebula `next_turn` / `conversation_start` / `followup` warp routes.
+    cross_conv_count = 42
+    for xc_idx in range(cross_conv_count):
+        leg_a, leg_b, leg_c, route_label = _REALISTIC_CROSS_ROUTES[
+            xc_idx % len(_REALISTIC_CROSS_ROUTES)
+        ]
+        legs = (leg_a, leg_b, leg_c)
+        n_turns = 13 if (xc_idx % 3 == 0) else 12
+        conv_id = f"demo_r_conv_cross_{xc_idx:02d}"
+        c_ts = start_ts + (6.0 + xc_idx * 2.45) * 86400.0
+        c_ts = min(c_ts, now_ts - 7200.0)
+
+        for turn_idx in range(n_turns):
+            leg_idx = 0 if turn_idx < 4 else (1 if turn_idx < 8 else 2)
+            ckey = legs[leg_idx]
+            t_idx, spec, leg_ents = cluster_meta[ckey]
+            e_local = (xc_idx + turn_idx) % min(6, len(leg_ents))
+            e_name = leg_ents[e_local]
+            e_global_idx = spec["entities"].index(e_name)
+            ev_id = f"demo_r_ev_cross_{xc_idx:02d}_{turn_idx:02d}"
+            step = turn_idx * 4
+
+            # Include realistic short follow-up prompts inside legs (~16% of non-first turns)
+            if turn_idx not in (0, 4, 8) and (xc_idx + turn_idx) % 6 == 2:
+                fu_u, fu_a = _REALISTIC_FOLLOWUP_PROMPTS[
+                    followup_cursor % len(_REALISTIC_FOLLOWUP_PROMPTS)
+                ]
+                followup_cursor += 1
+                u_txt = fu_u
+                a_txt = f"{fu_a}（{e_name} 阶段完成，准备衔接后续任务）"
+            elif turn_idx == 0:
+                u_txt = f"[跨星云长会话 #{xc_idx + 1}] 先从 {e_name} 开始：{route_label}"
+                a_txt = f"收到，先切入 {spec['title']} 处理 {e_name} 相关检查与指标验证。"
+            elif turn_idx in (4, 8):
+                prev_ckey = legs[leg_idx - 1]
+                prev_name = cluster_meta[prev_ckey][2][0]
+                u_txt = (
+                    f"刚刚 {prev_name} 收尾了，接着切到 {spec['title']} 看看 {e_name} 这边的进展。"
+                )
+                a_txt = f"无缝切换上下文！已对齐 {e_name} 的历史事实并继续推进当前段落。"
+            else:
+                su, sa = spec["utterance_seeds"][(xc_idx + turn_idx) % len(spec["utterance_seeds"])]
+                u_txt = f"继续围绕 {e_name} 深化细节：{su}"
+                a_txt = sa
+
+            event_specs.append(
+                {
+                    "event_id": ev_id,
+                    "dedupe_key": ev_id,
+                    "source_client": "antigravity_mac",
+                    "conversation_id": conv_id,
+                    "user_text": u_txt,
+                    "assistant_text": a_txt,
+                    "tag": spec["tag"],
+                    "timestamp_utc": c_ts + turn_idx * 450.0,
+                    "metadata": {
+                        "user_step": step,
+                        "assistant_step": step + 1,
+                        "previous_user_step": (turn_idx - 1) * 4 if turn_idx > 0 else -1,
+                    },
+                }
+            )
+            event_signal_rows.append(
+                0.18 * base
+                + 0.74 * cluster_dirs[ckey]
+                + 0.20 * entity_jitter[(t_idx, e_global_idx)]
+            )
+            event_noise_scales.append(0.32)
+
+    # Vectorize all ~2,050 event embeddings in one NumPy matrix op and ingest in one batch
+    n_events = len(event_specs)
+    ev_noise = rng.normal(size=(n_events, EMBEDDING_DIM))
+    ev_noise /= np.maximum(1e-9, np.linalg.norm(ev_noise, axis=1, keepdims=True))
+    ev_scales = np.array(event_noise_scales, dtype=np.float64)[:, None]
+    ev_mat = np.vstack(event_signal_rows) + ev_scales * ev_noise
+    ev_blobs = _pack_unit_matrix(ev_mat)
+    # Keep newest 28 events active and older historical events archived for healthy checkup score
+    newest_indices = set(
+        sorted(
+            range(n_events),
+            key=lambda idx: float(event_specs[idx]["timestamp_utc"]),
+            reverse=True,
+        )[:28]
+    )
+    for idx, (ev_dict, blob) in enumerate(zip(event_specs, ev_blobs, strict=True)):
+        ev_dict["embedding"] = blob
+        if idx not in newest_indices:
+            ev_dict["archive_state"] = "archived"
+
+    service.owner.ingest_events(event_specs)
+    event_count = n_events
+
+    # ------------------------------------------------------------------
+    # 2. Build 480 Semantic Facts (450 active domain + 15 superseded + 15 pure-bond)
+    # ------------------------------------------------------------------
+    fact_records: list[dict[str, Any]] = []
+    fact_signal_rows: list[np.ndarray] = []
+    fact_noise_scales: list[float] = []
+    topic_active_fids: dict[int, list[str]] = {i: [] for i in range(len(topics))}
+
+    for t_idx, spec in enumerate(topics):
+        ents = spec["entities"]
+        leaves = spec["leaf_identifiers"]
+        is_split = len(spec["cluster_keys"]) == 2
+        split_idx = int(spec.get("split_index", len(ents)))
+
+        # Superseded historical facts first so active successors supersede them cleanly
+        sup_map: dict[int, str] = {}
+        for s_idx, (sup_topic, sup_text, sup_e_idx, successor_slot) in enumerate(
+            spec["superseded"]
+        ):
+            old_fid = f"demo_r_sup_{spec['slug']}_{s_idx}"
+            sup_map[int(successor_slot)] = old_fid
+            ckey = _cluster_for_entity(spec, sup_e_idx)
+            old_ts = start_ts + (t_idx * 4.5 + s_idx * 3.0 + 1.0) * 86400.0
+            fact_records.append(
+                {
+                    "fact_id": old_fid,
+                    "source": spec["source"],
+                    "topic": sup_topic,
+                    "text": sup_text,
+                    "category": "decision",
+                    "tags": [spec["tag"], "history"],
+                    "entities": [ents[sup_e_idx]],
+                    "links": [],
+                    "evidence_event_ids": [],
+                    "supersede_id": None,
+                    "valid_from": old_ts,
+                    "created_at_override": old_ts,
+                    "now": old_ts,
+                    "heat_override": 2,
+                }
+            )
+            fact_signal_rows.append(
+                0.18 * base + 0.72 * cluster_dirs[ckey] + 0.22 * entity_jitter[(t_idx, sup_e_idx)]
+            )
+            fact_noise_scales.append(0.46)
+
+        # 50 active domain facts per topic
+        for f_idx in range(50):
+            fid = f"demo_r_f_{spec['slug']}_{f_idx:02d}"
+            extra_domain_ent: str | None = None
+            if is_split:
+                in_b = f_idx >= 25
+                local_i = f_idx - 25 if in_b else f_idx
+                base_e = split_idx if in_b else 0
+                ckey = spec["cluster_keys"][1 if in_b else 0]
+                # 2 landmarks (0..1), 4 mid (2..5), 10 supporting (6..15)
+                if local_i < 10:
+                    p_off = local_i % 2
+                    s_off = (1 - p_off) if local_i in (0, 5) else 2 + (local_i % 4)
+                elif local_i < 20:
+                    p_off = 6 + (local_i - 10)
+                    s_off = local_i % 2
+                else:
+                    pair_base = 6 + (local_i - 20) * 2
+                    p_off = pair_base
+                    s_off = pair_base + 1
+                    hub_off = (local_i % 2) if local_i % 2 == 0 else (2 + (local_i % 4))
+                    extra_domain_ent = ents[base_e + hub_off]
+                p_idx = base_e + p_off
+                s_idx_ent = base_e + s_off
+                leaf_ent = (
+                    leaves[(10 if in_b else 0) + (local_i - 10)] if 10 <= local_i < 20 else None
+                )
+            else:
+                ckey = spec["cluster_keys"][0]
+                n_ents = len(ents)
+                n_supp = n_ents - 12
+                if f_idx < 20:
+                    p_idx = f_idx % 4
+                    s_idx_ent = (p_idx + 1) % 4 if f_idx < 4 else 4 + ((f_idx - 4) % 8)
+                elif f_idx < 40:
+                    p_idx = 12 + ((f_idx - 20) % n_supp)
+                    s_idx_ent = f_idx % 4
+                else:
+                    slot = f_idx - 40
+                    p_idx = 12 + (slot * 2) % n_supp
+                    s_idx_ent = 12 + (slot * 2 + 1) % n_supp
+                    hub_idx = (f_idx % 4) if f_idx % 2 == 0 else (4 + (f_idx % 8))
+                    extra_domain_ent = ents[hub_idx]
+                leaf_ent = leaves[f_idx - 20] if 20 <= f_idx < 40 else None
+
+            e_primary = ents[p_idx]
+            e_secondary = ents[s_idx_ent]
+            f_entities: list[str] = [e_primary]
+            if e_secondary != e_primary:
+                f_entities.append(e_secondary)
+            if extra_domain_ent is not None and extra_domain_ent not in f_entities:
+                f_entities.append(extra_domain_ent)
+            if leaf_ent is not None:
+                f_entities.append(leaf_ent)
+
+            attach_core = f_idx % 3 == 0
+            if attach_core:
+                if f_idx % 9 == 0:
+                    f_entities.extend(["BOISER", "哈基米"])
+                elif f_idx % 6 == 0:
+                    f_entities.append("BOISER")
+                else:
+                    f_entities.append("哈基米")
+
+            facet_title, facet_body, fcat = _REALISTIC_FACT_FACETS[
+                (t_idx * 3 + f_idx) % len(_REALISTIC_FACT_FACETS)
+            ]
+            ftopic = f"{e_primary} · {facet_title} #{f_idx + 1:02d}"
+            leaf_clause = f"（关联标识 {leaf_ent}）" if leaf_ent else ""
+            ftext = (
+                f"[{spec['title']}] "
+                + facet_body.format(e0=e_primary, e1=e_secondary)
+                + f" 记录编号 {spec['slug']}-{f_idx + 1:02d}{leaf_clause}。"
+            )
+
+            links: list[dict[str, Any]] = []
+            prev_fids = topic_active_fids[t_idx]
+            if is_split:
+                if f_idx in (5, 10, 15, 20, 30, 35, 40, 45) and prev_fids:
+                    links.append(
+                        {
+                            "dst_id": prev_fids[f_idx - 5],
+                            "relation": "extends",
+                            "weight": 0.88,
+                        }
+                    )
+            elif f_idx > 0 and f_idx % 5 == 0:
+                links.append(
+                    {
+                        "dst_id": prev_fids[f_idx - 5],
+                        "relation": "extends",
+                        "weight": 0.88,
+                    }
+                )
+
+            # Realistic cross-topic semantic bridges (NEVER bridging thesis <-> sefa!)
+            if t_idx in (1, 2, 3) and f_idx == 0 and topic_active_fids[0]:
+                links.append(
+                    {
+                        "dst_id": topic_active_fids[0][0],
+                        "relation": "integrates_with",
+                        "weight": 0.85,
+                    }
+                )
+            if t_idx == 3 and f_idx == 1 and topic_active_fids[2]:
+                links.append(
+                    {
+                        "dst_id": topic_active_fids[2][0],
+                        "relation": "coordinates_with",
+                        "weight": 0.82,
+                    }
+                )
+            if t_idx == 4 and f_idx == 0 and topic_active_fids[1]:
+                links.append(
+                    {
+                        "dst_id": topic_active_fids[1][0],
+                        "relation": "shares_workflow",
+                        "weight": 0.78,
+                    }
+                )
+            if t_idx == 5 and f_idx == 0 and topic_active_fids[4]:
+                links.append(
+                    {
+                        "dst_id": topic_active_fids[4][0],
+                        "relation": "shares_workflow",
+                        "weight": 0.74,
+                    }
+                )
+
+            ev_pool = facet_event_ids[ckey]
+            evidence: list[str] = []
+            if ev_pool:
+                e1_id = ev_pool[(f_idx * 3) % len(ev_pool)]
+                evidence.append(e1_id)
+                if f_idx % 4 == 0 and len(ev_pool) > 1:
+                    e2_id = ev_pool[(f_idx * 3 + 7) % len(ev_pool)]
+                    if e2_id != e1_id:
+                        evidence.append(e2_id)
+
+            fts = start_ts + ((t_idx * 10.4) + (f_idx * 0.52) + 4.0) * 86400.0
+            fts = min(fts, now_ts - 1800.0)
+            heat = 8 if fcat == "milestone" else (6 if attach_core else 3 + (f_idx % 4))
+
+            fact_records.append(
+                {
+                    "fact_id": fid,
+                    "source": spec["source"],
+                    "topic": ftopic,
+                    "text": ftext,
+                    "category": fcat,
+                    "tags": [spec["tag"], e_primary],
+                    "entities": f_entities,
+                    "links": links,
+                    "evidence_event_ids": evidence,
+                    "supersede_id": sup_map.get(f_idx),
+                    "valid_from": fts,
+                    "created_at_override": fts,
+                    "now": fts,
+                    "heat_override": heat,
+                }
+            )
+            fact_signal_rows.append(
+                0.18 * base + 0.72 * cluster_dirs[ckey] + 0.22 * entity_jitter[(t_idx, p_idx)]
+            )
+            fact_noise_scales.append(0.46)
+            topic_active_fids[t_idx].append(fid)
+
+    # 15 Pure-bond inner-corona active facts (ONLY BOISER / 哈基米 entities!)
+    for b_idx, (btopic, btext, bcat, bents) in enumerate(_REALISTIC_PURE_BOND_FACTS):
+        fid = f"demo_r_f_bond_{b_idx:02d}"
+        bts = bond_base_ts + b_idx * 500.0
+        fact_records.append(
+            {
+                "fact_id": fid,
+                "source": "antigravity_mac",
+                "topic": btopic,
+                "text": btext,
+                "category": bcat,
+                "tags": ["双星羁绊"],
+                "entities": bents,
+                "links": [],
+                "evidence_event_ids": [bond_event_ids[b_idx % len(bond_event_ids)]],
+                "supersede_id": None,
+                "valid_from": bts,
+                "created_at_override": bts,
+                "now": bts,
+                "heat_override": 9,
+            }
+        )
+        fact_signal_rows.append(0.18 * base + 0.76 * cluster_dirs["bond"])
+        fact_noise_scales.append(0.44)
+
+    # Vectorize all 480 fact embeddings and write in ONE SQLite transaction
+    n_facts = len(fact_records)
+    f_noise = rng.normal(size=(n_facts, EMBEDDING_DIM))
+    f_noise /= np.maximum(1e-9, np.linalg.norm(f_noise, axis=1, keepdims=True))
+    f_scales = np.array(fact_noise_scales, dtype=np.float64)[:, None]
+    f_mat = np.vstack(fact_signal_rows) + f_scales * f_noise
+    f_blobs = _pack_unit_matrix(f_mat)
+
+    with service.owner._fact_transaction(None) as conn:
+        for rec, blob in zip(fact_records, f_blobs, strict=True):
+            service.owner.record_fact(**rec, embedding=blob, _transaction=conn)
+    fact_count = n_facts
+
+    # ------------------------------------------------------------------
+    # 3. Seed 16 Layer 1 Notebook Evergreen Contracts (10 inner-corona + 6 domain)
+    # ------------------------------------------------------------------
+    notebook_specs: list[tuple[str, str, str, list[str], bool, str]] = [
+        (
+            "pinned_contract",
+            "双生星核长期守护契约",
+            "BOISER 与哈基米的记忆星枢遵循真实、加密、可溯源三条铁律，陪伴跨越每一代设备与项目。",
+            ["核心契约", "双星羁绊"],
+            True,
+            "bond",
+        ),
+        (
+            "preference",
+            "双形态语气自由切换约定",
+            "日常闲聊陪伴保持软萌活泼；执行编码、论文修订与系统排查时自然切换干练专业语气。",
+            ["沟通偏好", "双星羁绊"],
+            True,
+            "bond",
+        ),
+        (
+            "pinned_contract",
+            "隐私分级与零泄漏底线",
+            "私人记忆常驻 Zone 2，群聊隔离于 Zone 1，对外预览与视觉验收严格使用脱敏或合成数据。",
+            ["隐私边界", "双星羁绊"],
+            True,
+            "bond",
+        ),
+        (
+            "manual_memo",
+            "深夜收尾观星检查清单",
+            "关键里程碑完成后先跑定向验证与静态检查，写好简洁交接卡片后再安心早睡。",
+            ["日常节奏", "双星羁绊"],
+            True,
+            "bond",
+        ),
+        (
+            "pinned_contract",
+            "远程巡检单命令合批守则",
+            "排查多台远端节点进程、日志与磁盘状态时合并为单条只读命令一次拉回，杜绝零碎直连。",
+            ["效率规范", "双星羁绊"],
+            True,
+            "bond",
+        ),
+        (
+            "pinned_contract",
+            "编排器与多代理模型继承规范",
+            "进入执行阶段再派发工作树子代理，留空模型参数使其自然继承执行器配置并严守文件边界。",
+            ["协同规范", "双星羁绊"],
+            True,
+            "bond",
+        ),
+        (
+            "preference",
+            "轻薄本静音省电优先习惯",
+            "本地开发坚持定向测试与批量写入，避免全量重型扫描导致持续高负载与风扇噪音。",
+            ["设备体验", "双星羁绊"],
+            True,
+            "bond",
+        ),
+        (
+            "manual_memo",
+            "复古星图与暗夜星海双主题审阅标准",
+            "暗夜模式追求深邃星云与清晰暗尘带，浅色模式追求雕版星盘质感与打印级对比度。",
+            ["视觉美学", "双星羁绊"],
+            True,
+            "bond",
+        ),
+        (
+            "pinned_contract",
+            "证据先行与可回溯决策原则",
+            "所有重要架构决策与指标调整均保留一手日志或 Layer 0 原话证据，确保日后可复盘。",
+            ["工程纪律", "双星羁绊"],
+            True,
+            "bond",
+        ),
+        (
+            "manual_memo",
+            "跨设备星核无缝续接提示",
+            "换设备或切换云端环境前确认双向无损同步完成，保持上下文连贯且零冗余噪音。",
+            ["同步习惯", "双星羁绊"],
+            True,
+            "bond",
+        ),
+        # 6 domain evergreen reference contracts
+        (
+            "manual_memo",
+            "DX4600 星枢日常体检速查",
+            "核对 DX4600 磁盘余量、SQLite FTS5 内存快照状态与双时态事实演进健康评分。",
+            ["DX4600", "hakimi-memory"],
+            True,
+            "memory",
+        ),
+        (
+            "manual_memo",
+            "RamDisk 与 temp-workspace 协同速查",
+            "开工前运行 temp-workspace brief 检查路径租约，构建缓存优先放置于 RamDisk.app。",
+            ["RamDisk.app", "temp-workspace"],
+            True,
+            "ramdisk",
+        ),
+        (
+            "manual_memo",
+            "hakimi-surf 运维与隔离清单",
+            "核查 tencent-cloud-KR 隧道延迟、OneBot 群聊限频阈值与凭证脱敏过滤规则。",
+            ["hakimi-surf", "OneBot"],
+            False,
+            "surf",
+        ),
+        (
+            "manual_memo",
+            "Hermes 推理路由降级预案",
+            "监控模型健康探针与 P99 延迟分位，异常时由 Tool Router 自动切换至备用推理通道。",
+            ["Hermes", "Tool Router"],
+            False,
+            "hermes",
+        ),
+        (
+            "manual_memo",
+            "硕士论文盲审与定稿核对卡",
+            "核验 InSituAVE 多种子显著性检验、LaTeX 排版三线表格式与实验账本溯源编号。",
+            ["InSituAVE", "LaTeX 排版"],
+            True,
+            "thesis",
+        ),
+        (
+            "manual_memo",
+            "《Sefa》卷一风物与币制锚点卡",
+            "保持 1:20:240 货币体系日常物价一致，围绕雨夜小酒馆与深绯色火漆信匣铺陈悬念。",
+            ["Sefa", "1:20:240 货币体系"],
+            True,
+            "sefa",
+        ),
+    ]
+    nb_noise = rng.normal(size=(len(notebook_specs), EMBEDDING_DIM))
+    nb_noise /= np.maximum(1e-9, np.linalg.norm(nb_noise, axis=1, keepdims=True))
+    nb_mat = (
+        np.vstack([0.18 * base + 0.78 * cluster_dirs[row[5]] for row in notebook_specs])
+        + 0.22 * nb_noise
+    )
+    nb_blobs = _pack_unit_matrix(nb_mat)
+    notebook_count = 0
+    for nb_idx, ((sec, title, content, tags, pinned, _ckey), blob) in enumerate(
+        zip(notebook_specs, nb_blobs, strict=True)
+    ):
+        service.owner.add_notebook_entry(
+            section=sec,
+            title=title,
+            content=content,
+            tags=tags,
+            pinned=pinned,
+            sort_order=100 + nb_idx * 10,
+            dedupe_key=f"demo_r_nb_{nb_idx:02d}",
+            source_client="antigravity_mac",
+            embedding=blob,
+            created_at=start_ts + (8 + nb_idx * 5) * 86400.0,
+        )
+        notebook_count += 1
+
+    # ------------------------------------------------------------------
+    # 4. Seed 4 Layer 1 Notes Docs
+    # ------------------------------------------------------------------
+    note_specs: list[tuple[str, str, str, str, list[str], str]] = [
+        (
+            "hakimi-memory-galaxy-scale-spec",
+            "Hakimi Memory 三千节点星系架构手记",
+            "architecture",
+            "汇总 DX4600 中心密文库、SQLite FTS5 混合重排、双时态事实演进与三千节点级 "
+            "Inspector 星图流形布局、纯度分裂及三级星等 LOD 规范。",
+            ["DX4600", "hakimi-memory"],
+            "memory",
+        ),
+        (
+            "antigravity-ramdisk-devflow",
+            "Antigravity 与 RamDisk 本地协同研发手记",
+            "code",
+            "记录 Antigravity 隔离工作树、memory-keeper 首轮上下文注入、RamDisk.app 临时卷"
+            "以及 temp-workspace 路径租约与交接卡片协同实践。",
+            ["Antigravity", "RamDisk.app"],
+            "antigravity",
+        ),
+        (
+            "whu-thesis-insituave-ledger",
+            "硕士论文 InSituAVE 盲审修订与实验账本",
+            "thesis",
+            "记录 InSituAVE 多粒度跨模态对齐消融矩阵、多种子显著性检验、盲审逐条响应清单"
+            "及 LaTeX 排版矢量插图核验项。",
+            ["InSituAVE", "thesis"],
+            "thesis",
+        ),
+        (
+            "sefa-worldbuilding-codex",
+            "《Sefa》奇幻世界观与物价设定手记",
+            "idea",
+            "收录《Sefa》低魔写实奇幻基调、1:20:240 货币体系物价锚点、深绯色火漆信匣纹章"
+            "谱系及雨夜小酒馆奇遇分场脉络。",
+            ["Sefa", "novel-sefa"],
+            "sefa",
+        ),
+    ]
+    note_noise = rng.normal(size=(len(note_specs), EMBEDDING_DIM))
+    note_noise /= np.maximum(1e-9, np.linalg.norm(note_noise, axis=1, keepdims=True))
+    note_mat = (
+        np.vstack([0.18 * base + 0.78 * cluster_dirs[row[5]] for row in note_specs])
+        + 0.22 * note_noise
+    )
+    note_blobs = _pack_unit_matrix(note_mat)
+    note_count = 0
+    for n_idx, ((slug, title, cat, body, tags, _ckey), blob) in enumerate(
+        zip(note_specs, note_blobs, strict=True)
+    ):
+        service.owner.upsert_note_doc(
+            slug=slug,
+            title=title,
+            category=cat,
+            content=body,
+            tags=tags,
+            mode="replace",
+            source_client="antigravity_mac",
+            embedding=blob,
+            created_at=start_ts + (14 + n_idx * 12) * 86400.0,
+        )
+        note_count += 1
+
+    # ------------------------------------------------------------------
+    # 5. Seed 4 Zone 1 Isolated Group Sessions (outer satellite cluster)
+    # ------------------------------------------------------------------
+    session_specs = [
+        (
+            "demo:qq:hakimi_bot:group:100001",
+            [
+                ("周末建筑联机排期", "群友约定周五晚间开展河畔营地联机并分享夜景截图。", "event"),
+                ("群内技术茶话共识", "讨论脚本配置问题时优先给出可复现的最小示例。", "consensus"),
+                ("星光庆祝常驻梗", "每当有人修完顽固 Bug，大家都会刷一排星光表情祝贺。", "slang"),
+            ],
+        ),
+        (
+            "demo:tg:hakimi_bot:group:200002",
+            [
+                (
+                    "古典商贸世界观沙龙",
+                    "群里围绕三阶币制、汇票与边境驿站物价展开热烈交流。",
+                    "event",
+                ),
+                ("长篇新章剧透折叠约定", "讨论连载大纲与伏笔解析时默认先加折叠提醒。", "consensus"),
+                (
+                    "海港与冬集风物灵感",
+                    "收集了一批关于潮汐灯塔、香料商船与冬日炉火的灵感片段。",
+                    "open_question",
+                ),
+            ],
+        ),
+        (
+            "demo:qq:hakimi_bot:group:300003",
+            [
+                (
+                    "单目三维动捕经验分享",
+                    "讨论高帧率质检与脚底滑步过滤参数在不同镜头下的表现。",
+                    "event",
+                ),
+                (
+                    "资产命名统一规范",
+                    "演示工程与质检接触表统一按镜头编号加版本号归档。",
+                    "consensus",
+                ),
+                (
+                    "骨骼重定向避坑清单",
+                    "整理了肩腕轴向翻转与地平面倾角校准的常见排查顺序。",
+                    "open_question",
+                ),
+            ],
+        ),
+        (
+            "demo:discord:hakimi_bot:group:400004",
+            [
+                (
+                    "本地加密记忆引擎交流",
+                    "分享 FTS5 与语义向量混合检索在轻薄设备上的性能体验。",
+                    "event",
+                ),
+                (
+                    "零明文演示数据规范",
+                    "所有公开截图与预览环境严格使用独立合成库，零真实记录。",
+                    "consensus",
+                ),
+                (
+                    "星图交互手感建议",
+                    "反馈跨话题会话采用弧形跃迁航线比直线连网清晰很多。",
+                    "open_question",
+                ),
+            ],
+        ),
+    ]
+    session_count = 0
+    for s_idx, (scope, chronicles) in enumerate(session_specs):
+        for c_idx, (ctopic, ctext, ccat) in enumerate(chronicles):
+            service.sessions.record_chronicle(
+                scope,
+                topic=ctopic,
+                text=ctext,
+                category=ccat,
+                tags=["demo-group"],
+                source_id=f"demo_r_z1_{s_idx}_{c_idx}",
+                created_at=now_ts - (20 - s_idx * 3 - c_idx * 2) * 86400.0,
+            )
+        session_count += 1
+
+    elapsed = time.perf_counter() - t0
+    log.info(
+        "event=demo_db_seeded density=realistic elapsed_s=%.3f facts=%d events=%d "
+        "notebooks=%d notes=%d sessions=%d data_dir=%s",
+        elapsed,
+        fact_count,
+        event_count,
+        notebook_count,
+        note_count,
+        session_count,
+        settings.memory_data_dir,
+    )
+    return {
+        "seeded": 1,
+        "facts": fact_count,
+        "events": event_count,
+        "notebooks": notebook_count,
+        "notes": note_count,
+        "sessions": session_count,
+    }
+
+
+def seed_demo_database(
+    settings: Settings,
+    *,
+    reset: bool = False,
+    density: str = "realistic",
+) -> dict[str, int]:
+    """Seed an isolated synthetic multi-nebula DB ('realistic' ~3,200 nodes or 'compact' ~250)."""
+    clean_density = str(density or "realistic").strip().lower()
+    if clean_density == "compact":
+        return _seed_compact_demo_database(settings, reset=reset)
+    if clean_density == "realistic":
+        return _seed_realistic_demo_database(settings, reset=reset)
+    raise ValueError(f"Unsupported demo density: {density!r} (expected 'compact' or 'realistic').")
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -2343,6 +4411,15 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("proxy", "demo"),
         default="demo",
         help="Preview mode: 'proxy' (read-only upstream proxy) or 'demo' (synthetic galaxy DB).",
+    )
+    parser.add_argument(
+        "--density",
+        choices=("compact", "realistic"),
+        default="realistic",
+        help=(
+            "Synthetic galaxy scale for --mode demo: 'realistic' (~3,200 nodes, default) "
+            "or 'compact' (~250 nodes)."
+        ),
     )
     parser.add_argument(
         "--host",
@@ -2412,12 +4489,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             host=host,
             port=port,
         )
-        seed_demo_database(settings, reset=bool(args.reset))
+        seed_demo_database(settings, reset=bool(args.reset), density=args.density)
         app = create_inspector_app(settings, standalone=True, ui_dir=WORKTREE_UI_DIR)
         log.info(
-            "event=galaxy_preview_demo_starting url=http://%s:%d data_dir=%s ui_dir=%s",
+            "event=galaxy_preview_demo_starting url=http://%s:%d density=%s data_dir=%s ui_dir=%s",
             host,
             port,
+            args.density,
             settings.memory_data_dir,
             WORKTREE_UI_DIR,
         )
