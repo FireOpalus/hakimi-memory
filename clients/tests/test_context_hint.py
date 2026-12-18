@@ -22,6 +22,7 @@ CLIENTS_ROOT = Path(__file__).resolve().parents[1]
 if str(CLIENTS_ROOT) not in sys.path:
     sys.path.insert(0, str(CLIENTS_ROOT))
 
+from antigravity_cloud.cloud_boot import CloudMemoryClient  # noqa: E402
 from mac_cli import cli as mac_cli_main  # noqa: E402
 from mac_cli.client import HakimiMemoryClient  # noqa: E402
 from mac_cli.config import ClientConfig  # noqa: E402
@@ -82,6 +83,8 @@ class ContextHintOnlineAndRenderTests(unittest.TestCase):
         self.assertEqual(len(seen_queries), 2)
         self.assertNotIn("query", seen_queries[0])
         self.assertNotIn("query", seen_queries[1])
+        self.assertNotIn("query_embed_timeout_ms", seen_queries[0])
+        self.assertNotIn("query_embed_timeout_ms", seen_queries[1])
         payload_default = _decode_rendered(rendered_default)
         payload_blank = _decode_rendered(rendered_blank)
         self.assertNotIn("recalled_facts", payload_default)
@@ -154,6 +157,7 @@ class ContextHintOnlineAndRenderTests(unittest.TestCase):
         forwarded_q = seen_queries[0]["query"]
         self.assertTrue(forwarded_q.startswith("VGGT 相机运动 焦距 "))
         self.assertEqual(len(forwarded_q), 500)
+        self.assertEqual(seen_queries[0]["query_embed_timeout_ms"], 850)
 
         # Escaping invariant: zero raw '<' or '>' after safety header
         raw_body = rendered[len(CONTEXT_SAFETY_HEADER) :]
@@ -179,6 +183,123 @@ class ContextHintOnlineAndRenderTests(unittest.TestCase):
         self.assertTrue(ev["archive_only"])
         self.assertEqual([b["id"] for b in ev["before"]], ["mem_ev_1"])
         self.assertEqual([a["id"] for a in ev["after"]], ["mem_ev_3"])
+
+    def test_online_query_embed_timeout_budget_default_clamping_and_config(self) -> None:
+        seen_queries: list[dict[str, Any]] = []
+        route = SimpleNamespace(name="lan", tier=1)
+
+        def fake_request(method: str, path: str, **kwargs: Any) -> tuple[dict[str, Any], Any]:
+            seen_queries.append(dict(kwargs.get("query") or {}))
+            return {
+                "storage": "hakimi-memory",
+                "cursor": 11,
+                "notebook": "常青小本本",
+                "notebook_truncated": False,
+                "recent": [],
+                "total_active": 0,
+            }, route
+
+        with patch.object(self.client.router, "request_json", side_effect=fake_request):
+            # 1) Default 1.5s budget with hint -> full 850ms embed budget
+            _, meta_default = self.client.session_start_context(context_hint="hakimi-memory 预召回")
+            # 2) Tight 0.60s budget with hint -> clamped down to [100, 350]
+            _, meta_tight = self.client.session_start_context(
+                context_hint="hakimi-memory 预召回",
+                timeout_seconds=0.60,
+            )
+            # 3) Very tight 0.20s budget with hint -> hits 100ms floor
+            _, meta_floor = self.client.session_start_context(
+                context_hint="hakimi-memory 预召回",
+                timeout_seconds=0.20,
+            )
+
+        self.assertFalse(meta_default["offline"])
+        self.assertFalse(meta_tight["offline"])
+        self.assertFalse(meta_floor["offline"])
+        self.assertEqual(len(seen_queries), 3)
+        self.assertEqual(seen_queries[0]["query_embed_timeout_ms"], 850)
+        tight_val = seen_queries[1]["query_embed_timeout_ms"]
+        self.assertIsInstance(tight_val, int)
+        self.assertGreaterEqual(tight_val, 100)
+        self.assertLessEqual(tight_val, 350)
+        self.assertEqual(seen_queries[2]["query_embed_timeout_ms"], 100)
+
+        # Config parsing, safe dict, example JSON, and init-config template
+        self.assertEqual(self.cfg.query_embed_timeout_ms, 850)
+        self.assertEqual(self.cfg.to_safe_dict()["query_embed_timeout_ms"], 850)
+
+        cfg_file = self.tmp_path / "custom_config.json"
+        cfg_file.write_text(
+            json.dumps({"mode": "unified", "query_embed_timeout_ms": 600}),
+            encoding="utf-8",
+        )
+        loaded_cfg = ClientConfig.load(cfg_file, env={})
+        self.assertEqual(loaded_cfg.query_embed_timeout_ms, 600)
+        self.assertEqual(loaded_cfg.to_safe_dict()["query_embed_timeout_ms"], 600)
+
+        cfg_bounds = self.tmp_path / "bounds_config.json"
+        cfg_bounds.write_text(
+            json.dumps({"mode": "unified", "query_embed_timeout_ms": 99999}),
+            encoding="utf-8",
+        )
+        self.assertEqual(ClientConfig.load(cfg_bounds, env={}).query_embed_timeout_ms, 5000)
+
+        cfg_low = self.tmp_path / "low_config.json"
+        cfg_low.write_text(
+            json.dumps({"mode": "unified", "query_embed_timeout_ms": 10}),
+            encoding="utf-8",
+        )
+        self.assertEqual(ClientConfig.load(cfg_low, env={}).query_embed_timeout_ms, 50)
+
+        example_cfg = json.loads(
+            (CLIENTS_ROOT / "mac_cli" / "config.example.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(example_cfg["query_embed_timeout_ms"], 850)
+
+        init_target = self.tmp_path / "init_cfg.json"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = mac_cli_main.main(["--config", str(init_target), "init-config"])
+        self.assertEqual(rc, 0)
+        init_payload = json.loads(init_target.read_text(encoding="utf-8"))
+        self.assertEqual(init_payload["query_embed_timeout_ms"], 850)
+
+    def test_cloud_boot_query_embed_timeout_omits_when_empty_and_clamps_budget(self) -> None:
+        cloud = CloudMemoryClient(
+            base_url="http://127.0.0.1:9",
+            token="tok-test",
+            cache_dir=self.tmp_path / "cloud_cache",
+        )
+        seen_queries: list[dict[str, Any]] = []
+
+        def fake_cloud_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+            self.assertEqual(method, "GET")
+            self.assertEqual(path, "/v1/session-context")
+            seen_queries.append(dict(kwargs.get("query") or {}))
+            return {
+                "storage": "hakimi-memory",
+                "cursor": 5,
+                "notebook": "云端小本本",
+                "recent": [],
+                "total_active": 0,
+            }
+
+        with patch.object(cloud, "_request", side_effect=fake_cloud_request):
+            cloud.cloud_boot(context_hint="", timeout_s=1.5, flush_first=False)
+            cloud.cloud_boot(context_hint="   \t\n ", timeout_s=1.5, flush_first=False)
+            cloud.cloud_boot(context_hint="hakimi-memory 预召回", timeout_s=1.5, flush_first=False)
+            cloud.cloud_boot(context_hint="hakimi-memory 预召回", timeout_s=0.60, flush_first=False)
+
+        self.assertEqual(len(seen_queries), 4)
+        self.assertNotIn("query", seen_queries[0])
+        self.assertNotIn("query_embed_timeout_ms", seen_queries[0])
+        self.assertNotIn("query", seen_queries[1])
+        self.assertNotIn("query_embed_timeout_ms", seen_queries[1])
+        self.assertEqual(seen_queries[2]["query_embed_timeout_ms"], 850)
+        cloud_tight = seen_queries[3]["query_embed_timeout_ms"]
+        self.assertIsInstance(cloud_tight, int)
+        self.assertGreaterEqual(cloud_tight, 100)
+        self.assertLessEqual(cloud_tight, 350)
 
     def test_render_session_context_budget_trims_neighbors_then_excess_events(self) -> None:
         base_data: dict[str, Any] = {

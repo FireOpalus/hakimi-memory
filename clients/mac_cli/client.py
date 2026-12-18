@@ -458,13 +458,22 @@ class HakimiMemoryClient:
                 }
                 if self.config.compact_history:
                     query_params["recent_archive_state"] = "all"
+                rem_s = max(0.05, deadline - time.monotonic())
                 if clean_hint:
                     query_params["query"] = clean_hint
+                    embed_budget_ms = max(
+                        100,
+                        min(
+                            int(self.config.query_embed_timeout_ms),
+                            int((rem_s - 0.35) * 1000),
+                        ),
+                    )
+                    query_params["query_embed_timeout_ms"] = embed_budget_ms
                 data, route = self.router.request_json(
                     "GET",
                     "/v1/session-context",
                     query=query_params,
-                    timeout_s=max(0.05, deadline - time.monotonic()),
+                    timeout_s=rem_s,
                     deadline=deadline,
                 )
                 result_box["data"] = data

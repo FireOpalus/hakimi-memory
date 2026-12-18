@@ -13,6 +13,7 @@
   "route_cache_ttl_seconds": 60,
   "offline_cache_ttl_seconds": 15,
   "session_start_timeout_seconds": 1.5,
+  "query_embed_timeout_ms": 850,
   "request_timeout_seconds": 4.0,
   "hot_cache_sync_interval_seconds": 300,
   "max_context_chars": 32000,
