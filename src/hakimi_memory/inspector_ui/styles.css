@@ -3625,6 +3625,27 @@ code, pre, .mono {
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes tierStatusPulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.56;
+  }
+}
+
+.is-loading-tier {
+  color: var(--pending-text);
+  animation: tierStatusPulse 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .is-loading-tier {
+    animation: none !important;
+    opacity: 1;
+  }
+}
+
 .hud-scale-row {
   display: flex;
   align-items: center;
