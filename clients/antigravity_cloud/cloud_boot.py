@@ -864,6 +864,10 @@ class CloudMemoryClient:
                 }
                 if clean_hint:
                     req_query["query"] = clean_hint
+                    req_query["query_embed_timeout_ms"] = max(
+                        100,
+                        min(850, int((rem - 0.35) * 1000)),
+                    )
                 data = self._request(
                     "GET",
                     "/v1/session-context",

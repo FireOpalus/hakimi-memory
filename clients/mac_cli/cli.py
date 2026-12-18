@@ -264,6 +264,7 @@ def _cmd_init_config(args: argparse.Namespace) -> dict:
         "https_probe_timeout_ms": 2000,
         "route_cache_ttl_seconds": 300,
         "session_start_timeout_seconds": 1.5,
+        "query_embed_timeout_ms": 850,
         "max_context_chars": 32000,
         "max_notebook_chars": 6000,
         "inject_recent": 20,

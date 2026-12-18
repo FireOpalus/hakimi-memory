@@ -252,6 +252,7 @@ class ClientConfig:
     route_cache_ttl_seconds: float = 60.0
     offline_cache_ttl_seconds: float = 15.0
     session_start_timeout_seconds: float = 1.5
+    query_embed_timeout_ms: int = 850
     request_timeout_seconds: float = 4.0
     hot_cache_sync_interval_seconds: float = 300.0
     max_context_chars: int = 32000
@@ -312,6 +313,7 @@ class ClientConfig:
             "https_probe_timeout_ms": self.https_probe_timeout_ms,
             "route_cache_ttl_seconds": self.route_cache_ttl_seconds,
             "session_start_timeout_seconds": self.session_start_timeout_seconds,
+            "query_embed_timeout_ms": self.query_embed_timeout_ms,
             "request_timeout_seconds": self.request_timeout_seconds,
             "max_context_chars": self.max_context_chars,
             "max_notebook_chars": self.max_notebook_chars,
@@ -455,6 +457,8 @@ class ClientConfig:
             except ValueError:
                 pass
 
+        query_embed_timeout_ms = _as_int(data.get("query_embed_timeout_ms"), 850, 50, 5000)
+
         ignored = data.get("ignore_exact_user_messages")
         ignore_list = (
             [str(x) for x in ignored if isinstance(x, str)]
@@ -493,6 +497,7 @@ class ClientConfig:
                 data.get("offline_cache_ttl_seconds"), 15.0, 1.0, 600.0
             ),
             session_start_timeout_seconds=session_timeout,
+            query_embed_timeout_ms=query_embed_timeout_ms,
             request_timeout_seconds=_as_float(data.get("request_timeout_seconds"), 4.0, 0.2, 30.0),
             hot_cache_sync_interval_seconds=_as_float(
                 data.get("hot_cache_sync_interval_seconds"), 300.0, 10.0, 86400.0
