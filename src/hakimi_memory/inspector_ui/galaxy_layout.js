@@ -1099,24 +1099,255 @@ function seriateTopicsCircular(nebulae, affinity) {
   return order;
 }
 
+/* ---------- Curved Spiral-Arm Spine Geometry & Capsule Clearance ---------- */
+
+function buildNebulaSpineGeom(cx, cy, estRadius, key, hasSpur) {
+  const seedKey = String(key ?? "t0");
+  const seedA = hashString(`${seedKey}:len`);
+  const seedB = hashString(`${seedKey}:wid`);
+  const seedC = hashString(`${seedKey}:bend`);
+  const seedP = hashString(`${seedKey}:pitch`);
+  const seedJ = hashString(`${seedKey}:jit`);
+
+  const spineHalfLen = clamp(estRadius * (1.24 + 0.32 * seedA), 180, 460);
+  const aspectTarget = 2.15 + 0.65 * seedB; // [2.15, 2.80]
+  const crossWidth = clamp(spineHalfLen / aspectTarget, 78, 185);
+  const bend = (0.16 + 0.16 * seedC) * spineHalfLen;
+
+  const radialAng = Math.atan2(cy || 0, cx || 1);
+  const pitch = 0.22 + 0.24 * seedP; // [0.22, 0.46]
+  const inclJitter = (seedJ - 0.5) * 0.52; // [-0.26, +0.26]
+  const rot = radialAng + Math.PI * 0.5 - pitch + inclJitter;
+
+  const tx = Math.cos(rot);
+  const ty = Math.sin(rot);
+  let nx = -ty;
+  let ny = tx;
+  // Orient normal inward toward (0, 0) so the curved spine arches concavely around the binary core
+  if (nx * -cx + ny * -cy < 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+
+  const twoThirdsBend = (2 / 3) * bend;
+  const fourThirdsBend = (4 / 3) * bend;
+  const p0 = [cx - spineHalfLen * tx + twoThirdsBend * nx, cy - spineHalfLen * ty + twoThirdsBend * ny];
+  const p1 = [cx - fourThirdsBend * nx, cy - fourThirdsBend * ny];
+  const p2 = [cx + spineHalfLen * tx + twoThirdsBend * nx, cy + spineHalfLen * ty + twoThirdsBend * ny];
+
+  const geom = {
+    cx,
+    cy,
+    rot,
+    spineHalfLen,
+    crossWidth,
+    bend,
+    tx,
+    ty,
+    nx,
+    ny,
+    p0,
+    p1,
+    p2,
+    spur: null,
+  };
+
+  if (hasSpur) {
+    const dirSign = hashString(`${seedKey}:sdir`) < 0.5 ? -1 : 1;
+    const sRoot = dirSign * (0.14 + 0.28 * hashString(`${seedKey}:sroot`));
+    const rootPt = evalSpinePoint(geom, sRoot);
+    const forkAngle = 0.44 + 0.30 * hashString(`${seedKey}:sang`);
+    // Branch outward away from (0, 0) along -rootPt.n so spurs break bilateral symmetry without dipping toward core
+    const cosF = Math.cos(forkAngle);
+    const sinF = Math.sin(forkAngle);
+    const baseTx = rootPt.tx * dirSign;
+    const baseTy = rootPt.ty * dirSign;
+    const stx = baseTx * cosF - rootPt.nx * sinF;
+    const sty = baseTy * cosF - rootPt.ny * sinF;
+    const sNorm = Math.hypot(stx, sty) || 1;
+    const utx = stx / sNorm;
+    const uty = sty / sNorm;
+    let snx = -uty;
+    let sny = utx;
+    if (snx * nx + sny * ny < 0) {
+      snx = -snx;
+      sny = -sny;
+    }
+    const spurLen = spineHalfLen * (0.44 + 0.20 * hashString(`${seedKey}:slen`));
+    const spurWidth = crossWidth * 0.62;
+    const spurBend = 0.14 * spurLen;
+    const sp0 = [rootPt.x, rootPt.y];
+    const sp1 = [
+      rootPt.x + utx * spurLen * 0.52 - snx * spurBend,
+      rootPt.y + uty * spurLen * 0.52 - sny * spurBend,
+    ];
+    const sp2 = [
+      rootPt.x + utx * spurLen + snx * spurBend * 0.35,
+      rootPt.y + uty * spurLen + sny * spurBend * 0.35,
+    ];
+    geom.spur = {
+      sRoot,
+      len: spurLen,
+      width: spurWidth,
+      rot: Math.atan2(uty, utx),
+      tx: utx,
+      ty: uty,
+      nx: snx,
+      ny: sny,
+      p0: sp0,
+      p1: sp1,
+      p2: sp2,
+    };
+  }
+
+  return geom;
+}
+
+function evalSpinePoint(geom, s) {
+  const absS = Math.abs(s);
+  let quad;
+  let dQuad;
+  if (absS <= 1) {
+    quad = s * s - 1 / 3;
+    dQuad = 2 * s;
+  } else {
+    // C1-continuous damped curvature extension along galactic differential rotation for tidal stream tails
+    const ex = absS - 1;
+    const denom = 1 + 1.15 * ex;
+    quad = 2 / 3 + (2 * ex) / denom;
+    dQuad = (s < 0 ? -1 : 1) * (2 / (denom * denom));
+  }
+
+  const x = geom.cx + geom.spineHalfLen * s * geom.tx + geom.bend * quad * geom.nx;
+  const y = geom.cy + geom.spineHalfLen * s * geom.ty + geom.bend * quad * geom.ny;
+
+  const dtx = geom.spineHalfLen * geom.tx + geom.bend * dQuad * geom.nx;
+  const dty = geom.spineHalfLen * geom.ty + geom.bend * dQuad * geom.ny;
+  const tLen = Math.hypot(dtx, dty) || 1;
+  const tx = dtx / tLen;
+  const ty = dty / tLen;
+  let nx = -ty;
+  let ny = tx;
+  if (nx * geom.nx + ny * geom.ny < 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+
+  let width;
+  if (absS <= 0.84) {
+    width = geom.crossWidth * (1 - 0.48 * s * s);
+  } else if (absS <= 1.0) {
+    const baseW = geom.crossWidth * (1 - 0.48 * s * s);
+    const tailFrac = (absS - 0.84) / 0.16;
+    const tailW = geom.crossWidth * (0.48 - 0.10 * tailFrac);
+    width = baseW * (1 - 0.35 * tailFrac) + tailW * (0.35 * tailFrac);
+  } else {
+    const tailFrac = clamp((absS - 0.84) / 0.61, 0, 1);
+    width = geom.crossWidth * (0.48 - 0.26 * tailFrac); // tapers smoothly into [0.22..0.48] * crossWidth
+  }
+
+  return { x, y, tx, ty, nx, ny, width };
+}
+
+function evalSpurPoint(spur, u) {
+  const uc = clamp(u, 0, 1.25);
+  const om = 1 - uc;
+  const x = om * om * spur.p0[0] + 2 * om * uc * spur.p1[0] + uc * uc * spur.p2[0];
+  const y = om * om * spur.p0[1] + 2 * om * uc * spur.p1[1] + uc * uc * spur.p2[1];
+  const dtx = 2 * om * (spur.p1[0] - spur.p0[0]) + 2 * uc * (spur.p2[0] - spur.p1[0]);
+  const dty = 2 * om * (spur.p1[1] - spur.p0[1]) + 2 * uc * (spur.p2[1] - spur.p1[1]);
+  const tLen = Math.hypot(dtx, dty) || 1;
+  const tx = dtx / tLen;
+  const ty = dty / tLen;
+  let nx = -ty;
+  let ny = tx;
+  if (nx * spur.nx + ny * spur.ny < 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+  const width = spur.width * (1 - 0.42 * Math.min(1, uc * uc));
+  return { x, y, tx, ty, nx, ny, width };
+}
+
+function projectOntoSpine(geom, x, y) {
+  const dx = x - geom.cx;
+  const dy = y - geom.cy;
+  const u = dx * geom.tx + dy * geom.ty;
+  let s = u / Math.max(1, geom.spineHalfLen);
+  const sClamped = clamp(s, -1.55, 1.55);
+  let pt = evalSpinePoint(geom, sClamped);
+  const ex0 = x - pt.x;
+  const ey0 = y - pt.y;
+  const dAlong0 = ex0 * pt.tx + ey0 * pt.ty;
+  const speed = Math.hypot(geom.spineHalfLen, geom.bend * 2 * clamp(sClamped, -1.1, 1.1));
+  if (speed > 1e-4) {
+    s = sClamped + dAlong0 / speed;
+    pt = evalSpinePoint(geom, clamp(s, -1.65, 1.65));
+  }
+  const ex = x - pt.x;
+  const ey = y - pt.y;
+  const dPerp = ex * pt.nx + ey * pt.ny;
+  return {
+    s,
+    dPerp,
+    x: pt.x,
+    y: pt.y,
+    px: pt.x,
+    py: pt.y,
+    tx: pt.tx,
+    ty: pt.ty,
+    nx: pt.nx,
+    ny: pt.ny,
+    width: pt.width,
+  };
+}
+
+function projectOntoSpur(spur, x, y) {
+  const dx = x - spur.p0[0];
+  const dy = y - spur.p0[1];
+  const u = (dx * spur.tx + dy * spur.ty) / Math.max(1, spur.len);
+  const pt = evalSpurPoint(spur, clamp(u, 0, 1.2));
+  const ex = x - pt.x;
+  const ey = y - pt.y;
+  const dPerp = ex * pt.nx + ey * pt.ny;
+  return { u, dPerp, x: pt.x, y: pt.y, px: pt.x, py: pt.y, tx: pt.tx, ty: pt.ty, nx: pt.nx, ny: pt.ny, width: pt.width };
+}
+
+const SPINE_CAPSULE_S = [-0.92, -0.46, 0, 0.46, 0.92];
+
+function sampleSpineCapsules(geom) {
+  const out = new Array(SPINE_CAPSULE_S.length);
+  for (let k = 0; k < SPINE_CAPSULE_S.length; k += 1) {
+    const s = SPINE_CAPSULE_S[k];
+    const pt = evalSpinePoint(geom, s);
+    out[k] = { x: pt.x, y: pt.y, r: geom.crossWidth * (1 - 0.34 * s * s) };
+  }
+  return out;
+}
+
 function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAngle, minNebulaR = 500, coreScale = 1.0) {
   const m = nebulae.length;
   if (m === 0) return;
 
-  // Estimate nebula core radius primarily from sun/planet members (not letting 2,000+ moons bloat estRadii)
-  const estRadii = nebulae.map((g) => {
+  // Drive estRadii primarily from coreCount (entity, fact, notebook, note, episode) so Tier-1 (core-only)
+  // and Tier-2 (full with moons) place nebula centers consistently without jumping!
+  const memberStats = nebulae.map((g) => {
     let coreCount = 0;
     let moonCount = 0;
     for (const n of g.members) {
       if (n.kind === "event" || n.kind === "conversation") moonCount += 1;
       else coreCount += 1;
     }
-    const effSize = Math.max(1, coreCount + moonCount * 0.12);
-    return clamp(140 + Math.sqrt(effSize) * 26, 155, 355);
+    const effCore = coreCount > 0 ? coreCount : Math.max(1, moonCount * 0.25);
+    const hasSpur = coreCount >= 8 || g.members.length >= 16;
+    return { coreCount, moonCount, effCore, hasSpur };
   });
 
-  const dustLane = Math.round(185 * coreScale);
-  const affinityPad = Math.round(70 * coreScale);
+  const estRadii = memberStats.map(({ effCore }) => clamp(142 + Math.sqrt(effCore) * 26, 155, 340));
+
+  const dustLane = Math.round(175 * coreScale);
+  const affinityPad = Math.round(68 * coreScale);
+  const minTipR = Math.max(Math.round(380 * coreScale), minNebulaR - Math.round(95 * coreScale));
 
   const hasTopicCoords =
     Boolean(topicMap) &&
@@ -1152,56 +1383,13 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
       targetPos[i].x = nebulae[i].x;
       targetPos[i].y = nebulae[i].y;
     }
-
-    // Deterministic repulsion relaxation preserving relative semantic proximity & generous dark dust lanes
-    for (let iter = 0; iter < 95; iter += 1) {
-      const dxArr = new Float64Array(m);
-      const dyArr = new Float64Array(m);
-      for (let i = 0; i < m; i += 1) {
-        for (let j = i + 1; j < m; j += 1) {
-          let dx = nebulae[j].x - nebulae[i].x;
-          let dy = nebulae[j].y - nebulae[i].y;
-          let dist = Math.hypot(dx, dy);
-          const minDist = estRadii[i] + estRadii[j] + dustLane;
-          if (dist < minDist) {
-            if (dist < 1e-4) {
-              const ang = (i * 1.6180339 + j * 0.731) * TAU;
-              dx = Math.cos(ang);
-              dy = Math.sin(ang);
-              dist = 1;
-            }
-            const push = ((minDist - dist) * 0.44) / dist;
-            dxArr[i] -= dx * push;
-            dyArr[i] -= dy * push;
-            dxArr[j] += dx * push;
-            dyArr[j] += dy * push;
-          }
-        }
-      }
-
-      // Mild semantic loyalty during early iterations so topology never flips
-      const loyalty = iter < 50 ? 0.045 * (1 - iter / 50) : 0;
-      for (let i = 0; i < m; i += 1) {
-        nebulae[i].x += dxArr[i] + (targetPos[i].x - nebulae[i].x) * loyalty;
-        nebulae[i].y += dyArr[i] + (targetPos[i].y - nebulae[i].y) * loyalty;
-        const [px, py] = pushOutsideRadius(
-          nebulae[i].x,
-          nebulae[i].y,
-          minNebulaR,
-          baseAngle + (i * TAU) / Math.max(1, m)
-        );
-        nebulae[i].x = px;
-        nebulae[i].y = py;
-      }
-    }
   } else {
     // Live DX4600 v1 topic_map or fallback communities: circular seriation + organic multi-depth spiral arms
     const order = seriateTopicsCircular(nebulae, affinityNorm);
-    const sizes = nebulae.map((g) => g.members.length);
+    const sizes = memberStats.map((s) => s.effCore);
     const minSize = Math.min(...sizes);
     const maxSize = Math.max(...sizes);
 
-    // Allocate angular wedge proportional to estimated radius so larger nebulae breathe
     const wedges = order.map((idx) => estRadii[idx] + Math.round(75 * coreScale));
     const totalWedge = wedges.reduce((s, w) => s + w, 0) || 1;
     let cursor = baseAngle + 0.35;
@@ -1222,73 +1410,497 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
       targetPos[idx].x = nebulae[idx].x;
       targetPos[idx].y = nebulae[idx].y;
     }
+  }
 
-    // Affinity-guided attraction + strict dark-dust-lane separation
-    for (let iter = 0; iter < 95; iter += 1) {
-      const dxArr = new Float64Array(m);
-      const dyArr = new Float64Array(m);
+  // Build curved spines and run multi-point spine capsule clearance relaxation
+  const geoms = new Array(m);
+  const capsules = new Array(m);
+  const refreshGeoms = () => {
+    for (let i = 0; i < m; i += 1) {
+      geoms[i] = buildNebulaSpineGeom(
+        nebulae[i].x,
+        nebulae[i].y,
+        estRadii[i],
+        nebulae[i].key,
+        memberStats[i].hasSpur
+      );
+      capsules[i] = sampleSpineCapsules(geoms[i]);
+    }
+  };
+  refreshGeoms();
 
-      for (let i = 0; i < m; i += 1) {
-        for (let j = i + 1; j < m; j += 1) {
-          let dx = nebulae[j].x - nebulae[i].x;
-          let dy = nebulae[j].y - nebulae[i].y;
-          let dist = Math.hypot(dx, dy);
-          const minDist = estRadii[i] + estRadii[j] + dustLane;
-          const aff = affinityNorm[i][j];
+  for (let iter = 0; iter < 95; iter += 1) {
+    if (iter > 0 && iter % 4 === 0) refreshGeoms();
+    const dxArr = new Float64Array(m);
+    const dyArr = new Float64Array(m);
 
-          if (dist < minDist) {
-            if (dist < 1e-4) {
-              const ang = (i * 1.6180339 + j * 0.731) * TAU;
-              dx = Math.cos(ang);
-              dy = Math.sin(ang);
-              dist = 1;
+    for (let i = 0; i < m; i += 1) {
+      const capsI = capsules[i];
+      const gi = geoms[i];
+      for (let j = i + 1; j < m; j += 1) {
+        const capsJ = capsules[j];
+        const gj = geoms[j];
+
+        // Find maximum spine-to-spine capsule overlap (curved segment clearance)
+        let worstPen = 0;
+        let pushUx = 0;
+        let pushUy = 0;
+        let minSurfGap = Infinity;
+
+        for (let a = 0; a < capsI.length; a += 1) {
+          const ca = capsI[a];
+          for (let b = 0; b < capsJ.length; b += 1) {
+            const cb = capsJ[b];
+            let dx = cb.x - ca.x;
+            let dy = cb.y - ca.y;
+            let d = Math.hypot(dx, dy);
+            const req = ca.r + cb.r + dustLane;
+            const gap = d - (ca.r + cb.r);
+            if (gap < minSurfGap) minSurfGap = gap;
+            const pen = req - d;
+            if (pen > worstPen) {
+              worstPen = pen;
+              if (d < 1e-4) {
+                const ang = (i * 1.6180339 + j * 0.731 + a * 0.37) * TAU;
+                pushUx = Math.cos(ang);
+                pushUy = Math.sin(ang);
+              } else {
+                pushUx = dx / d;
+                pushUy = dy / d;
+              }
             }
-            const push = ((minDist - dist) * 0.45) / dist;
-            dxArr[i] -= dx * push;
-            dyArr[i] -= dy * push;
-            dxArr[j] += dx * push;
-            dyArr[j] += dy * push;
-          } else if (iter < 60 && aff > 0.05) {
-            const desired = minDist + affinityPad;
-            if (dist > desired) {
-              const pull = ((dist - desired) * 0.085 * aff) / dist;
-              dxArr[i] += dx * pull;
-              dyArr[i] += dy * pull;
-              dxArr[j] -= dx * pull;
-              dyArr[j] -= dy * pull;
+          }
+        }
+
+        if (worstPen > 0) {
+          const push = worstPen * 0.42;
+          dxArr[i] -= pushUx * push;
+          dyArr[i] -= pushUy * push;
+          dxArr[j] += pushUx * push;
+          dyArr[j] += pushUy * push;
+        } else if (!hasTopicCoords) {
+          const aff = affinityNorm[i][j];
+          let cdx = nebulae[j].x - nebulae[i].x;
+          let cdy = nebulae[j].y - nebulae[i].y;
+          const cdist = Math.hypot(cdx, cdy) || 1;
+          const refSpan = gi.crossWidth + gj.crossWidth + dustLane;
+          if (iter < 60 && aff > 0.05) {
+            const desiredGap = dustLane + affinityPad;
+            if (minSurfGap > desiredGap) {
+              const pull = ((minSurfGap - desiredGap) * 0.085 * aff) / cdist;
+              dxArr[i] += cdx * pull;
+              dyArr[i] += cdy * pull;
+              dxArr[j] -= cdx * pull;
+              dyArr[j] -= cdy * pull;
             }
           } else if (iter < 55 && aff <= 0.02) {
-            const orthoFloor = minDist * 1.32;
-            if (dist < orthoFloor) {
-              const push = ((orthoFloor - dist) * 0.14) / Math.max(1, dist);
-              dxArr[i] -= dx * push;
-              dyArr[i] -= dy * push;
-              dxArr[j] += dx * push;
-              dyArr[j] += dy * push;
+            const orthoFloor = refSpan * 1.48;
+            if (cdist < orthoFloor) {
+              const push = ((orthoFloor - cdist) * 0.14) / cdist;
+              dxArr[i] -= cdx * push;
+              dyArr[i] -= cdy * push;
+              dxArr[j] += cdx * push;
+              dyArr[j] += cdy * push;
             }
           }
         }
       }
+    }
 
-      for (let i = 0; i < m; i += 1) {
-        nebulae[i].x += dxArr[i];
-        nebulae[i].y += dyArr[i];
-        const [px, py] = pushOutsideRadius(
-          nebulae[i].x,
-          nebulae[i].y,
-          minNebulaR,
-          baseAngle + (i * TAU) / Math.max(1, m)
-        );
-        nebulae[i].x = px;
-        nebulae[i].y = py;
+    const loyalty = hasTopicCoords && iter < 50 ? 0.045 * (1 - iter / 50) : 0;
+    for (let i = 0; i < m; i += 1) {
+      nebulae[i].x += dxArr[i] + (targetPos[i].x - nebulae[i].x) * loyalty;
+      nebulae[i].y += dyArr[i] + (targetPos[i].y - nebulae[i].y) * loyalty;
+
+      const [px, py] = pushOutsideRadius(
+        nebulae[i].x,
+        nebulae[i].y,
+        minNebulaR,
+        baseAngle + (i * TAU) / Math.max(1, m)
+      );
+      nebulae[i].x = px;
+      nebulae[i].y = py;
+
+      // Also push outward if either curved spine tip dips inside minTipR
+      const capsI = capsules[i];
+      const dCx = nebulae[i].x - geoms[i].cx;
+      const dCy = nebulae[i].y - geoms[i].cy;
+      let maxInwardTipPen = 0;
+      for (let k = 0; k < capsI.length; k += 1) {
+        const tipR = Math.hypot(capsI[k].x + dCx, capsI[k].y + dCy);
+        if (tipR < minTipR && minTipR - tipR > maxInwardTipPen) {
+          maxInwardTipPen = minTipR - tipR;
+        }
+      }
+      if (maxInwardTipPen > 0) {
+        const curR = Math.hypot(nebulae[i].x, nebulae[i].y) || 1;
+        const scale = (curR + maxInwardTipPen * 0.65) / curR;
+        nebulae[i].x *= scale;
+        nebulae[i].y *= scale;
       }
     }
   }
 
+  refreshGeoms();
   for (let i = 0; i < m; i += 1) {
-    nebulae[i].rx = estRadii[i];
-    nebulae[i].ry = estRadii[i];
+    const g = geoms[i];
+    nebulae[i]._geom = g;
+    nebulae[i].rot = g.rot;
+    nebulae[i].spineLen = Math.round(g.spineHalfLen * 2);
+    nebulae[i].crossWidth = Math.round(g.crossWidth);
+    nebulae[i].spine = { p0: g.p0, p1: g.p1, p2: g.p2 };
+    nebulae[i].spur = g.spur
+      ? { p0: g.spur.p0, p1: g.spur.p1, p2: g.spur.p2, width: Math.round(g.spur.width), rot: g.spur.rot }
+      : null;
+    nebulae[i].rx = Math.round(g.spineHalfLen);
+    nebulae[i].ry = Math.round(g.crossWidth);
   }
+}
+
+/**
+ * Smooth spine-local Math.tanh halo damping (replaces circular clampToNebula):
+ * zero sharp circular rim, naturally following the curved spiral-arm spine, tapering width w(s), and optional fork spur.
+ */
+function softDampToSpine(x, y, neb, allowTail = false) {
+  const geom = neb?._geom;
+  if (!geom) return [x, y];
+
+  const proj = projectOntoSpine(geom, x, y);
+  if (geom.spur) {
+    const sp = projectOntoSpur(geom.spur, x, y);
+    if (Math.abs(sp.dPerp) < Math.abs(proj.dPerp) && sp.u >= -0.04 && sp.u <= 1.28) {
+      let u = sp.u;
+      if (u > 1.02) {
+        u = 1.02 + 0.16 * Math.tanh((u - 1.02) / 0.35);
+      }
+      const pt = evalSpurPoint(geom.spur, Math.max(0, u));
+      const softW = pt.width * 0.92;
+      const hardW = pt.width * 1.42;
+      let dPerp = sp.dPerp;
+      if (Math.abs(dPerp) > softW) {
+        dPerp = Math.sign(dPerp) * (softW + (hardW - softW) * Math.tanh((Math.abs(dPerp) - softW) / Math.max(20, pt.width * 0.6)));
+      }
+      return [pt.x + pt.nx * dPerp, pt.y + pt.ny * dPerp];
+    }
+  }
+
+  const softS = allowTail ? 1.42 : 1.02;
+  const hardS = allowTail ? 1.47 : 1.18;
+  let s = proj.s;
+  let pt = proj;
+  let sChanged = false;
+  if (Math.abs(s) > softS) {
+    s = Math.sign(s) * (softS + (hardS - softS) * Math.tanh((Math.abs(s) - softS) / 0.42));
+    pt = evalSpinePoint(geom, s);
+    sChanged = true;
+  }
+
+  const wLocal = pt.width;
+  const softW = wLocal * 0.92;
+  const hardW = wLocal * 1.42;
+  let dPerp = proj.dPerp;
+  if (Math.abs(dPerp) > softW) {
+    dPerp = Math.sign(dPerp) * (softW + (hardW - softW) * Math.tanh((Math.abs(dPerp) - softW) / Math.max(22, wLocal * 0.62)));
+    return [pt.x + pt.nx * dPerp, pt.y + pt.ny * dPerp];
+  }
+  if (sChanged) {
+    return [pt.x + pt.nx * dPerp, pt.y + pt.ny * dPerp];
+  }
+  return [x, y];
+}
+
+/**
+ * Deterministic curved tidal stream tail placement beyond the spine tips
+ * (`s in [-1.42, -0.84]` and `[+0.84, +1.45]`) with narrowing cross-width (`0.22..0.48 * crossWidth`).
+ */
+function sampleTidalTailPoint(neb, id, minR) {
+  const geom = neb?._geom;
+  if (!geom) return pushOutsideRadius(neb.x, neb.y, minR, Math.atan2(neb.y || 1, neb.x || 1));
+
+  const side = hashString(`${id}:tside`) < 0.5 ? -1 : 1;
+  const uTail = hashString(`${id}:tu`);
+  const s =
+    side > 0
+      ? 0.84 + (1.45 - 0.84) * Math.pow(uTail, 1.35)
+      : -(0.84 + (1.42 - 0.84) * Math.pow(uTail, 1.35));
+
+  const pt = evalSpinePoint(geom, s);
+  const tailFrac = clamp((Math.abs(s) - 0.84) / 0.61, 0, 1);
+  const tailWidth = geom.crossWidth * (0.48 - 0.26 * tailFrac);
+  const uCross = hashString(`${id}:tc`);
+  const crossSign = hashString(`${id}:tcs`) < 0.5 ? -1 : 1;
+  const crossOff = crossSign * tailWidth * Math.pow(uCross, 1.65);
+
+  const tx = pt.x + pt.nx * crossOff;
+  const ty = pt.y + pt.ny * crossOff;
+  return pushOutsideRadius(tx, ty, minR, Math.atan2(neb.y || 1, neb.x || 1));
+}
+
+/**
+ * Pleiades core-dense / edge-feathered power-law sampler (`r = maxSpread * Math.pow(u, 1.95)`)
+ * anchored to local sun knots & curved spine coordinates with tapering width `w(s) = crossWidth * (1 - 0.48 * s^2)`.
+ */
+function samplePleiadesPoint(neb, id, sunsInNeb, minR) {
+  const geom = neb?._geom;
+  if (!geom) return pushOutsideRadius(neb.x, neb.y, minR, Math.atan2(neb.y || 1, neb.x || 1));
+
+  const uMode = hashString(`${id}:pm`);
+  const uRad = hashString(`${id}:pr`);
+  const uAng = hashString(`${id}:pa`);
+  const uAlong = hashString(`${id}:ps`);
+
+  let px;
+  let py;
+
+  if (Array.isArray(sunsInNeb) && sunsInNeb.length > 0 && uMode < 0.62) {
+    // Anchor tightly around top degree-weighted Pleiades sun knots with power-law radial falloff
+    const poolLen = Math.min(6, sunsInNeb.length);
+    let totW = 0;
+    for (let i = 0; i < poolLen; i += 1) totW += Math.max(1, (sunsInNeb[i].deg || 1) + 1.5);
+    let pick = hashString(`${id}:psun`) * totW;
+    let chosen = sunsInNeb[0];
+    for (let i = 0; i < poolLen; i += 1) {
+      pick -= Math.max(1, (sunsInNeb[i].deg || 1) + 1.5);
+      if (pick <= 0) {
+        chosen = sunsInNeb[i];
+        break;
+      }
+    }
+    const sp = projectOntoSpine(geom, chosen.x, chosen.y);
+    const maxSpread = clamp(geom.crossWidth * 1.15, 72, 185);
+    const r = maxSpread * Math.pow(uRad, 1.95);
+    const ang = uAng * TAU;
+    const dAlong = Math.cos(ang) * r * 1.36;
+    const dCross = Math.sin(ang) * r * 0.72;
+    px = chosen.x + sp.tx * dAlong + sp.nx * dCross;
+    py = chosen.y + sp.ty * dAlong + sp.ny * dCross;
+  } else if (geom.spur && uMode >= 0.86) {
+    // Organic feathering along optional fork spur
+    const uSpur = 0.08 + 0.90 * Math.pow(uAlong, 1.25);
+    const sp = evalSpurPoint(geom.spur, uSpur);
+    const cSign = hashString(`${id}:pcs`) < 0.5 ? -1 : 1;
+    const crossOff = cSign * sp.width * 1.12 * Math.pow(uRad, 1.95);
+    px = sp.x + sp.nx * crossOff;
+    py = sp.y + sp.ny * crossOff;
+  } else {
+    // Curved spiral-arm spine coordinates with core-dense along-arm & cross-arm power-law concentration
+    const sSign = hashString(`${id}:pss`) < 0.5 ? -1 : 1;
+    const s = sSign * 0.94 * Math.pow(uAlong, 1.38);
+    const pt = evalSpinePoint(geom, s);
+    const cSign = hashString(`${id}:pcs`) < 0.5 ? -1 : 1;
+    const crossOff = cSign * pt.width * 1.15 * Math.pow(uRad, 1.95);
+    px = pt.x + pt.nx * crossOff;
+    py = pt.y + pt.ny * crossOff;
+  }
+
+  [px, py] = softDampToSpine(px, py, neb, false);
+  return pushOutsideRadius(px, py, minR, Math.atan2(neb.y || 1, neb.x || 1));
+}
+
+/**
+ * Fit 4 to 6 irregular volumetric mist lobes along actual placed star sub-clusters,
+ * curved spine segments, optional fork spur, and tidal tail roots.
+ * Each lobe uses `{ dx, dy, rx, ry, rot, alpha, hueShift }` with `(dx, dy)` relative to `(neb.x, neb.y)`.
+ */
+function fitNebulaLobes(neb, members, geom) {
+  if (!geom) return [];
+  const key = String(neb.key || "t0");
+  const round1 = (v) => Math.round(v * 10) / 10;
+  const round3 = (v) => Math.round(v * 1000) / 1000;
+
+  const makeBin = () => ({ sx: 0, sy: 0, sw: 0, cnt: 0, pts: [] });
+  const binLead = makeBin(); // s in [-0.88, -0.26]
+  const binCore = makeBin(); // s in [-0.34, +0.34]
+  const binTrail = makeBin(); // s in [+0.26, +0.88]
+  const binTailPos = makeBin(); // s > 0.72
+  const binTailNeg = makeBin(); // s < -0.72
+  const binSpur = makeBin();
+
+  for (const n of members) {
+    const x = n.homeX;
+    const y = n.homeY;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const w = n.galaxyRole === "sun" ? 2.4 : n.galaxyRole === "planet" ? 1.25 : 0.6;
+    const proj = projectOntoSpine(geom, x, y);
+
+    if (geom.spur) {
+      const sp = projectOntoSpur(geom.spur, x, y);
+      if (Math.abs(sp.dPerp) < Math.abs(proj.dPerp) * 0.85 && sp.u >= 0.08 && sp.u <= 1.15) {
+        binSpur.sx += x * w;
+        binSpur.sy += y * w;
+        binSpur.sw += w;
+        binSpur.cnt += 1;
+        binSpur.pts.push([x, y]);
+      }
+    }
+
+    const s = proj.s;
+    if (s >= -0.34 && s <= 0.34) {
+      binCore.sx += x * w;
+      binCore.sy += y * w;
+      binCore.sw += w;
+      binCore.cnt += 1;
+      binCore.pts.push([x, y]);
+    }
+    if (s >= -0.88 && s < -0.26) {
+      binLead.sx += x * w;
+      binLead.sy += y * w;
+      binLead.sw += w;
+      binLead.cnt += 1;
+      binLead.pts.push([x, y]);
+    }
+    if (s > 0.26 && s <= 0.88) {
+      binTrail.sx += x * w;
+      binTrail.sy += y * w;
+      binTrail.sw += w;
+      binTrail.cnt += 1;
+      binTrail.pts.push([x, y]);
+    }
+    if (s > 0.72) {
+      binTailPos.sx += x * w;
+      binTailPos.sy += y * w;
+      binTailPos.sw += w;
+      binTailPos.cnt += 1;
+      binTailPos.pts.push([x, y]);
+    } else if (s < -0.72) {
+      binTailNeg.sx += x * w;
+      binTailNeg.sy += y * w;
+      binTailNeg.sw += w;
+      binTailNeg.cnt += 1;
+      binTailNeg.pts.push([x, y]);
+    }
+  }
+
+  const buildLobe = (bin, anchorPt, baseRx, baseRy, alpha, hueShift, jitKey) => {
+    const blend = bin.sw > 0 ? Math.min(0.72, bin.cnt / (bin.cnt + 4)) : 0;
+    const meanX = bin.sw > 0 ? bin.sx / bin.sw : anchorPt.x;
+    const meanY = bin.sw > 0 ? bin.sy / bin.sw : anchorPt.y;
+    const wx = anchorPt.x * (1 - blend) + meanX * blend;
+    const wy = anchorPt.y * (1 - blend) + meanY * blend;
+
+    const ltx = anchorPt.tx;
+    const lty = anchorPt.ty;
+    const lnx = anchorPt.nx;
+    const lny = anchorPt.ny;
+    let rx = baseRx;
+    let ry = baseRy;
+    if (bin.pts.length >= 3) {
+      let va = 0;
+      let vc = 0;
+      for (const [px, py] of bin.pts) {
+        const ddx = px - wx;
+        const ddy = py - wy;
+        const a = ddx * ltx + ddy * lty;
+        const c = ddx * lnx + ddy * lny;
+        va += a * a;
+        vc += c * c;
+      }
+      const stdA = Math.sqrt(va / bin.pts.length);
+      const stdC = Math.sqrt(vc / bin.pts.length);
+      rx = clamp(baseRx * 0.45 + (stdA * 1.48 + 48) * 0.55, baseRx * 0.65, baseRx * 1.38);
+      ry = clamp(baseRy * 0.45 + (stdC * 1.42 + 38) * 0.55, baseRy * 0.65, baseRy * 1.35);
+    }
+
+    const rotJitter = (hashString(`${key}:${jitKey}`) - 0.5) * 0.24;
+    const lobeRot = Math.atan2(lty, ltx) + rotJitter;
+    return {
+      dx: round1(wx - neb.x),
+      dy: round1(wy - neb.y),
+      rx: Math.round(Math.max(42, rx)),
+      ry: Math.round(Math.max(32, ry)),
+      rot: round3(lobeRot),
+      alpha: round3(clamp(alpha, 0.28, 1.0)),
+      hueShift: Math.round(hueShift),
+    };
+  };
+
+  const lobes = [];
+  const ptCore = evalSpinePoint(geom, (hashString(`${key}:lc`) - 0.5) * 0.14);
+  const ptLead = evalSpinePoint(geom, -0.54 - 0.08 * hashString(`${key}:ll`));
+  const ptTrail = evalSpinePoint(geom, 0.54 + 0.08 * hashString(`${key}:lt`));
+  const ptTailPos = evalSpinePoint(geom, 0.96 + 0.08 * hashString(`${key}:ltp`));
+  const ptTailNeg = evalSpinePoint(geom, -0.96 - 0.08 * hashString(`${key}:ltn`));
+
+  // 1. Dense Pleiades Heart lobe
+  lobes.push(
+    buildLobe(
+      binCore,
+      ptCore,
+      geom.spineHalfLen * 0.46,
+      geom.crossWidth * 0.98,
+      0.94,
+      (hashString(`${key}:hc`) - 0.5) * 8,
+      "rc"
+    )
+  );
+  // 2. Leading spiral-arm segment lobe
+  lobes.push(
+    buildLobe(
+      binLead,
+      ptLead,
+      geom.spineHalfLen * 0.44,
+      ptLead.width * 0.94,
+      0.78,
+      -10 - hashString(`${key}:hl`) * 8,
+      "rl"
+    )
+  );
+  // 3. Trailing spiral-arm segment lobe
+  lobes.push(
+    buildLobe(
+      binTrail,
+      ptTrail,
+      geom.spineHalfLen * 0.44,
+      ptTrail.width * 0.94,
+      0.78,
+      10 + hashString(`${key}:ht`) * 10,
+      "rt"
+    )
+  );
+  // 4. Primary tidal tail root lobe
+  const preferPosTail = binTailPos.cnt >= binTailNeg.cnt;
+  lobes.push(
+    buildLobe(
+      preferPosTail ? binTailPos : binTailNeg,
+      preferPosTail ? ptTailPos : ptTailNeg,
+      geom.spineHalfLen * 0.34,
+      geom.crossWidth * 0.46,
+      0.48,
+      preferPosTail ? 20 : -18,
+      "rtp"
+    )
+  );
+  // 5. Opposite tidal tail root lobe (for populated nebulae or when tail stars exist on both sides)
+  if (members.length >= 12 || (preferPosTail ? binTailNeg.cnt > 0 : binTailPos.cnt > 0)) {
+    lobes.push(
+      buildLobe(
+        preferPosTail ? binTailNeg : binTailPos,
+        preferPosTail ? ptTailNeg : ptTailPos,
+        geom.spineHalfLen * 0.32,
+        geom.crossWidth * 0.44,
+        0.44,
+        preferPosTail ? -20 : 20,
+        "rtn"
+      )
+    );
+  }
+  // 6. Optional fork spur mist lobe (breaks bilateral symmetry on larger nebulae)
+  if (geom.spur && lobes.length < 6) {
+    const ptSpur = evalSpurPoint(geom.spur, 0.54);
+    lobes.push(
+      buildLobe(
+        binSpur,
+        ptSpur,
+        geom.spur.len * 0.54,
+        geom.spur.width * 0.92,
+        0.64,
+        hashString(`${key}:hs`) < 0.5 ? 15 : -15,
+        "rsp"
+      )
+    );
+  }
+
+  return lobes;
 }
 
 /* ---------- 2. Full 4-Zone Semantic Galaxy Seeding ---------- */
@@ -1307,7 +1919,8 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
 export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(), options = {}) {
   const prevMap = previous instanceof Map ? previous : new Map();
   const nodeCount = Array.isArray(nodes) ? nodes.length : 0;
-  const coreScale = clamp(Math.pow(Math.max(1, nodeCount) / 260, 0.30), 1.0, 2.05);
+  const scaleBasisCount = Math.max(nodeCount, Number(options?.expectedNodeCount) || 0);
+  const coreScale = clamp(Math.pow(Math.max(1, scaleBasisCount) / 260, 0.30), 1.0, 2.05);
   const exclusionRadius = Number.isFinite(options.exclusionRadius)
     ? options.exclusionRadius
     : Math.round(220 * coreScale);
@@ -1839,7 +2452,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
 
     // C1c. Position nebula centers (via backend topic_coords or organic spiral-arm affinity seriation)
     const minNebulaR = coronaOuter + Math.round(260 * coreScale);
-    const rNebula = clamp(minNebulaR + 380 + Math.sqrt(nodes.length) * 34, 860, 3200);
+    const rNebula = clamp(minNebulaR + 380 + Math.sqrt(scaleBasisCount) * 34, 860, 3200);
     const { norm: affinityNorm } = buildInterTopicAffinity(
       nebulae,
       topicKeyToLocal,
@@ -1941,34 +2554,67 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       const isBridge = nebVotes.size >= 2;
       const slot = nebulaSunCount.get(homeKey) || 0;
       nebulaSunCount.set(homeKey, slot + 1);
-      const maxSpread = Math.max(85, homeNeb.rx * 0.78);
+      const geom = homeNeb._geom;
 
-      if (sumW > 0) {
-        sx = sumX / sumW;
-        sy = sumY / sumW;
-        // Spread sibling single-nebula entities cleanly inside their nebula island
-        if (!isBridge) {
-          const rawSpreadR = hasAnyNodeCoord
-            ? slot === 0
-              ? 12
-              : 30 + Math.sqrt(slot) * 24
-            : slot === 0
-              ? 18
-              : 68 + Math.sqrt(slot) * 44;
-          const spreadR = Math.min(maxSpread, rawSpreadR);
-          const spreadAng = slot * GOLDEN_ANGLE + nodeSeed(ent) * TAU;
-          sx += Math.cos(spreadAng) * spreadR;
-          sy += Math.sin(spreadAng) * spreadR;
+      if (isBridge && sumW > 0) {
+        // Preserve Inter-Nebula Star Bridges between connected nebulae
+        const jAng = nodeSeed(ent) * TAU;
+        sx = sumX / sumW + Math.cos(jAng) * 14;
+        sy = sumY / sumW + Math.sin(jAng) * 14;
+      } else if (geom) {
+        // Constellation Polyline Skeleton: anchor irregular knots along curved spiral spine P(s) & optional fork spur
+        const seedKnot = hashString(`${ent.id}:ks`);
+        const seedZig = hashString(`${ent.id}:zig`);
+        const zigSign = slot % 2 === 0 ? 1 : -1;
+        const useSpur = Boolean(geom.spur) && (slot === 3 || (slot >= 7 && slot % 5 === 3));
+
+        if (useSpur) {
+          const spurIdx = slot === 3 ? 0 : Math.floor((slot - 3) / 5);
+          const uBase =
+            spurIdx === 0
+              ? 0.48 + (seedKnot - 0.5) * 0.24
+              : clamp(0.18 + 0.74 * (((spurIdx * 0.61803398875 + hashString(`${homeKey}:sp0`)) % 1)), 0.14, 0.94);
+          const sp = evalSpurPoint(geom.spur, uBase);
+          const zigMag = (0.18 + 0.46 * seedZig) * sp.width;
+          sx = sp.x + sp.nx * zigSign * zigMag;
+          sy = sp.y + sp.ny * zigSign * zigMag;
         } else {
-          const jAng = nodeSeed(ent) * TAU;
-          sx += Math.cos(jAng) * 14;
-          sy += Math.sin(jAng) * 14;
+          let sKnot;
+          if (slot === 0) {
+            sKnot = (seedKnot - 0.5) * 0.20;
+          } else if (slot === 1) {
+            sKnot = 0.44 + (seedKnot - 0.5) * 0.16;
+          } else if (slot === 2) {
+            sKnot = -0.46 + (seedKnot - 0.5) * 0.16;
+          } else if (slot === 3) {
+            sKnot = 0.70 + (seedKnot - 0.5) * 0.12;
+          } else if (slot === 4) {
+            sKnot = -0.70 + (seedKnot - 0.5) * 0.12;
+          } else if (slot === 5) {
+            sKnot = 0.22 + (seedKnot - 0.5) * 0.14;
+          } else if (slot === 6) {
+            sKnot = -0.22 + (seedKnot - 0.5) * 0.14;
+          } else {
+            const frac = (slot * 0.61803398875 + hashString(`${homeKey}:s0`)) % 1;
+            const uCentered = frac * 2 - 1;
+            sKnot = Math.sign(uCentered) * Math.pow(Math.abs(uCentered), 1.12) * 0.78;
+          }
+
+          if (sumW > 0 && hasAnyNodeCoord) {
+            const semProj = projectOntoSpine(geom, sumX / sumW, sumY / sumW);
+            sKnot = clamp(sKnot * 0.68 + clamp(semProj.s, -0.78, 0.78) * 0.32, -0.78, 0.78);
+          }
+
+          const pt = evalSpinePoint(geom, sKnot);
+          const zigFrac = slot === 0 ? 0.18 + 0.16 * seedZig : 0.18 + 0.50 * seedZig;
+          const crossOff = zigSign * zigFrac * pt.width;
+          sx = pt.x + pt.nx * crossOff;
+          sy = pt.y + pt.ny * crossOff;
         }
       } else {
-        const spreadR = Math.min(maxSpread, slot === 0 ? 24 : 74 + Math.sqrt(slot) * 40);
-        const spreadAng = slot * GOLDEN_ANGLE + nodeSeed(ent) * TAU;
-        sx = homeNeb.x + Math.cos(spreadAng) * spreadR;
-        sy = homeNeb.y + Math.sin(spreadAng) * spreadR;
+        const jAng = nodeSeed(ent) * TAU;
+        sx = (sumW > 0 ? sumX / sumW : homeNeb.x) + Math.cos(jAng) * 24;
+        sy = (sumW > 0 ? sumY / sumW : homeNeb.y) + Math.sin(jAng) * 24;
       }
 
       // Guard against bridge centroid crossing the black hole event horizon / corona
@@ -2061,16 +2707,43 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         s.x += dxArr[i] + (s.initX - s.x) * loyalty;
         s.y += dyArr[i] + (s.initY - s.y) * loyalty;
 
-        // Keep non-bridge suns cohesive inside their own nebula island so dark dust lanes stay clean
-        if (!s.isBridge && s.homeNeb) {
-          const ndx = s.x - s.homeNeb.x;
-          const ndy = s.y - s.homeNeb.y;
-          const nd = Math.hypot(ndx, ndy);
-          const maxSunR = Math.max(120, s.homeNeb.rx * 0.96);
-          if (nd > maxSunR && nd > 1e-4) {
-            const pull = ((nd - maxSunR) * 0.24) / nd;
-            s.x -= ndx * pull;
-            s.y -= ndy * pull;
+        // Spine-local anisotropic containment keeps non-bridge suns sculpted along their curved spiral arm
+        // (allow |s| <= 1.05 along the spine; soft-pull perpendicular drift only beyond crossWidth * 1.15)
+        if (!s.isBridge && s.homeNeb?._geom) {
+          const geom = s.homeNeb._geom;
+          let handledBySpur = false;
+          const proj = projectOntoSpine(geom, s.x, s.y);
+
+          if (geom.spur) {
+            const sp = projectOntoSpur(geom.spur, s.x, s.y);
+            if (Math.abs(sp.dPerp) < Math.abs(proj.dPerp) && sp.u >= -0.05 && sp.u <= 1.18) {
+              handledBySpur = true;
+              if (sp.u > 1.05) {
+                const pullAlong = (sp.u - 1.05) * geom.spur.len * 0.26;
+                s.x -= sp.tx * pullAlong;
+                s.y -= sp.ty * pullAlong;
+              }
+              const maxSpurPerp = geom.spur.width * 1.15;
+              if (Math.abs(sp.dPerp) > maxSpurPerp) {
+                const pullPerp = (Math.abs(sp.dPerp) - maxSpurPerp) * 0.26 * Math.sign(sp.dPerp);
+                s.x -= sp.nx * pullPerp;
+                s.y -= sp.ny * pullPerp;
+              }
+            }
+          }
+
+          if (!handledBySpur) {
+            if (Math.abs(proj.s) > 1.05) {
+              const pullAlong = (Math.abs(proj.s) - 1.05) * geom.spineHalfLen * 0.24 * Math.sign(proj.s);
+              s.x -= proj.tx * pullAlong;
+              s.y -= proj.ty * pullAlong;
+            }
+            const maxPerp = geom.crossWidth * 1.15;
+            if (Math.abs(proj.dPerp) > maxPerp) {
+              const pullPerp = (Math.abs(proj.dPerp) - maxPerp) * 0.26 * Math.sign(proj.dPerp);
+              s.x -= proj.nx * pullPerp;
+              s.y -= proj.ny * pullPerp;
+            }
           }
         }
 
@@ -2184,27 +2857,42 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         });
       }
 
+      const sunNeb = E.nebulaTopic ? nebulaByKey.get(E.nebulaTopic) : null;
+      const sunSpinePt = sunNeb?._geom ? projectOntoSpine(sunNeb._geom, E.homeX, E.homeY) : null;
       const usedAngles = [];
       for (let slotIdx = 0; slotIdx < items.length; slotIdx += 1) {
         const { p, proj, semAng } = items[slotIdx];
-        const rPlanet = 42 + 13 * Math.sqrt(slotIdx);
-        let angle = semAng !== null ? semAng : baseSeedAngle + slotIdx * GOLDEN_ANGLE;
+        const uRad = hashString(`${p.id}:prad`);
+        const rPlanet = 38 + 11 * Math.sqrt(slotIdx) + 18 * Math.pow(uRad, 1.85);
+        let angle =
+          semAng !== null
+            ? semAng
+            : baseSeedAngle + slotIdx * 2.13 + (hashString(`${p.id}:pang`) - 0.5) * 0.65;
 
         // Nudge angle cleanly if colliding with a prior planet at nearly identical angle
-        if (semAng !== null && usedAngles.length > 0) {
-          for (let tries = 0; tries < 10; tries += 1) {
+        if (usedAngles.length > 0) {
+          for (let tries = 0; tries < 8; tries += 1) {
             const tooClose = usedAngles.some((ua) => {
               const diff = Math.abs(Math.atan2(Math.sin(angle - ua), Math.cos(angle - ua)));
               return diff < 0.34;
             });
             if (!tooClose) break;
-            angle += 0.36;
+            angle += 0.38;
           }
         }
         usedAngles.push(angle);
 
-        let px = E.homeX + Math.cos(angle) * rPlanet;
-        let py = E.homeY + Math.sin(angle) * rPlanet;
+        let px;
+        let py;
+        if (sunSpinePt) {
+          const dAlong = Math.cos(angle) * rPlanet * 1.16;
+          const dCross = Math.sin(angle) * rPlanet * 0.86;
+          px = E.homeX + sunSpinePt.tx * dAlong + sunSpinePt.nx * dCross;
+          py = E.homeY + sunSpinePt.ty * dAlong + sunSpinePt.ny * dCross;
+        } else {
+          px = E.homeX + Math.cos(angle) * rPlanet;
+          py = E.homeY + Math.sin(angle) * rPlanet;
+        }
         // If somehow clipping event horizon, flip angle outward from origin around E
         if (Math.hypot(px, py) < PLANET_MIN_R) {
           const outAng = Math.atan2(E.homeY, E.homeX) + ((slotIdx % 2 === 0 ? 1 : -1) * 0.35 * Math.ceil((slotIdx + 1) / 2));
@@ -2231,7 +2919,6 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
     }
 
     // Place multi-entity (2+) and zero-entity planets
-    const nebulaFreeSlot = new Map();
     for (const { node: p, entIds } of multiOrZeroPlanets) {
       const proj = projectNodeSemanticPos(p);
       let px;
@@ -2272,29 +2959,28 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         }
         if (bestEnt) entityAnchor.set(p.id, bestEnt.id);
       } else {
-        // 0 non-core entities: check tag_affinity to a placed Zone C fact first, else semantic coord / nebula spiral
+        // 0 non-core entities: check tag_affinity to a placed Zone C fact first, else Pleiades / tidal tail / semantic coord
         const linkedFacts = [...(tagFactLinks.get(p.id) || [])]
           .map((fid) => nodeById.get(fid))
           .filter((fn) => fn && Number.isFinite(fn.homeX) && !coronaSet.has(fn.id));
+        const neb = proj.nebula || nebulae[0];
 
         if (linkedFacts.length > 0) {
           const f0 = linkedFacts[0];
           const ang = hashString(`${p.id}:tag`) * TAU;
-          const rad = 44 + nodeSeed(p) * 20;
+          const rad = 36 + 34 * Math.pow(nodeSeed(p), 1.65);
           px = f0.homeX + Math.cos(ang) * rad;
           py = f0.homeY + Math.sin(ang) * rad;
+          [px, py] = softDampToSpine(px, py, neb, false);
+        } else if (hashString(`${p.id}:tail`) < 0.17) {
+          [px, py] = sampleTidalTailPoint(neb, p.id, PLANET_MIN_R);
         } else if (proj.hasCoord) {
           const jAng = hashString(`${p.id}:nc`) * TAU;
           px = proj.x + Math.cos(jAng) * 14;
           py = proj.y + Math.sin(jAng) * 14;
+          [px, py] = softDampToSpine(px, py, neb, false);
         } else {
-          const neb = proj.nebula || nebulae[0];
-          const slot = nebulaFreeSlot.get(neb.key) || 0;
-          nebulaFreeSlot.set(neb.key, slot + 1);
-          const rLocal = Math.min((neb.rx || 180) * 0.72, 38 + 18 * Math.sqrt(slot));
-          const ang = slot * GOLDEN_ANGLE + nodeSeed(p) * 0.5;
-          px = neb.x + Math.cos(ang) * rLocal;
-          py = neb.y + Math.sin(ang) * rLocal;
+          [px, py] = samplePleiadesPoint(neb, p.id, sunsByNebula.get(neb.key) || [], PLANET_MIN_R);
         }
         [px, py] = pushOutsideRadius(px, py, PLANET_MIN_R, Math.atan2(proj.y, proj.x));
       }
@@ -2316,20 +3002,8 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
 
     // C4. Raw Events & Conversations as Low-Mass Moons (`galaxyRole = "moon"`)
     const MOON_MIN_R = exclusionRadius + Math.round(24 * coreScale);
-    const moonChargeScale = nodes.length > 1500 ? 0.08 : 0.11;
+    const moonChargeScale = scaleBasisCount > 1500 ? 0.08 : 0.11;
     const moonAnchorStrength = 0.115;
-
-    // Soft radial fold keeps uncited moons nestled naturally within neb.rx * maxFrac (zero ring artifact!)
-    const clampToNebula = (x, y, neb, maxFrac, seed) => {
-      if (!neb) return [x, y];
-      const maxR = Math.max(48, (neb.rx || 180) * maxFrac);
-      const dx = x - neb.x;
-      const dy = y - neb.y;
-      const d = Math.hypot(dx, dy);
-      if (d <= maxR) return [x, y];
-      const foldedR = maxR * (0.46 + 0.52 * Math.sqrt(clamp(seed, 0, 1)));
-      return [neb.x + (dx / d) * foldedR, neb.y + (dy / d) * foldedR];
-    };
 
     const zoneCEvents = zoneCNodes
       .filter((n) => n.kind === "event")
@@ -2416,7 +3090,6 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       if (cid) allConvIds.add(cid);
     }
 
-    const nebulaConvSlot = new Map();
     for (const cid of [...allConvIds].sort(compareId)) {
       const evIds = [...(convToEvents.get(cid) || [])];
       const nebVotes = new Map();
@@ -2450,7 +3123,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
           }
         }
         const bestNeb = nebulaByKey.get(bestNebKey) || nebulae[0];
-        const [cx, cy] = clampToNebula(sumX / count, sumY / count, bestNeb, 0.72, hashString(cid));
+        const [cx, cy] = softDampToSpine(sumX / count, sumY / count, bestNeb, false);
         convCentroids.set(cid, { x: cx, y: cy, nebKey: bestNebKey, hasCited: true });
       } else {
         const convNode = nodeById.get(cid);
@@ -2459,29 +3132,37 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
           ? projectNodeSemanticPos(refNode)
           : { x: nebulae[0].x, y: nebulae[0].y, nebula: nebulae[0], hasCoord: false };
         const neb = proj.nebula || nebulae[0];
-        const slot = nebulaConvSlot.get(neb.key) || 0;
-        nebulaConvSlot.set(neb.key, slot + 1);
-        const ang = slot * GOLDEN_ANGLE + hashString(cid) * 0.6;
-        const rimR = Math.min(neb.rx * 0.64, neb.rx * 0.24 + Math.sqrt(slot + 1) * 18);
-        let cx = proj.hasCoord ? proj.x : neb.x + Math.cos(ang) * rimR;
-        let cy = proj.hasCoord ? proj.y : neb.y + Math.sin(ang) * rimR;
-        [cx, cy] = clampToNebula(cx, cy, neb, 0.72, hashString(cid));
-        [cx, cy] = pushOutsideRadius(cx, cy, MOON_MIN_R, Math.atan2(neb.y, neb.x));
+        let cx;
+        let cy;
+        if (proj.hasCoord) {
+          [cx, cy] = softDampToSpine(proj.x, proj.y, neb, false);
+          [cx, cy] = pushOutsideRadius(cx, cy, MOON_MIN_R, Math.atan2(neb.y, neb.x));
+        } else {
+          [cx, cy] = samplePleiadesPoint(neb, cid, sunsByNebula.get(neb.key) || [], MOON_MIN_R);
+        }
         convCentroids.set(cid, { x: cx, y: cy, nebKey: neb.key, hasCited: false });
       }
     }
 
     // Place conversation header nodes
+    const tidalTailIds = new Set();
     for (const conv of zoneCConvs) {
       const info = convCentroids.get(conv.id);
       const nebKey = info?.nebKey || projectNodeSemanticPos(conv).nebula.key;
       const homeNeb = nebulaByKey.get(nebKey) || nebulae[0];
-      const ang = hashString(`${conv.id}:hdr`) * TAU;
-      const offset = info?.hasCited ? 22 : 12;
-      let cx = (info ? info.x : homeNeb.x) + Math.cos(ang) * offset;
-      let cy = (info ? info.y : homeNeb.y) + Math.sin(ang) * offset;
-      [cx, cy] = clampToNebula(cx, cy, homeNeb, 0.72, nodeSeed(conv));
-      [cx, cy] = pushOutsideRadius(cx, cy, MOON_MIN_R, ang);
+      let cx;
+      let cy;
+      if (!info?.hasCited && hashString(`${conv.id}:tail`) < 0.17) {
+        [cx, cy] = sampleTidalTailPoint(homeNeb, conv.id, MOON_MIN_R);
+        tidalTailIds.add(conv.id);
+      } else {
+        const ang = hashString(`${conv.id}:hdr`) * TAU;
+        const offset = info?.hasCited ? 20 : 12;
+        cx = (info ? info.x : homeNeb.x) + Math.cos(ang) * offset;
+        cy = (info ? info.y : homeNeb.y) + Math.sin(ang) * offset;
+        [cx, cy] = softDampToSpine(cx, cy, homeNeb, false);
+        [cx, cy] = pushOutsideRadius(cx, cy, MOON_MIN_R, ang);
+      }
 
       conv.homeX = cx;
       conv.homeY = cy;
@@ -2497,10 +3178,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       placedZoneC.add(conv.id);
     }
 
-    // C4b. Place uncited events compactly inside their home nebula (strictly clamped within neb.rx * 0.72)
-    const convUncitedSlot = new Map();
-    const nebUncitedSlot = new Map();
-
+    // C4b. Place uncited events with Pleiades core-dense power-law falloff + ~17% curved tidal stream tails
     for (const ev of uncitedEvents) {
       const cid = eventToConv.get(ev.id);
       const info = cid ? convCentroids.get(cid) : null;
@@ -2510,12 +3188,12 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       let my;
       let nebKey;
 
-      // Prefer an already-placed immediate sequential neighbor in the SAME nebula
+      // Prefer an already-placed immediate sequential neighbor in the SAME nebula (skipping tidal-tail stars)
       let placedNeighbor = null;
       const seqNbrs = eventSeqAdj.get(ev.id);
       if (seqNbrs) {
         for (const nid of seqNbrs) {
-          if (!placedEventIds.has(nid)) continue;
+          if (!placedEventIds.has(nid) || tidalTailIds.has(nid)) continue;
           const cand = nodeById.get(nid);
           if (ownNebKey && cand.nebulaTopic && cand.nebulaTopic !== ownNebKey) continue;
           placedNeighbor = cand;
@@ -2523,22 +3201,55 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         }
       }
 
-      if (placedNeighbor) {
-        const slot = convUncitedSlot.get(placedNeighbor.id) || 0;
-        convUncitedSlot.set(placedNeighbor.id, slot + 1);
-        const ang = slot * GOLDEN_ANGLE + nodeSeed(ev) * TAU;
-        const rad = 18 + Math.min(48, Math.sqrt(slot + 1) * 9);
-        mx = placedNeighbor.homeX + Math.cos(ang) * rad;
-        my = placedNeighbor.homeY + Math.sin(ang) * rad;
+      const projFallback = () => {
+        const proj = projectNodeSemanticPos(ev);
+        return (ownNebKey && nebulaByKey.get(ownNebKey)) || proj.nebula || nebulae[0];
+      };
+
+      const isTidalTail = hashString(`${ev.id}:tail`) < 0.17;
+      if (isTidalTail) {
+        const homeNeb =
+          (ownNebKey && nebulaByKey.get(ownNebKey)) ||
+          (placedNeighbor?.nebulaTopic && nebulaByKey.get(placedNeighbor.nebulaTopic)) ||
+          (info?.nebKey && nebulaByKey.get(info.nebKey)) ||
+          projFallback();
+        nebKey = homeNeb.key;
+        [mx, my] = sampleTidalTailPoint(homeNeb, ev.id, MOON_MIN_R);
+        tidalTailIds.add(ev.id);
+      } else if (placedNeighbor) {
         nebKey = placedNeighbor.nebulaTopic || ownNebKey || info?.nebKey || nebulae[0].key;
+        const homeNeb = nebulaByKey.get(nebKey) || nebulae[0];
+        const geom = homeNeb._geom;
+        const uR = hashString(`${ev.id}:nr`);
+        const ang = hashString(`${ev.id}:na`) * TAU;
+        const spread = 14 + 62 * Math.pow(uR, 1.95);
+        if (geom) {
+          const sp = projectOntoSpine(geom, placedNeighbor.homeX, placedNeighbor.homeY);
+          mx = placedNeighbor.homeX + sp.tx * Math.cos(ang) * spread * 1.32 + sp.nx * Math.sin(ang) * spread * 0.68;
+          my = placedNeighbor.homeY + sp.ty * Math.cos(ang) * spread * 1.32 + sp.ny * Math.sin(ang) * spread * 0.68;
+        } else {
+          mx = placedNeighbor.homeX + Math.cos(ang) * spread;
+          my = placedNeighbor.homeY + Math.sin(ang) * spread;
+        }
+        [mx, my] = softDampToSpine(mx, my, homeNeb, false);
+        [mx, my] = pushOutsideRadius(mx, my, MOON_MIN_R, Math.atan2(my || 1, mx || 1));
       } else if (info && (!ownNebKey || info.nebKey === ownNebKey)) {
-        const slot = convUncitedSlot.get(cid) || 0;
-        convUncitedSlot.set(cid, slot + 1);
-        const ang = slot * GOLDEN_ANGLE + nodeSeed(ev) * 0.4;
-        const rad = 18 + Math.min(54, Math.sqrt(slot + 1) * 10);
-        mx = info.x + Math.cos(ang) * rad;
-        my = info.y + Math.sin(ang) * rad;
         nebKey = info.nebKey;
+        const homeNeb = nebulaByKey.get(nebKey) || nebulae[0];
+        const geom = homeNeb._geom;
+        const uR = hashString(`${ev.id}:cr`);
+        const ang = hashString(`${ev.id}:ca`) * TAU;
+        const spread = 14 + 68 * Math.pow(uR, 1.95);
+        if (geom) {
+          const sp = projectOntoSpine(geom, info.x, info.y);
+          mx = info.x + sp.tx * Math.cos(ang) * spread * 1.34 + sp.nx * Math.sin(ang) * spread * 0.68;
+          my = info.y + sp.ty * Math.cos(ang) * spread * 1.34 + sp.ny * Math.sin(ang) * spread * 0.68;
+        } else {
+          mx = info.x + Math.cos(ang) * spread;
+          my = info.y + Math.sin(ang) * spread;
+        }
+        [mx, my] = softDampToSpine(mx, my, homeNeb, false);
+        [mx, my] = pushOutsideRadius(mx, my, MOON_MIN_R, Math.atan2(my || 1, mx || 1));
       } else {
         const proj = projectNodeSemanticPos(ev);
         const neb = (ownNebKey && nebulaByKey.get(ownNebKey)) || proj.nebula || nebulae[0];
@@ -2547,19 +3258,13 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
           const ang = nodeSeed(ev) * TAU;
           mx = proj.x + Math.cos(ang) * 14;
           my = proj.y + Math.sin(ang) * 14;
+          [mx, my] = softDampToSpine(mx, my, neb, false);
+          [mx, my] = pushOutsideRadius(mx, my, MOON_MIN_R, Math.atan2(my || 1, mx || 1));
         } else {
-          const slot = nebUncitedSlot.get(neb.key) || 0;
-          nebUncitedSlot.set(neb.key, slot + 1);
-          const ang = slot * GOLDEN_ANGLE + nodeSeed(ev) * 0.4;
-          const rad = Math.min(neb.rx * 0.68, neb.rx * 0.22 + Math.sqrt(slot + 1) * 14);
-          mx = neb.x + Math.cos(ang) * rad;
-          my = neb.y + Math.sin(ang) * rad;
+          [mx, my] = samplePleiadesPoint(neb, ev.id, sunsByNebula.get(neb.key) || [], MOON_MIN_R);
         }
       }
 
-      const homeNeb = nebulaByKey.get(nebKey) || nebulae[0];
-      [mx, my] = clampToNebula(mx, my, homeNeb, 0.72, nodeSeed(ev));
-      [mx, my] = pushOutsideRadius(mx, my, MOON_MIN_R, Math.atan2(my || 1, mx || 1));
       ev.homeX = mx;
       ev.homeY = my;
       ev.x = mx;
@@ -2622,7 +3327,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       nodeNebula.set(n.id, nebKey);
     }
 
-    // Recompute final nebula bounding ellipses from actual placed Zone C nodes
+    // Recompute final nebula bounding envelopes, curved spines, and irregular volumetric mist lobes
     const membersByKey = new Map(nebulae.map((g) => [g.key, []]));
     for (const n of zoneCNodes) {
       const k = nodeNebula.get(n.id);
@@ -2644,12 +3349,20 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         .map((e) => cleanDisplayName(e.meta?.entity_name || e.label))
         .filter(Boolean);
 
+      const geom = neb._geom;
+      const rot = Number.isFinite(geom?.rot) ? geom.rot : 0;
+      const tx = Math.cos(rot);
+      const ty = Math.sin(rot);
+      const nx = -ty;
+      const ny = tx;
+
       if (members.length > 0) {
+        // Weight core stars (suns & planets) strongly so Tier-1 (core-only) and Tier-2 (full) centers stay locked
         let sumX = 0;
         let sumY = 0;
         let sumW = 0;
         for (const n of members) {
-          const w = n.galaxyRole === "sun" ? 2.4 : n.galaxyRole === "planet" ? 1.2 : 0.45;
+          const w = n.galaxyRole === "sun" ? 2.8 : n.galaxyRole === "planet" ? 1.4 : 0.08;
           sumX += n.homeX * w;
           sumY += n.homeY * w;
           sumW += w;
@@ -2661,33 +3374,78 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
           neb.y = cy;
         }
 
-        const absDx = [];
-        const absDy = [];
-        let varX = 0;
-        let varY = 0;
+        const absAlong = [];
+        const absCross = [];
+        let varAlong = 0;
+        let varCross = 0;
         for (const n of members) {
-          const dx = Math.abs(n.homeX - neb.x);
-          const dy = Math.abs(n.homeY - neb.y);
-          absDx.push(dx);
-          absDy.push(dy);
-          varX += dx * dx;
-          varY += dy * dy;
+          const dx = n.homeX - neb.x;
+          const dy = n.homeY - neb.y;
+          const a = Math.abs(dx * tx + dy * ty);
+          const c = Math.abs(dx * nx + dy * ny);
+          absAlong.push(a);
+          absCross.push(c);
+          varAlong += a * a;
+          varCross += c * c;
         }
-        absDx.sort((a, b) => a - b);
-        absDy.sort((a, b) => a - b);
-        const p90Idx = Math.min(members.length - 1, Math.floor(members.length * 0.9));
-        const stdX = Math.sqrt(varX / members.length);
-        const stdY = Math.sqrt(varY / members.length);
-        const maxHaloR = Math.min(480, Math.round((initialEstRx.get(neb.key) || 340) * 1.32));
-        let rx = clamp(Math.max(stdX * 1.48 + 82, absDx[p90Idx] + 58), 130, maxHaloR);
-        let ry = clamp(Math.max(stdY * 1.48 + 82, absDy[p90Idx] + 58), 130, maxHaloR);
-        // Keep organic astronomical aspect ratio
-        if (rx > ry * 1.45) ry = rx / 1.45;
-        else if (ry > rx * 1.45) rx = ry / 1.45;
+        absAlong.sort((a, b) => a - b);
+        absCross.sort((a, b) => a - b);
+        const p92Idx = Math.min(members.length - 1, Math.floor(members.length * 0.92));
+        const p90Idx = Math.min(members.length - 1, Math.floor(members.length * 0.90));
+        const stdAlong = Math.sqrt(varAlong / members.length);
+        const stdCross = Math.sqrt(varCross / members.length);
+
+        const baseHalfLen = geom ? geom.spineHalfLen : initialEstRx.get(neb.key) || 260;
+        const baseCrossW = geom ? geom.crossWidth : Math.round(baseHalfLen / 2.3);
+        const maxAlongR = Math.min(545, Math.round(baseHalfLen * 1.20 + 42));
+        const maxCrossR = Math.min(265, Math.round(baseCrossW * 1.38 + 38));
+        // Principal-axis bounding envelope WITHOUT artificial 1.45 circular clamp
+        const rx = clamp(
+          Math.max(stdAlong * 1.52 + 62, absAlong[p92Idx] + 46, baseHalfLen * 1.14),
+          160,
+          maxAlongR
+        );
+        const ry = clamp(
+          Math.max(stdCross * 1.48 + 42, absCross[p90Idx] + 30, baseCrossW * 0.86),
+          78,
+          maxCrossR
+        );
         neb.rx = Math.round(rx);
         neb.ry = Math.round(ry);
       }
+
+      neb.rot = Math.round(rot * 10000) / 10000;
+      if (geom) {
+        const round1 = (v) => Math.round(v * 10) / 10;
+        neb.spineLen = Math.round(geom.spineHalfLen * 2);
+        neb.crossWidth = Math.round(geom.crossWidth);
+        neb.spine = {
+          p0: [round1(geom.p0[0]), round1(geom.p0[1])],
+          p1: [round1(geom.p1[0]), round1(geom.p1[1])],
+          p2: [round1(geom.p2[0]), round1(geom.p2[1])],
+        };
+        neb.spur = geom.spur
+          ? {
+              p0: [round1(geom.spur.p0[0]), round1(geom.spur.p0[1])],
+              p1: [round1(geom.spur.p1[0]), round1(geom.spur.p1[1])],
+              p2: [round1(geom.spur.p2[0]), round1(geom.spur.p2[1])],
+              width: Math.round(geom.spur.width),
+              rot: Math.round(geom.spur.rot * 1000) / 1000,
+            }
+          : null;
+        neb.lobes = fitNebulaLobes(neb, members, geom);
+      } else {
+        neb.spine = { p0: [neb.x - neb.rx, neb.y], p1: [neb.x, neb.y], p2: [neb.x + neb.rx, neb.y] };
+        neb.lobes = [
+          { dx: 0, dy: 0, rx: neb.rx, ry: neb.ry, rot: neb.rot, alpha: 0.9, hueShift: 0 },
+          { dx: -neb.rx * 0.45, dy: 0, rx: Math.round(neb.rx * 0.55), ry: Math.round(neb.ry * 0.85), rot: neb.rot, alpha: 0.72, hueShift: -12 },
+          { dx: neb.rx * 0.45, dy: 0, rx: Math.round(neb.rx * 0.55), ry: Math.round(neb.ry * 0.85), rot: neb.rot, alpha: 0.72, hueShift: 12 },
+          { dx: neb.rx * 0.85, dy: 0, rx: Math.round(neb.rx * 0.35), ry: Math.round(neb.ry * 0.5), rot: neb.rot, alpha: 0.46, hueShift: 18 },
+        ];
+      }
+
       // Remove internal temporary fields before exposing clean public object
+      delete neb._geom;
       delete neb.members;
       delete neb.slot;
       delete neb._sourceIndex;

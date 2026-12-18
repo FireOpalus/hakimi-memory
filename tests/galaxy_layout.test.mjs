@@ -1200,3 +1200,285 @@ test("applyGalaxyForces exerts ZERO force on cross-nebula or long-range conversa
   assert(stray.vx < 0, `expected outer containment inward force on stray Zone 2 star, got vx=${stray.vx}`);
   assert.equal(sat.vx, 0, `Zone 1 satellite_session must be exempt from outer containment, got vx=${sat.vx}`);
 });
+
+/* ---------- Test 13: Curved Spiral-Arm Morphology, Pleiades Density, Tidal Tails & Volumetric Lobes ---------- */
+
+function buildTieredGalaxyFixture({ includeMoons = true, withTopicCoords = true } = {}) {
+  const nodes = [
+    makeNode("entity:boiser", "entity", { label: "@BOISER", degree: 380 }),
+    makeNode("entity:hakimi", "entity", { label: "@哈基米", degree: 360 }),
+  ];
+  const edges = [];
+  const by_node = {};
+  const topic_coords = [];
+
+  for (let i = 0; i < 10; i += 1) {
+    nodes.push(makeNode(`notebook:nb_${i}`, "notebook", { label: `常青约定 ${i}`, pinned: true, degree: 2 }));
+  }
+  for (let i = 0; i < 8; i += 1) {
+    const fid = `fact:core_bond_${i}`;
+    nodes.push(makeNode(fid, "fact", { label: `核心羁绊 ${i}`, entities: ["BOISER", "哈基米"], degree: 3 }));
+    edges.push(makeEdge(fid, "entity:boiser", "has_entity"), makeEdge(fid, "entity:hakimi", "has_entity"));
+  }
+
+  const numTopics = 8;
+  const factsByTopic = Array.from({ length: numTopics }, () => []);
+  for (let t = 0; t < numTopics; t += 1) {
+    const ang = (t / numTopics) * Math.PI * 2 + 0.12;
+    const rad = 0.62 + (t % 3) * 0.12;
+    topic_coords.push([Math.cos(ang) * rad, Math.sin(ang) * rad]);
+
+    const hubs = [];
+    for (let h = 0; h < 6; h += 1) {
+      const id = `entity:g${t}_h${h}`;
+      hubs.push(id);
+      nodes.push(
+        makeNode(id, "entity", {
+          label: `@Arm${t}Hub${h}`,
+          degree: 15 - h,
+          meta: { entity_name: `Arm${t}Hub${h}` },
+        })
+      );
+      by_node[id] = [t];
+    }
+    for (let s = 0; s < 12; s += 1) {
+      const id = `entity:g${t}_sub${s}`;
+      nodes.push(
+        makeNode(id, "entity", {
+          label: `@Arm${t}Sub${s}`,
+          degree: 2,
+          meta: { entity_name: `Arm${t}Sub${s}` },
+        })
+      );
+      by_node[id] = [t];
+    }
+    for (let f = 0; f < 40; f += 1) {
+      const fid = `fact:g${t}_f${f}`;
+      factsByTopic[t].push(fid);
+      nodes.push(
+        makeNode(fid, "fact", {
+          label: `Arm ${t} Fact ${f}`,
+          entities: [`Arm${t}Hub${f % 6}`],
+          tags: [`arm_${t}`],
+          degree: 3,
+        })
+      );
+      edges.push(
+        makeEdge(fid, hubs[f % 6], "has_entity"),
+        makeEdge(fid, hubs[(f + 1) % 6], "has_entity")
+      );
+      if (f < 24) edges.push(makeEdge(fid, `entity:g${t}_sub${f % 12}`, "has_entity"));
+      by_node[fid] = [t];
+    }
+    for (let p = 0; p < 6; p += 1) {
+      const pid = `note:g${t}_free_${p}`;
+      nodes.push(makeNode(pid, "note", { label: `Free Note ${t}_${p}`, degree: 1 }));
+      by_node[pid] = [t];
+    }
+  }
+
+  if (includeMoons) {
+    for (let c = 0; c < 208; c += 1) {
+      const cid = `conversation:g_c${c}`;
+      const t0 = c % numTopics;
+      nodes.push(makeNode(cid, "conversation", { label: `对话 ${c}`, degree: 2, meta: { turn_count: 12 } }));
+      by_node[cid] = [t0];
+      let prev = null;
+      for (let k = 0; k < 12; k += 1) {
+        const eid = `event:g_c${c}_k${k}`;
+        nodes.push(
+          makeNode(eid, "event", {
+            label: `Turn ${c}_${k}`,
+            degree: 2,
+            meta: { conversation_key: `g_c${c}`, conversation_index: k },
+          })
+        );
+        by_node[eid] = [t0];
+        if (k === 0) edges.push(makeEdge(cid, eid, "conversation_start"));
+        if (prev) edges.push(makeEdge(prev, eid, "next_turn"));
+        if (k % 4 === 0) {
+          edges.push(makeEdge(factsByTopic[t0][(c + k) % factsByTopic[t0].length], eid, "evidence"));
+        }
+        prev = eid;
+      }
+    }
+    for (let s = 0; s < 4; s += 1) {
+      nodes.push(makeNode(`session:g_s${s}`, "session", { label: `群聊 ${s}`, zone: 1, degree: 1 }));
+    }
+  }
+
+  const topicMap = {
+    version: 1,
+    group_count: numTopics,
+    by_node,
+    ...(withTopicCoords ? { topic_coords } : {}),
+  };
+  return { nodes, edges, topicMap };
+}
+
+test("populated spiral-arm nebulae exhibit elongated PCA aspect >= 1.65, Pleiades core density > 2.0x outer halo, valid lobes/spine, and <120ms 3200-node seeding", () => {
+  const { nodes, edges, topicMap } = buildTieredGalaxyFixture({ includeMoons: true, withTopicCoords: true });
+  assert(nodes.length >= 3200, `expected >= 3200 nodes, got ${nodes.length}`);
+
+  const t0 = performance.now();
+  const state = seedSemanticGalaxy(nodes, edges, topicMap);
+  const elapsedMs = performance.now() - t0;
+
+  assert(elapsedMs < 120, `3200-node seeding took ${elapsedMs.toFixed(1)}ms (budget < 120ms)`);
+  assert.equal(state.nebulae.length, 8);
+
+  // Zero event-horizon violations across all non-core Zone 2 stars (including tidal stream tails!)
+  for (const n of nodes) {
+    assert(Number.isFinite(n.homeX) && Number.isFinite(n.homeY), `non-finite coords on ${n.id}`);
+    if (n.zone === 2 && !state.core.coreIds.has(n.id)) {
+      const r = Math.hypot(n.homeX, n.homeY);
+      assert(
+        r >= state.core.exclusionRadius,
+        `${n.id} (${n.galaxyRole}) breached event horizon at r=${r.toFixed(1)} < ${state.core.exclusionRadius}`
+      );
+    }
+  }
+
+  for (const neb of state.nebulae) {
+    // Valid spine, rotation, and 4..6 finite volumetric lobes
+    assert(Number.isFinite(neb.rot), `nebula ${neb.key} missing finite rot`);
+    assert(neb.spine && Array.isArray(neb.spine.p0) && Array.isArray(neb.spine.p1) && Array.isArray(neb.spine.p2));
+    for (const pt of [neb.spine.p0, neb.spine.p1, neb.spine.p2]) {
+      assert.equal(pt.length, 2);
+      assert(Number.isFinite(pt[0]) && Number.isFinite(pt[1]), `non-finite spine point on ${neb.key}`);
+    }
+    assert(Array.isArray(neb.lobes), `nebula ${neb.key} missing lobes array`);
+    assert(
+      neb.lobes.length >= 4 && neb.lobes.length <= 6,
+      `nebula ${neb.key} expected 4..6 lobes, got ${neb.lobes.length}`
+    );
+    for (const lobe of neb.lobes) {
+      for (const field of ["dx", "dy", "rx", "ry", "rot", "alpha", "hueShift"]) {
+        assert(Number.isFinite(lobe[field]), `nebula ${neb.key} lobe missing finite ${field}`);
+      }
+      assert(lobe.rx > 0 && lobe.ry > 0, `nebula ${neb.key} lobe radii must be positive`);
+      assert(lobe.alpha > 0 && lobe.alpha <= 1, `nebula ${neb.key} lobe alpha out of (0, 1]`);
+    }
+
+    // Populated nebulae must have elongated non-circular principal-axis aspect ratio >= 1.65
+    const mems = nodes.filter((n) => n.nebulaTopic === neb.key);
+    assert(mems.length >= 200);
+    assert(
+      neb.rx / neb.ry >= 1.65,
+      `nebula ${neb.key} envelope aspect ${(neb.rx / neb.ry).toFixed(2)} < 1.65 (rx=${neb.rx}, ry=${neb.ry})`
+    );
+
+    let mx = 0;
+    let my = 0;
+    for (const n of mems) {
+      mx += n.homeX;
+      my += n.homeY;
+    }
+    mx /= mems.length;
+    my /= mems.length;
+    let sxx = 0;
+    let syy = 0;
+    let sxy = 0;
+    for (const n of mems) {
+      const dx = n.homeX - mx;
+      const dy = n.homeY - my;
+      sxx += dx * dx;
+      syy += dy * dy;
+      sxy += dx * dy;
+    }
+    sxx /= mems.length;
+    syy /= mems.length;
+    sxy /= mems.length;
+    const tr = sxx + syy;
+    const det = sxx * syy - sxy * sxy;
+    const disc = Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
+    const pcaAspect = Math.sqrt((tr / 2 + disc) / Math.max(1e-6, tr / 2 - disc));
+    assert(
+      pcaAspect >= 1.65,
+      `nebula ${neb.key} star cloud PCA principal-axis aspect ${pcaAspect.toFixed(2)} < 1.65`
+    );
+
+    // Pleiades core area density must exceed 2.0x outer halo area density (no sharp circular rim)
+    const tx = Math.cos(neb.rot);
+    const ty = Math.sin(neb.rot);
+    const nx = -ty;
+    const ny = tx;
+    let coreCnt = 0;
+    let midCnt = 0;
+    let haloCnt = 0;
+    let tailCnt = 0;
+    const halfSpine = (neb.spineLen || neb.rx * 2) * 0.5;
+    for (const n of mems) {
+      const dx = n.homeX - neb.x;
+      const dy = n.homeY - neb.y;
+      const a = dx * tx + dy * ty;
+      const c = dx * nx + dy * ny;
+      const q = Math.hypot(a / neb.rx, c / neb.ry);
+      if (q <= 0.45) coreCnt += 1;
+      else if (q <= 0.65) midCnt += 1;
+      else if (q <= 1.15) haloCnt += 1;
+      if (Math.abs(a) > halfSpine * 0.84) tailCnt += 1;
+    }
+    const coreDensity = coreCnt / (Math.PI * 0.45 * 0.45);
+    const haloDensity = haloCnt / (Math.PI * (1.15 * 1.15 - 0.65 * 0.65));
+    assert(
+      coreDensity > haloDensity * 2.0,
+      `nebula ${neb.key} Pleiades core density (${coreDensity.toFixed(1)}) not > 2.0x outer halo (${haloDensity.toFixed(1)})`
+    );
+    assert(tailCnt >= 10, `nebula ${neb.key} expected tidal stream tail stars beyond 0.84*spineHalfLen, got ${tailCnt}`);
+    // Anti-rim sanity: outer halo must not pile up denser than middle zone
+    const midDensity = midCnt / (Math.PI * (0.65 * 0.65 - 0.45 * 0.45));
+    assert(
+      haloDensity < midDensity * 1.15,
+      `nebula ${neb.key} outer halo density (${haloDensity.toFixed(1)}) spiked above mid zone (${midDensity.toFixed(1)})`
+    );
+  }
+});
+
+test("expectedNodeCount keeps coreScale, event horizon, core star positions, and nebula centers invariant between Tier-1 core and Tier-2 full loads", () => {
+  const full = buildTieredGalaxyFixture({ includeMoons: true, withTopicCoords: true });
+  const core = buildTieredGalaxyFixture({ includeMoons: false, withTopicCoords: true });
+
+  const stateFull = seedSemanticGalaxy(full.nodes, full.edges, full.topicMap);
+  const stateCore = seedSemanticGalaxy(core.nodes, core.edges, core.topicMap, new Map(), {
+    expectedNodeCount: full.nodes.length,
+  });
+
+  // Exact binary-core & exclusion scale invariance
+  assert.equal(stateCore.core.coreScale, stateFull.core.coreScale);
+  assert.equal(stateCore.core.binaryRadius, stateFull.core.binaryRadius);
+  assert.equal(stateCore.core.exclusionRadius, stateFull.core.exclusionRadius);
+  assert.equal(stateCore.core.coronaInner, stateFull.core.coronaInner);
+  assert.equal(stateCore.core.coronaOuter, stateFull.core.coronaOuter);
+  assert.equal(stateCore.nebulae.length, stateFull.nebulae.length);
+
+  // Every Tier-1 core node (suns, facts, notebooks, notes) keeps identical home coordinates in Tier-2
+  const fullById = new Map(full.nodes.map((n) => [n.id, n]));
+  for (const cn of core.nodes) {
+    const fn = fullById.get(cn.id);
+    assert(fn, `missing core node ${cn.id} in full set`);
+    const drift = Math.hypot(cn.homeX - fn.homeX, cn.homeY - fn.homeY);
+    assert(drift < 1e-6, `core node ${cn.id} jumped ${drift.toFixed(2)}px between Tier-1 and Tier-2`);
+  }
+
+  // Nebula centers & orientations stay rock-solid across Tier-1 -> Tier-2
+  const fullNebByKey = new Map(stateFull.nebulae.map((g) => [g.key, g]));
+  for (const cn of stateCore.nebulae) {
+    const fn = fullNebByKey.get(cn.key);
+    assert(fn, `missing nebula ${cn.key} in full set`);
+    const centerDrift = Math.hypot(cn.x - fn.x, cn.y - fn.y);
+    assert(centerDrift < 30, `nebula ${cn.key} center drifted ${centerDrift.toFixed(1)}px between Tier-1 and Tier-2`);
+    assert(Math.abs(cn.rot - fn.rot) < 1e-4, `nebula ${cn.key} rotation jumped between Tier-1 and Tier-2`);
+  }
+
+  // Also verify v1 (no topic_coords) keeps coreScale and nebula centers consistent
+  const fullV1 = buildTieredGalaxyFixture({ includeMoons: true, withTopicCoords: false });
+  const coreV1 = buildTieredGalaxyFixture({ includeMoons: false, withTopicCoords: false });
+  const stFullV1 = seedSemanticGalaxy(fullV1.nodes, fullV1.edges, fullV1.topicMap);
+  const stCoreV1 = seedSemanticGalaxy(coreV1.nodes, coreV1.edges, coreV1.topicMap, new Map(), {
+    expectedNodeCount: fullV1.nodes.length,
+  });
+  assert.equal(stCoreV1.core.coreScale, stFullV1.core.coreScale);
+  assert.equal(stCoreV1.core.exclusionRadius, stFullV1.core.exclusionRadius);
+  assert.equal(stCoreV1.nebulae.length, stFullV1.nebulae.length);
+});
