@@ -2,6 +2,8 @@
  * A second projection of the same stars. Only real graph edges participate in
  * traversal. Groups and labels live for this authenticated page session only.
  */
+import { seedFocusedTopicSolarSystem } from "./galaxy_layout.js";
+
 const TINTS = [173, 215, 268, 33, 343, 194, 138, 232, 12, 295];
 const OTHER = "other";
 const SESSIONS = "sessions";
@@ -260,15 +262,23 @@ export class TopicAtlas {
     const repacked = this.measure(graph) || changed;
     const groups = this.focus ? [this.focus] : this.index.groups;
     for (const g of groups) {
-      const local = this.focus ? [...g.members].map(id => graph.nodeById.get(id)) : g.primary;
+      const local = (this.focus ? [...g.members].map(id => graph.nodeById.get(id)) : g.primary).filter(Boolean);
       const center = this.focus ? { x: 0, y: 0 } : g.place;
       const lookup = new Map(local.map(n => [n.id, n]));
-      const r = seed(local, empty, graph.adjacency, lookup);
-      if (this.focus) this.radius = r;
+      const r = this.focus
+        ? seedFocusedTopicSolarSystem(local, graph.adjacency, lookup)
+        : seed(local, empty, graph.adjacency, lookup);
+      if (this.focus) {
+        this.radius = Number.isFinite(r) && r > 0 ? r : Math.max(180, 44 * Math.sqrt(local.length));
+      }
       for (const n of local) {
+        if (!Number.isFinite(n.homeX)) n.homeX = n.x || 0;
+        if (!Number.isFinite(n.homeY)) n.homeY = n.y || 0;
         n.homeX += center.x;
         n.homeY += center.y;
-        n.anchorStrength = n.orbit === 0 ? 0.55 : 0.16;
+        n.anchorStrength = this.focus
+          ? (Number.isFinite(n.anchorStrength) && n.anchorStrength > 0 ? n.anchorStrength : (n.orbit === 0 ? 0.55 : 0.14))
+          : (n.orbit === 0 ? 0.55 : 0.16);
         n.radialStrength = 0;
         const old = previous.get(n.id);
         n.topicHome = g.key;

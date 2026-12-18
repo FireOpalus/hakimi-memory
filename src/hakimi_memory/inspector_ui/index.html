@@ -92,10 +92,12 @@
     <canvas id="constellation-canvas" class="constellation-canvas" aria-label="可交互记忆星图画布"></canvas>
     <div id="topic-labels" aria-label="展开话题" role="group" hidden></div>
     <div id="map-layout" class="hud-island map-layout" role="group" aria-label="星图布局">
-      <button id="layout-orbit" type="button" aria-pressed="true" title="按节点类型排列星轨">
-        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-          <circle cx="10" cy="10" r="6.6"/><ellipse cx="10" cy="10" rx="10" ry="2.8" transform="rotate(-38 10 10)"/>
-        </svg>星轨
+      <button id="layout-orbit" type="button" aria-pressed="true" title="双生视界核心 · 按话题语义与实体关联分布">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+          <path d="M10 10c-2.5-3.2-6.6-2.9-6.6 0s4.1 3.2 6.6 0c2.5-3.2 6.6-2.9 6.6 0s-4.1 3.2-6.6 0Z"/>
+          <circle cx="6.3" cy="10" r="1.4" fill="currentColor" stroke="none"/>
+          <circle cx="13.7" cy="10" r="1.4" fill="currentColor" stroke="none"/>
+        </svg>星系
       </button>
       <button id="layout-topics" type="button" aria-pressed="false" title="按已有向量聚类，查看跨话题的引用">
         <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">

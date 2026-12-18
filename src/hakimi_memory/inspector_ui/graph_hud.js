@@ -9,6 +9,7 @@ import { renderScoreBreakdownBar } from "./charts.js";
 import { createConversationController } from "./conversations.js";
 import { createDialogueController } from "./dialogues.js";
 import { createEpisodeController } from "./episode_threads.js";
+import { resolveBinaryCore } from "./galaxy_layout.js";
 import { createTopicHud } from "./topic_hud.js";
 import {
   EPISODES,
@@ -579,10 +580,10 @@ export function createGraphHudController({
     const query = {
       include_superseded: String(scaleParams.include_superseded),
       compact_events: "true",
+      include_topics: "true",
     };
     loadingTopics = useTopics && !graph.atlas.enabled;
     orbitLoading = !useTopics;
-    if (useTopics) query.include_topics = "true";
     topicHud.busy(loadingTopics);
     if (scaleParams.mode === "custom") {
       for (const key of SCALE_KEYS) {
@@ -601,7 +602,7 @@ export function createGraphHudController({
       graph.setData(data, { preservePositions, topics: useTopics });
       if (useTopics && !graph.atlas.enabled) {
         useTopics = false;
-        showToast("当前窗口没有可用于分组的有效事实向量，已显示星轨", "info");
+        showToast("当前窗口没有可用于分组的有效事实向量，已显示星系", "info");
       }
       loadingTopics = false;
       orbitLoading = false;
@@ -677,6 +678,15 @@ export function createGraphHudController({
         timelineCount.textContent = `${vis.nodes} 节点${extra}`;
       }
     }
+  }
+
+  /* ---------- Binary Core Detection Helper ---------- */
+
+  function isBinaryCoreNode(node) {
+    if (!node || node.kind !== "entity") return false;
+    const coreIds = graph.galaxyState?.core?.coreIds;
+    if (coreIds) return coreIds.has(node.id);
+    return resolveBinaryCore(graph.nodes || []).coreIds.has(node.id);
   }
 
   /* ---------- Hover Tooltip ---------- */
@@ -767,12 +777,14 @@ export function createGraphHudController({
       const meta = KIND_META[node.kind] || KIND_META.fact;
       const hit = graph.searchHits.get(node.id);
       const temporal = graph.getNodeTemporalState(node);
+      const isCore = isBinaryCoreNode(node);
       tooltipEl.appendChild(
         el(
           "div",
           { className: "tooltip-header" },
           el("span", { className: "kind-dot", style: { background: meta.color } }),
           el("strong", { text: truncateText(node.label, 30) }),
+          isCore ? badge("双生视界核心", "badge-binary-core") : null,
           hit ? badge(`#${hit.rank}`, "badge-accent") : null,
           temporal.historicalActive ? badge("历史有效", "badge-ok") : null,
           temporal.supersededGhost ? badge("已过时", "badge-error") : null
@@ -1436,6 +1448,11 @@ export function createGraphHudController({
           meta.label
         )
       );
+      if (isBinaryCoreNode(node)) {
+        inspectorBadges.appendChild(
+          badge("双生视界核心", "badge-binary-core", "星系引力中心 · 双生视界实体核心")
+        );
+      }
       inspectorBadges.appendChild(badge(`Zone ${node.zone ?? 2}`, node.zone === 1 ? "badge-info" : "badge-accent"));
       if (node.external) inspectorBadges.appendChild(badge("窗口外原话", "badge-info"));
       if (node.kind === "fact") {
@@ -1769,17 +1786,24 @@ export function createGraphHudController({
 
   function renderEntityInspectorSection(node, container) {
     const fids = node.meta?.fact_ids || [];
-    container.appendChild(
-      el(
-        "div",
-        { className: "ni-section" },
-        el("div", { className: "ni-label", text: `1-Hop 实体枢纽 · 关联 ${fids.length} 条语义事实` }),
-        el("div", {
-          className: "text-xs muted",
-          text: "检索命中任一关联事实时，1-Hop 图谱会通过此实体枢纽自动扩散加权给其他同实体事实。",
-        })
-      )
+    const isCore = isBinaryCoreNode(node);
+    const sec = el(
+      "div",
+      { className: isCore ? "ni-section ni-binary-core-note" : "ni-section" },
+      el("div", {
+        className: "ni-label",
+        text: isCore
+          ? `双生视界引力核心 · 关联 ${fids.length} 条语义事实`
+          : `1-Hop 实体枢纽 · 关联 ${fids.length} 条语义事实`,
+      }),
+      el("div", {
+        className: "text-xs muted",
+        text: isCore
+          ? "星系中心的双生黑洞视界实体。默认隐藏海量星系连线以保持语义星云清澈，悬停或选中时将点亮潮汐引力弧线，并完整保留 1-Hop 图谱检索扩散。"
+          : "检索命中任一关联事实时，1-Hop 图谱会通过此实体枢纽自动扩散加权给其他同实体事实。",
+      })
     );
+    container.appendChild(sec);
   }
 
   function renderEpisodeInspectorSection(node, container) {
