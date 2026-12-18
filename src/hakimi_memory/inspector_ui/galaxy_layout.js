@@ -8,7 +8,7 @@
 const TAU = Math.PI * 2;
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
 
-const NEBULA_HUES = [196, 268, 33, 158, 338, 218, 48, 294, 178, 12];
+const NEBULA_HUES = [196, 268, 33, 158, 338, 218, 48, 294, 178, 12, 86, 312, 140, 244];
 
 const CORE_BOISER_PRIMARY = "boiser";
 const CORE_BOISER_ALIASES = new Set(["主人"]);
@@ -485,7 +485,412 @@ function computeNebulaTitles(nebulae, nodeToDomainEntities, nodeById) {
   }
 }
 
-function buildInterTopicAffinity(nebulae, topicIndexToLocal, nodeTopicList, entityToFacts, structuralEdges, nodeById, topicMap) {
+/* ---------- Mixed-Topic Sub-Community Purity Fission ---------- */
+
+const FISSION_EDGE_WEIGHTS = {
+  has_entity: 3.5,
+  fact_link: 2.6,
+  supersedes: 2.4,
+  evidence: 1.8,
+  tag_affinity: 1.6,
+  conversation_start: 1.1,
+  next_turn: 0.75,
+  reply_version: 0.75,
+  followup: 0.75,
+};
+
+function trySplitMixedTopic(
+  bucket,
+  { coreIds, nodeToDomainEntities, structuralAdj, effDegree, rawNodeCoords }
+) {
+  const members = bucket.members;
+  if (!Array.isArray(members) || members.length < 22) return null;
+
+  const activeFacts = [];
+  const topicEntities = [];
+  for (const n of members) {
+    if (n.kind === "fact" && n.is_active !== false && !n.superseded_by) {
+      activeFacts.push(n);
+    } else if (n.kind === "entity" && !coreIds.has(n.id)) {
+      topicEntities.push(n);
+    }
+  }
+  if (activeFacts.length < 16 || topicEntities.length < 6) return null;
+
+  const topicEntitySet = new Set(topicEntities.map((e) => e.id));
+
+  // Build internal entity <-> entity co-occurrence graph induced by shared active facts inside this topic
+  const entActiveFacts = new Map();
+  const cooc = new Map();
+  const incCooc = (a, b) => {
+    let ma = cooc.get(a);
+    if (!ma) {
+      ma = new Map();
+      cooc.set(a, ma);
+    }
+    ma.set(b, (ma.get(b) || 0) + 1);
+  };
+
+  for (const f of activeFacts) {
+    const domEnts = nodeToDomainEntities.get(f.id);
+    if (!domEnts || domEnts.size === 0) continue;
+    const localEnts = [];
+    for (const eid of domEnts) {
+      if (topicEntitySet.has(eid)) {
+        localEnts.push(eid);
+        addMapSet(entActiveFacts, eid, f.id);
+      }
+    }
+    for (let i = 0; i < localEnts.length; i += 1) {
+      for (let j = i + 1; j < localEnts.length; j += 1) {
+        incCooc(localEnts[i], localEnts[j]);
+        incCooc(localEnts[j], localEnts[i]);
+      }
+    }
+  }
+
+  // Rank topic entities by local active-fact degree (require >= 2 active facts for a valid seed hub)
+  const localFactDeg = (e) => entActiveFacts.get(e.id)?.size || 0;
+  const rankedEntities = topicEntities
+    .filter((e) => localFactDeg(e) >= 2)
+    .sort((a, b) => localFactDeg(b) - localFactDeg(a) || effDegree(b) - effDegree(a) || compareId(a.id, b.id));
+
+  if (rankedEntities.length < 2) return null;
+
+  // Find the 2 highest-degree entities (eA, eB) with cooc(eA, eB) === 0 and neighbor Jaccard < 0.08
+  const scanLimit = Math.min(rankedEntities.length, 28);
+  let seedA = null;
+  let seedB = null;
+  let bestPairScore = -1;
+  let bestMinDeg = -1;
+
+  for (let i = 0; i < scanLimit; i += 1) {
+    const eA = rankedEntities[i];
+    const degA = localFactDeg(eA);
+    const nbrA = cooc.get(eA.id);
+    for (let j = i + 1; j < scanLimit; j += 1) {
+      const eB = rankedEntities[j];
+      if (nbrA && (nbrA.get(eB.id) || 0) > 0) continue;
+
+      const nbrB = cooc.get(eB.id);
+      let inter = 0;
+      const sizeA = nbrA ? nbrA.size : 0;
+      const sizeB = nbrB ? nbrB.size : 0;
+      if (sizeA > 0 && sizeB > 0) {
+        const [smaller, larger] = sizeA <= sizeB ? [nbrA, nbrB] : [nbrB, nbrA];
+        for (const k of smaller.keys()) {
+          if (larger.has(k)) inter += 1;
+        }
+      }
+      const union = sizeA + sizeB - inter;
+      const jaccard = union > 0 ? inter / union : 0;
+      if (jaccard >= 0.08) continue;
+
+      const degB = localFactDeg(eB);
+      const pairScore = degA + degB;
+      const minDeg = Math.min(degA, degB);
+      if (
+        pairScore > bestPairScore ||
+        (pairScore === bestPairScore && minDeg > bestMinDeg)
+      ) {
+        bestPairScore = pairScore;
+        bestMinDeg = minDeg;
+        seedA = eA;
+        seedB = eB;
+      }
+    }
+  }
+
+  if (!seedA || !seedB) return null;
+
+  // Build deterministic internal weighted adjacency strictly over this topic's members
+  const sortedMembers = [...members].sort((a, b) => compareId(a.id, b.id));
+  const mLen = sortedMembers.length;
+  const idxOf = new Map();
+  for (let i = 0; i < mLen; i += 1) idxOf.set(sortedMembers[i].id, i);
+
+  const adj = new Array(mLen);
+  for (let u = 0; u < mLen; u += 1) {
+    const uid = sortedMembers[u].id;
+    const raw = structuralAdj.get(uid);
+    if (!raw || raw.length === 0) {
+      adj[u] = [];
+      continue;
+    }
+    const list = [];
+    for (let k = 0; k < raw.length; k += 2) {
+      const vIdx = idxOf.get(raw[k]);
+      if (vIdx !== undefined && vIdx !== u) {
+        list.push(vIdx, raw[k + 1]);
+      }
+    }
+    adj[u] = list;
+  }
+
+  const idxA = idxOf.get(seedA.id);
+  const idxB = idxOf.get(seedB.id);
+
+  // Run 10 steps of deterministic weighted affinity propagation seeded from (eA, eB)
+  let sA = new Float64Array(mLen);
+  let sB = new Float64Array(mLen);
+  let nextA = new Float64Array(mLen);
+  let nextB = new Float64Array(mLen);
+  sA[idxA] = 1.0;
+  sB[idxB] = 1.0;
+
+  for (let step = 0; step < 10; step += 1) {
+    for (let u = 0; u < mLen; u += 1) {
+      if (u === idxA) {
+        nextA[u] = 1.0;
+        nextB[u] = 0.0;
+        continue;
+      }
+      if (u === idxB) {
+        nextA[u] = 0.0;
+        nextB[u] = 1.0;
+        continue;
+      }
+      const nbrs = adj[u];
+      const nLen = nbrs.length;
+      if (nLen === 0) {
+        nextA[u] = sA[u];
+        nextB[u] = sB[u];
+        continue;
+      }
+      let sumW = 0;
+      let sumA = 0;
+      let sumB = 0;
+      for (let k = 0; k < nLen; k += 2) {
+        const v = nbrs[k];
+        const w = nbrs[k + 1];
+        sumW += w;
+        sumA += w * sA[v];
+        sumB += w * sB[v];
+      }
+      nextA[u] = 0.2 * sA[u] + 0.8 * (sumA / sumW);
+      nextB[u] = 0.2 * sB[u] + 0.8 * (sumB / sumW);
+    }
+    const tmpA = sA;
+    sA = nextA;
+    nextA = tmpA;
+    const tmpB = sB;
+    sB = nextB;
+    nextB = tmpB;
+  }
+
+  // Assign clearly reached nodes first; collect unreachable isolates for semantic/tag fallback
+  const sideOfIdx = new Int8Array(mLen).fill(-1);
+  const tagCountsA = new Map();
+  const tagCountsB = new Map();
+  let coordSumAx = 0;
+  let coordSumAy = 0;
+  let coordCntA = 0;
+  let coordSumBx = 0;
+  let coordSumBy = 0;
+  let coordCntB = 0;
+  const unresolved = [];
+
+  const recordSideSignals = (node, side) => {
+    const tagMap = side === 0 ? tagCountsA : tagCountsB;
+    for (const rawTag of node.tags || []) {
+      const tk = normalizeEntityToken(rawTag);
+      if (tk && !TOPIC_STOPWORDS.has(tk)) {
+        tagMap.set(tk, (tagMap.get(tk) || 0) + 1);
+      }
+    }
+    const nc = rawNodeCoords?.[node.id];
+    if (Array.isArray(nc) && nc.length >= 2 && Number.isFinite(nc[0]) && Number.isFinite(nc[1])) {
+      if (side === 0) {
+        coordSumAx += nc[0];
+        coordSumAy += nc[1];
+        coordCntA += 1;
+      } else {
+        coordSumBx += nc[0];
+        coordSumBy += nc[1];
+        coordCntB += 1;
+      }
+    }
+  };
+
+  for (let u = 0; u < mLen; u += 1) {
+    const tot = sA[u] + sB[u];
+    if (tot > 0 && Math.abs(sA[u] - sB[u]) > tot * 1e-9) {
+      const side = sA[u] > sB[u] ? 0 : 1;
+      sideOfIdx[u] = side;
+      recordSideSignals(sortedMembers[u], side);
+    } else {
+      unresolved.push(u);
+    }
+  }
+
+  const hasCoordCentroids = coordCntA > 0 && coordCntB > 0;
+  const meanAx = hasCoordCentroids ? coordSumAx / coordCntA : 0;
+  const meanAy = hasCoordCentroids ? coordSumAy / coordCntA : 0;
+  const meanBx = hasCoordCentroids ? coordSumBx / coordCntB : 0;
+  const meanBy = hasCoordCentroids ? coordSumBy / coordCntB : 0;
+
+  // Pass 1 on unresolved: assign nodes with direct distinctive tag or semantic coordinate signal
+  const stillUnresolved = [];
+  for (const u of unresolved) {
+    const node = sortedMembers[u];
+    let side = -1;
+
+    // 1) Shared distinctive tag vote
+    let tagVoteA = 0;
+    let tagVoteB = 0;
+    for (const rawTag of node.tags || []) {
+      const tk = normalizeEntityToken(rawTag);
+      if (!tk || TOPIC_STOPWORDS.has(tk)) continue;
+      tagVoteA += tagCountsA.get(tk) || 0;
+      tagVoteB += tagCountsB.get(tk) || 0;
+    }
+    if (tagVoteA !== tagVoteB) {
+      side = tagVoteA > tagVoteB ? 0 : 1;
+    }
+
+    // 2) Semantic coordinate proximity fallback
+    if (side === -1 && hasCoordCentroids) {
+      const nc = rawNodeCoords?.[node.id];
+      if (Array.isArray(nc) && nc.length >= 2 && Number.isFinite(nc[0]) && Number.isFinite(nc[1])) {
+        const dA = Math.hypot(nc[0] - meanAx, nc[1] - meanAy);
+        const dB = Math.hypot(nc[0] - meanBx, nc[1] - meanBy);
+        if (Math.abs(dA - dB) > 1e-9) side = dA < dB ? 0 : 1;
+      }
+    }
+
+    if (side !== -1) {
+      sideOfIdx[u] = side;
+    } else {
+      stillUnresolved.push(u);
+    }
+  }
+
+  // Pass 2 on remaining unresolved: inherit side from already-resolved internal neighbors (keeps entities & facts together)
+  if (stillUnresolved.length > 0) {
+    for (let pass = 0; pass < 2; pass += 1) {
+      let progress = false;
+      for (const u of stillUnresolved) {
+        if (sideOfIdx[u] !== -1) continue;
+        let wA = 0;
+        let wB = 0;
+        for (let k = 0; k < adj[u].length; k += 2) {
+          const v = adj[u][k];
+          const w = adj[u][k + 1];
+          if (sideOfIdx[v] === 0) wA += w;
+          else if (sideOfIdx[v] === 1) wB += w;
+        }
+        if (wA !== wB) {
+          sideOfIdx[u] = wA > wB ? 0 : 1;
+          progress = true;
+        }
+      }
+      if (!progress) break;
+    }
+    // Pass 3: deterministic seed fallback for truly isolated nodes
+    for (const u of stillUnresolved) {
+      if (sideOfIdx[u] === -1) {
+        sideOfIdx[u] = nodeSeed(sortedMembers[u]) < 0.5 ? 0 : 1;
+      }
+    }
+  }
+
+  // Evaluate sub-group sizes & fact-entity cross-cut purity
+  const groupA = [];
+  const groupB = [];
+  let activeFactsA = 0;
+  let activeFactsB = 0;
+  const sideById = new Map();
+
+  for (let u = 0; u < mLen; u += 1) {
+    const n = sortedMembers[u];
+    const side = sideOfIdx[u];
+    sideById.set(n.id, side);
+    if (side === 0) {
+      groupA.push(n);
+      if (n.kind === "fact" && n.is_active !== false && !n.superseded_by) activeFactsA += 1;
+    } else {
+      groupB.push(n);
+      if (n.kind === "fact" && n.is_active !== false && !n.superseded_by) activeFactsB += 1;
+    }
+  }
+
+  if (activeFactsA < 6 || activeFactsB < 6) return null;
+
+  let totalEdgesA = 0;
+  let totalEdgesB = 0;
+  let crossFactEntityEdges = 0;
+
+  for (const f of activeFacts) {
+    const sideF = sideById.get(f.id);
+    const domEnts = nodeToDomainEntities.get(f.id);
+    if (!domEnts) continue;
+    for (const eid of domEnts) {
+      if (!topicEntitySet.has(eid)) continue;
+      const sideE = sideById.get(eid);
+      if (sideF === 0 && sideE === 0) {
+        totalEdgesA += 1;
+      } else if (sideF === 1 && sideE === 1) {
+        totalEdgesB += 1;
+      } else {
+        crossFactEntityEdges += 1;
+      }
+    }
+  }
+
+  const minSideEdges = Math.min(totalEdgesA, totalEdgesB);
+  if (minSideEdges <= 0) return null;
+  if (crossFactEntityEdges / minSideEdges >= 0.14) return null;
+
+  // Offset sibling semantic coordinates cleanly if topic_coords exist (without mutating topicMap)
+  let coordA = null;
+  let coordB = null;
+  if (Array.isArray(bucket.coord) && bucket.coord.length >= 2) {
+    const [cx, cy] = bucket.coord;
+    let ux = 0;
+    let uy = 0;
+    if (hasCoordCentroids) {
+      const dx = meanBx - meanAx;
+      const dy = meanBy - meanAy;
+      const len = Math.hypot(dx, dy);
+      if (len > 1e-4) {
+        ux = dx / len;
+        uy = dy / len;
+      }
+    }
+    if (ux === 0 && uy === 0) {
+      const radLen = Math.hypot(cx, cy);
+      if (radLen > 1e-4) {
+        ux = -cy / radLen;
+        uy = cx / radLen;
+      } else {
+        ux = 1;
+        uy = 0;
+      }
+    }
+    const delta = 0.14;
+    coordA = [cx - ux * delta, cy - uy * delta];
+    coordB = [cx + ux * delta, cy + uy * delta];
+  }
+
+  return [
+    {
+      key: `${bucket.key}a`,
+      origIndex: bucket.origIndex,
+      coord: coordA,
+      members: groupA,
+      splitDepth: (bucket.splitDepth || 0) + 1,
+    },
+    {
+      key: `${bucket.key}b`,
+      origIndex: bucket.origIndex,
+      coord: coordB,
+      members: groupB,
+      splitDepth: (bucket.splitDepth || 0) + 1,
+    },
+  ];
+}
+
+function buildInterTopicAffinity(nebulae, topicKeyToLocal, nodeTopicKeyList, entityToFacts, structuralEdges, nodeById, topicMap) {
   const m = nebulae.length;
   const mat = Array.from({ length: m }, () => new Float64Array(m));
 
@@ -498,10 +903,18 @@ function buildInterTopicAffinity(nebulae, topicIndexToLocal, nodeTopicList, enti
   // (0) Optional backend topic_affinity cosine matrix if provided
   if (Array.isArray(topicMap?.topic_affinity)) {
     for (let i = 0; i < m; i += 1) {
-      const row = topicMap.topic_affinity[nebulae[i].index];
+      const si = nebulae[i]._sourceIndex;
+      const row = Number.isInteger(si) ? topicMap.topic_affinity[si] : null;
       if (!Array.isArray(row)) continue;
       for (let j = i + 1; j < m; j += 1) {
-        const val = Number(row[nebulae[j].index]);
+        const sj = nebulae[j]._sourceIndex;
+        if (!Number.isInteger(sj)) continue;
+        if (si === sj) {
+          // Split sibling nebulae from the same original bucket get mild neighbor affinity
+          addSym(i, j, 0.28 * 4.0);
+          continue;
+        }
+        const val = Number(row[sj]);
         if (Number.isFinite(val) && val > 0) {
           addSym(i, j, val * 4.0);
         }
@@ -510,13 +923,13 @@ function buildInterTopicAffinity(nebulae, topicIndexToLocal, nodeTopicList, enti
   }
 
   // (i) by_node primary + secondary topic co-occurrences
-  for (const [nid, list] of nodeTopicList) {
+  for (const [nid, list] of nodeTopicKeyList) {
     if (!list || list.length < 2) continue;
     const node = nodeById.get(nid);
     const w = node?.kind === "fact" || node?.kind === "entity" ? 2.2 : 1.1;
     const localSet = [];
-    for (const tidx of list) {
-      const li = topicIndexToLocal.get(tidx);
+    for (const tKey of list) {
+      const li = topicKeyToLocal.get(tKey);
       if (li !== undefined && !localSet.includes(li)) localSet.push(li);
     }
     for (let a = 0; a < localSet.length; a += 1) {
@@ -532,9 +945,9 @@ function buildInterTopicAffinity(nebulae, topicIndexToLocal, nodeTopicList, enti
     const topicCounts = new Map();
     let total = 0;
     for (const fid of factIds) {
-      const list = nodeTopicList.get(fid);
+      const list = nodeTopicKeyList.get(fid);
       if (!list || list.length === 0) continue;
-      const li = topicIndexToLocal.get(list[0]);
+      const li = topicKeyToLocal.get(list[0]);
       if (li === undefined) continue;
       topicCounts.set(li, (topicCounts.get(li) || 0) + 1);
       total += 1;
@@ -555,11 +968,11 @@ function buildInterTopicAffinity(nebulae, topicIndexToLocal, nodeTopicList, enti
   for (const e of structuralEdges) {
     if (e.kind !== "evidence" && e.kind !== "fact_link" && e.kind !== "supersedes") continue;
     const [srcId, dstId] = resolveEdgeEndpointIds(e);
-    const listA = nodeTopicList.get(srcId);
-    const listB = nodeTopicList.get(dstId);
+    const listA = nodeTopicKeyList.get(srcId);
+    const listB = nodeTopicKeyList.get(dstId);
     if (!listA?.length || !listB?.length) continue;
-    const li = topicIndexToLocal.get(listA[0]);
-    const lj = topicIndexToLocal.get(listB[0]);
+    const li = topicKeyToLocal.get(listA[0]);
+    const lj = topicKeyToLocal.get(listB[0]);
     if (li === undefined || lj === undefined || li === lj) continue;
     const w = e.kind === "evidence" ? 1.5 : 2.5;
     addSym(li, lj, w);
@@ -686,17 +1099,29 @@ function seriateTopicsCircular(nebulae, affinity) {
   return order;
 }
 
-function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAngle) {
+function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAngle, minNebulaR = 500, coreScale = 1.0) {
   const m = nebulae.length;
   if (m === 0) return;
 
-  const estRadii = nebulae.map((g) => clamp(150 + Math.sqrt(Math.max(1, g.members.length)) * 28, 165, 340));
+  // Estimate nebula core radius primarily from sun/planet members (not letting 2,000+ moons bloat estRadii)
+  const estRadii = nebulae.map((g) => {
+    let coreCount = 0;
+    let moonCount = 0;
+    for (const n of g.members) {
+      if (n.kind === "event" || n.kind === "conversation") moonCount += 1;
+      else coreCount += 1;
+    }
+    const effSize = Math.max(1, coreCount + moonCount * 0.12);
+    return clamp(140 + Math.sqrt(effSize) * 26, 155, 355);
+  });
+
+  const dustLane = Math.round(185 * coreScale);
+  const affinityPad = Math.round(70 * coreScale);
 
   const hasTopicCoords =
-    Array.isArray(topicMap?.topic_coords) &&
-    topicMap.topic_coords.length === topicMap.group_count &&
+    Boolean(topicMap) &&
     nebulae.every((g) => {
-      const c = topicMap.topic_coords[g.index];
+      const c = g._topicCoord;
       return Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1]);
     });
 
@@ -704,21 +1129,23 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
 
   if (hasTopicCoords) {
     const norms = nebulae.map((g) => {
-      const [ux, uy] = topicMap.topic_coords[g.index];
+      const [ux, uy] = g._topicCoord;
       return Math.hypot(ux, uy);
     });
     const maxU = Math.max(...norms, 1e-6);
+    const outerTarget = Math.max(minNebulaR + 140, rNebula * 0.86);
 
     for (let i = 0; i < m; i += 1) {
-      const [ux, uy] = topicMap.topic_coords[nebulae[i].index];
+      const [ux, uy] = nebulae[i]._topicCoord;
       const uNorm = norms[i];
       if (m === 1 || uNorm < 1e-6) {
         const ang = baseAngle + Math.PI * 0.5 + i * GOLDEN_ANGLE;
-        const r = Math.max(540, (520 + rNebula) * 0.5);
+        const r = Math.max(minNebulaR + 20, (minNebulaR + outerTarget) * 0.5);
         nebulae[i].x = Math.cos(ang) * r;
         nebulae[i].y = Math.sin(ang) * r;
       } else {
-        const r = 520 + clamp(uNorm / Math.max(1.0, maxU), 0, 1) * Math.max(80, rNebula - 520);
+        const uFrac = clamp((uNorm - 0.38) / Math.max(0.62, maxU - 0.38), 0, 1);
+        const r = minNebulaR + uFrac * Math.max(120, outerTarget - minNebulaR);
         nebulae[i].x = (ux / uNorm) * r;
         nebulae[i].y = (uy / uNorm) * r;
       }
@@ -726,8 +1153,8 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
       targetPos[i].y = nebulae[i].y;
     }
 
-    // Deterministic repulsion relaxation preserving relative semantic proximity
-    for (let iter = 0; iter < 90; iter += 1) {
+    // Deterministic repulsion relaxation preserving relative semantic proximity & generous dark dust lanes
+    for (let iter = 0; iter < 95; iter += 1) {
       const dxArr = new Float64Array(m);
       const dyArr = new Float64Array(m);
       for (let i = 0; i < m; i += 1) {
@@ -735,7 +1162,7 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
           let dx = nebulae[j].x - nebulae[i].x;
           let dy = nebulae[j].y - nebulae[i].y;
           let dist = Math.hypot(dx, dy);
-          const minDist = estRadii[i] + estRadii[j] + 80;
+          const minDist = estRadii[i] + estRadii[j] + dustLane;
           if (dist < minDist) {
             if (dist < 1e-4) {
               const ang = (i * 1.6180339 + j * 0.731) * TAU;
@@ -743,7 +1170,7 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
               dy = Math.sin(ang);
               dist = 1;
             }
-            const push = ((minDist - dist) * 0.42) / dist;
+            const push = ((minDist - dist) * 0.44) / dist;
             dxArr[i] -= dx * push;
             dyArr[i] -= dy * push;
             dxArr[j] += dx * push;
@@ -760,7 +1187,7 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
         const [px, py] = pushOutsideRadius(
           nebulae[i].x,
           nebulae[i].y,
-          480,
+          minNebulaR,
           baseAngle + (i * TAU) / Math.max(1, m)
         );
         nebulae[i].x = px;
@@ -768,16 +1195,17 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
       }
     }
   } else {
-    // Live DX4600 v1 topic_map or fallback communities: circular seriation + affinity clustering
+    // Live DX4600 v1 topic_map or fallback communities: circular seriation + organic multi-depth spiral arms
     const order = seriateTopicsCircular(nebulae, affinityNorm);
     const sizes = nebulae.map((g) => g.members.length);
     const minSize = Math.min(...sizes);
     const maxSize = Math.max(...sizes);
 
     // Allocate angular wedge proportional to estimated radius so larger nebulae breathe
-    const wedges = order.map((idx) => estRadii[idx] + 65);
+    const wedges = order.map((idx) => estRadii[idx] + Math.round(75 * coreScale));
     const totalWedge = wedges.reduce((s, w) => s + w, 0) || 1;
     let cursor = baseAngle + 0.35;
+    const spiralMods = [0.84, 1.04, 1.22];
 
     for (let pos = 0; pos < m; pos += 1) {
       const idx = order[pos];
@@ -786,15 +1214,17 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
       cursor += span;
 
       const sizeFrac = maxSize > minSize ? (sizes[idx] - minSize) / (maxSize - minSize) : 0.5;
-      const r = 540 + sizeFrac * Math.max(80, rNebula - 540);
+      const spiralMod = m >= 3 ? spiralMods[pos % 3] : 1.0;
+      const baseR = minNebulaR + (0.28 + sizeFrac * 0.42) * Math.max(120, rNebula - minNebulaR);
+      const r = Math.max(minNebulaR, baseR * spiralMod);
       nebulae[idx].x = Math.cos(ang) * r;
       nebulae[idx].y = Math.sin(ang) * r;
       targetPos[idx].x = nebulae[idx].x;
       targetPos[idx].y = nebulae[idx].y;
     }
 
-    // Affinity-guided attraction + strict non-overlap relaxation so strongly related topics sit closer
-    for (let iter = 0; iter < 85; iter += 1) {
+    // Affinity-guided attraction + strict dark-dust-lane separation
+    for (let iter = 0; iter < 95; iter += 1) {
       const dxArr = new Float64Array(m);
       const dyArr = new Float64Array(m);
 
@@ -803,7 +1233,7 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
           let dx = nebulae[j].x - nebulae[i].x;
           let dy = nebulae[j].y - nebulae[i].y;
           let dist = Math.hypot(dx, dy);
-          const minDist = estRadii[i] + estRadii[j] + 80;
+          const minDist = estRadii[i] + estRadii[j] + dustLane;
           const aff = affinityNorm[i][j];
 
           if (dist < minDist) {
@@ -813,13 +1243,13 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
               dy = Math.sin(ang);
               dist = 1;
             }
-            const push = ((minDist - dist) * 0.44) / dist;
+            const push = ((minDist - dist) * 0.45) / dist;
             dxArr[i] -= dx * push;
             dyArr[i] -= dy * push;
             dxArr[j] += dx * push;
             dyArr[j] += dy * push;
           } else if (iter < 60 && aff > 0.05) {
-            const desired = minDist + 24;
+            const desired = minDist + affinityPad;
             if (dist > desired) {
               const pull = ((dist - desired) * 0.085 * aff) / dist;
               dxArr[i] += dx * pull;
@@ -828,7 +1258,7 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
               dyArr[j] -= dy * pull;
             }
           } else if (iter < 55 && aff <= 0.02) {
-            const orthoFloor = minDist * 1.38;
+            const orthoFloor = minDist * 1.32;
             if (dist < orthoFloor) {
               const push = ((orthoFloor - dist) * 0.14) / Math.max(1, dist);
               dxArr[i] -= dx * push;
@@ -846,7 +1276,7 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
         const [px, py] = pushOutsideRadius(
           nebulae[i].x,
           nebulae[i].y,
-          500,
+          minNebulaR,
           baseAngle + (i * TAU) / Math.max(1, m)
         );
         nebulae[i].x = px;
@@ -876,9 +1306,17 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
  */
 export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(), options = {}) {
   const prevMap = previous instanceof Map ? previous : new Map();
-  const exclusionRadius = Number.isFinite(options.exclusionRadius) ? options.exclusionRadius : 220;
-  const coronaInner = Number.isFinite(options.coronaInner) ? options.coronaInner : 235;
-  const coronaOuter = Number.isFinite(options.coronaOuter) ? options.coronaOuter : 350;
+  const nodeCount = Array.isArray(nodes) ? nodes.length : 0;
+  const coreScale = clamp(Math.pow(Math.max(1, nodeCount) / 260, 0.30), 1.0, 2.05);
+  const exclusionRadius = Number.isFinite(options.exclusionRadius)
+    ? options.exclusionRadius
+    : Math.round(220 * coreScale);
+  const coronaInner = Number.isFinite(options.coronaInner)
+    ? options.coronaInner
+    : Math.round(240 * coreScale);
+  const coronaOuter = Number.isFinite(options.coronaOuter)
+    ? options.coronaOuter
+    : Math.round(355 * coreScale);
   const baseAngle = Number.isFinite(options.baseAngle) ? options.baseAngle : -0.42;
   const omega = Number.isFinite(options.omega) ? options.omega : 0.048;
 
@@ -889,6 +1327,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         boiserNode: null,
         hakimiNode: null,
         binaryRadius: 0,
+        coreScale,
         exclusionRadius,
         coronaInner,
         coronaOuter,
@@ -908,10 +1347,11 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
 
   // Step 1: Identify Binary Core (Zone A)
   const { boiserNode, hakimiNode, coreIds } = resolveBinaryCore(nodes);
-  const binaryRadius = boiserNode && hakimiNode ? 68 : 0;
+  const binaryRadius = boiserNode && hakimiNode ? Math.round(68 * coreScale) : 0;
 
   // Step 2: Index structural edges (read-only)
   const structuralEdges = [];
+  const structuralAdj = new Map();
   const allAdj = new Map();
   const nodeToDomainEntities = new Map();
   const nodeToCoreEntities = new Map();
@@ -933,6 +1373,19 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
     if (!src || !dst || src === dst) continue;
 
     structuralEdges.push(e);
+    const fw = FISSION_EDGE_WEIGHTS[e.kind] || 0.6;
+    let sa = structuralAdj.get(srcId);
+    if (!sa) {
+      sa = [];
+      structuralAdj.set(srcId, sa);
+    }
+    sa.push(dstId, fw);
+    let sb = structuralAdj.get(dstId);
+    if (!sb) {
+      sb = [];
+      structuralAdj.set(dstId, sb);
+    }
+    sb.push(srcId, fw);
     addMapSet(allAdj, srcId, dstId);
     addMapSet(allAdj, dstId, srcId);
 
@@ -1104,9 +1557,16 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
     hakimiNode.radialStrength = 0;
   }
 
-  // ---------- Zone B: Inner Accretion Corona (r in [242, 345]) ----------
-  const CORONA_MIN_R = Math.max(242, exclusionRadius + 22);
-  const CORONA_MAX_R = Math.max(CORONA_MIN_R + 40, Math.min(345, coronaOuter - 5));
+  // ---------- Zone B: Inner Accretion Corona (r in [242, 345] * coreScale) ----------
+  const CORONA_MIN_R = Math.max(
+    Math.round(242 * coreScale),
+    exclusionRadius + Math.round(22 * coreScale),
+    coronaInner
+  );
+  const defaultCoronaMax = Math.round(345 * coreScale);
+  const CORONA_MAX_R = Number.isFinite(options.coronaOuter)
+    ? Math.max(CORONA_MIN_R + Math.round(20 * coreScale), coronaOuter - 5)
+    : Math.max(CORONA_MIN_R + Math.round(40 * coreScale), Math.min(defaultCoronaMax, coronaOuter - 5));
 
   const coronaPrimary = coronaNodes.filter((n) => n.kind !== "event" || !eventToFacts.get(n.id)?.size);
   const coronaEvidence = coronaNodes.filter((n) => n.kind === "event" && eventToFacts.get(n.id)?.size > 0);
@@ -1157,7 +1617,10 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       const pR = coronaPlacedR.get(parentId);
       const sign = slot % 2 === 0 ? 1 : -1;
       angle = pAng + sign * (0.09 + 0.06 * Math.floor(slot / 2));
-      r = clamp(pR + (pR + 26 <= CORONA_MAX_R ? 22 : -18), CORONA_MIN_R, CORONA_MAX_R);
+      const evStep = Math.round(22 * coreScale);
+      const evBack = Math.round(18 * coreScale);
+      const evThresh = Math.round(26 * coreScale);
+      r = clamp(pR + (pR + evThresh <= CORONA_MAX_R ? evStep : -evBack), CORONA_MIN_R, CORONA_MAX_R);
     } else {
       const t = (i + 0.5) / Math.max(1, coronaEvidence.length);
       r = CORONA_MIN_R + (CORONA_MAX_R - CORONA_MIN_R) * Math.sqrt(t);
@@ -1277,14 +1740,87 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       }
     }
 
-    // Sort active topics by index for stable slot/hue mapping
-    const topicIndexToLocal = new Map();
-    activeTopicIndices.forEach((tIdx, slot) => {
-      topicIndexToLocal.set(tIdx, slot);
-      nebulae.push({
+    // Convert numeric topic IDs to string nebula keys so purity fission can cleanly split mixed buckets
+    const nodeTopicKeyList = new Map();
+    for (const [nid, list] of nodeTopicList) {
+      nodeTopicKeyList.set(nid, list.map((tIdx) => `t${tIdx}`));
+    }
+
+    const hasBackendTopicCoords =
+      usingBackendTopics &&
+      Array.isArray(topicMap?.topic_coords) &&
+      topicMap.topic_coords.length === topicMap.group_count;
+    const rawNodeCoords = usingBackendTopics && topicMap?.node_coords ? topicMap.node_coords : null;
+
+    // C1a-bis. Mixed-Topic Sub-Community Purity Fission (works for both topicMap.by_node and fallback!)
+    const fissionQueue = activeTopicIndices.map((tIdx) => {
+      let coord = null;
+      if (hasBackendTopicCoords) {
+        const c = topicMap.topic_coords[tIdx];
+        if (Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])) {
+          coord = [c[0], c[1]];
+        }
+      }
+      return {
         key: `t${tIdx}`,
-        index: tIdx,
+        origIndex: tIdx,
+        coord,
+        members: membersByTopic.get(tIdx) || [],
+        splitDepth: 0,
+      };
+    });
+
+    const finalBuckets = [];
+    const MAX_ACTIVE_TOPICS = 14;
+    while (fissionQueue.length > 0) {
+      const bucket = fissionQueue.shift();
+      const totalActiveNow = finalBuckets.length + fissionQueue.length + 1;
+      let split = null;
+      if (totalActiveNow < MAX_ACTIVE_TOPICS && (bucket.splitDepth || 0) < 2) {
+        split = trySplitMixedTopic(bucket, {
+          coreIds,
+          nodeToDomainEntities,
+          structuralAdj,
+          effDegree,
+          rawNodeCoords,
+        });
+      }
+      if (split) {
+        const [bA, bB] = split;
+        for (const n of bA.members) {
+          const prev = nodeTopicKeyList.get(n.id) || [];
+          const rest = prev.filter((k) => k !== bucket.key && k !== bA.key);
+          nodeTopicKeyList.set(n.id, [bA.key, ...rest]);
+        }
+        for (const n of bB.members) {
+          const prev = nodeTopicKeyList.get(n.id) || [];
+          const rest = prev.filter((k) => k !== bucket.key && k !== bB.key);
+          nodeTopicKeyList.set(n.id, [bB.key, ...rest]);
+        }
+        fissionQueue.unshift(bA, bB);
+      } else {
+        finalBuckets.push(bucket);
+      }
+    }
+
+    // Build stable nebula descriptors with unique keys & indices
+    const usedIndices = new Set();
+    let nextSynthIndex = activeTopicIndices.reduce((mx, v) => Math.max(mx, v), -1) + 1;
+    const topicKeyToLocal = new Map();
+    finalBuckets.forEach((b, slot) => {
+      let idx = b.origIndex;
+      if (usedIndices.has(idx)) {
+        idx = nextSynthIndex;
+        nextSynthIndex += 1;
+      }
+      usedIndices.add(idx);
+      topicKeyToLocal.set(b.key, slot);
+      nebulae.push({
+        key: b.key,
+        index: idx,
         slot,
+        _sourceIndex: b.origIndex,
+        _topicCoord: b.coord,
         name: "",
         terms: [],
         hue: NEBULA_HUES[slot % NEBULA_HUES.length],
@@ -1294,19 +1830,20 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         ry: 180,
         count: 0,
         primaryEntities: [],
-        members: membersByTopic.get(tIdx) || [],
+        members: b.members,
       });
     });
 
     // C1b. Compute clean TF-IDF titles
     computeNebulaTitles(nebulae, nodeToDomainEntities, nodeById);
 
-    // C1c. Position nebula centers (via backend topic_coords or affinity seriation)
-    const rNebula = clamp(660 + Math.sqrt(nodes.length) * 28, 740, 1750);
+    // C1c. Position nebula centers (via backend topic_coords or organic spiral-arm affinity seriation)
+    const minNebulaR = coronaOuter + Math.round(260 * coreScale);
+    const rNebula = clamp(minNebulaR + 380 + Math.sqrt(nodes.length) * 34, 860, 3200);
     const { norm: affinityNorm } = buildInterTopicAffinity(
       nebulae,
-      topicIndexToLocal,
-      nodeTopicList,
+      topicKeyToLocal,
+      nodeTopicKeyList,
       entityToFacts,
       structuralEdges,
       nodeById,
@@ -1317,23 +1854,19 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       usingBackendTopics ? topicMap : null,
       affinityNorm,
       rNebula,
-      baseAngle
+      baseAngle,
+      minNebulaR,
+      coreScale
     );
 
-    const nebulaByIndex = new Map(nebulae.map((g) => [g.index, g]));
     const nebulaByKey = new Map(nebulae.map((g) => [g.key, g]));
-
-    const hasBackendTopicCoords =
-      usingBackendTopics &&
-      Array.isArray(topicMap?.topic_coords) &&
-      topicMap.topic_coords.length === topicMap.group_count;
-    const rawNodeCoords = usingBackendTopics && topicMap?.node_coords ? topicMap.node_coords : null;
+    const initialEstRx = new Map(nebulae.map((g) => [g.key, g.rx]));
 
     // Project a node's semantic manifold coordinate into relaxed galaxy space
     const projectNodeSemanticPos = (node) => {
-      const list = nodeTopicList.get(node.id) || [nebulae[0].index];
-      const g1 = nebulaByIndex.get(list[0]) || nebulae[0];
-      const g2 = list.length > 1 ? nebulaByIndex.get(list[1]) : null;
+      const list = nodeTopicKeyList.get(node.id) || [nebulae[0].key];
+      const g1 = nebulaByKey.get(list[0]) || nebulae[0];
+      const g2 = list.length > 1 ? nebulaByKey.get(list[1]) : null;
       let cx = g2 ? g1.x * 0.72 + g2.x * 0.28 : g1.x;
       let cy = g2 ? g1.y * 0.72 + g2.y * 0.28 : g1.y;
 
@@ -1342,8 +1875,8 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         let dx = nc[0];
         let dy = nc[1];
         if (hasBackendTopicCoords) {
-          const tc1 = topicMap.topic_coords[g1.index];
-          const tc2 = g2 ? topicMap.topic_coords[g2.index] : null;
+          const tc1 = g1._topicCoord;
+          const tc2 = g2 ? g2._topicCoord : null;
           if (Array.isArray(tc1) && Number.isFinite(tc1[0]) && Number.isFinite(tc1[1])) {
             const tx = tc2 && Array.isArray(tc2) ? tc1[0] * 0.72 + tc2[0] * 0.28 : tc1[0];
             const ty = tc2 && Array.isArray(tc2) ? tc1[1] * 0.72 + tc2[1] * 0.28 : tc1[1];
@@ -1360,6 +1893,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
     };
 
     // C2. Non-core Entities as Local Suns (`galaxyRole = "sun"`)
+    const SUN_MIN_R = Math.max(Math.round(420 * coreScale), coronaOuter + Math.round(65 * coreScale));
     const suns = zoneCNodes
       .filter((n) => n.kind === "entity")
       .sort((a, b) => effDegree(b) - effDegree(a) || compareId(a.id, b.id));
@@ -1396,8 +1930,8 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       if (nebVotes.size > 0) {
         homeKey = [...nebVotes.entries()].sort((a, b) => b[1] - a[1] || compareId(a[0], b[0]))[0][0];
       } else {
-        const tl = nodeTopicList.get(ent.id);
-        const neb = tl?.length ? nebulaByIndex.get(tl[0]) : nebulae[0];
+        const tl = nodeTopicKeyList.get(ent.id);
+        const neb = tl?.length ? nebulaByKey.get(tl[0]) : nebulae[0];
         homeKey = (neb || nebulae[0]).key;
       }
       const homeNeb = nebulaByKey.get(homeKey) || nebulae[0];
@@ -1407,37 +1941,41 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       const isBridge = nebVotes.size >= 2;
       const slot = nebulaSunCount.get(homeKey) || 0;
       nebulaSunCount.set(homeKey, slot + 1);
+      const maxSpread = Math.max(85, homeNeb.rx * 0.78);
 
       if (sumW > 0) {
         sx = sumX / sumW;
         sy = sumY / sumW;
-        // Spread sibling single-nebula entities gently around their nebula so they don't collapse to one point
+        // Spread sibling single-nebula entities cleanly inside their nebula island
         if (!isBridge) {
-          const spreadR = hasAnyNodeCoord
+          const rawSpreadR = hasAnyNodeCoord
             ? slot === 0
               ? 12
-              : 32 + Math.sqrt(slot) * 26
+              : 30 + Math.sqrt(slot) * 24
             : slot === 0
               ? 18
-              : 78 + Math.sqrt(slot) * 52;
+              : 68 + Math.sqrt(slot) * 44;
+          const spreadR = Math.min(maxSpread, rawSpreadR);
           const spreadAng = slot * GOLDEN_ANGLE + nodeSeed(ent) * TAU;
           sx += Math.cos(spreadAng) * spreadR;
           sy += Math.sin(spreadAng) * spreadR;
         } else {
-          // Small deterministic offset for bridge entities
           const jAng = nodeSeed(ent) * TAU;
           sx += Math.cos(jAng) * 14;
           sy += Math.sin(jAng) * 14;
         }
       } else {
-        const spreadR = slot === 0 ? 24 : 84 + Math.sqrt(slot) * 48;
+        const spreadR = Math.min(maxSpread, slot === 0 ? 24 : 74 + Math.sqrt(slot) * 40);
         const spreadAng = slot * GOLDEN_ANGLE + nodeSeed(ent) * TAU;
         sx = homeNeb.x + Math.cos(spreadAng) * spreadR;
         sy = homeNeb.y + Math.sin(spreadAng) * spreadR;
       }
 
-      // Guard against bridge centroid crossing the black hole event horizon
-      const [safeX, safeY] = pushOutsideRadius(sx, sy, 420, Math.atan2(homeNeb.y, homeNeb.x));
+      // Guard against bridge centroid crossing the black hole event horizon / corona
+      const [safeX, safeY] = pushOutsideRadius(sx, sy, SUN_MIN_R, Math.atan2(homeNeb.y, homeNeb.x));
+      const deg = effDegree(ent);
+      const factCount = linkedFactIds?.size || 0;
+      const isMajor = factCount >= 2 || deg >= 3;
       sunState.push({
         node: ent,
         x: safeX,
@@ -1445,30 +1983,65 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         initX: safeX,
         initY: safeY,
         homeKey,
-        factCount: linkedFactIds?.size || 0,
+        homeNeb,
+        isBridge,
+        deg,
+        factCount,
+        isMajor,
+        rad: isMajor ? Math.sqrt(Math.min(18, factCount)) * 10 : 0,
       });
     }
 
-    // Deterministic sibling-sun spacing relaxation (minDist >= 140px, keeping r >= 420)
+    // Deterministic sibling-sun spacing relaxation via x-axis sweep-and-prune
+    // (generous around hubs, compact for degree-1 leaf entities)
     const sLen = sunState.length;
     const sunIters = sLen > 240 ? 28 : 55;
-    for (let iter = 0; iter < sunIters; iter += 1) {
-      const dxArr = new Float64Array(sLen);
-      const dyArr = new Float64Array(sLen);
+    const sunOrder = Array.from({ length: sLen }, (_, idx) => idx);
+    const MAX_SUN_MIN_DIST = 220;
+    const dxArr = new Float64Array(sLen);
+    const dyArr = new Float64Array(sLen);
 
-      for (let i = 0; i < sLen; i += 1) {
+    for (let iter = 0; iter < sunIters; iter += 1) {
+      dxArr.fill(0);
+      dyArr.fill(0);
+      sunOrder.sort((ia, ib) => sunState[ia].x - sunState[ib].x || ia - ib);
+
+      for (let oi = 0; oi < sLen; oi += 1) {
+        const i = sunOrder[oi];
         const a = sunState[i];
-        const radA = Math.sqrt(Math.min(18, a.factCount)) * 10;
-        for (let j = i + 1; j < sLen; j += 1) {
+        const ax = a.x;
+        const ay = a.y;
+        const aMajor = a.isMajor;
+        const radA = a.rad;
+
+        for (let oj = oi + 1; oj < sLen; oj += 1) {
+          const j = sunOrder[oj];
           const b = sunState[j];
-          let dx = b.x - a.x;
-          let dy = b.y - a.y;
-          const minDist = clamp(140 + radA + Math.sqrt(Math.min(18, b.factCount)) * 10, 140, 225);
-          if (Math.abs(dx) > minDist || Math.abs(dy) > minDist) continue;
-          let dist = Math.hypot(dx, dy);
-          if (dist < minDist) {
+          let dx = b.x - ax;
+          if (dx > MAX_SUN_MIN_DIST) break;
+          let dy = b.y - ay;
+          if (dy > MAX_SUN_MIN_DIST || dy < -MAX_SUN_MIN_DIST) continue;
+
+          let minDist;
+          if (aMajor && b.isMajor) {
+            minDist = 138 + radA + b.rad;
+            if (minDist > 220) minDist = 220;
+          } else if (aMajor || b.isMajor) {
+            const maxR = radA > b.rad ? radA : b.rad;
+            minDist = 92 + maxR * 0.72;
+            if (minDist > 148) minDist = 148;
+          } else {
+            minDist = 54;
+          }
+          if (dx > minDist || dy > minDist || dy < -minDist) continue;
+
+          const d2 = dx * dx + dy * dy;
+          if (d2 < minDist * minDist) {
+            let dist = Math.sqrt(d2);
             if (dist < 1e-4) {
-              const ang = (i * 1.6180339 + j * 0.731) * TAU;
+              const lo = i < j ? i : j;
+              const hi = i < j ? j : i;
+              const ang = (lo * 1.6180339 + hi * 0.731) * TAU;
               dx = Math.cos(ang);
               dy = Math.sin(ang);
               dist = 1;
@@ -1482,18 +2055,33 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         }
       }
 
-      const loyalty = iter < sunIters * 0.72 ? 0.045 : 0;
+      const loyalty = iter < sunIters * 0.72 ? 0.048 : 0;
       for (let i = 0; i < sLen; i += 1) {
         const s = sunState[i];
         s.x += dxArr[i] + (s.initX - s.x) * loyalty;
         s.y += dyArr[i] + (s.initY - s.y) * loyalty;
-        const [px, py] = pushOutsideRadius(s.x, s.y, 420, Math.atan2(s.initY, s.initX));
+
+        // Keep non-bridge suns cohesive inside their own nebula island so dark dust lanes stay clean
+        if (!s.isBridge && s.homeNeb) {
+          const ndx = s.x - s.homeNeb.x;
+          const ndy = s.y - s.homeNeb.y;
+          const nd = Math.hypot(ndx, ndy);
+          const maxSunR = Math.max(120, s.homeNeb.rx * 0.96);
+          if (nd > maxSunR && nd > 1e-4) {
+            const pull = ((nd - maxSunR) * 0.24) / nd;
+            s.x -= ndx * pull;
+            s.y -= ndy * pull;
+          }
+        }
+
+        const [px, py] = pushOutsideRadius(s.x, s.y, SUN_MIN_R, Math.atan2(s.initY, s.initX));
         s.x = px;
         s.y = py;
       }
     }
 
     const placedZoneC = new Set();
+    const sunsByNebula = new Map();
 
     for (const s of sunState) {
       const e = s.node;
@@ -1504,11 +2092,40 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       e.orbit = Math.hypot(s.x, s.y);
       e.galaxyRole = "sun";
       e.nebulaTopic = s.homeKey;
-      e.anchorStrength = 0.085;
-      e.chargeScale = 1.25;
+      e.anchorStrength = 0.125;
+      e.chargeScale = 1.15;
       e.radialStrength = 0;
+      e.isNebulaLandmark = false;
       nodeNebula.set(e.id, s.homeKey);
       placedZoneC.add(e.id);
+      let list = sunsByNebula.get(s.homeKey);
+      if (!list) {
+        list = [];
+        sunsByNebula.set(s.homeKey, list);
+      }
+      list.push(s);
+    }
+
+    // Mark nebula landmarks: top 3 highest-degree entities per nebula (effDegree >= 2)
+    // plus overall top 18 entities globally (effDegree >= 3); minor/leaf code-identifiers stay false
+    const sortSunRank = (a, b) => b.deg - a.deg || b.factCount - a.factCount || compareId(a.node.id, b.node.id);
+    for (const list of sunsByNebula.values()) {
+      list.sort(sortSunRank);
+      let marked = 0;
+      for (const s of list) {
+        if (s.deg < 2) break;
+        s.node.isNebulaLandmark = true;
+        marked += 1;
+        if (marked >= 3) break;
+      }
+    }
+    const globalRankedSuns = [...sunState].sort(sortSunRank);
+    let globalMarked = 0;
+    for (const s of globalRankedSuns) {
+      if (s.deg < 3) break;
+      s.node.isNebulaLandmark = true;
+      globalMarked += 1;
+      if (globalMarked >= 18) break;
     }
 
     // C3. Semantic Facts, Notes & Domain-Linked Notebooks as Orbiting Planets (`galaxyRole = "planet"`)
@@ -1541,7 +2158,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       }
     }
 
-    const PLANET_MIN_R = exclusionRadius + 28;
+    const PLANET_MIN_R = exclusionRadius + Math.round(28 * coreScale);
 
     // Place single-entity orbiting planets
     for (const [eid, group] of singleEntGroups) {
@@ -1570,7 +2187,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       const usedAngles = [];
       for (let slotIdx = 0; slotIdx < items.length; slotIdx += 1) {
         const { p, proj, semAng } = items[slotIdx];
-        const rPlanet = 48 + 15 * Math.sqrt(slotIdx);
+        const rPlanet = 42 + 13 * Math.sqrt(slotIdx);
         let angle = semAng !== null ? semAng : baseSeedAngle + slotIdx * GOLDEN_ANGLE;
 
         // Nudge angle cleanly if colliding with a prior planet at nearly identical angle
@@ -1604,8 +2221,8 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         p.orbit = Math.hypot(px, py);
         p.galaxyRole = "planet";
         p.nebulaTopic = nebKey;
-        p.anchorStrength = 0.052;
-        p.chargeScale = 0.9;
+        p.anchorStrength = 0.085;
+        p.chargeScale = 0.78;
         p.radialStrength = 0;
         nodeNebula.set(p.id, nebKey);
         entityAnchor.set(p.id, E.id);
@@ -1641,7 +2258,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
 
         let bx = sumX / sumW;
         let by = sumY / sumW;
-        const jitterR = 16 + nodeSeed(p) * 18;
+        const jitterR = 14 + nodeSeed(p) * 16;
         const jitterAng = hashString(`${p.id}:jit`) * TAU;
         px = bx + Math.cos(jitterAng) * jitterR;
         py = by + Math.sin(jitterAng) * jitterR;
@@ -1663,7 +2280,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         if (linkedFacts.length > 0) {
           const f0 = linkedFacts[0];
           const ang = hashString(`${p.id}:tag`) * TAU;
-          const rad = 50 + nodeSeed(p) * 24;
+          const rad = 44 + nodeSeed(p) * 20;
           px = f0.homeX + Math.cos(ang) * rad;
           py = f0.homeY + Math.sin(ang) * rad;
         } else if (proj.hasCoord) {
@@ -1674,7 +2291,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
           const neb = proj.nebula || nebulae[0];
           const slot = nebulaFreeSlot.get(neb.key) || 0;
           nebulaFreeSlot.set(neb.key, slot + 1);
-          const rLocal = 44 + 24 * Math.sqrt(slot);
+          const rLocal = Math.min((neb.rx || 180) * 0.72, 38 + 18 * Math.sqrt(slot));
           const ang = slot * GOLDEN_ANGLE + nodeSeed(p) * 0.5;
           px = neb.x + Math.cos(ang) * rLocal;
           py = neb.y + Math.sin(ang) * rLocal;
@@ -1690,15 +2307,30 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       p.orbit = Math.hypot(px, py);
       p.galaxyRole = "planet";
       p.nebulaTopic = nebKey;
-      p.anchorStrength = 0.052;
-      p.chargeScale = 0.9;
+      p.anchorStrength = 0.085;
+      p.chargeScale = 0.78;
       p.radialStrength = 0;
       nodeNebula.set(p.id, nebKey);
       placedZoneC.add(p.id);
     }
 
     // C4. Raw Events & Conversations as Low-Mass Moons (`galaxyRole = "moon"`)
-    const MOON_MIN_R = exclusionRadius + 24;
+    const MOON_MIN_R = exclusionRadius + Math.round(24 * coreScale);
+    const moonChargeScale = nodes.length > 1500 ? 0.08 : 0.11;
+    const moonAnchorStrength = 0.115;
+
+    // Soft radial fold keeps uncited moons nestled naturally within neb.rx * maxFrac (zero ring artifact!)
+    const clampToNebula = (x, y, neb, maxFrac, seed) => {
+      if (!neb) return [x, y];
+      const maxR = Math.max(48, (neb.rx || 180) * maxFrac);
+      const dx = x - neb.x;
+      const dy = y - neb.y;
+      const d = Math.hypot(dx, dy);
+      if (d <= maxR) return [x, y];
+      const foldedR = maxR * (0.46 + 0.52 * Math.sqrt(clamp(seed, 0, 1)));
+      return [neb.x + (dx / d) * foldedR, neb.y + (dy / d) * foldedR];
+    };
+
     const zoneCEvents = zoneCNodes
       .filter((n) => n.kind === "event")
       .sort(
@@ -1764,15 +2396,15 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       ev.orbit = Math.hypot(mx, my);
       ev.galaxyRole = "moon";
       ev.nebulaTopic = nebKey;
-      ev.anchorStrength = 0.058;
-      ev.chargeScale = 0.25;
+      ev.anchorStrength = moonAnchorStrength;
+      ev.chargeScale = moonChargeScale;
       ev.radialStrength = 0;
       nodeNebula.set(ev.id, nebKey);
       placedEventIds.add(ev.id);
       placedZoneC.add(ev.id);
     }
 
-    // Compute conversation centroids from placed cited turns (or semantic fallback)
+    // Compute conversation centroids from placed cited turns in their primary nebula (preventing cross-topic origin pull!)
     const convCentroids = new Map();
     const zoneCConvs = zoneCNodes
       .filter((n) => n.kind === "conversation")
@@ -1787,34 +2419,53 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
     const nebulaConvSlot = new Map();
     for (const cid of [...allConvIds].sort(compareId)) {
       const evIds = [...(convToEvents.get(cid) || [])];
-      let sumX = 0;
-      let sumY = 0;
-      let count = 0;
       const nebVotes = new Map();
+      const citedInConv = [];
 
       for (const eid of evIds) {
         if (!placedEventIds.has(eid)) continue;
         const ev = nodeById.get(eid);
-        sumX += ev.homeX;
-        sumY += ev.homeY;
-        count += 1;
+        citedInConv.push(ev);
         if (ev.nebulaTopic) nebVotes.set(ev.nebulaTopic, (nebVotes.get(ev.nebulaTopic) || 0) + 1);
       }
 
-      if (count > 0) {
-        const bestNeb = [...nebVotes.entries()].sort((a, b) => b[1] - a[1] || compareId(a[0], b[0]))[0]?.[0] || nebulae[0].key;
-        convCentroids.set(cid, { x: sumX / count, y: sumY / count, nebKey: bestNeb, hasCited: true });
+      if (citedInConv.length > 0) {
+        const bestNebKey =
+          [...nebVotes.entries()].sort((a, b) => b[1] - a[1] || compareId(a[0], b[0]))[0]?.[0] || nebulae[0].key;
+        let sumX = 0;
+        let sumY = 0;
+        let count = 0;
+        for (const ev of citedInConv) {
+          if (ev.nebulaTopic === bestNebKey) {
+            sumX += ev.homeX;
+            sumY += ev.homeY;
+            count += 1;
+          }
+        }
+        if (count === 0) {
+          for (const ev of citedInConv) {
+            sumX += ev.homeX;
+            sumY += ev.homeY;
+            count += 1;
+          }
+        }
+        const bestNeb = nebulaByKey.get(bestNebKey) || nebulae[0];
+        const [cx, cy] = clampToNebula(sumX / count, sumY / count, bestNeb, 0.72, hashString(cid));
+        convCentroids.set(cid, { x: cx, y: cy, nebKey: bestNebKey, hasCited: true });
       } else {
         const convNode = nodeById.get(cid);
         const refNode = convNode || (evIds.length ? nodeById.get(evIds[0]) : null);
-        const proj = refNode ? projectNodeSemanticPos(refNode) : { x: nebulae[0].x, y: nebulae[0].y, nebula: nebulae[0], hasCoord: false };
+        const proj = refNode
+          ? projectNodeSemanticPos(refNode)
+          : { x: nebulae[0].x, y: nebulae[0].y, nebula: nebulae[0], hasCoord: false };
         const neb = proj.nebula || nebulae[0];
         const slot = nebulaConvSlot.get(neb.key) || 0;
         nebulaConvSlot.set(neb.key, slot + 1);
         const ang = slot * GOLDEN_ANGLE + hashString(cid) * 0.6;
-        const rimR = neb.rx * 0.68 + Math.sqrt(slot) * 26;
+        const rimR = Math.min(neb.rx * 0.64, neb.rx * 0.24 + Math.sqrt(slot + 1) * 18);
         let cx = proj.hasCoord ? proj.x : neb.x + Math.cos(ang) * rimR;
         let cy = proj.hasCoord ? proj.y : neb.y + Math.sin(ang) * rimR;
+        [cx, cy] = clampToNebula(cx, cy, neb, 0.72, hashString(cid));
         [cx, cy] = pushOutsideRadius(cx, cy, MOON_MIN_R, Math.atan2(neb.y, neb.x));
         convCentroids.set(cid, { x: cx, y: cy, nebKey: neb.key, hasCited: false });
       }
@@ -1823,13 +2474,15 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
     // Place conversation header nodes
     for (const conv of zoneCConvs) {
       const info = convCentroids.get(conv.id);
+      const nebKey = info?.nebKey || projectNodeSemanticPos(conv).nebula.key;
+      const homeNeb = nebulaByKey.get(nebKey) || nebulae[0];
       const ang = hashString(`${conv.id}:hdr`) * TAU;
-      const offset = info?.hasCited ? 26 : 12;
-      let cx = (info ? info.x : nebulae[0].x) + Math.cos(ang) * offset;
-      let cy = (info ? info.y : nebulae[0].y) + Math.sin(ang) * offset;
+      const offset = info?.hasCited ? 22 : 12;
+      let cx = (info ? info.x : homeNeb.x) + Math.cos(ang) * offset;
+      let cy = (info ? info.y : homeNeb.y) + Math.sin(ang) * offset;
+      [cx, cy] = clampToNebula(cx, cy, homeNeb, 0.72, nodeSeed(conv));
       [cx, cy] = pushOutsideRadius(cx, cy, MOON_MIN_R, ang);
 
-      const nebKey = info?.nebKey || projectNodeSemanticPos(conv).nebula.key;
       conv.homeX = cx;
       conv.homeY = cy;
       conv.x = cx;
@@ -1837,57 +2490,60 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       conv.orbit = Math.hypot(cx, cy);
       conv.galaxyRole = "moon";
       conv.nebulaTopic = nebKey;
-      conv.anchorStrength = 0.058;
-      conv.chargeScale = 0.25;
+      conv.anchorStrength = moonAnchorStrength;
+      conv.chargeScale = moonChargeScale;
       conv.radialStrength = 0;
       nodeNebula.set(conv.id, nebKey);
       placedZoneC.add(conv.id);
     }
 
-    // C4b. Place uncited events near their conversation's cited turns / centroid or home nebula
+    // C4b. Place uncited events compactly inside their home nebula (strictly clamped within neb.rx * 0.72)
     const convUncitedSlot = new Map();
     const nebUncitedSlot = new Map();
 
     for (const ev of uncitedEvents) {
       const cid = eventToConv.get(ev.id);
       const info = cid ? convCentroids.get(cid) : null;
+      const ownKeys = nodeTopicKeyList.get(ev.id);
+      const ownNebKey = ownKeys?.length && nebulaByKey.has(ownKeys[0]) ? ownKeys[0] : null;
       let mx;
       let my;
       let nebKey;
 
-      // Prefer an already-placed immediate sequential neighbor if one exists
+      // Prefer an already-placed immediate sequential neighbor in the SAME nebula
       let placedNeighbor = null;
       const seqNbrs = eventSeqAdj.get(ev.id);
       if (seqNbrs) {
         for (const nid of seqNbrs) {
-          if (placedEventIds.has(nid)) {
-            placedNeighbor = nodeById.get(nid);
-            break;
-          }
+          if (!placedEventIds.has(nid)) continue;
+          const cand = nodeById.get(nid);
+          if (ownNebKey && cand.nebulaTopic && cand.nebulaTopic !== ownNebKey) continue;
+          placedNeighbor = cand;
+          break;
         }
       }
 
       if (placedNeighbor) {
         const slot = convUncitedSlot.get(placedNeighbor.id) || 0;
         convUncitedSlot.set(placedNeighbor.id, slot + 1);
-        const outAng = Math.atan2(placedNeighbor.homeY, placedNeighbor.homeX) + (slot * 0.62 + (nodeSeed(ev) - 0.5) * 0.35);
-        const rad = 24 + Math.sqrt(slot) * 11;
-        mx = placedNeighbor.homeX + Math.cos(outAng) * rad;
-        my = placedNeighbor.homeY + Math.sin(outAng) * rad;
-        nebKey = placedNeighbor.nebulaTopic || info?.nebKey || nebulae[0].key;
-      } else if (info) {
+        const ang = slot * GOLDEN_ANGLE + nodeSeed(ev) * TAU;
+        const rad = 18 + Math.min(48, Math.sqrt(slot + 1) * 9);
+        mx = placedNeighbor.homeX + Math.cos(ang) * rad;
+        my = placedNeighbor.homeY + Math.sin(ang) * rad;
+        nebKey = placedNeighbor.nebulaTopic || ownNebKey || info?.nebKey || nebulae[0].key;
+      } else if (info && (!ownNebKey || info.nebKey === ownNebKey)) {
         const slot = convUncitedSlot.get(cid) || 0;
         convUncitedSlot.set(cid, slot + 1);
         const ang = slot * GOLDEN_ANGLE + nodeSeed(ev) * 0.4;
-        const rad = 22 + Math.sqrt(slot) * 12;
+        const rad = 18 + Math.min(54, Math.sqrt(slot + 1) * 10);
         mx = info.x + Math.cos(ang) * rad;
         my = info.y + Math.sin(ang) * rad;
         nebKey = info.nebKey;
       } else {
         const proj = projectNodeSemanticPos(ev);
-        const neb = proj.nebula || nebulae[0];
+        const neb = (ownNebKey && nebulaByKey.get(ownNebKey)) || proj.nebula || nebulae[0];
         nebKey = neb.key;
-        if (proj.hasCoord) {
+        if (proj.hasCoord && proj.nebula.key === neb.key) {
           const ang = nodeSeed(ev) * TAU;
           mx = proj.x + Math.cos(ang) * 14;
           my = proj.y + Math.sin(ang) * 14;
@@ -1895,12 +2551,14 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
           const slot = nebUncitedSlot.get(neb.key) || 0;
           nebUncitedSlot.set(neb.key, slot + 1);
           const ang = slot * GOLDEN_ANGLE + nodeSeed(ev) * 0.4;
-          const rad = neb.rx * 0.58 + Math.sqrt(slot) * 18;
+          const rad = Math.min(neb.rx * 0.68, neb.rx * 0.22 + Math.sqrt(slot + 1) * 14);
           mx = neb.x + Math.cos(ang) * rad;
           my = neb.y + Math.sin(ang) * rad;
         }
       }
 
+      const homeNeb = nebulaByKey.get(nebKey) || nebulae[0];
+      [mx, my] = clampToNebula(mx, my, homeNeb, 0.72, nodeSeed(ev));
       [mx, my] = pushOutsideRadius(mx, my, MOON_MIN_R, Math.atan2(my || 1, mx || 1));
       ev.homeX = mx;
       ev.homeY = my;
@@ -1909,8 +2567,8 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       ev.orbit = Math.hypot(mx, my);
       ev.galaxyRole = "moon";
       ev.nebulaTopic = nebKey;
-      ev.anchorStrength = 0.058;
-      ev.chargeScale = 0.25;
+      ev.anchorStrength = moonAnchorStrength;
+      ev.chargeScale = moonChargeScale;
       ev.radialStrength = 0;
       nodeNebula.set(ev.id, nebKey);
       placedEventIds.add(ev.id);
@@ -1958,8 +2616,8 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       n.orbit = Math.hypot(px, py);
       n.galaxyRole = "planet";
       n.nebulaTopic = nebKey;
-      n.anchorStrength = 0.06;
-      n.chargeScale = 0.85;
+      n.anchorStrength = 0.085;
+      n.chargeScale = 0.78;
       n.radialStrength = 0;
       nodeNebula.set(n.id, nebKey);
     }
@@ -1973,6 +2631,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       }
     }
 
+    const minCentroidR = Math.max(Math.round(400 * coreScale), coronaOuter + Math.round(45 * coreScale));
     for (const neb of nebulae) {
       const members = membersByKey.get(neb.key) || [];
       neb.count = members.length;
@@ -1997,7 +2656,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         }
         const cx = sumX / sumW;
         const cy = sumY / sumW;
-        if (Math.hypot(cx, cy) >= 400) {
+        if (Math.hypot(cx, cy) >= minCentroidR) {
           neb.x = cx;
           neb.y = cy;
         }
@@ -2019,17 +2678,20 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
         const p90Idx = Math.min(members.length - 1, Math.floor(members.length * 0.9));
         const stdX = Math.sqrt(varX / members.length);
         const stdY = Math.sqrt(varY / members.length);
-        let rx = clamp(Math.max(stdX * 1.48 + 86, absDx[p90Idx] + 64), 130, 560);
-        let ry = clamp(Math.max(stdY * 1.48 + 86, absDy[p90Idx] + 64), 130, 560);
+        const maxHaloR = Math.min(480, Math.round((initialEstRx.get(neb.key) || 340) * 1.32));
+        let rx = clamp(Math.max(stdX * 1.48 + 82, absDx[p90Idx] + 58), 130, maxHaloR);
+        let ry = clamp(Math.max(stdY * 1.48 + 82, absDy[p90Idx] + 58), 130, maxHaloR);
         // Keep organic astronomical aspect ratio
         if (rx > ry * 1.45) ry = rx / 1.45;
         else if (ry > rx * 1.45) rx = ry / 1.45;
         neb.rx = Math.round(rx);
         neb.ry = Math.round(ry);
       }
-      // Remove internal temporary member array before exposing clean public object
+      // Remove internal temporary fields before exposing clean public object
       delete neb.members;
       delete neb.slot;
+      delete neb._sourceIndex;
+      delete neb._topicCoord;
     }
   }
 
@@ -2089,6 +2751,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       boiserNode,
       hakimiNode,
       binaryRadius,
+      coreScale,
       exclusionRadius,
       coronaInner,
       coronaOuter,
@@ -2179,7 +2842,12 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
     activeById.set(n.id, n);
   }
 
-  // 1) Event Horizon Exclusion Barrier
+  // 1) Event Horizon Exclusion Barrier & Soft Outer Galactic Containment
+  const outerLimit =
+    Number.isFinite(galaxyState?.chartRadius) && galaxyState.chartRadius > 0
+      ? galaxyState.chartRadius * 1.05
+      : 0;
+
   for (const n of activeNodes) {
     if (coreIds.has(n.id)) continue;
     const x = Number.isFinite(n.x) ? n.x : 0;
@@ -2199,10 +2867,19 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
       const push = (exclusionRadius - r) * 0.24 * alpha;
       n.vx += ux * push;
       n.vy += uy * push;
+    } else if (outerLimit > 0 && n.galaxyRole !== "satellite_session" && isZone2(n)) {
+      const homeR =
+        Number.isFinite(n.homeX) && Number.isFinite(n.homeY) ? Math.hypot(n.homeX, n.homeY) : 0;
+      const nodeOuterLimit = Math.max(outerLimit, homeR);
+      if (r > nodeOuterLimit && r > 1e-4) {
+        const pull = (r - nodeOuterLimit) * 0.16 * alpha;
+        n.vx -= (x / r) * pull;
+        n.vy -= (y / r) * pull;
+      }
     }
   }
 
-  // 2) Springs on non-xray_only, non-episode_thread edges (SKIPPING ALL binary core edges!)
+  // 2) Springs on non-xray_only, non-episode_thread edges (SKIPPING ALL binary core & cross-nebula turn edges!)
   if (Array.isArray(edges)) {
     for (const e of edges) {
       if (!e || e.xray_only || e.kind === "episode_thread") continue;
@@ -2213,6 +2890,10 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
       const src = activeById.get(srcId);
       const dst = activeById.get(dstId);
       if (!src || !dst) continue;
+
+      const dx = dst.x - src.x;
+      const dy = dst.y - src.y;
+      const rawDist = Math.hypot(dx, dy);
 
       let rest = 96;
       let k = 0.02;
@@ -2251,13 +2932,14 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
         case "next_turn":
         case "reply_version":
         case "followup": {
-          rest = 34;
-          k = 0.036;
           const nebA = src.nebulaTopic ?? nodeNebula?.get(src.id) ?? null;
           const nebB = dst.nebulaTopic ?? nodeNebula?.get(dst.id) ?? null;
-          if (nebA !== null && nebB !== null && nebA !== nebB) {
-            k *= 0.22;
+          // Completely skip cross-nebula or long-range conversation springs so nebulae never tug together
+          if (((nebA !== null || nebB !== null) && nebA !== nebB) || rawDist > 260) {
+            continue;
           }
+          rest = 34;
+          k = 0.036;
           break;
         }
         case "tag_affinity":
@@ -2268,9 +2950,7 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
           break;
       }
 
-      const dx = dst.x - src.x;
-      const dy = dst.y - src.y;
-      const dist = Math.hypot(dx, dy) || 1;
+      const dist = rawDist || 1;
       const disp = clamp(dist - rest, -90, 140) * k * alpha;
       const ux = dx / dist;
       const uy = dy / dist;

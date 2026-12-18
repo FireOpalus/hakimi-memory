@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
 import {
   applyGalaxyForces,
@@ -338,6 +339,7 @@ test("binary core places BOISER & 哈基米 opposite at r=68, steps smoothly, pa
   const state = seedSemanticGalaxy(nodes, edges, topicMap);
   const { boiserNode, hakimiNode, binaryRadius, baseAngle, omega } = state.core;
 
+  assert.equal(state.core.coreScale, 1.0);
   assert.equal(binaryRadius, 68);
   assert.equal(boiserNode.galaxyRole, "core_boiser");
   assert.equal(hakimiNode.galaxyRole, "core_hakimi");
@@ -497,7 +499,7 @@ test("facts settle dramatically closer to their connected entity sun than to unr
 test("evidence moons radiate tightly beside cited facts and low-mass crowds never shatter solar systems", () => {
   const { nodes, edges, topicMap } = buildMultiNebulaFixture({ withCoords: true });
 
-  // Add 180 uncited events in the same conversation to verify low chargeScale (0.25) stability
+  // Add 180 uncited events in the same conversation to verify low chargeScale (0.11) stability
   for (let i = 0; i < 180; i += 1) {
     const evId = `event:crowd_${i}`;
     nodes.push(
@@ -519,8 +521,8 @@ test("evidence moons radiate tightly beside cited facts and low-mass crowds neve
   const dx = nodes.find((n) => n.id === "entity:dx4600");
 
   assert.equal(memEv0.galaxyRole, "moon");
-  assert.equal(memEv0.chargeScale, 0.25);
-  assert.equal(memEv0.anchorStrength, 0.058);
+  assert.equal(memEv0.chargeScale, 0.11);
+  assert.equal(memEv0.anchorStrength, 0.115);
 
   // Seeded distance must be within [28, 54] (plus small floating tolerance)
   const seededDist = dist(memEv0, memFact0);
@@ -653,7 +655,7 @@ test("edge cases: k=1 single topic_coords=[[0,0]] and 8 dense nebulae remain fin
 
 /* ---------- Test 6: Binary Core Edges Exert ZERO Pull During applyGalaxyForces ---------- */
 
-test("applyGalaxyForces skips all binary core edges, xray/thread edges, and damps cross-nebula turn springs", () => {
+test("applyGalaxyForces skips all binary core edges, xray/thread edges, and cross-nebula turn springs", () => {
   const boiser = makeNode("entity:boiser", "entity", { label: "@BOISER" });
   const hakimi = makeNode("entity:hakimi", "entity", { label: "@哈基米" });
   const ent = makeNode("entity:dx", "entity", { label: "@DX4600" });
@@ -694,18 +696,19 @@ test("applyGalaxyForces skips all binary core edges, xray/thread edges, and damp
   const ratio = Math.abs(fact.vx / ent.vx);
   assert(Math.abs(ratio - 0.78 / 0.22) < 1e-6, `expected 0.78/0.22 ratio, got ${ratio}`);
 
-  // Verify cross-nebula next_turn spring is damped 0.22x vs intra-nebula
+  // Verify cross-nebula next_turn spring exerts ZERO force while intra-nebula stays active
   const evA = makeNode("event:a", "event", { x: 600, y: 0, homeX: 600, homeY: 0, vx: 0, vy: 0, nebulaTopic: "t0" });
   const evB = makeNode("event:b", "event", { x: 750, y: 0, homeX: 750, homeY: 0, vx: 0, vy: 0, nebulaTopic: "t0" });
   applyGalaxyForces([evA, evB], [makeEdge("event:a", "event:b", "next_turn")], state, 1.0);
   const intraForce = evA.vx;
+  assert(intraForce > 0, `expected positive intra-nebula next_turn spring force, got ${intraForce}`);
 
   const evC = makeNode("event:c", "event", { x: 600, y: 0, homeX: 600, homeY: 0, vx: 0, vy: 0, nebulaTopic: "t0" });
   const evD = makeNode("event:d", "event", { x: 750, y: 0, homeX: 750, homeY: 0, vx: 0, vy: 0, nebulaTopic: "t1" });
   applyGalaxyForces([evC, evD], [makeEdge("event:c", "event:d", "next_turn")], state, 1.0);
-  const crossForce = evC.vx;
 
-  assert(Math.abs(crossForce / intraForce - 0.22) < 1e-6, `expected 0.22x cross-nebula damping, got ${crossForce / intraForce}`);
+  assert.equal(evC.vx, 0, `expected ZERO cross-nebula next_turn force on src, got ${evC.vx}`);
+  assert.equal(evD.vx, 0, `expected ZERO cross-nebula next_turn force on dst, got ${evD.vx}`);
 });
 
 /* ---------- Test 7: Zero Input Mutation & Pinned Position Preservation ---------- */
@@ -788,4 +791,412 @@ test("seedFocusedTopicSolarSystem builds an entity-centric solar system with orb
   assert(dist(fB1, entB) < dist(fB1, entA), "Beta fact must orbit Beta sun");
   assert(dist(ev1, fA1) < dist(ev1, fB1), "ev1 moon must cluster beside its evidenced fact");
   assert(dist(ev2, fB1) < dist(ev2, fA1), "ev2 moon must cluster beside its evidenced fact");
+});
+
+/* ---------- Test 9: 3,500-Node Scale-Adaptive Core, Spacious Dust Lanes & Bounded Cohesion ---------- */
+
+test("3500-node galaxy scales core adaptively, spaces nebulae cleanly, avoids outlier explosion, and seeds in <150ms", () => {
+  const nodes = [
+    makeNode("entity:boiser", "entity", { label: "@BOISER", degree: 420 }),
+    makeNode("entity:hakimi", "entity", { label: "@哈基米", degree: 400 }),
+  ];
+  const edges = [];
+  const by_node = {};
+  const topic_coords = [];
+
+  for (let i = 0; i < 16; i += 1) {
+    nodes.push(makeNode(`notebook:c_${i}`, "notebook", { label: `核心约定 ${i}`, pinned: true, degree: 2 }));
+  }
+  for (let i = 0; i < 12; i += 1) {
+    const fid = `fact:bond_${i}`;
+    nodes.push(makeNode(fid, "fact", { label: `羁绊 ${i}`, entities: ["BOISER", "哈基米"], degree: 3 }));
+    edges.push(makeEdge(fid, "entity:boiser", "has_entity"), makeEdge(fid, "entity:hakimi", "has_entity"));
+  }
+
+  const numTopics = 9;
+  const factsByTopic = Array.from({ length: numTopics }, () => []);
+  for (let t = 0; t < numTopics; t += 1) {
+    const ang = (t / numTopics) * Math.PI * 2;
+    const rad = 0.62 + (t % 3) * 0.12;
+    topic_coords.push([Math.cos(ang) * rad, Math.sin(ang) * rad]);
+
+    const hubs = [];
+    for (let h = 0; h < 6; h += 1) {
+      const id = `entity:t${t}_h${h}`;
+      hubs.push(id);
+      nodes.push(makeNode(id, "entity", { label: `@Domain${t}Hub${h}`, degree: 14 - h, meta: { entity_name: `Domain${t}Hub${h}` } }));
+      by_node[id] = [t];
+    }
+    for (let s = 0; s < 20; s += 1) {
+      const id = `entity:t${t}_sub${s}`;
+      nodes.push(makeNode(id, "entity", { label: `@Domain${t}Sub${s}`, degree: 2, meta: { entity_name: `Domain${t}Sub${s}` } }));
+      by_node[id] = [t];
+    }
+    for (let f = 0; f < 52; f += 1) {
+      const fid = `fact:t${t}_f${f}`;
+      factsByTopic[t].push(fid);
+      nodes.push(
+        makeNode(fid, "fact", {
+          label: `Topic ${t} Fact ${f}`,
+          entities: [`Domain${t}Hub${f % 6}`, `Domain${t}Hub${(f + 1) % 6}`],
+          tags: [`domain_${t}`],
+          degree: 4,
+        })
+      );
+      edges.push(
+        makeEdge(fid, hubs[f % 6], "has_entity"),
+        makeEdge(fid, hubs[(f + 1) % 6], "has_entity"),
+        makeEdge(fid, `entity:t${t}_sub${f % 20}`, "has_entity")
+      );
+      by_node[fid] = [t];
+
+      if (f < 20) {
+        const lid = `entity:t${t}_leaf_${f}`;
+        nodes.push(makeNode(lid, "entity", { label: `@leaf_code_${t}_${f}`, degree: 1, meta: { entity_name: `leaf_code_${t}_${f}` } }));
+        edges.push(makeEdge(fid, lid, "has_entity"));
+        by_node[lid] = [t];
+      }
+    }
+  }
+
+  // 200 multi-turn conversations (2,400 events + 200 conv headers = 2,600 moons, including 45 cross-topic!)
+  for (let c = 0; c < 200; c += 1) {
+    const cid = `conversation:c${c}`;
+    const t0 = c % numTopics;
+    nodes.push(makeNode(cid, "conversation", { label: `对话 ${c}`, degree: 2, meta: { turn_count: 12 } }));
+    by_node[cid] = [t0];
+    let prev = null;
+    for (let k = 0; k < 12; k += 1) {
+      const t = c < 45 ? (t0 + Math.floor(k / 4)) % numTopics : t0;
+      const eid = `event:c${c}_k${k}`;
+      nodes.push(
+        makeNode(eid, "event", {
+          label: `Turn ${c}_${k}`,
+          degree: 2,
+          meta: { conversation_key: `c${c}`, conversation_index: k },
+        })
+      );
+      by_node[eid] = [t];
+      if (k === 0) edges.push(makeEdge(cid, eid, "conversation_start"));
+      if (prev) edges.push(makeEdge(prev, eid, "next_turn"));
+      if (k % 4 === 0) edges.push(makeEdge(factsByTopic[t][(c + k) % factsByTopic[t].length], eid, "evidence"));
+      prev = eid;
+    }
+  }
+
+  for (let s = 0; s < 4; s += 1) {
+    nodes.push(makeNode(`session:s${s}`, "session", { label: `群聊 ${s}`, zone: 1, degree: 1 }));
+  }
+
+  assert(nodes.length >= 3450, `expected ~3500 nodes, got ${nodes.length}`);
+
+  const topicMap = { version: 1, group_count: numTopics, by_node, topic_coords };
+  const t0 = performance.now();
+  const state = seedSemanticGalaxy(nodes, edges, topicMap);
+  const elapsedMs = performance.now() - t0;
+
+  assert(elapsedMs < 150, `3500-node seed took ${elapsedMs.toFixed(1)}ms (budget < 150ms)`);
+  assert(state.core.coreScale >= 1.9 && state.core.coreScale <= 2.05, `unexpected coreScale=${state.core.coreScale}`);
+  assert(state.core.exclusionRadius >= 400, `expected scaled exclusionRadius >= 400, got ${state.core.exclusionRadius}`);
+  assert(state.core.binaryRadius >= 128, `expected scaled binaryRadius >= 128, got ${state.core.binaryRadius}`);
+  assert.equal(state.nebulae.length, numTopics);
+
+  // Verify spacious non-overlapping nebula centers and generous dark dust lanes
+  for (let i = 0; i < state.nebulae.length; i += 1) {
+    const ni = state.nebulae[i];
+    assert(Math.hypot(ni.x, ni.y) >= state.core.coronaOuter + 400, `nebula ${ni.key} too close to corona`);
+    for (let j = i + 1; j < state.nebulae.length; j += 1) {
+      const nj = state.nebulae[j];
+      const centerDist = dist(ni, nj);
+      const haloSum = Math.max(ni.rx, ni.ry) + Math.max(nj.rx, nj.ry);
+      assert(centerDist > haloSum + 180, `nebulae ${ni.key} & ${nj.key} too crowded (${centerDist.toFixed(1)} vs ${haloSum})`);
+    }
+  }
+
+  // Verify bounded outer radius (zero moon outlier explosion) & low moon chargeScale (0.08)
+  const nebByKey = new Map(state.nebulae.map((g) => [g.key, g]));
+  let maxZone2R = 0;
+  for (const n of nodes) {
+    assert(Number.isFinite(n.homeX) && Number.isFinite(n.homeY));
+    if (n.zone === 2 && !state.core.coreIds.has(n.id)) {
+      const r = Math.hypot(n.homeX, n.homeY);
+      if (r > maxZone2R) maxZone2R = r;
+      assert(r >= state.core.exclusionRadius, `${n.id} breached scaled event horizon at r=${r.toFixed(1)}`);
+    }
+    if (n.galaxyRole === "moon") {
+      assert.equal(n.chargeScale, 0.08);
+      assert.equal(n.anchorStrength, 0.115);
+      const neb = nebByKey.get(n.nebulaTopic);
+      assert(neb, `moon ${n.id} missing home nebula`);
+      const off = Math.hypot(n.homeX - neb.x, n.homeY - neb.y);
+      assert(off < neb.rx * 1.35 + 60, `moon ${n.id} exploded ${off.toFixed(1)}px from nebula ${neb.key} (rx=${neb.rx})`);
+    }
+  }
+  assert(maxZone2R <= 3800 && state.chartRadius <= 3900, `outer radius exploded: maxZone2R=${maxZone2R.toFixed(1)}, chartRadius=${state.chartRadius}`);
+});
+
+/* ---------- Test 10: Mixed-Cluster Purity Fission ---------- */
+
+test("purity fission cleanly splits mixed thesis + Sefa bucket into two pure sibling nebulae without mutating topicMap", () => {
+  const nodes = [
+    makeNode("entity:boiser", "entity", { label: "@BOISER", degree: 50 }),
+    makeNode("entity:hakimi", "entity", { label: "@哈基米", degree: 48 }),
+  ];
+  const edges = [];
+  const by_node = {};
+  const node_coords = {};
+
+  // Mixed bucket 0: 硕士论文/InSituAVE/LaTeX + Sefa/小说创作/火漆信匣 placed in SAME by_node bucket [0]!
+  const thesisEnts = ["硕士论文", "InSituAVE", "LaTeX"];
+  const sefaEnts = ["Sefa", "小说创作", "火漆信匣"];
+  thesisEnts.forEach((name, i) => {
+    const id = `entity:thesis_${i}`;
+    nodes.push(makeNode(id, "entity", { label: `@${name}`, degree: 7, meta: { entity_name: name } }));
+    by_node[id] = [0];
+  });
+  sefaEnts.forEach((name, i) => {
+    const id = `entity:sefa_${i}`;
+    nodes.push(makeNode(id, "entity", { label: `@${name}`, degree: 7, meta: { entity_name: name } }));
+    by_node[id] = [0];
+  });
+
+  for (let i = 0; i < 10; i += 1) {
+    const tf = `fact:thesis_${i}`;
+    const te = `event:thesis_ev_${i}`;
+    nodes.push(
+      makeNode(tf, "fact", {
+        label: `硕士论文 LaTeX 实验 ${i}`,
+        entities: [thesisEnts[i % 3], thesisEnts[(i + 1) % 3]],
+        tags: ["硕士论文", "LaTeX"],
+        degree: 4,
+      }),
+      makeNode(te, "event", {
+        label: `论文盲审讨论 ${i}`,
+        meta: { conversation_key: "conv_thesis", conversation_index: i },
+        degree: 2,
+      })
+    );
+    edges.push(
+      makeEdge(tf, `entity:thesis_${i % 3}`, "has_entity"),
+      makeEdge(tf, `entity:thesis_${(i + 1) % 3}`, "has_entity"),
+      makeEdge(tf, te, "evidence")
+    );
+    by_node[tf] = [0];
+    by_node[te] = [0];
+    node_coords[tf] = [0.72 + i * 0.004, 0.14 + i * 0.003];
+
+    const sf = `fact:sefa_${i}`;
+    const se = `event:sefa_ev_${i}`;
+    nodes.push(
+      makeNode(sf, "fact", {
+        label: `Sefa 小说创作章节 ${i}`,
+        entities: [sefaEnts[i % 3], sefaEnts[(i + 1) % 3]],
+        tags: ["小说创作", "Sefa"],
+        degree: 4,
+      }),
+      makeNode(se, "event", {
+        label: `Sefa 灵感 ${i}`,
+        meta: { conversation_key: "conv_sefa", conversation_index: i },
+        degree: 2,
+      })
+    );
+    edges.push(
+      makeEdge(sf, `entity:sefa_${i % 3}`, "has_entity"),
+      makeEdge(sf, `entity:sefa_${(i + 1) % 3}`, "has_entity"),
+      makeEdge(sf, se, "evidence")
+    );
+    by_node[sf] = [0];
+    by_node[se] = [0];
+    node_coords[sf] = [0.77 + i * 0.004, 0.24 + i * 0.003];
+  }
+
+  // Cohesive control bucket 1: DX4600 / FTS5 / SQLite / Docker / Tailscale / Inspector all interconnected -> must NOT split!
+  const memEnts = ["DX4600", "FTS5", "SQLite", "Docker", "Tailscale", "Inspector"];
+  memEnts.forEach((name, i) => {
+    const id = `entity:mem_${i}`;
+    nodes.push(makeNode(id, "entity", { label: `@${name}`, degree: 8, meta: { entity_name: name } }));
+    by_node[id] = [1];
+  });
+  for (let i = 0; i < 18; i += 1) {
+    const mf = `fact:mem_${i}`;
+    nodes.push(
+      makeNode(mf, "fact", {
+        label: `DX4600 记忆库 ${i}`,
+        entities: [memEnts[0], memEnts[(i % 5) + 1]],
+        tags: ["DX4600"],
+        degree: 3,
+      })
+    );
+    edges.push(
+      makeEdge(mf, "entity:mem_0", "has_entity"),
+      makeEdge(mf, `entity:mem_${(i % 5) + 1}`, "has_entity")
+    );
+    by_node[mf] = [1];
+    node_coords[mf] = [-0.74 + i * 0.003, -0.22 + i * 0.002];
+  }
+
+  const topicMap = {
+    version: 1,
+    group_count: 2,
+    by_node,
+    topic_coords: [
+      [0.75, 0.19],
+      [-0.74, -0.22],
+    ],
+    node_coords,
+  };
+  const origJson = JSON.stringify(topicMap);
+
+  const state = seedSemanticGalaxy(nodes, edges, topicMap);
+
+  assert.equal(JSON.stringify(topicMap), origJson, "purity fission must NEVER mutate topicMap");
+  assert.equal(state.nebulae.length, 3, `expected bucket 0 to split into 2 + cohesive bucket 1 = 3, got ${state.nebulae.length}`);
+
+  const thesisFactTopics = new Set(nodes.filter((n) => n.id.startsWith("fact:thesis_")).map((n) => n.nebulaTopic));
+  const sefaFactTopics = new Set(nodes.filter((n) => n.id.startsWith("fact:sefa_")).map((n) => n.nebulaTopic));
+  const memFactTopics = new Set(nodes.filter((n) => n.id.startsWith("fact:mem_")).map((n) => n.nebulaTopic));
+
+  assert.equal(thesisFactTopics.size, 1, "all thesis facts must land in one pure sibling nebula");
+  assert.equal(sefaFactTopics.size, 1, "all Sefa facts must land in one pure sibling nebula");
+  assert.equal(memFactTopics.size, 1, "cohesive memory bucket must stay unsplit");
+
+  const thesisKey = [...thesisFactTopics][0];
+  const sefaKey = [...sefaFactTopics][0];
+  assert.notEqual(thesisKey, sefaKey, "thesis and Sefa must split into distinct nebulae");
+  assert(thesisKey.startsWith("t0") && sefaKey.startsWith("t0"), `expected sibling keys t0a/t0b, got ${thesisKey} & ${sefaKey}`);
+
+  const thesisNeb = state.nebulae.find((g) => g.key === thesisKey);
+  const sefaNeb = state.nebulae.find((g) => g.key === sefaKey);
+  assert(
+    ["硕士论文", "InSituAVE", "LaTeX"].includes(thesisNeb.name),
+    `expected pure thesis nebula name, got ${thesisNeb.name}`
+  );
+  assert(
+    ["Sefa", "小说创作", "火漆信匣"].includes(sefaNeb.name),
+    `expected pure Sefa/novel nebula name, got ${sefaNeb.name}`
+  );
+  assert(!thesisNeb.terms.some((t) => sefaEnts.includes(t)), `thesis nebula contaminated by Sefa terms: ${thesisNeb.terms}`);
+  assert(!sefaNeb.terms.some((t) => thesisEnts.includes(t)), `Sefa nebula contaminated by thesis terms: ${sefaNeb.terms}`);
+  assert(dist(thesisNeb, sefaNeb) > 380, "split sibling nebulae must separate with a clear dust lane");
+});
+
+/* ---------- Test 11: isNebulaLandmark Marking ---------- */
+
+test("isNebulaLandmark marks top entities per nebula true and degree=1 leaf code-identifiers false", () => {
+  const nodes = [
+    makeNode("entity:boiser", "entity", { label: "@BOISER", degree: 60 }),
+    makeNode("entity:hakimi", "entity", { label: "@哈基米", degree: 55 }),
+  ];
+  const edges = [];
+  const by_node = {};
+
+  // 7 topics x (5 domain entities of varying degrees + 2 degree=1 leaf code identifiers)
+  const leafNames = ["DEF-spine", "LIGHT_NLF", "run_gvhmr_shot_04", "shader_pass_03"];
+  let leafCounter = 0;
+
+  for (let t = 0; t < 7; t += 1) {
+    const entIds = [];
+    const degs = [12, 9, 7, 2, 2];
+    for (let e = 0; e < degs.length; e += 1) {
+      const id = `entity:t${t}_e${e}`;
+      entIds.push(id);
+      nodes.push(makeNode(id, "entity", { label: `@Hub_${t}_${e}`, degree: degs[e], meta: { entity_name: `Hub_${t}_${e}` } }));
+      by_node[id] = [t];
+    }
+    for (let f = 0; f < 6; f += 1) {
+      const fid = `fact:t${t}_f${f}`;
+      nodes.push(makeNode(fid, "fact", { label: `Fact ${t}_${f}`, entities: [`Hub_${t}_0`], degree: 3 }));
+      edges.push(makeEdge(fid, entIds[f % 3], "has_entity"));
+      if (f < 2) edges.push(makeEdge(fid, entIds[3 + f], "has_entity"));
+      by_node[fid] = [t];
+    }
+    // Attach two degree=1 leaf code-identifier entities per nebula
+    for (let l = 0; l < 2; l += 1) {
+      const lname = leafCounter < leafNames.length ? leafNames[leafCounter] : `leaf_ident_${leafCounter}`;
+      leafCounter += 1;
+      const lid = `entity:leaf_${t}_${l}`;
+      nodes.push(makeNode(lid, "entity", { label: `@${lname}`, degree: 1, meta: { entity_name: lname } }));
+      edges.push(makeEdge(`fact:t${t}_f${l}`, lid, "has_entity"));
+      by_node[lid] = [t];
+    }
+  }
+
+  seedSemanticGalaxy(nodes, edges, { version: 1, group_count: 7, by_node });
+
+  for (let t = 0; t < 7; t += 1) {
+    // Top 3 entities per nebula (degrees 12, 9, 7) MUST be landmarks
+    for (let e = 0; e < 3; e += 1) {
+      const ent = nodes.find((n) => n.id === `entity:t${t}_e${e}`);
+      assert.equal(ent.isNebulaLandmark, true, `expected top-${e + 1} entity ${ent.id} to be landmark`);
+    }
+    // Minor entities (degree 2, ranked 4th & 5th in nebula, below global top 18 with effDegree >= 3) MUST be false
+    for (let e = 3; e < 5; e += 1) {
+      const ent = nodes.find((n) => n.id === `entity:t${t}_e${e}`);
+      assert.equal(ent.isNebulaLandmark, false, `expected minor entity ${ent.id} to NOT be landmark`);
+    }
+    // Leaf degree=1 code-identifier entities (DEF-spine, LIGHT_NLF, etc.) MUST be false
+    for (let l = 0; l < 2; l += 1) {
+      const leaf = nodes.find((n) => n.id === `entity:leaf_${t}_${l}`);
+      assert.equal(leaf.isNebulaLandmark, false, `expected degree=1 leaf ${leaf.label} to have isNebulaLandmark=false`);
+    }
+  }
+});
+
+/* ---------- Test 12: Cross-Nebula & Long-Range Conversation Springs + Outer Containment ---------- */
+
+test("applyGalaxyForces exerts ZERO force on cross-nebula or long-range conversation edges and contains stray Zone 2 stars", () => {
+  const { nodes, edges, topicMap } = buildMultiNebulaFixture({ withCoords: true });
+  const state = seedSemanticGalaxy(nodes, edges, topicMap);
+
+  for (const kind of ["next_turn", "followup", "conversation_start", "reply_version"]) {
+    // Cross-nebula endpoints at close distance (120px) -> ZERO force!
+    const a = makeNode("event:cross_a", "event", { x: 600, y: 0, homeX: 600, homeY: 0, vx: 0, vy: 0, nebulaTopic: "t0" });
+    const b = makeNode("event:cross_b", "event", { x: 720, y: 0, homeX: 720, homeY: 0, vx: 0, vy: 0, nebulaTopic: "t1" });
+    applyGalaxyForces([a, b], [makeEdge(a.id, b.id, kind)], state, 1.0);
+    assert.equal(a.vx, 0, `cross-nebula ${kind} must exert ZERO vx on src`);
+    assert.equal(a.vy, 0, `cross-nebula ${kind} must exert ZERO vy on src`);
+    assert.equal(b.vx, 0, `cross-nebula ${kind} must exert ZERO vx on dst`);
+    assert.equal(b.vy, 0, `cross-nebula ${kind} must exert ZERO vy on dst`);
+
+    // Same-nebula endpoints beyond 260px (dist = 320px) -> ZERO force!
+    const c = makeNode("event:far_c", "event", { x: 500, y: 0, homeX: 500, homeY: 0, vx: 0, vy: 0, nebulaTopic: "t0" });
+    const d = makeNode("event:far_d", "event", { x: 820, y: 0, homeX: 820, homeY: 0, vx: 0, vy: 0, nebulaTopic: "t0" });
+    applyGalaxyForces([c, d], [makeEdge(c.id, d.id, kind)], state, 1.0);
+    assert.equal(c.vx, 0, `long-range (>260px) ${kind} must exert ZERO vx on src`);
+    assert.equal(d.vx, 0, `long-range (>260px) ${kind} must exert ZERO vx on dst`);
+
+    // Same-nebula endpoints within 260px (dist = 120px) -> positive attractive force!
+    const e = makeNode("event:near_e", "event", { x: 600, y: 0, homeX: 600, homeY: 0, vx: 0, vy: 0, nebulaTopic: "t0" });
+    const f = makeNode("event:near_f", "event", { x: 720, y: 0, homeX: 720, homeY: 0, vx: 0, vy: 0, nebulaTopic: "t0" });
+    applyGalaxyForces([e, f], [makeEdge(e.id, f.id, kind)], state, 1.0);
+    assert(e.vx > 0 && f.vx < 0, `intra-nebula short-range ${kind} should exert attractive spring force`);
+  }
+
+  // Soft outer galactic containment beyond chartRadius * 1.05 pulls stray Zone 2 stars inward,
+  // while leaving Zone 1 satellite_session nodes untouched
+  const stray = makeNode("event:stray", "event", {
+    x: state.chartRadius * 1.35,
+    y: 0,
+    homeX: 600,
+    homeY: 0,
+    anchorStrength: 0,
+    vx: 0,
+    vy: 0,
+    galaxyRole: "moon",
+    nebulaTopic: "t0",
+  });
+  const sat = makeNode("session:sat_outer", "session", {
+    zone: 1,
+    x: state.chartRadius * 1.35,
+    y: 0,
+    homeX: state.chartRadius * 1.35,
+    homeY: 0,
+    anchorStrength: 0,
+    vx: 0,
+    vy: 0,
+    galaxyRole: "satellite_session",
+  });
+  applyGalaxyForces([stray, sat], [], state, 1.0);
+  assert(stray.vx < 0, `expected outer containment inward force on stray Zone 2 star, got vx=${stray.vx}`);
+  assert.equal(sat.vx, 0, `Zone 1 satellite_session must be exempt from outer containment, got vx=${sat.vx}`);
 });
