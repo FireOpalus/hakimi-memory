@@ -136,6 +136,17 @@ const HALO_HALF = 96;
 const HALO_SIZE = HALO_HALF * 2;
 const HALO_DRAW_RATIO = HALO_HALF / HALO_BODY_R; // 4.0
 
+const NEBULA_SPRITE_MAX_SIDE = 360;
+const NEBULA_HOVER_BOOST = 1.34;
+const CHECKUP_CHECK_IDS = new Set([
+  "duplicate_facts",
+  "fragmented_facts",
+  "orphan_evidence",
+  "graph_hygiene",
+  "bitemporal_hygiene",
+  "embedding_coverage",
+]);
+
 const PARALLAX_LAYERS = [
   { factor: 0.014, share: 0.56, rMin: 0.45, rMax: 0.85, darkAlphaMin: 0.20, darkAlphaMax: 0.48, lightAlphaMin: 0.16, lightAlphaMax: 0.34 },
   { factor: 0.034, share: 0.31, rMin: 0.65, rMax: 1.25, darkAlphaMin: 0.36, darkAlphaMax: 0.72, lightAlphaMin: 0.24, lightAlphaMax: 0.48 },
@@ -1171,6 +1182,267 @@ function buildHaloSprite(theme, kind) {
   return off;
 }
 
+function resolveNebulaLobes(neb) {
+  const keyStr = String(neb.key ?? neb.name ?? neb.index ?? 0);
+  const s1 = hashString(keyStr);
+  const s2 = hashString(`${keyStr}:lobe`);
+  const fallbackRot = Number.isFinite(neb.rot)
+    ? neb.rot
+    : Math.atan2(Number.isFinite(neb.y) ? neb.y : 0, Number.isFinite(neb.x) ? neb.x : 1) +
+      Math.PI * 0.5 -
+      (0.30 + (s1 - 0.5) * 0.36);
+
+  if (Array.isArray(neb.lobes) && neb.lobes.length > 0) {
+    const clean = [];
+    for (let i = 0; i < neb.lobes.length && clean.length < 6; i += 1) {
+      const l = neb.lobes[i];
+      if (!l) continue;
+      const rx = Number(l.rx);
+      const ry = Number(l.ry);
+      if (!Number.isFinite(rx) || !Number.isFinite(ry) || rx <= 0 || ry <= 0) continue;
+      clean.push({
+        dx: Number.isFinite(l.dx) ? l.dx : 0,
+        dy: Number.isFinite(l.dy) ? l.dy : 0,
+        rx: Math.max(28, rx),
+        ry: Math.max(22, ry),
+        rot: Number.isFinite(l.rot) ? l.rot : fallbackRot,
+        alpha: Number.isFinite(l.alpha) ? l.alpha : 0.72,
+        hueShift: Number.isFinite(l.hueShift) ? l.hueShift : 0,
+      });
+    }
+    if (clean.length > 0) return clean;
+  }
+
+  // Graceful 4-lobe curved-spine fallback when neb.lobes is absent
+  const baseRx = Math.max(110, Number(neb.rx) || 165);
+  const baseRy = Math.max(90, Number(neb.ry) || 135);
+  const halfLen = Math.max(baseRx, baseRy) * (0.82 + 0.16 * s1);
+  const crossW = Math.min(baseRx, baseRy) * (0.52 + 0.12 * s2);
+  const tx = Math.cos(fallbackRot);
+  const ty = Math.sin(fallbackRot);
+  let nx = -ty;
+  let ny = tx;
+  if ((neb.x || 0) * nx + (neb.y || 0) * ny > 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+  const bend = halfLen * (0.18 + 0.14 * s2);
+  const specs = [
+    { s: -0.68, cross: -0.18, rMul: 0.74, yMul: 0.78, rotOff: -0.22, alpha: 0.64, hueShift: -16 },
+    { s: -0.18, cross: 0.10, rMul: 0.96, yMul: 1.02, rotOff: -0.06, alpha: 0.96, hueShift: 0 },
+    { s: 0.30, cross: -0.08, rMul: 0.88, yMul: 0.92, rotOff: 0.08, alpha: 0.86, hueShift: 14 },
+    { s: 0.76, cross: 0.16, rMul: 0.66, yMul: 0.72, rotOff: 0.24, alpha: 0.54, hueShift: 24 },
+  ];
+  return specs.map((sp) => {
+    const curveOff = (1 - sp.s * sp.s) * bend + sp.cross * crossW;
+    const along = sp.s * halfLen;
+    return {
+      dx: tx * along + nx * curveOff,
+      dy: ty * along + ny * curveOff,
+      rx: Math.max(48, halfLen * 0.56 * sp.rMul),
+      ry: Math.max(38, crossW * 0.95 * sp.yMul),
+      rot: fallbackRot + sp.rotOff,
+      alpha: sp.alpha,
+      hueShift: sp.hueShift,
+    };
+  });
+}
+
+function buildNebulaSprite(theme, neb) {
+  const isDark = theme === "dark";
+  const hue = Number.isFinite(neb.hue) ? neb.hue : 210;
+  const lobes = resolveNebulaLobes(neb);
+  const puffScale = isDark ? 1.26 : 1.22;
+  const envScale = 0.92;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let envMinX = Infinity;
+  let envMaxX = -Infinity;
+  let envMinY = Infinity;
+  let envMaxY = -Infinity;
+
+  for (const l of lobes) {
+    const cr = Math.cos(l.rot);
+    const sr = Math.sin(l.rot);
+    const pRx = l.rx * puffScale;
+    const pRy = l.ry * puffScale;
+    const pEx = Math.hypot(pRx * cr, pRy * sr);
+    const pEy = Math.hypot(pRx * sr, pRy * cr);
+    minX = Math.min(minX, l.dx - pEx);
+    maxX = Math.max(maxX, l.dx + pEx);
+    minY = Math.min(minY, l.dy - pEy);
+    maxY = Math.max(maxY, l.dy + pEy);
+
+    const eRx = l.rx * envScale;
+    const eRy = l.ry * envScale;
+    const eEx = Math.hypot(eRx * cr, eRy * sr);
+    const eEy = Math.hypot(eRx * sr, eRy * cr);
+    envMinX = Math.min(envMinX, l.dx - eEx);
+    envMaxX = Math.max(envMaxX, l.dx + eEx);
+    envMinY = Math.min(envMinY, l.dy - eEy);
+    envMaxY = Math.max(envMaxY, l.dy + eEy);
+  }
+
+  // Incorporate explicit spine control points into the header envelope & hover hairline
+  let spineRel = null;
+  if (
+    neb.spine &&
+    Array.isArray(neb.spine.p0) &&
+    Array.isArray(neb.spine.p1) &&
+    Array.isArray(neb.spine.p2) &&
+    Number.isFinite(neb.spine.p0[0]) &&
+    Number.isFinite(neb.spine.p0[1]) &&
+    Number.isFinite(neb.spine.p1[0]) &&
+    Number.isFinite(neb.spine.p1[1]) &&
+    Number.isFinite(neb.spine.p2[0]) &&
+    Number.isFinite(neb.spine.p2[1])
+  ) {
+    const p0 = [neb.spine.p0[0] - neb.x, neb.spine.p0[1] - neb.y];
+    const p1 = [neb.spine.p1[0] - neb.x, neb.spine.p1[1] - neb.y];
+    const p2 = [neb.spine.p2[0] - neb.x, neb.spine.p2[1] - neb.y];
+    spineRel = { p0, p1, p2 };
+    for (const pt of [p0, p1, p2]) {
+      envMinX = Math.min(envMinX, pt[0] - 32);
+      envMaxX = Math.max(envMaxX, pt[0] + 32);
+      envMinY = Math.min(envMinY, pt[1] - 32);
+      envMaxY = Math.max(envMaxY, pt[1] + 32);
+    }
+  } else if (lobes.length >= 2) {
+    const first = lobes[0];
+    const mid = lobes[Math.floor(lobes.length / 2)];
+    const last = lobes[lobes.length - 1];
+    spineRel = {
+      p0: [first.dx, first.dy],
+      p1: [mid.dx, mid.dy],
+      p2: [last.dx, last.dy],
+    };
+  }
+
+  // Respect rotated base envelope as a minimum floor for sparse clouds
+  const baseRx = Math.max(90, Number(neb.rx) || 140);
+  const baseRy = Math.max(80, Number(neb.ry) || 120);
+  const baseRot = Number.isFinite(neb.rot) ? neb.rot : 0;
+  const rotBaseRx = Math.hypot(baseRx * Math.cos(baseRot), baseRy * Math.sin(baseRot)) * 0.78;
+  const rotBaseRy = Math.hypot(baseRx * Math.sin(baseRot), baseRy * Math.cos(baseRot)) * 0.78;
+  const effRx = Math.max(rotBaseRx, Math.abs(envMinX), Math.abs(envMaxX));
+  const effRy = Math.max(rotBaseRy, Math.abs(envMinY), Math.abs(envMaxY));
+  if (!Number.isFinite(envMinY)) envMinY = -effRy;
+  if (!Number.isFinite(envMaxY)) envMaxY = effRy;
+
+  const padW = 14;
+  const worldW = Math.max(48, maxX - minX + padW * 2);
+  const worldH = Math.max(48, maxY - minY + padW * 2);
+  const offsetX = minX - padW;
+  const offsetY = minY - padW;
+  const pxScale = Math.min(1.0, NEBULA_SPRITE_MAX_SIDE / Math.max(worldW, worldH));
+  const cw = clamp(Math.ceil(worldW * pxScale), 32, NEBULA_SPRITE_MAX_SIDE);
+  const ch = clamp(Math.ceil(worldH * pxScale), 32, NEBULA_SPRITE_MAX_SIDE);
+
+  const off = document.createElement("canvas");
+  off.width = cw;
+  off.height = ch;
+  const ctx = off.getContext("2d");
+  if (!ctx) {
+    return { canvas: off, offsetX, offsetY, worldW, worldH, effRx, effRy, envMinY, envMaxY, spineRel };
+  }
+
+  let maxLobeAlpha = 0;
+  for (const l of lobes) {
+    if (l.alpha > maxLobeAlpha) maxLobeAlpha = l.alpha;
+  }
+  const isRawOpacity = maxLobeAlpha > 0 && maxLobeAlpha <= 0.24;
+
+  ctx.save();
+  ctx.scale(cw / worldW, ch / worldH);
+  ctx.translate(-offsetX, -offsetY);
+
+  // Pre-bake at NEBULA_HOVER_BOOST intensity so per-frame globalAlpha stays strictly in [0, 1]
+  for (let i = 0; i < lobes.length; i += 1) {
+    const l = lobes[i];
+    const weight = isRawOpacity ? clamp(l.alpha / 0.14, 0.22, 1.25) : clamp(l.alpha, 0.22, 1.25);
+    const lHue = (((hue + (isDark ? l.hueShift : l.hueShift * 0.85)) % 360) + 360) % 360;
+
+    ctx.save();
+    ctx.translate(l.dx, l.dy);
+    ctx.rotate(l.rot);
+
+    if (isDark) {
+      const peak = 0.105 * weight * NEBULA_HOVER_BOOST;
+      ctx.save();
+      ctx.scale(l.rx * puffScale, l.ry * puffScale);
+      const gMain = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+      gMain.addColorStop(0, `hsla(${lHue}, 76%, 57%, ${peak.toFixed(4)})`);
+      gMain.addColorStop(0.38, `hsla(${lHue}, 74%, 52%, ${(peak * 0.58).toFixed(4)})`);
+      gMain.addColorStop(0.70, `hsla(${(lHue + 8) % 360}, 68%, 46%, ${(peak * 0.19).toFixed(4)})`);
+      gMain.addColorStop(1, `hsla(${lHue}, 62%, 40%, 0)`);
+      ctx.fillStyle = gMain;
+      ctx.beginPath();
+      ctx.arc(0, 0, 1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      if (weight >= 0.60) {
+        const sign = i % 2 === 0 ? 1 : -1;
+        const wHue = (lHue + 16 * sign + 360) % 360;
+        const wPeak = peak * 0.40;
+        ctx.save();
+        ctx.translate(l.rx * 0.15 * sign, -l.ry * 0.12 * sign);
+        ctx.scale(l.rx * 0.66, l.ry * 0.50);
+        const gWisp = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+        gWisp.addColorStop(0, `hsla(${wHue}, 72%, 55%, ${wPeak.toFixed(4)})`);
+        gWisp.addColorStop(0.54, `hsla(${wHue}, 68%, 47%, ${(wPeak * 0.36).toFixed(4)})`);
+        gWisp.addColorStop(1, `hsla(${wHue}, 62%, 41%, 0)`);
+        ctx.fillStyle = gWisp;
+        ctx.beginPath();
+        ctx.arc(0, 0, 1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    } else {
+      // Light Printed Star Atlas: irregular multi-lobe archival watercolor washes (zero ring outlines)
+      const peak = 0.052 * weight * NEBULA_HOVER_BOOST;
+      ctx.save();
+      ctx.scale(l.rx * puffScale, l.ry * puffScale);
+      const gWash = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+      gWash.addColorStop(0, `hsla(${lHue}, 44%, 46%, ${peak.toFixed(4)})`);
+      gWash.addColorStop(0.48, `hsla(${lHue}, 40%, 49%, ${(peak * 0.54).toFixed(4)})`);
+      gWash.addColorStop(0.80, `hsla(${(lHue + 6) % 360}, 36%, 52%, ${(peak * 0.16).toFixed(4)})`);
+      gWash.addColorStop(1, `hsla(${lHue}, 34%, 54%, 0)`);
+      ctx.fillStyle = gWash;
+      ctx.beginPath();
+      ctx.arc(0, 0, 1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      if (weight >= 0.62) {
+        const sign = i % 2 === 0 ? 1 : -1;
+        const wHue = (lHue + 12 * sign + 360) % 360;
+        const wPeak = peak * 0.34;
+        ctx.save();
+        ctx.translate(-l.rx * 0.14 * sign, l.ry * 0.11 * sign);
+        ctx.scale(l.rx * 0.68, l.ry * 0.54);
+        const gTint = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+        gTint.addColorStop(0, `hsla(${wHue}, 40%, 47%, ${wPeak.toFixed(4)})`);
+        gTint.addColorStop(0.58, `hsla(${wHue}, 36%, 50%, ${(wPeak * 0.34).toFixed(4)})`);
+        gTint.addColorStop(1, `hsla(${wHue}, 34%, 54%, 0)`);
+        ctx.fillStyle = gTint;
+        ctx.beginPath();
+        ctx.arc(0, 0, 1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  ctx.restore();
+  return { canvas: off, offsetX, offsetY, worldW, worldH, effRx, effRy, envMinY, envMaxY, spineRel };
+}
+
 /* ---------- Planetarium & Star-Atlas Target Reticles ---------- */
 
 function drawTargetReticle(ctx, x, y, radius, color, lineWidth, t, reduced, isPrimary = true) {
@@ -1679,6 +1951,9 @@ export class ConstellationGraph {
     // Entrance bloom & per-frame activity flags
     this.bloomActive = false;
     this.bloomStartMs = 0;
+    this._bloomNodeMs = BLOOM_NODE_MS;
+    this._bloomTotalMs = BLOOM_TOTAL_MS;
+    this._expectedNodeCount = 0;
     this._lerpsActive = false;
     this._hasActiveXrayVisuals = false;
     this._hasActiveFlowOrbs = false;
@@ -1691,6 +1966,7 @@ export class ConstellationGraph {
     this._parallaxKey = "";
     this._nodeSpriteCache = new Map();
     this._haloSpriteCache = new Map();
+    this._nebulaSpriteCache = new Map();
     this._textWidthCache = new Map();
 
     // Bound handlers for clean teardown in destroy()
@@ -1769,6 +2045,7 @@ export class ConstellationGraph {
     this._bgKey = "";
     this._nodeSpriteCache.clear();
     this._haloSpriteCache.clear();
+    this._nebulaSpriteCache.clear();
     this._textWidthCache.clear();
   }
 
@@ -1915,6 +2192,7 @@ export class ConstellationGraph {
     this._bgCanvas = null;
     this._nodeSpriteCache.clear();
     this._haloSpriteCache.clear();
+    this._nebulaSpriteCache.clear();
     this._textWidthCache.clear();
   }
 
@@ -1998,6 +2276,7 @@ export class ConstellationGraph {
   }
 
   _seedLayout(previous) {
+    this._nebulaSpriteCache?.clear();
     if (this.atlas?.enabled) {
       this.galaxyState = null;
       this.atlas.place(this, previous, seedStarChart);
@@ -2010,7 +2289,8 @@ export class ConstellationGraph {
         this.nodes,
         this.edges,
         this.atlas?.data || null,
-        previous
+        previous,
+        { expectedNodeCount: this._expectedNodeCount || 0 }
       );
       this.chartRadius = this.galaxyState?.chartRadius || 0;
     }
@@ -2045,15 +2325,15 @@ export class ConstellationGraph {
     this.fitToView(false);
   }
 
-  setData(payload, { preservePositions = true, topics = this.atlas.enabled } = {}) {
+  setData(payload, { preservePositions = true, topics = this.atlas.enabled, progressiveStage = null } = {}) {
     const prevPos = preservePositions ? this._positions() : new Map();
 
     this.timeRange = payload.time_range || { min_ts: 0, max_ts: 0, now_ts: Date.now() / 1000 };
     if (payload.truncated) this.truncatedEvents = Boolean(payload.truncated.events);
     const rawNodes = Array.isArray(payload.nodes) ? payload.nodes : [];
     const rawEdges = Array.isArray(payload.edges) ? payload.edges : [];
-
-    const willBloom = (!preservePositions || prevPos.size === 0) && rawNodes.length > 0 && !this.reducedMotion;
+    this._expectedNodeCount = Math.max(rawNodes.length, Number(payload.expected_node_count) || 0);
+    this._nebulaSpriteCache?.clear();
 
     this.nodes = [];
     this.nodeById.clear();
@@ -2094,6 +2374,8 @@ export class ConstellationGraph {
         twinkleSpeed: 1.1 + twSeed * 1.0,
         bloomDelay: 0,
         bloomAlpha: 1,
+        _bloomScale: 1,
+        _secondaryBloom: false,
       };
       this.nodes.push(node);
       this.nodeById.set(node.id, node);
@@ -2145,20 +2427,60 @@ export class ConstellationGraph {
       this.clearSelection();
     }
 
-    // Pre-warm physics synchronously so initial frame is calm and harmoniously spaced
-    this.alpha = preservePositions && prevPos.size > 0 ? 0.35 : 0.95;
-    const prewarmSteps = this._layoutSteps(preservePositions && prevPos.size > 0 ? 24 : 95);
-    for (let i = 0; i < prewarmSteps; i += 1) {
-      this._stepPhysics();
+    const isProgressiveMoons = progressiveStage === "moons" && prevPos.size > 0 && rawNodes.length > 0;
+    const willBloom =
+      !isProgressiveMoons && (!preservePositions || prevPos.size === 0) && rawNodes.length > 0 && !this.reducedMotion;
+
+    if (isProgressiveMoons) {
+      // Gentle settle so Tier-2 moons/sessions merge without jump or main-thread hitch
+      for (const n of this.nodes) {
+        const old = prevPos.get(n.id);
+        if (old && Number.isFinite(old.x) && Number.isFinite(old.y)) {
+          n.x = old.x;
+          n.y = old.y;
+        }
+      }
+      this.alpha = 0.18;
+      const prewarmSteps = Math.min(8, this._layoutSteps(12));
+      for (let i = 0; i < prewarmSteps; i += 1) {
+        this._stepPhysics();
+      }
+    } else {
+      // Pre-warm physics synchronously so initial frame is calm and harmoniously spaced
+      this.alpha = preservePositions && prevPos.size > 0 ? 0.35 : 0.95;
+      const prewarmSteps = this._layoutSteps(preservePositions && prevPos.size > 0 ? 24 : 95);
+      for (let i = 0; i < prewarmSteps; i += 1) {
+        this._stepPhysics();
+      }
+      this.alpha = 0.22;
     }
-    this.alpha = 0.22;
 
     if (this.reducedMotion) {
       this._settlePhysicsSync();
     }
 
-    // Stagger the entrance bloom out from the celestial pole.
-    if (willBloom) {
+    // Stagger the entrance bloom (or secondary bloom for newly arrived Tier-2 moons/sessions)
+    if (isProgressiveMoons) {
+      let hasNewBloom = false;
+      for (const n of this.nodes) {
+        if (prevPos.has(n.id)) {
+          n._secondaryBloom = false;
+          n.bloomDelay = 0;
+          n.bloomAlpha = 1;
+          n._bloomScale = 1;
+        } else {
+          n._secondaryBloom = !this.reducedMotion;
+          n.bloomAlpha = this.reducedMotion ? 1 : 0;
+          n._bloomScale = this.reducedMotion ? 1 : 0.28;
+          n.bloomDelay = this.reducedMotion ? 0 : (n.idSeed || 0) * 220;
+          if (!this.reducedMotion) hasNewBloom = true;
+        }
+      }
+      this._bloomNodeMs = 260;
+      this._bloomTotalMs = 480;
+      this.bloomActive = hasNewBloom;
+      this.bloomStartMs = null;
+    } else if (willBloom) {
       let maxDist = 1;
       for (const n of this.nodes) {
         const d = Math.hypot(n.x, n.y);
@@ -2166,20 +2488,31 @@ export class ConstellationGraph {
         if (d > maxDist) maxDist = d;
       }
       for (const n of this.nodes) {
+        n._secondaryBloom = true;
         n.bloomDelay = (n._bloomDist / maxDist) * BLOOM_STAGGER_MS;
         n.bloomAlpha = 0;
+        n._bloomScale = 0.28;
       }
+      this._bloomNodeMs = BLOOM_NODE_MS;
+      this._bloomTotalMs = BLOOM_TOTAL_MS;
       this.bloomActive = true;
       this.bloomStartMs = null;
     } else {
       this.bloomActive = false;
+      this.bloomStartMs = null;
       for (const n of this.nodes) {
+        n._secondaryBloom = false;
         n.bloomDelay = 0;
         n.bloomAlpha = 1;
+        n._bloomScale = 1;
       }
     }
 
-    if (!preservePositions || prevPos.size === 0 || this.autoFit) {
+    if (isProgressiveMoons) {
+      if (this.autoFit && !this.pointer.down && !this.selectedId) {
+        this.fitToView(false);
+      }
+    } else if (!preservePositions || prevPos.size === 0 || this.autoFit) {
       this.fitToView(false);
     }
     this._requestRender();
@@ -2341,6 +2674,7 @@ export class ConstellationGraph {
         edges: this.edges,
         time_range: this.timeRange,
         topic_map: this.atlas.data,
+        expected_node_count: this._expectedNodeCount,
       },
       { preservePositions: false }
     );
@@ -2449,6 +2783,176 @@ export class ConstellationGraph {
     this.searchHits.clear();
     this.searchPathEdges.clear();
     this._requestRender();
+  }
+
+  /**
+   * Apply a `/api/checkup` health report in-place onto existing graph nodes and
+   * X-Ray duplicate edges without re-seeding layout or reheating physics.
+   */
+  applyCheckupOverlay(checkupReport) {
+    if (!checkupReport || !Array.isArray(checkupReport.checks)) {
+      return { issueNodes: 0, duplicateEdges: 0, duplicatePairs: [] };
+    }
+
+    // Preserve non-checkup issues (e.g. session archive_backlog) and clear stale checkup issues
+    for (const n of this.nodes) {
+      if (Array.isArray(n.issues) && n.issues.length > 0) {
+        n.issues = n.issues.filter((iss) => !CHECKUP_CHECK_IDS.has(iss?.check));
+      } else {
+        n.issues = [];
+      }
+    }
+
+    const duplicatePairs = [];
+    const pushIssue = (nodeId, issue) => {
+      const node = this.nodeById.get(nodeId);
+      if (!node) return;
+      if (!Array.isArray(node.issues)) node.issues = [];
+      if (node.issues.length < 8) {
+        node.issues.push(issue);
+      }
+    };
+
+    const layerPrefix = { facts: "fact", episodes: "episode", events: "event" };
+
+    for (const chk of checkupReport.checks) {
+      const cid = String(chk?.id || "");
+      const sev = String(chk?.severity || "warn");
+      const items = Array.isArray(chk?.items) ? chk.items : [];
+      if (cid === "duplicate_facts") {
+        for (const it of items) {
+          const dupId = String(it?.duplicate_fact_id || "");
+          const canonId = String(it?.canonical_fact_id || "");
+          const sim = Number(it?.similarity || 0);
+          const mtype = String(it?.match_type || "semantic");
+          if (dupId && canonId) {
+            duplicatePairs.push({ ...it });
+            pushIssue(`fact:${dupId}`, {
+              check: cid,
+              severity: "warn",
+              label: `重复事实 (${Math.round(sim * 100)}%)`,
+              detail: `与主事实 ${canonId} 高度重复 (${mtype})`,
+              partner_id: `fact:${canonId}`,
+              duplicate_fact_id: dupId,
+              canonical_fact_id: canonId,
+              similarity: sim,
+              match_type: mtype,
+            });
+          }
+        }
+      } else if (cid === "fragmented_facts") {
+        for (const it of items) {
+          const fid = String(it?.fact_id || "");
+          if (fid) {
+            const reasons = Array.isArray(it?.reasons) ? it.reasons : [];
+            pushIssue(`fact:${fid}`, {
+              check: cid,
+              severity: sev,
+              label: "碎片/低信息量",
+              detail: reasons.join(", "),
+            });
+          }
+        }
+      } else if (cid === "orphan_evidence") {
+        for (const it of items) {
+          const fid = String(it?.fact_id || "");
+          const epId = String(it?.episode_id || "");
+          if (fid) {
+            pushIssue(`fact:${fid}`, {
+              check: cid,
+              severity: sev,
+              label: "断链/缺失证据",
+              detail: String(it?.detail || ""),
+            });
+          } else if (epId) {
+            pushIssue(`episode:${epId}`, {
+              check: cid,
+              severity: sev,
+              label: "情景证据断链",
+              detail: String(it?.detail || ""),
+            });
+          }
+        }
+      } else if (cid === "graph_hygiene" || cid === "bitemporal_hygiene") {
+        for (const it of items) {
+          const fid = String(it?.fact_id || it?.src_id || "");
+          if (fid) {
+            pushIssue(`fact:${fid}`, {
+              check: cid,
+              severity: sev,
+              label: cid === "graph_hygiene" ? "图谱异常" : "双时态异常",
+              detail: String(it?.detail || ""),
+            });
+          }
+        }
+      } else if (cid === "embedding_coverage") {
+        for (const it of items) {
+          const layer = String(it?.layer || "");
+          const iid = String(it?.item_id || "");
+          const prefix = layerPrefix[layer];
+          if (prefix && iid) {
+            pushIssue(`${prefix}:${iid}`, {
+              check: cid,
+              severity: "warn",
+              label: "待补齐语义向量",
+              detail: String(it?.detail || ""),
+            });
+          }
+        }
+      }
+    }
+
+    // Rebuild X-Ray duplicate edges & duplicateNodes set in-place without touching physics or adjacency
+    if (this.hoveredEdge?.kind === "duplicate") {
+      this.hoveredEdge = null;
+    }
+    this.edges = this.edges.filter((e) => e.kind !== "duplicate");
+    this.duplicateNodes = new Set();
+
+    const seenDup = new Set();
+    let duplicateEdges = 0;
+    for (const dp of duplicatePairs) {
+      const dNid = `fact:${dp.duplicate_fact_id}`;
+      const cNid = `fact:${dp.canonical_fact_id}`;
+      if (dNid === cNid) continue;
+      const src = this.nodeById.get(dNid);
+      const dst = this.nodeById.get(cNid);
+      if (!src || !dst) continue;
+      const sim = Number(dp.similarity || 0);
+      const pct = Math.round(sim * 100);
+      const relation = `重复 ${pct}%`;
+      const dedupKey = `${dNid}|${cNid}|${relation}`;
+      if (seenDup.has(dedupKey)) continue;
+      seenDup.add(dedupKey);
+      const edgeId = `e:dup:${dNid}:${cNid}`;
+      const edgeSeed = hashString(edgeId);
+      this.edges.push({
+        id: edgeId,
+        source: dNid,
+        target: cNid,
+        kind: "duplicate",
+        relation,
+        weight: Math.round(sim * 1000) / 1000,
+        directed: true,
+        xray_only: true,
+        meta: dp,
+        srcNode: src,
+        dstNode: dst,
+        idSeed: edgeSeed,
+        curveSign: edgeSeed > 0.5 ? 1 : -1,
+      });
+      this.duplicateNodes.add(dNid);
+      this.duplicateNodes.add(cNid);
+      duplicateEdges += 1;
+    }
+
+    let issueNodes = 0;
+    for (const n of this.nodes) {
+      if (n.issues && n.issues.length > 0) issueNodes += 1;
+    }
+
+    this._requestRender();
+    return { issueNodes, duplicateEdges, duplicatePairs };
   }
 
   getVisibleCounts() {
@@ -3257,6 +3761,18 @@ export class ConstellationGraph {
     return sp;
   }
 
+  _getNebulaSprite(theme, neb) {
+    const idPart = neb.key ?? neb.name ?? neb.index ?? "";
+    const lobeSig = Array.isArray(neb.lobes) ? neb.lobes.length : 0;
+    const key = `${theme}:${idPart}:${Math.round(neb.x || 0)}:${Math.round(neb.y || 0)}:${Math.round(neb.rx || 0)}:${Math.round(neb.ry || 0)}:${lobeSig}`;
+    let entry = this._nebulaSpriteCache.get(key);
+    if (!entry) {
+      entry = buildNebulaSprite(theme, neb);
+      this._nebulaSpriteCache.set(key, entry);
+    }
+    return entry;
+  }
+
   _measureTextWidth(ctx, font, text, letterSpacing = "0px") {
     const key = `${font}\0${letterSpacing}\0${text}`;
     const cached = this._textWidthCache.get(key);
@@ -3594,140 +4110,92 @@ export class ConstellationGraph {
     let sessionCaption = null;
 
     if (nebulae?.length) {
+      const theme = isDark ? "dark" : "light";
       const quietFactor = focusId || hasSearch ? 0.52 : 1.0;
       const viewPad = 240;
 
       for (const neb of nebulae) {
-        const rx = Math.max(110, neb.rx || 160);
-        const ry = Math.max(95, neb.ry || 140);
-        const sc = this.worldToScreen(neb.x, neb.y);
-        const screenR = Math.max(rx, ry) * this.cam.scale;
+        const hue = Number.isFinite(neb.hue) ? neb.hue : 210;
+        const entry = this._getNebulaSprite(theme, neb);
+        const tl = this.worldToScreen(neb.x + entry.offsetX, neb.y + entry.offsetY);
+        const br = this.worldToScreen(
+          neb.x + entry.offsetX + entry.worldW,
+          neb.y + entry.offsetY + entry.worldH
+        );
         if (
-          sc.x + screenR < -viewPad ||
-          sc.x - screenR > this.width + viewPad ||
-          sc.y + screenR < -viewPad ||
-          sc.y - screenR > this.height + viewPad
+          br.x < -viewPad ||
+          tl.x > this.width + viewPad ||
+          br.y < -viewPad ||
+          tl.y > this.height + viewPad
         ) {
           continue;
         }
 
-        const hue = Number.isFinite(neb.hue) ? neb.hue : 210;
-        const seed = hashString(String(neb.key || neb.name || neb.index || 0));
-        const rot = (seed - 0.5) * 0.68;
         const isHov = this.hoveredNebula === neb;
-        const hoverBoost = isHov ? 1.38 : 1.0;
 
+        // Single pre-baked multi-lobe volumetric mist / archival watercolor drawImage (zero per-frame gradients or ring outlines)
         ctx.save();
-        ctx.translate(neb.x, neb.y);
-        ctx.rotate(rot);
-        ctx.globalAlpha = quietFactor;
+        ctx.globalAlpha = clamp(
+          quietFactor * (isHov ? 1.0 : 1 / NEBULA_HOVER_BOOST),
+          0,
+          1
+        );
+        ctx.drawImage(
+          entry.canvas,
+          neb.x + entry.offsetX,
+          neb.y + entry.offsetY,
+          entry.worldW,
+          entry.worldH
+        );
+        ctx.restore();
 
-        if (isDark) {
-          // 1. Primary volumetric nebula wash
+        // Light mode hover only: subtle open curved spine hairline + end-ticks (never a closed ellipse ring)
+        if (!isDark && isHov && entry.spineRel) {
+          const { p0, p1, p2 } = entry.spineRel;
+          const seg = subdivideQuad(
+            neb.x + p0[0],
+            neb.y + p0[1],
+            neb.x + p1[0],
+            neb.y + p1[1],
+            neb.x + p2[0],
+            neb.y + p2[1],
+            0.14,
+            0.86
+          );
           ctx.save();
-          ctx.scale(rx * 1.26, ry * 1.26);
-          const gMain = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-          gMain.addColorStop(0, `hsla(${hue}, 76%, 56%, ${(0.13 * hoverBoost).toFixed(4)})`);
-          gMain.addColorStop(0.42, `hsla(${hue}, 74%, 52%, ${(0.076 * hoverBoost).toFixed(4)})`);
-          gMain.addColorStop(0.74, `hsla(${(hue + 8) % 360}, 68%, 46%, ${(0.025 * hoverBoost).toFixed(4)})`);
-          gMain.addColorStop(1, `hsla(${hue}, 64%, 42%, 0)`);
-          ctx.fillStyle = gMain;
+          ctx.globalAlpha = quietFactor;
+          ctx.strokeStyle = `hsla(${hue}, 46%, 32%, 0.36)`;
+          ctx.lineWidth = 0.9 / scaleSqrt;
+          ctx.setLineDash([4.2 / scaleSqrt, 4.2 / scaleSqrt]);
           ctx.beginPath();
-          ctx.arc(0, 0, 1, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
-
-          // 2. Offset organic emission wisp (+18 deg spectral shift)
-          const ox1 = Math.cos(seed * 6.28) * rx * 0.24;
-          const oy1 = Math.sin(seed * 6.28) * ry * 0.22;
-          const hue2 = (hue + 18) % 360;
-          ctx.save();
-          ctx.translate(ox1, oy1);
-          ctx.scale(rx * 0.86, ry * 0.72);
-          const gWisp1 = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-          gWisp1.addColorStop(0, `hsla(${hue2}, 70%, 50%, ${(0.078 * hoverBoost).toFixed(4)})`);
-          gWisp1.addColorStop(0.55, `hsla(${hue2}, 68%, 46%, ${(0.030 * hoverBoost).toFixed(4)})`);
-          gWisp1.addColorStop(1, `hsla(${hue2}, 64%, 42%, 0)`);
-          ctx.fillStyle = gWisp1;
-          ctx.beginPath();
-          ctx.arc(0, 0, 1, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
-
-          // 3. Counter-offset ionized filament wisp (-16 deg shift)
-          const hue3 = (hue + 344) % 360;
-          ctx.save();
-          ctx.translate(-ox1 * 0.82, -oy1 * 0.82);
-          ctx.scale(rx * 0.72, ry * 0.60);
-          const gWisp2 = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-          gWisp2.addColorStop(0, `hsla(${hue3}, 72%, 52%, ${(0.056 * hoverBoost).toFixed(4)})`);
-          gWisp2.addColorStop(0.6, `hsla(${hue3}, 66%, 45%, ${(0.020 * hoverBoost).toFixed(4)})`);
-          gWisp2.addColorStop(1, `hsla(${hue3}, 62%, 40%, 0)`);
-          ctx.fillStyle = gWisp2;
-          ctx.beginPath();
-          ctx.arc(0, 0, 1, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
-
-          // 4. Subtle observatory inner ring glow + directional arc ticks
-          ctx.strokeStyle = `hsla(${hue}, 76%, 72%, ${(isHov ? 0.38 : 0.145).toFixed(3)})`;
-          ctx.lineWidth = (isHov ? 1.45 : 0.85) / scaleSqrt;
-          ctx.beginPath();
-          ctx.ellipse(0, 0, rx * 1.02, ry * 1.02, 0, 0, Math.PI * 2);
-          ctx.stroke();
-
-          ctx.strokeStyle = `hsla(${hue}, 82%, 78%, ${(isHov ? 0.64 : 0.26).toFixed(3)})`;
-          ctx.lineWidth = (isHov ? 1.8 : 1.15) / scaleSqrt;
-          const arcOff = seed * Math.PI * 2;
-          ctx.beginPath();
-          ctx.ellipse(0, 0, rx * 1.05, ry * 1.05, 0, arcOff, arcOff + 0.52);
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.ellipse(0, 0, rx * 1.05, ry * 1.05, 0, arcOff + Math.PI, arcOff + Math.PI + 0.52);
-          ctx.stroke();
-        } else {
-          // Light Printed Star Atlas: refined vintage watercolor wash + hairline dashed astrolabe contour
-          ctx.save();
-          ctx.scale(rx * 1.18, ry * 1.18);
-          const gPrint = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-          gPrint.addColorStop(0, `hsla(${hue}, 44%, 46%, ${(0.062 * hoverBoost).toFixed(4)})`);
-          gPrint.addColorStop(0.58, `hsla(${hue}, 40%, 48%, ${(0.032 * hoverBoost).toFixed(4)})`);
-          gPrint.addColorStop(0.86, `hsla(${hue}, 36%, 50%, ${(0.010 * hoverBoost).toFixed(4)})`);
-          gPrint.addColorStop(1, `hsla(${hue}, 36%, 50%, 0)`);
-          ctx.fillStyle = gPrint;
-          ctx.beginPath();
-          ctx.arc(0, 0, 1, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
-
-          ctx.strokeStyle = `hsla(${hue}, 48%, 34%, ${(isHov ? 0.56 : 0.25).toFixed(3)})`;
-          ctx.lineWidth = (isHov ? 1.25 : 0.82) / scaleSqrt;
-          ctx.setLineDash([4.5 / scaleSqrt, 4.5 / scaleSqrt]);
-          ctx.beginPath();
-          ctx.ellipse(0, 0, rx * 1.02, ry * 1.02, 0, 0, Math.PI * 2);
+          ctx.moveTo(seg.x0, seg.y0);
+          ctx.quadraticCurveTo(seg.cx, seg.cy, seg.x1, seg.y1);
           ctx.stroke();
 
           ctx.setLineDash([]);
-          ctx.strokeStyle = `hsla(${hue}, 52%, 30%, ${(isHov ? 0.72 : 0.36).toFixed(3)})`;
-          ctx.lineWidth = (isHov ? 1.35 : 0.95) / scaleSqrt;
+          ctx.strokeStyle = `hsla(${hue}, 50%, 28%, 0.50)`;
+          ctx.lineWidth = 1.05 / scaleSqrt;
+          const tickHalf = 5.5 / scaleSqrt;
+          const ang0 = quadTangentAngle(seg.x0, seg.y0, seg.cx, seg.cy, seg.x1, seg.y1, 0) + Math.PI / 2;
+          const ang1 = quadTangentAngle(seg.x0, seg.y0, seg.cx, seg.cy, seg.x1, seg.y1, 1) + Math.PI / 2;
           ctx.beginPath();
-          ctx.ellipse(0, 0, rx * 1.05, ry * 1.05, 0, -Math.PI * 0.62, -Math.PI * 0.38);
+          ctx.moveTo(seg.x0 - Math.cos(ang0) * tickHalf, seg.y0 - Math.sin(ang0) * tickHalf);
+          ctx.lineTo(seg.x0 + Math.cos(ang0) * tickHalf, seg.y0 + Math.sin(ang0) * tickHalf);
+          ctx.moveTo(seg.x1 - Math.cos(ang1) * tickHalf, seg.y1 - Math.sin(ang1) * tickHalf);
+          ctx.lineTo(seg.x1 + Math.cos(ang1) * tickHalf, seg.y1 + Math.sin(ang1) * tickHalf);
           ctx.stroke();
+          ctx.restore();
         }
 
-        ctx.restore();
-
         if (neb.name) {
-          const effRx = Math.max(rx, Math.hypot(rx * Math.cos(rot), ry * Math.sin(rot)));
-          const effRy = Math.max(ry, Math.hypot(rx * Math.sin(rot), ry * Math.cos(rot)));
           nebulaHeaders.push({
             nebula: neb,
             wx: neb.x,
             wy: neb.y,
-            effRx,
-            effRy,
-            topWy: neb.y - effRy * 1.06 - 12,
-            bottomWy: neb.y + effRy * 1.06 + 12,
+            effRx: entry.effRx,
+            effRy: entry.effRy,
+            topWy: neb.y + entry.envMinY - 12,
+            bottomWy: neb.y + entry.envMaxY + 12,
             hue,
             isHov,
           });
@@ -4779,15 +5247,22 @@ export class ConstellationGraph {
     this._hasActiveXrayVisuals = false;
     this._hasActiveFlowOrbs = false;
 
-    // Update staggered entrance bloom per node
+    // Update staggered entrance bloom (or Tier-2 secondary bloom) per node
     if (this.bloomActive && !reduced) {
       if (this.bloomStartMs === null) {
         this.bloomStartMs = now;
       }
       const bloomElapsed = Math.max(0, now - this.bloomStartMs);
-      if (bloomElapsed < BLOOM_TOTAL_MS) {
+      const totalMs = this._bloomTotalMs || BLOOM_TOTAL_MS;
+      const nodeMs = this._bloomNodeMs || BLOOM_NODE_MS;
+      if (bloomElapsed < totalMs) {
         for (const n of this.nodes) {
-          const localT = clamp((bloomElapsed - (n.bloomDelay || 0)) / BLOOM_NODE_MS, 0, 1);
+          if (n._secondaryBloom === false) {
+            n.bloomAlpha = 1;
+            n._bloomScale = 1;
+            continue;
+          }
+          const localT = clamp((bloomElapsed - (n.bloomDelay || 0)) / nodeMs, 0, 1);
           const eased = 1 - (1 - localT) ** 3;
           n.bloomAlpha = eased;
           n._bloomScale = 0.28 + 0.72 * eased;
@@ -4798,6 +5273,7 @@ export class ConstellationGraph {
         for (const n of this.nodes) {
           n.bloomAlpha = 1;
           n._bloomScale = 1;
+          n._secondaryBloom = false;
         }
       }
     } else {
@@ -4808,6 +5284,7 @@ export class ConstellationGraph {
       for (const n of this.nodes) {
         n.bloomAlpha = 1;
         n._bloomScale = 1;
+        n._secondaryBloom = false;
       }
     }
 
@@ -5292,6 +5769,11 @@ export class ConstellationGraph {
     const labelLerpK = 1 - Math.exp(-12 * dt);
     const labelCandidates = [];
     const starBounds = [];
+    const cullPad = 110 / Math.max(0.08, this.cam.scale);
+    const wMinX = -this.cam.x / this.cam.scale - cullPad;
+    const wMaxX = (w - this.cam.x) / this.cam.scale + cullPad;
+    const wMinY = -this.cam.y / this.cam.scale - cullPad;
+    const wMaxY = (h - this.cam.y) / this.cam.scale + cullPad;
 
     for (const n of this.nodes) {
       if (!this.isNodeVisible(n)) {
@@ -5331,6 +5813,21 @@ export class ConstellationGraph {
       if (temporal.supersededGhost && !isHovered && !isSelected && !searchHit) {
         targetAlpha *= 0.52;
       }
+      const targetScale = isHovered ? 1.18 : isSelected ? 1.12 : 1.0;
+
+      // World-space viewport culling: snap & skip off-screen non-priority stars before sprite/twinkle work
+      if (
+        !isCoreNode &&
+        !isSelected &&
+        !isHovered &&
+        !searchHit &&
+        (n.x < wMinX || n.x > wMaxX || n.y < wMinY || n.y > wMaxY)
+      ) {
+        n.renderAlpha = targetAlpha;
+        n.renderScale = targetScale;
+        n.labelAlpha = 0;
+        continue;
+      }
 
       if (reduced) {
         n.renderAlpha = targetAlpha;
@@ -5341,7 +5838,6 @@ export class ConstellationGraph {
         this._lerpsActive = true;
       }
 
-      const targetScale = isHovered ? 1.18 : isSelected ? 1.12 : 1.0;
       if (reduced) {
         n.renderScale = targetScale;
       } else if (Math.abs(targetScale - n.renderScale) < 0.003) {
@@ -5370,6 +5866,7 @@ export class ConstellationGraph {
       const vr = (n.visualRadius || 4.5) * n.renderScale * bloomS * opticalScale * emphasis * sunMacroBoost * moonSizeLod;
       const ringLw = 1.35 / Math.sqrt(clamp(this.cam.scale, 0.6, 1.6));
       const useMoonDust = isUnfocusedGalaxyMoon && zoom < 2.25;
+      const canScintillate = isDark && !reduced && !temporal.supersededGhost;
 
       if (alpha > 0.005) {
         ctx.save();
@@ -5396,47 +5893,96 @@ export class ConstellationGraph {
               : (isDark ? 0.16 : 0.18);
           const dustAlpha = alpha * dustBaseA;
 
+          // Far-View Star-Dust Sparse Wink: ~13.5% deterministic slow variable dust stars
+          let finalDustAlpha = dustAlpha;
+          let finalDustR = dustR;
+          if (canScintillate && (n.idSeed ?? 1) < 0.135) {
+            const p1 = n.twinklePhase || 0;
+            const slowWave =
+              0.5 + 0.5 * Math.sin(t * (0.55 + ((n.idSeed || 0) / 0.135) * 0.75) + p1 * 2.3);
+            const wink = slowWave * slowWave * slowWave;
+            finalDustAlpha = Math.min(alpha * 0.44, dustAlpha * (0.72 + 1.55 * wink));
+            if (wink > 0.72) {
+              finalDustR = dustR * (1 + 0.22 * wink);
+            }
+          }
+
           if (moonDustBlend < 0.08) {
             ctx.fillStyle = style.fill;
-            ctx.globalAlpha = dustAlpha;
+            ctx.globalAlpha = finalDustAlpha;
             ctx.beginPath();
-            ctx.arc(n.x, n.y, dustR, 0, Math.PI * 2);
+            ctx.arc(n.x, n.y, finalDustR, 0, Math.PI * 2);
             ctx.fill();
           } else {
-            const dotA = dustAlpha * (1 - moonDustBlend);
+            const dotA = finalDustAlpha * (1 - moonDustBlend);
             if (dotA > 0.004) {
               ctx.fillStyle = style.fill;
               ctx.globalAlpha = dotA;
               ctx.beginPath();
-              ctx.arc(n.x, n.y, dustR, 0, Math.PI * 2);
+              ctx.arc(n.x, n.y, finalDustR, 0, Math.PI * 2);
               ctx.fill();
             }
             const spriteA = alpha * moonDustBlend;
             if (spriteA > 0.005) {
               const sprite = this._getNodeSprite(theme, n.kind, n.magBucket ?? 2, "normal");
               const drawHalf = vr * SPRITE_DRAW_RATIO;
-              ctx.globalAlpha = spriteA;
+              let tw = 0.5;
+              if (canScintillate) {
+                const w1 = n.twinkleSpeed || 1.35;
+                const p1 = n.twinklePhase || 0;
+                const rawWave =
+                  0.64 * Math.sin(t * w1 + p1) +
+                  0.36 * Math.sin(t * (w1 * 1.73 + 0.31) + p1 * 1.9 + 1.7);
+                tw = 0.5 + 0.5 * rawWave;
+              }
+              ctx.globalAlpha = canScintillate ? spriteA * (0.89 + 0.11 * tw) : spriteA;
               ctx.drawImage(sprite, n.x - drawHalf, n.y - drawHalf, drawHalf * 2, drawHalf * 2);
-              if (isDark && !reduced && n.magBucket <= 2) {
-                const tw = 0.5 + 0.5 * Math.sin(t * (n.twinkleSpeed || 1.4) + (n.twinklePhase || 0));
-                const pinR = Math.max(0.9, vr * (0.34 + tw * 0.14));
+              if (canScintillate && (n.magBucket ?? 2) <= 2) {
+                const pinR = Math.max(0.85, vr * (0.31 + tw * 0.13));
                 ctx.fillStyle = "#ffffff";
-                ctx.globalAlpha = spriteA * (0.22 + tw * 0.44);
+                ctx.globalAlpha = spriteA * (0.20 + tw * 0.40);
                 ctx.beginPath();
                 ctx.arc(n.x, n.y, pinR, 0, Math.PI * 2);
                 ctx.fill();
               }
             }
           }
+          ctx.globalAlpha = alpha;
         } else {
           const variant = searchHit
             ? "search"
             : (this.xrayMode || this.onlyIssues) && hasIssues
               ? "xray"
               : "normal";
-          const sprite = this._getNodeSprite(theme, n.kind, n.magBucket ?? 2, variant);
-          const drawHalf = vr * SPRITE_DRAW_RATIO;
+          const magBucket = n.magBucket ?? 2;
+          const sprite = this._getNodeSprite(theme, n.kind, magBucket, variant);
+          const isSunOrBright = n.galaxyRole === "sun" || magBucket <= 1;
+          const isPlanetOrCorona =
+            n.kind === "fact" || n.kind === "notebook" || n.kind === "note" || n.galaxyRole === "corona";
+
+          let tw = 0.5;
+          let spriteAlpha = alpha;
+          let drawHalf = vr * SPRITE_DRAW_RATIO;
+          if (canScintillate) {
+            const w1 = n.twinkleSpeed || 1.35;
+            const p1 = n.twinklePhase || 0;
+            const rawWave =
+              0.64 * Math.sin(t * w1 + p1) +
+              0.36 * Math.sin(t * (w1 * 1.73 + 0.31) + p1 * 1.9 + 1.7);
+            tw = 0.5 + 0.5 * rawWave;
+            if (isSunOrBright) {
+              spriteAlpha = alpha * (0.87 + 0.13 * tw);
+              drawHalf *= 1 + (tw - 0.5) * 0.065;
+            } else if (isPlanetOrCorona) {
+              spriteAlpha = alpha * (0.89 + 0.11 * tw);
+            } else {
+              spriteAlpha = alpha * (0.90 + 0.10 * tw);
+            }
+          }
+
+          ctx.globalAlpha = spriteAlpha;
           ctx.drawImage(sprite, n.x - drawHalf, n.y - drawHalf, drawHalf * 2, drawHalf * 2);
+          ctx.globalAlpha = alpha;
 
           // Atlas-standard secondary markers (distinguish kind even in monochrome!)
           if (n.kind === "episode") {
@@ -5477,17 +6023,45 @@ export class ConstellationGraph {
             ctx.restore();
           }
 
-          // Subtle live stellar scintillation glint in dark mode (off under reduced motion & light theme)
-          if (isDark && !reduced && n.magBucket <= 2) {
-            const tw = 0.5 + 0.5 * Math.sin(t * (n.twinkleSpeed || 1.4) + (n.twinklePhase || 0));
-            const pinR = Math.max(0.9, vr * (0.34 + tw * 0.14));
-            ctx.save();
-            ctx.fillStyle = "#ffffff";
-            ctx.globalAlpha = alpha * (0.22 + tw * 0.44);
-            ctx.beginPath();
-            ctx.arc(n.x, n.y, pinR, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.restore();
+          // Restrained Observatory Micro-Scintillation glints (dark mode only; off under reduced motion & light theme)
+          if (canScintillate) {
+            if (isSunOrBright) {
+              ctx.save();
+              if (n.isNebulaLandmark || magBucket === 0) {
+                const arm = vr * (1.85 + 0.55 * tw);
+                const halfW = Math.max(0.38 / scaleSqrt, vr * 0.11);
+                ctx.fillStyle = "#f8fbff";
+                ctx.globalAlpha = alpha * (0.14 + 0.24 * tw * tw);
+                ctx.beginPath();
+                ctx.moveTo(n.x - arm, n.y);
+                ctx.lineTo(n.x, n.y - halfW);
+                ctx.lineTo(n.x + arm, n.y);
+                ctx.lineTo(n.x, n.y + halfW);
+                ctx.closePath();
+                ctx.moveTo(n.x, n.y - arm);
+                ctx.lineTo(n.x + halfW, n.y);
+                ctx.lineTo(n.x, n.y + arm);
+                ctx.lineTo(n.x - halfW, n.y);
+                ctx.closePath();
+                ctx.fill();
+              }
+              const pinR = Math.max(0.95, vr * (0.34 + tw * 0.14));
+              ctx.fillStyle = "#ffffff";
+              ctx.globalAlpha = alpha * (0.24 + tw * 0.46);
+              ctx.beginPath();
+              ctx.arc(n.x, n.y, pinR, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.restore();
+            } else if (magBucket <= 2) {
+              const pinR = Math.max(0.85, vr * (0.31 + tw * 0.13));
+              ctx.save();
+              ctx.fillStyle = "#ffffff";
+              ctx.globalAlpha = alpha * (0.20 + tw * 0.40);
+              ctx.beginPath();
+              ctx.arc(n.x, n.y, pinR, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.restore();
+            }
           }
         }
 
