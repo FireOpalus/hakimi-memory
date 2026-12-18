@@ -217,7 +217,7 @@ Fast single-call boot context for Mac `SessionStart`, Cloud Sandbox, Hermes, and
 - `include_resonance`: bool (default `true`)
 - `include_world_highlights`: bool (default `true`)
 - `include_thread_focus`: bool (default `true`; includes up to 4 distinct active cross-client conversation threads in `thread_focus`)
-- `query_embed_timeout_ms`: int `50..5000` (default `450`; bounds query vector embedding latency and seamlessly degrades to `recall_mode="lexical_fast_fallback"` using CJK FTS5 + 1-hop graph + recency without failing or stalling `SessionStart`)
+- `query_embed_timeout_ms`: int `50..5000` (default `850`, configurable via `HAKIMI_SESSION_CONTEXT_EMBED_TIMEOUT_MS`; bounds query vector embedding latency and seamlessly degrades to `recall_mode="lexical_fast_fallback"` using CJK FTS5 + 1-hop graph + recency without failing or stalling `SessionStart`, while keeping the in-flight embedding shielded in the background to warm the query-vector cache for subsequent calls)
 - A nonblank `query` searches events and facts together. The best 12 matches supply up to three `recalled_events` and four `recalled_facts`. The rendered prompt tries to include one excerpt on either side of each event and drops these excerpts before dropping the match when space runs out.
 
 **Source Badge Mapping**:

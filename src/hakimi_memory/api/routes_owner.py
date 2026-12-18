@@ -53,7 +53,7 @@ async def session_context(
     include_world_highlights: bool = Query(default=True),
     include_thread_focus: bool = Query(default=True),
     query: str | None = Query(default=None, max_length=500),
-    query_embed_timeout_ms: int = Query(default=450, ge=50, le=5000),
+    query_embed_timeout_ms: int | None = Query(default=None, ge=50, le=5000),
 ) -> dict[str, Any]:
     svc = _svc(request)
     return await svc.retriever.build_session_context(
@@ -66,7 +66,11 @@ async def session_context(
         include_world_highlights=include_world_highlights,
         include_thread_focus=include_thread_focus,
         query=query,
-        query_embed_timeout_ms=query_embed_timeout_ms,
+        query_embed_timeout_ms=(
+            svc.s.session_context_embed_timeout_ms
+            if query_embed_timeout_ms is None
+            else query_embed_timeout_ms
+        ),
     )
 
 

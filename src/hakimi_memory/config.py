@@ -143,6 +143,7 @@ class Settings(BaseSettings):
 
     embedding_model: str = Field(default="gemini-embedding-001")
     embedding_dim: int = Field(default=768, ge=64, le=3072)
+    session_context_embed_timeout_ms: int = Field(default=850, ge=50, le=5000)
     agy_index_enabled: bool = Field(default=False)
     # Reserve matching conversation turns in mixed results. Zero keeps ordinary MMR.
     recall_event_slots: int = Field(default=0, ge=0, le=2)

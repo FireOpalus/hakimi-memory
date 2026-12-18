@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
 import math
 import time
@@ -73,17 +74,53 @@ class _ForbiddenEmbedder:
 
 
 class _SlowEmbedder:
-    def __init__(self, delay_s: float = 0.25, *, dim: int = 64) -> None:
+    def __init__(self, delay_s: float = 0.18, *, dim: int = 64) -> None:
         self.delay_s = delay_s
         self.dim = dim
         self.calls = 0
+        self.cache_hits = 0
+        self.completed = 0
+        self.cancelled = 0
+        self._cache: dict[tuple[str, str], bytes] = {}
 
     async def embed_one(
         self, text: str, *, task_type: str = "RETRIEVAL_QUERY", **_kw: Any
     ) -> bytes:
         self.calls += 1
-        await asyncio.sleep(self.delay_s)
-        return _axis_vec(0, dim=self.dim)
+        key = (task_type, text)
+        cached = self._cache.get(key)
+        if cached is not None:
+            self.cache_hits += 1
+            return cached
+        try:
+            await asyncio.sleep(self.delay_s)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        vec = _axis_vec(0, dim=self.dim)
+        self._cache[key] = vec
+        self.completed += 1
+        return vec
+
+
+class _SlowFailingEmbedder:
+    def __init__(self, delay_s: float = 0.12) -> None:
+        self.delay_s = delay_s
+        self.calls = 0
+        self.raised = 0
+        self.cancelled = 0
+
+    async def embed_one(
+        self, text: str, *, task_type: str = "RETRIEVAL_QUERY", **_kw: Any
+    ) -> bytes:
+        self.calls += 1
+        try:
+            await asyncio.sleep(self.delay_s)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        self.raised += 1
+        raise ConnectionError("DX4600 late Vertex TLS reset after sub-timeout")
 
 
 class _FailingEmbedder:
@@ -287,22 +324,26 @@ async def test_session_context_sub_timeout_embedding_fallback_and_hybrid_semanti
         now=NOW - 40,
     )
 
-    # A) Fast embedder -> hybrid_semantic + adaptive_events_fallback rescues ev_chrono_raw
-    fast_emb = _FastAxisEmbedder(dim=64)
-    r_fast = HybridRetriever(s, owner, embedder=fast_emb)
-    ctx_sem = await r_fast.build_session_context(
+    # A) Default 850ms budget allows a slower (~600ms) embedding to succeed with hybrid_semantic
+    assert s.session_context_embed_timeout_ms == 850
+    slow_ok_emb = _SlowEmbedder(delay_s=0.60, dim=64)
+    r_default = HybridRetriever(s, owner, embedder=slow_ok_emb)
+    ctx_sem = await r_default.build_session_context(
         query="ChronoGate 路由",
-        query_embed_timeout_ms=450,
         now=NOW,
     )
     assert ctx_sem["recall_mode"] == "hybrid_semantic"
-    assert fast_emb.calls == 1
+    assert slow_ok_emb.calls == 1
+    assert slow_ok_emb.completed == 1
+    assert slow_ok_emb.cancelled == 0
     assert any(f["id"].startswith("fact_chrono_") for f in ctx_sem["recalled_facts"])
     assert [e["id"] for e in ctx_sem["recalled_events"]] == ["ev_chrono_raw"]
     assert '"recall_mode": "hybrid_semantic"' in ctx_sem["rendered_context"]
 
-    # B) Slow embedder (300ms > 60ms timeout) -> sub-timeout lexical_fast_fallback without hanging!
-    slow_emb = _SlowEmbedder(delay_s=0.30, dim=64)
+    # B) Sub-timeout fast fallback (180ms > 60ms timeout) returns lexical_fast_fallback quickly
+    #    WITHOUT cancelling the shielded task; after background completion, a second call hits
+    #    the warm query cache and succeeds with hybrid_semantic.
+    slow_emb = _SlowEmbedder(delay_s=0.18, dim=64)
     r_slow = HybridRetriever(s, owner, embedder=slow_emb)
     t0 = time.perf_counter()
     ctx_timeout = await r_slow.build_session_context(
@@ -313,26 +354,120 @@ async def test_session_context_sub_timeout_embedding_fallback_and_hybrid_semanti
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert elapsed_ms < 240.0
     assert slow_emb.calls == 1
+    assert slow_emb.cancelled == 0
+    assert slow_emb.completed == 0
     assert ctx_timeout["recall_mode"] == "lexical_fast_fallback"
     assert ctx_timeout["recalled_facts"]
     assert [e["id"] for e in ctx_timeout["recalled_events"]] == ["ev_chrono_raw"]
     assert '"recall_mode": "lexical_fast_fallback"' in ctx_timeout["rendered_context"]
+
+    await asyncio.sleep(0.22)
+    assert slow_emb.cancelled == 0
+    assert slow_emb.completed == 1
+    assert not r_slow._bg_embed_tasks
+
+    ctx_warm = await r_slow.build_session_context(
+        query="ChronoGate 路由",
+        query_embed_timeout_ms=60,
+        now=NOW,
+    )
+    assert ctx_warm["recall_mode"] == "hybrid_semantic"
+    assert slow_emb.calls == 2
+    assert slow_emb.cache_hits == 1
+    assert any(f["id"].startswith("fact_chrono_") for f in ctx_warm["recalled_facts"])
 
     # C) Raising embedder -> immediate lexical_fast_fallback
     fail_emb = _FailingEmbedder()
     r_fail = HybridRetriever(s, owner, embedder=fail_emb)
     ctx_err = await r_fail.build_session_context(
         query="ChronoGate 路由",
-        query_embed_timeout_ms=450,
+        query_embed_timeout_ms=850,
         now=NOW,
     )
     assert fail_emb.calls == 1
     assert ctx_err["recall_mode"] == "lexical_fast_fallback"
     assert ctx_err["recalled_facts"]
 
-    # D) Empty query -> recall_mode == "none"
+    # D) Slow embedder raising AFTER query_embed_timeout_ms=50 expires must not emit
+    #    unhandled asyncio task exception warnings.
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+    try:
+        late_fail_emb = _SlowFailingEmbedder(delay_s=0.12)
+        r_late = HybridRetriever(s, owner, embedder=late_fail_emb)
+        t_late = time.perf_counter()
+        ctx_late = await r_late.build_session_context(
+            query="ChronoGate 路由",
+            query_embed_timeout_ms=50,
+            now=NOW,
+        )
+        assert (time.perf_counter() - t_late) * 1000.0 < 200.0
+        assert ctx_late["recall_mode"] == "lexical_fast_fallback"
+        assert late_fail_emb.raised == 0
+
+        await asyncio.sleep(0.18)
+        gc.collect()
+        await asyncio.sleep(0)
+        assert late_fail_emb.calls == 1
+        assert late_fail_emb.cancelled == 0
+        assert late_fail_emb.raised == 1
+        assert not r_late._bg_embed_tasks
+        assert loop_errors == []
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+    # E) Empty query -> recall_mode == "none"
+    fast_emb = _FastAxisEmbedder(dim=64)
+    r_fast = HybridRetriever(s, owner, embedder=fast_emb)
     ctx_empty = await r_fast.build_session_context(query=None, now=NOW)
     assert ctx_empty["recall_mode"] == "none"
+
+
+def test_session_context_route_uses_settings_embed_timeout_and_allows_override(
+    service: MemoryService,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_timeouts: list[int] = []
+    orig_build = service.retriever.build_session_context
+
+    async def _spy_build(**kwargs: Any) -> dict[str, Any]:
+        seen_timeouts.append(int(kwargs["query_embed_timeout_ms"]))
+        return await orig_build(**kwargs)
+
+    monkeypatch.setattr(service.retriever, "build_session_context", _spy_build)
+    hdr = auth_header(OWNER_TOKEN)
+
+    # Default from Settings (850ms) when query_embed_timeout_ms is omitted
+    r_default = client.get("/v1/session-context", headers=hdr)
+    assert r_default.status_code == 200
+    assert seen_timeouts[-1] == 850
+
+    # Custom HAKIMI_SESSION_CONTEXT_EMBED_TIMEOUT_MS setting honored when param omitted
+    monkeypatch.setattr(service.s, "session_context_embed_timeout_ms", 1200)
+    r_cfg = client.get("/v1/session-context", headers=hdr)
+    assert r_cfg.status_code == 200
+    assert seen_timeouts[-1] == 1200
+
+    # Explicit query param overrides setting
+    r_override = client.get("/v1/session-context?query_embed_timeout_ms=320", headers=hdr)
+    assert r_override.status_code == 200
+    assert seen_timeouts[-1] == 320
+
+    # Env var HAKIMI_SESSION_CONTEXT_EMBED_TIMEOUT_MS binds to Settings
+    monkeypatch.setenv("HAKIMI_SESSION_CONTEXT_EMBED_TIMEOUT_MS", "950")
+    assert Settings(_env_file=None).session_context_embed_timeout_ms == 950
+
+    # Bounds [50, 5000] enforced
+    assert (
+        client.get("/v1/session-context?query_embed_timeout_ms=49", headers=hdr).status_code == 422
+    )
+    assert (
+        client.get("/v1/session-context?query_embed_timeout_ms=5001", headers=hdr).status_code
+        == 422
+    )
 
 
 @pytest.mark.asyncio
