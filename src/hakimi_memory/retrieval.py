@@ -293,6 +293,7 @@ class HybridRetriever:
         self._total_event_cache_hits = 0
         self._total_event_payload_decrypts = 0
         self._total_event_vector_decrypts = 0
+        self._bg_embed_tasks: set[asyncio.Task[Any]] = set()
 
     def invalidate(self) -> None:
         with self._lock:
@@ -2372,7 +2373,7 @@ class HybridRetriever:
         include_world_highlights: bool = True,
         include_thread_focus: bool = True,
         query: str | None = None,
-        query_embed_timeout_ms: int = 450,
+        query_embed_timeout_ms: int = 850,
         now: float | None = None,
     ) -> dict[str, Any]:
         if recent_archive_state not in {"active", "all"}:
@@ -2450,10 +2451,18 @@ class HybridRetriever:
             if self.embedder is not None:
                 timeout_s = max(0.05, float(query_embed_timeout_ms) / 1000.0)
                 try:
-                    qvec = await asyncio.wait_for(
-                        self.embedder.embed_one(q_clean, task_type="RETRIEVAL_QUERY"),
-                        timeout=timeout_s,
+                    embed_task = asyncio.create_task(
+                        self.embedder.embed_one(q_clean, task_type="RETRIEVAL_QUERY")
                     )
+                    self._bg_embed_tasks.add(embed_task)
+
+                    def _on_bg_embed_done(t: asyncio.Task[Any]) -> None:
+                        self._bg_embed_tasks.discard(t)
+                        if not t.cancelled():
+                            t.exception()
+
+                    embed_task.add_done_callback(_on_bg_embed_done)
+                    qvec = await asyncio.wait_for(asyncio.shield(embed_task), timeout=timeout_s)
                 except Exception:
                     qvec = None
             if is_semantic_blob(qvec):
