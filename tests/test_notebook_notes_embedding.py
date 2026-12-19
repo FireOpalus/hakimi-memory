@@ -419,8 +419,8 @@ def test_sample_head_tail_text_boundaries_and_event_backfill(
     store = OwnerStore(s, Vault(vault_key))
     store.initialize()
 
-    long_user = "USER_OPENING_TOPIC " + ("x" * 2400) + " USER_FINAL_QUESTION_END"
-    long_asst = "ASST_INTRO_ANALYSIS " + ("y" * 2400) + " ASST_FINAL_CONCLUSION_42"
+    long_user = "USER_OPENING_TOPIC " + ("x" * 6400) + " USER_FINAL_QUESTION_END"
+    long_asst = "ASST_INTRO_ANALYSIS " + ("y" * 6400) + " ASST_FINAL_CONCLUSION_42"
     ev = store.ingest_event(
         event_id="ev_long_dialogue",
         dedupe_key="long-dlg-1",
@@ -435,6 +435,7 @@ def test_sample_head_tail_text_boundaries_and_event_backfill(
     layer, item_id, text_to_embed = cands[0]
     assert layer == "events"
     assert item_id == ev["id"]
+    assert text_to_embed.startswith("title: research | text: ")
     assert "USER_OPENING_TOPIC" in text_to_embed
     assert "USER_FINAL_QUESTION_END" in text_to_embed
     assert "ASST_INTRO_ANALYSIS" in text_to_embed
@@ -459,10 +460,20 @@ async def test_query_embedding_ttl_lru_cache_and_strict_isolation(
     now_box = [1000.0]
     api_calls: list[tuple[str, list[str]]] = []
 
+    def _extract_texts(contents: Any) -> list[str]:
+        out: list[str] = []
+        for item in contents:
+            if isinstance(item, str):
+                out.append(item)
+            else:
+                parts = getattr(item, "parts", None) or []
+                out.append("".join(str(getattr(p, "text", "") or "") for p in parts))
+        return out
+
     class _FakeResp:
-        def __init__(self, contents: list[str], call_idx: int) -> None:
+        def __init__(self, contents: list[Any], call_idx: int) -> None:
             self.embeddings = []
-            for idx, txt in enumerate(contents):
+            for idx, txt in enumerate(_extract_texts(contents)):
                 # Deterministic unique vector per (text, call_idx) so cache hits vs misses show up
                 vec = [0.0] * s.embedding_dim
                 vec[0] = float((sum(ord(c) for c in txt) % 97) + 1)
@@ -470,10 +481,11 @@ async def test_query_embedding_ttl_lru_cache_and_strict_isolation(
                 self.embeddings.append(type("E", (), {"values": vec})())
 
     class _FakeModels:
-        async def embed_content(self, *, model: str, contents: list[str], config: Any) -> _FakeResp:
+        async def embed_content(self, *, model: str, contents: list[Any], config: Any) -> _FakeResp:
             task = str(getattr(config, "task_type", ""))
-            api_calls.append((task, list(contents)))
-            return _FakeResp(list(contents), len(api_calls))
+            texts = _extract_texts(contents)
+            api_calls.append((task, texts))
+            return _FakeResp(texts, len(api_calls))
 
     fake_client = type("C", (), {"aio": type("A", (), {"models": _FakeModels()})()})()
     embedder = EmbeddingService(
@@ -504,9 +516,10 @@ async def test_query_embedding_ttl_lru_cache_and_strict_isolation(
     assert len(embedder._mem_cache) == 0
     assert len(embedder._query_cache) == 1
 
-    # Verify exact SHA-256(f"{model}:{dim}:{task_type}:{text}") key
+    # Verify exact SHA-256(f"{model}:{dim}:{task_type}:{wire_text}") key
+    expected_wire_q = f"task: {s.embedding_query_task} | query: Stronghold Solver 进度"
     expected_qkey = hashlib.sha256(
-        f"{s.embedding_model}:{s.embedding_dim}:RETRIEVAL_QUERY:Stronghold Solver 进度".encode()
+        f"{s.embedding_model}:{s.embedding_dim}:RETRIEVAL_QUERY:{expected_wire_q}".encode()
     ).hexdigest()
     assert expected_qkey in embedder._query_cache
 

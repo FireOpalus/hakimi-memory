@@ -102,10 +102,18 @@ async def test_edits_during_backfill_discard_only_stale_rows(service, monkeypatc
         changed = await task
     assert changed == 1
     pending = {j.layer: j.text for j in owner.select_backfill_jobs()}
-    assert pending == {"notebook": "white", "notes": "demo after text", "facts": "colour pink"}
+    assert pending == {
+        "notebook": "title: none | text: white",
+        "notes": "title: demo | text: after text",
+        "facts": "title: colour | text: pink",
+    }
     assert await service.workers.run_backfill_pass() == 3
-    assert owner.load_all_notebook_vectors()[0][1] == service.embedder._vec("white")
-    assert owner.load_all_notes_vectors()[0][1] == service.embedder._vec("demo after text")
+    assert owner.load_all_notebook_vectors()[0][1] == service.embedder._vec(
+        "title: none | text: white"
+    )
+    assert owner.load_all_notes_vectors()[0][1] == service.embedder._vec(
+        "title: demo | text: after text"
+    )
     assert not owner.select_backfill_candidates()
 
 

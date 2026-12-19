@@ -175,7 +175,7 @@ async def test_vertex_strict_never_truncates_or_falls_back(settings):
     service = EmbeddingService(settings, vertex_client=client, developer_client=fallback)
     text = "  a" * 3000 + "\n"
     assert await service.embed_strict(text) == _vec(0)
-    assert call.call_args.kwargs["contents"] == [text]
+    assert call.call_args.kwargs["contents"] == [f"title: none | text: {text.strip()}"]
     assert call.call_args.kwargs["config"].auto_truncate is False
     embedding.statistics.truncated = True
     with pytest.raises(ValueError, match="truncated"):

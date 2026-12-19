@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request
 
 from ..auth import ApiError, Principal, require_owner_zone, require_workspace_access
-from ..storage.workspace_store import redact_workspace_text
+from ..storage.workspace_store import build_workspace_embed_text, redact_workspace_text
 from ..vault import decode_b64_vector
 from .schemas import (
     WorkspaceEntryCreateRequest,
@@ -57,20 +57,22 @@ async def workspace_record_entry(
         redacted_summary = redact_workspace_text(body.summary, secrets)
         if redacted_summary:
             redacted_body = redact_workspace_text(body.body, secrets)
-            redacted_files = " ".join(redact_workspace_text(f, secrets) for f in body.files[:32])
-            redacted_tags = " ".join(redact_workspace_text(t, secrets) for t in body.tags[:32])
-            doc_text = " ".join(
-                part
-                for part in (
-                    redacted_summary,
-                    redacted_body,
-                    redacted_files,
-                    redacted_tags,
-                    body.kind,
-                    body.harness,
-                )
-                if part
-            )[:4000]
+            redacted_files = " ".join(
+                fc for f in body.files[:32] if (fc := redact_workspace_text(f, secrets))
+            )
+            redacted_tags = " ".join(
+                tc for t in body.tags[:32] if (tc := redact_workspace_text(t, secrets))
+            )
+            doc_text = build_workspace_embed_text(
+                svc.s.embedding_model,
+                summary=redacted_summary,
+                body=redacted_body,
+                files=redacted_files,
+                tags=redacted_tags,
+                kind=body.kind,
+                harness=body.harness,
+                max_chars=12000,
+            )
             if doc_text.strip():
                 emb = await svc.embedder.embed_one(
                     doc_text,

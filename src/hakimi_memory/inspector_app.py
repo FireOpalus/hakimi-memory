@@ -37,6 +37,7 @@ from .auth import ApiError, new_request_id
 from .config import Settings
 from .diagnostics import MemoryDiagnostics
 from .entities import embedding_labels
+from .pipeline.embedder import build_titled_doc_text
 
 SESSION_COOKIE_NAME = "hakimi_inspector_session"
 SESSION_TTL_SECONDS = 12 * 3600
@@ -874,7 +875,8 @@ def create_inspector_app(
             explicit = embedding_labels(raw_entities, origins)
         else:
             explicit = raw_entities
-        return " ".join(p for p in (topic, text, " ".join(tags), " ".join(explicit)) if p).strip()
+        body_text = " ".join(p for p in (text, " ".join(tags), " ".join(explicit)) if p)
+        return build_titled_doc_text(cfg.embedding_model, topic, body_text, max_chars=12000)
 
     def _candidate_has_semantic_vector(cand: dict[str, Any]) -> bool:
         if "has_semantic_vector" in cand:

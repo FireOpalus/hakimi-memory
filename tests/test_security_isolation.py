@@ -266,7 +266,7 @@ def test_zone1_never_opens_owner_sqlite_even_with_real_embedder(
             ]
 
     class _FakeModels:
-        async def embed_content(self, *, model: str, contents: list[str], config: object):
+        async def embed_content(self, *, model: str, contents: list[object], config: object):
             return _FakeResp(len(contents))
 
     fake_vertex = type("C", (), {"aio": type("A", (), {"models": _FakeModels()})()})()

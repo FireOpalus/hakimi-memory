@@ -28,6 +28,7 @@ from typing import Any
 
 from ..auth import ApiError, redact_secrets, scope_hash, validate_workspace_id, workspace_hash
 from ..config import Settings
+from ..pipeline.embedder import build_titled_doc_text
 from ..vault import (
     Vault,
     hash_vector_192,
@@ -141,10 +142,34 @@ __all__ = [
     "VALID_KINDS",
     "WORKSPACE_SCHEMA_STATEMENTS",
     "WorkspaceStoreManager",
+    "build_workspace_embed_text",
     "redact_workspace_text",
     "validate_workspace_id",
     "workspace_hash",
 ]
+
+
+def build_workspace_embed_text(
+    model: str,
+    *,
+    summary: str,
+    body: str,
+    files: str,
+    tags: str,
+    kind: str,
+    harness: str,
+    max_chars: int = 12000,
+) -> str:
+    """Build workspace document embedding text matching ``build_titled_doc_text``."""
+    rest = " ".join(part for part in (body, files, tags, kind, harness) if part).strip()
+    clean_summary = " ".join(str(summary or "").replace("|", " ").split()).strip()
+    if len(clean_summary) > 200:
+        title = clean_summary[:200]
+        body_text = " ".join(part for part in (str(summary or "").strip(), rest) if part).strip()
+    else:
+        title = clean_summary
+        body_text = rest
+    return build_titled_doc_text(model, title, body_text, max_chars=max_chars)
 
 
 def _strip_control_chars(text: str) -> str:
@@ -1173,18 +1198,16 @@ class WorkspaceStoreManager:
                         redacted_tags = " ".join(
                             tc for t in raw_tags if (tc := redact_workspace_text(t, secrets))
                         )
-                        doc_text = " ".join(
-                            part
-                            for part in (
-                                redacted_summary,
-                                redacted_body,
-                                redacted_files,
-                                redacted_tags,
-                                str(row["kind"] or ""),
-                                str(row["harness"] or ""),
-                            )
-                            if part
-                        )[:4000].strip()
+                        doc_text = build_workspace_embed_text(
+                            self.s.embedding_model,
+                            summary=redacted_summary,
+                            body=redacted_body,
+                            files=redacted_files,
+                            tags=redacted_tags,
+                            kind=str(row["kind"] or ""),
+                            harness=str(row["harness"] or ""),
+                            max_chars=12000,
+                        )
                         if not doc_text:
                             continue
                         jobs.append({"workspace_id": ws_id, "entry_id": eid, "text": doc_text})

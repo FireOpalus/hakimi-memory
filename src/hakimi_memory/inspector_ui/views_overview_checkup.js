@@ -457,7 +457,7 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
       el(
         "div",
         { className: "grid-4 mb-3" },
-        miniStat("Embed 队列深度", formatInt(pipeline.embed_queue_depth), pipeline.embedding_model || "gemini-embedding-001"),
+        miniStat("Embed 队列深度", formatInt(pipeline.embed_queue_depth), pipeline.embedding_model || "gemini-embedding-2"),
         miniStat("Archive 队列深度", formatInt(pipeline.archive_queue_depth), `待归档批次: ${formatInt(owner.archive_pending_count)}`),
         miniStat(
           router.hermes_configured ? "Hermes 主路由" : "Hermes 可选主路由",

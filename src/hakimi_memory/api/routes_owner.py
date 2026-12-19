@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from ..auth import ApiError, Principal, require_owner_zone
 from ..entities import embedding_labels
+from ..pipeline.embedder import build_titled_doc_text
 from ..storage.conversations import read_turn_window
 from ..vault import decode_b64_vector
 from .schemas import (
@@ -455,9 +456,8 @@ async def record_fact(
     emb: bytes | None = None
     entities, origins = svc.owner.entity_resolver.direct(body.topic, body.text, body.entities)
     explicit = embedding_labels(entities, origins)
-    doc_text = " ".join(
-        p for p in (body.topic, body.text, " ".join(body.tags), " ".join(explicit)) if p
-    )
+    body_text = " ".join(p for p in (body.text, " ".join(body.tags), " ".join(explicit)) if p)
+    doc_text = build_titled_doc_text(svc.s.embedding_model, body.topic, body_text, max_chars=12000)
     if svc.embedder is not None and doc_text.strip():
         emb = await svc.embedder.embed_one(doc_text, task_type="RETRIEVAL_DOCUMENT")
     return svc.owner.record_fact(
@@ -521,7 +521,11 @@ def _candidate_embed_text(svc: Any, cand: dict[str, Any] | None) -> str | None:
         explicit = embedding_labels(entities, origins)
     else:
         explicit = raw_entities
-    doc_text = " ".join(p for p in (topic, text, " ".join(tags), " ".join(explicit)) if p).strip()
+    body_text = " ".join(p for p in (text, " ".join(tags), " ".join(explicit)) if p)
+    model = getattr(getattr(svc, "s", None), "embedding_model", "") or getattr(
+        getattr(svc.owner, "s", None), "embedding_model", ""
+    )
+    doc_text = build_titled_doc_text(model, topic, body_text, max_chars=12000)
     return doc_text or None
 
 
