@@ -871,4 +871,3 @@ def test_proxy_cache_bounds_lru_eviction_and_non_200_never_cached() -> None:
         resp1_again = client.get(GRAPH, headers=hdrs, params={"tier": "full", "max_facts": 1})
         assert resp1_again.status_code == 200
         assert len(calls) == count_before + 1
-
