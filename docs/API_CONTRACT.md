@@ -20,7 +20,7 @@ Tokens are **never** accepted in URL query strings or request bodies. All token 
 
 | Zone | Physical SQLite File(s) | Encryption at Rest | Contents |
 | :--- | :--- | :--- | :--- |
-| **Zone 2 (`owner`)** | `data/owner.sqlite3` | Vault Fernet (context-bound, wire-compatible with `hakimi-surf` `Vault`) | Layer 0 immutable `events` + `event_amendments`, Layer 1 `notebook_entries` + `notebook_revisions` + `notes_docs`, Layer 2 `episodes` + `episode_evidence` + bi-temporal `semantic_facts` + `fact_entities` + `fact_links` + `fact_evidence`, `owner_ledger` (`visibility="owner_private"`), `owner_pending_shares` (`is_owner=1`), `owner_share_engagement`, Layer 3 `:memory:` FTS5 + E1 `float16` vectors |
+| **Zone 2 (`owner`)** | `data/owner.sqlite3` | Vault Fernet (context-bound, wire-compatible with `hakimi-surf` `Vault`) | Layer 0 immutable `events` + `event_amendments`, Layer 1 `notebook_entries` + `notebook_revisions` + `notes_docs`, Layer 2 `episodes` + `episode_evidence` + bi-temporal `semantic_facts` + `fact_entities` + `fact_links` + `fact_evidence` + `conversation_titles`, `owner_ledger` (`visibility="owner_private"`), `owner_pending_shares` (`is_owner=1`), `owner_share_engagement`, Layer 3 `:memory:` FTS5 + E1 `float16` vectors |
 | **Zone 1 (`session`)** | `data/sessions/<sha256(scope)>.sqlite3` | Vault Fernet (context-bound to `scope`) | Per-conversation isolated `session_meta`, `rolling_state`, `member_profiles`, `chronicle_events`, immutable `cold_history_slices` (`BEFORE UPDATE` SQLite trigger), `memory_slice_jobs`, `memory_covered`, `memory_control` |
 | **Zone 0 (`world`)** | `data/world.sqlite3` | Vault Fernet (context-bound) | Public `event_ledger` (`visibility="public"` ONLY), `public_interactions` + `public_session_epochs`, group `pending_shares` (`is_owner=0` ONLY), group-only `share_engagement`, `world_events` |
 
@@ -800,7 +800,7 @@ The default request omits `topic_map`. Pass `include_topics=true` to add it to t
 | Field in `topic_map` | Meaning |
 | --- | --- |
 | `version` | Integer schema version, currently 1. |
-| `group_count` | Number of private topics fitted in this response, from 0 to 10. Zero means the view should fall back to the original layout. |
+| `group_count` | Number of private topics fitted in this response, from 0 to 20 (adaptive spherical UPGMA + positive-hemisphere silhouette selection). Zero means the view should fall back to the original layout. |
 | `secondary_ratio` | An original turn qualifies for a second topic when its score reaches this fraction of a positive first score. Currently 0.55. |
 | `by_node` | Maps loaded Zone 2 graph node IDs to ordered, distinct integer group indices in `[0, group_count)`. The first is the home group. Unassigned nodes and Zone 1 sessions have no entry. |
 | `topic_affinity` | Symmetric `group_count × group_count` cosine similarity matrix between topic centroids, rounded to 4 decimals and bounded to `[0, 1]`. |
@@ -813,9 +813,9 @@ Only compatible vectors of active Zone 2 facts in the loaded window train the ce
 
 ### Original conversation paths
 
-The `conversations` array groups loaded Zone 2 turns independently of AGY passage indexing or episode membership. Each entry includes an opaque `id`, `source_badge`, `order` (`steps` or `time`) and `turns`. Each turn includes `id`, Unix `created_at`, optional `step` and `linked`, which indicates a confirmed link from the preceding visible turn. Active and archived events share the same path. Source clients stay separate. Unassigned events remain available individually.
+The `conversations` array groups loaded Zone 2 turns independently of AGY passage indexing or episode membership. Each entry includes an opaque `id`, `source_badge`, `order` (`steps` or `time`), optional `title` and `title_source` (`"llm"` from encrypted `conversation_titles` or `"synthesized"` deterministic fallback), and `turns`. Each turn includes `id`, Unix `created_at`, optional `step` and `linked`, which indicates a confirmed link from the preceding visible turn. Active and archived events share the same path. Source clients stay separate. Unassigned events remain available individually.
 
-Each group has a `kind="conversation"` node. A `conversation_start` edge joins it to the start of each visible run. A directed `next_turn` edge joins adjacent turns within a run. No extra limit applies to conversation nodes. A `max_events` window can remove members but cannot connect across an omitted turn. Raw conversation IDs are absent from this index. Independent Zone 1 session nodes remain separate.
+Each group has a `kind="conversation"` node exposing summarized session star titles (`label`, `meta.title`, `meta.title_source`, `meta.default_label`), with client-side `cutoff`-safe fallback synthesis during historical timeline replay. A `conversation_start` edge joins it to the start of each visible run. A directed `next_turn` edge joins adjacent turns within a run. No extra limit applies to conversation nodes. A `max_events` window can remove members but cannot connect across an omitted turn. Raw conversation IDs are absent from this index. Independent Zone 1 session nodes remain separate.
 
 For a verified multi-reply turn, `earlier_replies` lists visible versions with `id`, `created_at` and `reply_step`. A `reply_version` edge connects each one to the displayed answer. All replies retain their own evidence nodes. When only an earlier answer is in range, `partial` marks that turn and links stop on both sides. `segment_start` marks an independent backup segment within the same session. `archive_only` marks a saved input whose exact assistant step is unknown. Adjacent saved inputs carry `meta.archived=true` on their `next_turn` edge.
 

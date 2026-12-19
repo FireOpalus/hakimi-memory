@@ -101,15 +101,26 @@ class EpisodeArchiver:
             if plan.events or plan.earlier_reply_ids:
                 batch_id = "raw_" + _batch_hash(plan)[:24]
                 facts = []
+                conv_title: str | None = None
                 try:
                     if plan.events:
                         facts = await extractor.prepare_from_events(
                             batch_id, plan.events, plan.previous_turns
                         )
+                        pop_title = getattr(extractor, "pop_batch_conversation_title", None)
+                        if callable(pop_title):
+                            conv_title = pop_title(batch_id)
                 except (LLMProviderError, ValueError) as exc:
                     log.warning("event=raw_extraction_failed reason=%s", type(exc).__name__)
                     return {**result, "reason": "raw_extraction_failed"}
-                ids = await asyncio.to_thread(commit_raw_batch, self.owner, plan, batch_id, facts)
+                ids = await asyncio.to_thread(
+                    commit_raw_batch,
+                    self.owner,
+                    plan,
+                    batch_id,
+                    facts,
+                    conversation_title=conv_title,
+                )
                 if ids is None:
                     return {**result, "reason": "batch_changed"}
                 consumed = len(plan.events) + len(plan.earlier_reply_ids)

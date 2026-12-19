@@ -2484,7 +2484,7 @@ code, pre, .mono {
   align-items: center;
   gap: var(--space-3);
   padding: 5px 13px;
-  width: min(500px, calc(100vw - 260px));
+  width: min(544px, calc(100vw - 260px));
 }
 
 .timeline-live-btn {
@@ -2541,7 +2541,6 @@ code, pre, .mono {
 .timeline-all { color: var(--text-muted); opacity: .54; }
 #timeline-elapsed { color: var(--kind-conversation); opacity: .88; }
 #timeline-live-btn.active ~ .timeline-track-wrap #timeline-elapsed { opacity: .21; }
-.timeline-info { min-width: 0; }
 .timeline-count { overflow: hidden; max-width: 100%; text-overflow: ellipsis; }
 .timeline-slider {
   appearance: none;
@@ -2573,22 +2572,40 @@ code, pre, .mono {
 .timeline-info {
   display: flex;
   flex-direction: column;
+  justify-content: center;
   align-items: flex-end;
   gap: 1px;
-  flex-shrink: 0;
+  flex: 0 0 132px;
+  width: 132px;
+  min-width: 132px;
+  max-width: 132px;
+  min-height: 31px;
+  font-variant-numeric: tabular-nums;
 }
 
 .timeline-readout {
   font-size: var(--fs-xs);
   font-weight: 600;
+  line-height: 1.2;
   color: var(--text-primary);
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.timeline-readout.is-live {
+  color: var(--text-muted);
+  font-weight: 500;
 }
 
 .timeline-count {
   font-size: var(--fs-xs);
+  line-height: 1.2;
   color: var(--text-secondary);
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---------- Bottom-Right Camera Dock ---------- */
@@ -3157,8 +3174,10 @@ code, pre, .mono {
     gap: var(--space-2);
   }
   .timeline-info {
-    min-width: 0;
-    max-width: 45%;
+    flex: 0 0 116px;
+    width: 116px;
+    min-width: 116px;
+    max-width: 116px;
   }
   .timeline-readout {
     overflow: hidden;
@@ -4445,7 +4464,7 @@ code, pre, .mono {
 @media (min-width: 500px) and (max-width: 600px) and (max-height: 520px) {
   .hud-timeline { right: 237px; }
   .timeline-info .timeline-count { display: none; }
-  .timeline-info { max-width: 38%; }
+  .timeline-info { flex: 0 0 106px; width: 106px; min-width: 106px; max-width: 106px; }
 }
 
 /* Keep the old controls out of the tab order even with legacy saved preferences. */

@@ -21,6 +21,12 @@ _TOPIC_MIN_DIST = 0.38
 _TOPIC_RELAX_STEPS = 48
 _NODE_TOPIC_BLEND = 0.64
 _NODE_SVD_BLEND = 0.36
+_MICRO_CLUSTER_CAP = 24
+_MICRO_K_SCALE = 1.8
+_ADAPTIVE_K_MAX = 20
+_ADAPTIVE_SEEDS = 12
+_DISTINCT_COS_TOL = 1.0 - 1e-9
+_TIE_TOL = 1e-12
 
 
 def unit(rows):
@@ -60,22 +66,227 @@ def rank_turns(scores: np.ndarray, pairs: Iterable[tuple[int, int]], ratio: floa
     return primary, second, allow
 
 
-def _train(x: np.ndarray):
-    # About ten groups for a few hundred facts. Bound the number of labels,
-    # never the number of facts or turns. Duplicated points may yield fewer.
-    k = min(10, max(2, round(math.sqrt(len(x) / 3.5))))
-    while k >= 2:
+def _distinct_directions(x: np.ndarray, limit: int) -> np.ndarray:
+    """Return up to `limit` distinct non-zero unit directions present in `x`."""
+    norms = np.linalg.norm(x, axis=1)
+    valid_idx = np.flatnonzero(norms > 1e-9)
+    if len(valid_idx) == 0:
+        return np.empty((0, x.shape[1]), dtype=np.float64)
+    reps = [x[valid_idx[0]] / norms[valid_idx[0]]]
+    remaining = valid_idx[1:]
+    while len(reps) < limit and len(remaining) > 0:
+        sims = (x[remaining] @ reps[-1]) / norms[remaining]
+        remaining = remaining[sims < _DISTINCT_COS_TOL]
+        if len(remaining) > 0:
+            idx = remaining[0]
+            reps.append(x[idx] / norms[idx])
+            remaining = remaining[1:]
+    return np.stack(reps)
+
+
+def _compact_labels(raw_labels: np.ndarray) -> np.ndarray:
+    """Relabel cluster IDs canonically in order of first occurrence in `raw_labels`."""
+    remap: dict[int, int] = {}
+    out = np.empty(len(raw_labels), dtype=int)
+    for idx, cid in enumerate(raw_labels.tolist()):
+        key = int(cid)
+        mapped = remap.get(key)
+        if mapped is None:
+            mapped = len(remap)
+            remap[key] = mapped
+        out[idx] = mapped
+    return out
+
+
+def _extract_micro_clusters(x: np.ndarray, reps: np.ndarray, k_target: int) -> np.ndarray | None:
+    """Stage A: over-segment `x` into fine-grained spherical micro-clusters."""
+    if len(reps) <= k_target:
+        return _compact_labels((x @ reps.T).argmax(1))
+
+    k_try = k_target
+    while k_try >= 2:
         try:
-            _, labels, centers = max((fit(x, k, s) for s in range(12)), key=lambda r: r[0])
+            _, cand_labels, _ = max(
+                (fit(x, k_try, s) for s in range(_ADAPTIVE_SEEDS)),
+                key=lambda r: r[0],
+            )
         except ValueError as err:
             if str(err) != "too_few_distinct_vectors":
                 raise
-            k -= 1
+            k_try -= 1
             continue
-        if len(set(labels)) == k:
+        compacted = _compact_labels(cand_labels)
+        if int(compacted.max()) + 1 >= 2:
+            return compacted
+        k_try -= 1
+    return None
+
+
+def _upgma_partitions(
+    micro_sums: np.ndarray, micro_counts: np.ndarray, max_k: int
+) -> dict[int, np.ndarray]:
+    """Stage B: size-unbiased spherical average-linkage (UPGMA) agglomeration down to k=2."""
+    m = len(micro_counts)
+    total_nodes = 2 * m - 1
+    dots = np.zeros((total_nodes, total_nodes), dtype=np.float64)
+    dots[:m, :m] = micro_sums @ micro_sums.T
+    counts = np.zeros(total_nodes, dtype=np.float64)
+    counts[:m] = micro_counts
+
+    active = list(range(m))
+    members: dict[int, list[int]] = {u: [u] for u in range(m)}
+    partitions: dict[int, np.ndarray] = {}
+
+    def record(cur_active: list[int]) -> None:
+        k_cur = len(cur_active)
+        if k_cur > max_k:
+            return
+        macro_of_micro = np.empty(m, dtype=int)
+        ordered = sorted(cur_active, key=lambda cid: min(members[cid]))
+        for new_id, cid in enumerate(ordered):
+            for u in members[cid]:
+                macro_of_micro[u] = new_id
+        partitions[k_cur] = macro_of_micro
+
+    record(active)
+    next_id = m
+    while len(active) > 2:
+        best_sim = -math.inf
+        best_a = -1
+        best_b = -1
+        for idx_a in range(len(active)):
+            a = active[idx_a]
+            ca = counts[a]
+            for idx_b in range(idx_a + 1, len(active)):
+                b = active[idx_b]
+                # Exact unweighted average pairwise cosine similarity: dot(sum_A, sum_B) / (|A|*|B|)
+                sim = float(dots[a, b]) / (ca * counts[b])
+                if sim > best_sim + _TIE_TOL:
+                    best_sim = sim
+                    best_a = a
+                    best_b = b
+        active.remove(best_a)
+        active.remove(best_b)
+        members[next_id] = members[best_a] + members[best_b]
+        counts[next_id] = counts[best_a] + counts[best_b]
+        for other in active:
+            merged_dot = dots[best_a, other] + dots[best_b, other]
+            dots[next_id, other] = merged_dot
+            dots[other, next_id] = merged_dot
+        active.append(next_id)
+        next_id += 1
+        record(active)
+    return partitions
+
+
+def _spherical_silhouette(
+    dot_matrix: np.ndarray,
+    sq_norms: np.ndarray,
+    micro_labels: np.ndarray,
+    micro_counts: np.ndarray,
+    macro_of_micro: np.ndarray,
+    k: int,
+) -> float:
+    """Exact positive-hemisphere cosine silhouette score without O(n^2) allocation."""
+    n = len(micro_labels)
+    m = len(micro_counts)
+    proj = np.zeros((m, k), dtype=np.float64)
+    proj[np.arange(m), macro_of_micro] = 1.0
+
+    dot_sums = dot_matrix @ proj
+    cluster_counts = micro_counts @ proj
+    labels = macro_of_micro[micro_labels]
+    row_idx = np.arange(n)
+
+    mean_sim = dot_sums / np.maximum(1.0, cluster_counts[None, :])
+    own_counts = cluster_counts[labels]
+    own_dots = dot_sums[row_idx, labels]
+    own_sim = np.where(
+        own_counts > 1.0,
+        (own_dots - sq_norms) / np.maximum(1.0, own_counts - 1.0),
+        1.0,
+    )
+
+    # Clamp negative similarities to 0 so antipodal centering shifts from a giant
+    # cluster cannot artificially inflate b(i) when small orthogonal clusters merge.
+    a = np.where(own_counts > 1.0, np.maximum(0.0, 1.0 - np.maximum(0.0, own_sim)), 0.0)
+    other_dist = 1.0 - np.maximum(0.0, mean_sim)
+    other_dist[row_idx, labels] = np.inf
+    b = np.maximum(0.0, other_dist.min(axis=1))
+    denom = np.maximum(a, b)
+    scores = np.where(
+        (own_counts > 1.0) & (denom > _TIE_TOL),
+        (b - a) / np.maximum(_TIE_TOL, denom),
+        0.0,
+    )
+    return float(scores.mean())
+
+
+def _train(x: np.ndarray):
+    """Adaptive 3-stage spherical clustering: micro-KMeans -> UPGMA -> Silhouette cut."""
+    n = len(x)
+    if n <= 1:
+        return np.zeros(n, dtype=int), None
+
+    k_target = min(n, _MICRO_CLUSTER_CAP, max(4, round(math.sqrt(n * _MICRO_K_SCALE))))
+    reps = _distinct_directions(x, limit=k_target + 1)
+    distinct_bounded = len(reps)
+    if distinct_bounded <= 1:
+        return np.zeros(n, dtype=int), None
+
+    if distinct_bounded == 2:
+        labels = _compact_labels((x @ reps.T).argmax(1))
+        if int(labels.max()) + 1 == 2:
+            centers = unit(np.stack([x[labels == i].sum(0) for i in range(2)]))
             return labels, centers
-        k -= 1
-    return np.zeros(len(x), dtype=int), None
+        return np.zeros(n, dtype=int), None
+
+    if n < 6:
+        try:
+            _, raw_labels, _ = max(
+                (fit(x, 2, s) for s in range(_ADAPTIVE_SEEDS)),
+                key=lambda r: r[0],
+            )
+        except ValueError as err:
+            if str(err) != "too_few_distinct_vectors":
+                raise
+            return np.zeros(n, dtype=int), None
+        labels = _compact_labels(raw_labels)
+        if int(labels.max()) + 1 == 2:
+            centers = unit(np.stack([x[labels == i].sum(0) for i in range(2)]))
+            return labels, centers
+        return np.zeros(n, dtype=int), None
+
+    micro_labels = _extract_micro_clusters(x, reps, k_target)
+    if micro_labels is None:
+        return np.zeros(n, dtype=int), None
+
+    m = int(micro_labels.max()) + 1
+    micro_sums = np.stack([x[micro_labels == u].sum(axis=0) for u in range(m)])
+    micro_counts = np.array([int(np.sum(micro_labels == u)) for u in range(m)], dtype=np.float64)
+
+    partitions = _upgma_partitions(micro_sums, micro_counts, max_k=min(_ADAPTIVE_K_MAX, m))
+    dot_matrix = x @ micro_sums.T
+    sq_norms = np.einsum("ij,ij->i", x, x)
+
+    best_k = 2
+    best_score = -math.inf
+    for k_cand in sorted(partitions):
+        score = _spherical_silhouette(
+            dot_matrix,
+            sq_norms,
+            micro_labels,
+            micro_counts,
+            partitions[k_cand],
+            k_cand,
+        )
+        if score > best_score + _TIE_TOL:
+            best_score = score
+            best_k = k_cand
+
+    labels = _compact_labels(partitions[best_k][micro_labels])
+    centers = unit(np.stack([x[labels == i].sum(0) for i in range(best_k)]))
+    return labels, centers
 
 
 def _votes(sources, membership, *, limit=None):

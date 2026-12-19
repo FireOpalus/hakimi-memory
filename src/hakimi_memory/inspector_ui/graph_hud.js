@@ -1038,9 +1038,12 @@ export function createGraphHudController({
     if (timelineCount) {
       if (asOfTs === null) {
         timelineCount.textContent = `${vis.nodes} 可见`;
+        timelineCount.title = `${vis.nodes} 可见节点`;
       } else {
-        const extra = vis.historical > 0 ? ` · 重现历史 ${vis.historical}` : "";
-        timelineCount.textContent = `${vis.nodes} 节点${extra}`;
+        const shortExtra = vis.historical > 0 ? ` · 旧${vis.historical}` : "";
+        const fullExtra = vis.historical > 0 ? ` · 重现历史 ${vis.historical}` : "";
+        timelineCount.textContent = `${vis.nodes} 节点${shortExtra}`;
+        timelineCount.title = `${vis.nodes} 节点${fullExtra}`;
       }
     }
   }
@@ -1692,10 +1695,14 @@ export function createGraphHudController({
     if (asOfTs === null) {
       timelineSlider.value = "1000";
       if (timelineLiveBtn) timelineLiveBtn.classList.add("active");
-      if (timelineReadout) timelineReadout.textContent = "";
+      if (timelineReadout) {
+        timelineReadout.textContent = "实时最新";
+        timelineReadout.classList.add("is-live");
+      }
       timelineSlider.setAttribute("aria-valuetext", "实时");
     } else if (!timelinePlay.disabled) {
       timelineSlider.value = String(Math.round(1000 * (asOfTs - range.min_ts) / (end - range.min_ts)));
+      if (timelineReadout) timelineReadout.classList.remove("is-live");
     }
     syncProgress();
     updateGraphStats();
@@ -1714,7 +1721,10 @@ export function createGraphHudController({
       asOfTs = null;
       graph.setAsOfTimestamp(null);
       if (timelineLiveBtn) timelineLiveBtn.classList.add("active");
-      if (timelineReadout) timelineReadout.textContent = "";
+      if (timelineReadout) {
+        timelineReadout.textContent = "实时最新";
+        timelineReadout.classList.add("is-live");
+      }
       timelineSlider.setAttribute("aria-valuetext", "实时");
     } else {
       const minTs = Number(tr.min_ts || 0);
@@ -1724,7 +1734,10 @@ export function createGraphHudController({
       graph.setAsOfTimestamp(asOfTs);
       if (timelineLiveBtn) timelineLiveBtn.classList.remove("active");
       const date = formatTimestamp(asOfTs).slice(0, 16);
-      if (timelineReadout) timelineReadout.textContent = date;
+      if (timelineReadout) {
+        timelineReadout.textContent = date;
+        timelineReadout.classList.remove("is-live");
+      }
       timelineSlider.setAttribute("aria-valuetext", date);
     }
     eventReq.cancel();

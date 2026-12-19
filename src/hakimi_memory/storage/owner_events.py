@@ -10,7 +10,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from typing import Any
 
-from ..auth import ApiError
+from ..auth import ApiError, clean_text, contains_secret
 from ..config import source_badge_for
 from ..entities import OWNER_LABEL
 from ..vault import Vault, hash_vector_192, is_semantic_blob, seal_vector_blob, try_open_vector_blob
@@ -710,6 +710,85 @@ class OwnerEventsMixin:
                     self.vault, f"owner:episode_vec:{ep['id']}", r["vector_blob"]
                 )
                 out.append((ep, vec))
+            return out
+        finally:
+            conn.close()
+
+    def set_conversation_title(
+        self,
+        conversation_key: str,
+        title: str,
+        *,
+        source: str = "llm",
+        now: float | None = None,
+        _transaction: sqlite3.Connection | None = None,
+    ) -> str | None:
+        """Persist an encrypted whole-conversation title keyed by 24-hex Conversation.id."""
+        ckey = str(conversation_key or "").strip()[:64]
+        raw_clean = clean_text(str(title or ""))
+        if not ckey or len(raw_clean) < 2:
+            return None
+        if contains_secret(raw_clean, self.s.configured_secrets()):
+            return None
+        cleaned = raw_clean[:36].strip()
+        if len(cleaned) < 2:
+            return None
+        ts = float(self._now() if now is None else now)
+        src = str(source or "llm").strip()[:24] or "llm"
+        blob = self.vault.seal(
+            f"owner:conversation_title:{ckey}",
+            {"title": cleaned, "source": src},
+        )
+        sql = (
+            "INSERT INTO conversation_titles(conversation_key, payload_blob, updated_at) "
+            "VALUES (?,?,?) "
+            "ON CONFLICT(conversation_key) DO UPDATE SET "
+            "payload_blob=excluded.payload_blob, updated_at=excluded.updated_at"
+        )
+        if _transaction is not None:
+            _transaction.execute(sql, (ckey, blob, ts))
+            return cleaned
+        self._ensure_initialized()
+        with self._lock:  # type: ignore[attr-defined]
+            conn = self._connect(readonly=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(sql, (ckey, blob, ts))
+                _bump_cursor(conn)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return cleaned
+
+    def list_conversation_titles(self) -> dict[str, str]:
+        """Read all encrypted conversation titles without mutating the SQLite file."""
+        self._ensure_initialized()
+        conn = self._connect(readonly=True)
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_titles'"
+            ).fetchone()
+            if exists is None:
+                return {}
+            rows = conn.execute(
+                "SELECT conversation_key, payload_blob FROM conversation_titles"
+            ).fetchall()
+            out: dict[str, str] = {}
+            for r in rows:
+                ckey = str(r["conversation_key"] or "").strip()
+                if not ckey:
+                    continue
+                try:
+                    data = self.vault.open(f"owner:conversation_title:{ckey}", r["payload_blob"])
+                except Exception:
+                    continue
+                if isinstance(data, dict):
+                    t = clean_text(str(data.get("title") or ""))[:36]
+                    if t:
+                        out[ckey] = t
             return out
         finally:
             conn.close()

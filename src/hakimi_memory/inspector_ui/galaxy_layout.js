@@ -667,6 +667,112 @@ function extractTermCandidates(node, nodeToDomainEntities, nodeById) {
   return terms;
 }
 
+function disambiguateDuplicateNames(items) {
+  const sameName = new Map();
+  for (const item of items) {
+    const nameKey = String(item.name || "").toLowerCase();
+    if (!nameKey) continue;
+    let list = sameName.get(nameKey);
+    if (!list) {
+      list = [];
+      sameName.set(nameKey, list);
+    }
+    list.push(item);
+  }
+
+  for (const [baseKey, group] of sameName.entries()) {
+    if (group.length < 2) continue;
+
+    const candLists = group.map((item) => {
+      const seen = new Set([baseKey]);
+      const cands = [];
+      for (const raw of (item.terms || []).slice(1)) {
+        const name = String(raw || "").trim();
+        const key = name.toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        cands.push({ key, name });
+      }
+      return cands;
+    });
+
+    const candFreq = new Map();
+    for (const cands of candLists) {
+      for (const c of cands) {
+        candFreq.set(c.key, (candFreq.get(c.key) || 0) + 1);
+      }
+    }
+
+    const chosen = new Array(group.length).fill(null);
+    const usedDist = new Set();
+
+    // Pass 1: prefer top secondary term unique within this collision group
+    for (let i = 0; i < group.length; i += 1) {
+      const pick = candLists[i].find((c) => candFreq.get(c.key) === 1 && !usedDist.has(c.key));
+      if (pick) {
+        chosen[i] = pick;
+        usedDist.add(pick.key);
+      }
+    }
+
+    // Pass 2: assign remaining siblings only when the secondary term genuinely distinguishes them
+    const remaining = [];
+    for (let i = 0; i < group.length; i += 1) {
+      if (!chosen[i]) remaining.push(i);
+    }
+    for (const idx of remaining) {
+      const pick = candLists[idx].find((c) => {
+        if (usedDist.has(c.key)) return false;
+        if (remaining.length === 1) return true;
+        return !remaining.some(
+          (other) =>
+            other !== idx &&
+            !chosen[other] &&
+            candLists[other].some((oc) => oc.key === c.key) &&
+            candLists[other].every((oc) => usedDist.has(oc.key) || oc.key === c.key)
+        );
+      });
+      if (pick) {
+        chosen[idx] = pick;
+        usedDist.add(pick.key);
+      }
+    }
+
+    const fallback = [];
+    for (let i = 0; i < group.length; i += 1) {
+      if (chosen[i]) {
+        group[i].name = `${group[i].name} · ${chosen[i].name}`;
+      } else {
+        fallback.push(group[i]);
+      }
+    }
+    if (fallback.length >= 2) {
+      fallback.forEach((item, i) => {
+        item.name = `${item.name} ${i + 1}`;
+      });
+    }
+  }
+
+  // Final safety pass if a disambiguated name collided with an unrelated existing name
+  const finalSame = new Map();
+  for (const item of items) {
+    const k = String(item.name || "").toLowerCase();
+    if (!k) continue;
+    let list = finalSame.get(k);
+    if (!list) {
+      list = [];
+      finalSame.set(k, list);
+    }
+    list.push(item);
+  }
+  for (const group of finalSame.values()) {
+    if (group.length < 2) continue;
+    group.forEach((item, i) => {
+      item.name = `${item.name} ${i + 1}`;
+    });
+  }
+}
+
 function computeNebulaTitles(nebulae, nodeToDomainEntities, nodeById) {
   const globalDf = new Map();
   const perNebula = new Map();
@@ -712,29 +818,52 @@ function computeNebulaTitles(nebulae, nodeToDomainEntities, nodeById) {
     }
   }
 
-  const sameName = new Map();
   for (const neb of nebulae) {
     const entries = [...(perNebula.get(neb)?.values() || [])];
-    const score = (t) =>
-      t.count * Math.log(1 + Math.max(1, totalDocs) / Math.max(1, globalDf.get(t.key) || 1)) * (t.isEntity ? 1.15 : 1.0);
+    const umbrellaSpan = new Map();
+    const rawSubs = Array.isArray(neb._rawSubBuckets) ? neb._rawSubBuckets : [];
+    if (rawSubs.length >= 2) {
+      for (const rb of rawSubs) {
+        const rbActive = (rb.members || []).filter(
+          (n) => n.kind === "fact" && n.is_active !== false && !n.superseded_by
+        );
+        const rbDocs =
+          rbActive.length > 0
+            ? rbActive
+            : (rb.members || []).filter(
+                (n) => n.kind === "fact" || n.kind === "entity" || n.kind === "note" || n.kind === "notebook"
+              );
+        const rbLen = Math.max(1, rbDocs.length);
+        const subTermCounts = new Map();
+        for (const doc of rbDocs) {
+          for (const key of extractDocTerms(doc, nodeToDomainEntities, nodeById).keys()) {
+            subTermCounts.set(key, (subTermCounts.get(key) || 0) + 1);
+          }
+        }
+        for (const [key, cnt] of subTermCounts) {
+          if (cnt >= 2 || cnt / rbLen >= 0.15) {
+            umbrellaSpan.set(key, (umbrellaSpan.get(key) || 0) + 1);
+          }
+        }
+      }
+    }
+    const maxSpanDenom = Math.max(1, rawSubs.length - 1);
+    const score = (t) => {
+      const span = umbrellaSpan.get(t.key) || 0;
+      const umbrellaBoost = span >= 2 ? 1.0 + 0.38 * ((span - 1) / maxSpanDenom) : 1.0;
+      return (
+        t.count *
+        Math.log(1 + Math.max(1, totalDocs) / Math.max(1, globalDf.get(t.key) || 1)) *
+        (t.isEntity ? 1.15 : 1.0) *
+        umbrellaBoost
+      );
+    };
     entries.sort((a, b) => score(b) - score(a) || compareId(a.key, b.key));
     neb.terms = entries.slice(0, 4).map((t) => t.name);
     neb.name = neb.terms[0] || `星云 ${neb.slot + 1}`;
-    const nameKey = neb.name.toLowerCase();
-    let list = sameName.get(nameKey);
-    if (!list) {
-      list = [];
-      sameName.set(nameKey, list);
-    }
-    list.push(neb);
   }
 
-  for (const group of sameName.values()) {
-    if (group.length < 2) continue;
-    group.forEach((neb, i) => {
-      neb.name = `${neb.name} ${i + 1}`;
-    });
-  }
+  disambiguateDuplicateNames(nebulae);
 }
 
 /* ---------- Mixed-Topic Sub-Community Purity Fission ---------- */
@@ -756,7 +885,7 @@ function trySplitMixedTopic(
   { coreIds, nodeToDomainEntities, structuralAdj, effDegree, rawNodeCoords }
 ) {
   const members = bucket.members;
-  if (!Array.isArray(members) || members.length < 22) return null;
+  if (!Array.isArray(members) || members.length < 12) return null;
 
   const activeFacts = [];
   const topicEntities = [];
@@ -767,7 +896,7 @@ function trySplitMixedTopic(
       topicEntities.push(n);
     }
   }
-  if (activeFacts.length < 16 || topicEntities.length < 6) return null;
+  if (activeFacts.length < 8 || topicEntities.length < 3) return null;
 
   const topicEntitySet = new Set(topicEntities.map((e) => e.id));
 
@@ -801,16 +930,16 @@ function trySplitMixedTopic(
     }
   }
 
-  // Rank topic entities by local active-fact degree (require >= 2 active facts for a valid seed hub)
+  // Rank topic entities by local active-fact degree (seedA >= 4, seedB >= 3)
   const localFactDeg = (e) => entActiveFacts.get(e.id)?.size || 0;
   const rankedEntities = topicEntities
-    .filter((e) => localFactDeg(e) >= 2)
+    .filter((e) => localFactDeg(e) >= 3)
     .sort((a, b) => localFactDeg(b) - localFactDeg(a) || effDegree(b) - effDegree(a) || compareId(a.id, b.id));
 
   if (rankedEntities.length < 2) return null;
 
-  // Find the 2 highest-degree entities (eA, eB) with cooc(eA, eB) === 0 and neighbor Jaccard < 0.08
-  const scanLimit = Math.min(rankedEntities.length, 28);
+  // Find the 2 highest-degree entities (eA, eB) with degA >= 4, degB >= 3, cooc(eA, eB) === 0 and neighbor Jaccard < 0.06
+  const scanLimit = Math.min(rankedEntities.length, 40);
   let seedA = null;
   let seedB = null;
   let bestPairScore = -1;
@@ -819,9 +948,12 @@ function trySplitMixedTopic(
   for (let i = 0; i < scanLimit; i += 1) {
     const eA = rankedEntities[i];
     const degA = localFactDeg(eA);
+    if (degA < 4) break;
     const nbrA = cooc.get(eA.id);
     for (let j = i + 1; j < scanLimit; j += 1) {
       const eB = rankedEntities[j];
+      const degB = localFactDeg(eB);
+      if (degB < 3) break;
       if (nbrA && (nbrA.get(eB.id) || 0) > 0) continue;
 
       const nbrB = cooc.get(eB.id);
@@ -836,9 +968,8 @@ function trySplitMixedTopic(
       }
       const union = sizeA + sizeB - inter;
       const jaccard = union > 0 ? inter / union : 0;
-      if (jaccard >= 0.08) continue;
+      if (jaccard >= 0.06) continue;
 
-      const degB = localFactDeg(eB);
       const pairScore = degA + degB;
       const minDeg = Math.min(degA, degB);
       if (
@@ -1038,11 +1169,28 @@ function trySplitMixedTopic(
       }
       if (!progress) break;
     }
-    // Pass 3: deterministic seed fallback for truly isolated nodes
+    // Pass 3: keep connected components of still-unresolved nodes intact so an unreached 3rd sub-project
+    // stays together on one side for clean recursive fission at the next splitDepth
     for (const u of stillUnresolved) {
-      if (sideOfIdx[u] === -1) {
-        sideOfIdx[u] = nodeSeed(sortedMembers[u]) < 0.5 ? 0 : 1;
+      if (sideOfIdx[u] !== -1) continue;
+      const comp = [u];
+      const visited = new Set([u]);
+      for (let qi = 0; qi < comp.length; qi += 1) {
+        const cur = comp[qi];
+        for (let k = 0; k < adj[cur].length; k += 2) {
+          const v = adj[cur][k];
+          if (sideOfIdx[v] === -1 && !visited.has(v)) {
+            visited.add(v);
+            comp.push(v);
+          }
+        }
       }
+      let minIdx = comp[0];
+      for (let ci = 1; ci < comp.length; ci += 1) {
+        if (comp[ci] < minIdx) minIdx = comp[ci];
+      }
+      const chosenSide = nodeSeed(sortedMembers[minIdx]) < 0.5 ? 0 : 1;
+      for (const v of comp) sideOfIdx[v] = chosenSide;
     }
   }
 
@@ -1066,7 +1214,7 @@ function trySplitMixedTopic(
     }
   }
 
-  if (activeFactsA < 6 || activeFactsB < 6) return null;
+  if (activeFactsA < 3 || activeFactsB < 3 || Math.max(activeFactsA, activeFactsB) < 4) return null;
 
   let totalEdgesA = 0;
   let totalEdgesB = 0;
@@ -1140,6 +1288,1069 @@ function trySplitMixedTopic(
       splitDepth: (bucket.splitDepth || 0) + 1,
     },
   ];
+}
+
+/* ---------- Project-Anchor & Same-Hub Nebula Coalescence ---------- */
+
+function normalizeSubClusterNameKey(raw) {
+  return String(raw || "")
+    .normalize("NFKC")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "");
+}
+
+function isHyphenatedRepoSlug(raw) {
+  return typeof raw === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)+$/i.test(raw);
+}
+
+function isDistinctSiblingRepoPair(slugA, slugB) {
+  const a = String(slugA || "").trim().toLowerCase();
+  const b = String(slugB || "").trim().toLowerCase();
+  if (!a || !b || a === b) return false;
+  if (!isHyphenatedRepoSlug(a) || !isHyphenatedRepoSlug(b)) return false;
+  if (a.startsWith(`${b}-`) || b.startsWith(`${a}-`)) return false;
+  const segA = a.split("-");
+  const segB = b.split("-");
+  return segA[0].length >= 2 && segA[0] === segB[0] && segA[1] !== segB[1];
+}
+
+function extractDocTerms(doc, nodeToDomainEntities, nodeById) {
+  if (doc.kind === "entity") {
+    const m = new Map();
+    const name = cleanDisplayName(doc.meta?.entity_name || doc.label);
+    const key = name.toLowerCase();
+    if (name && name.length <= 24 && !/\d{6}/.test(name) && !TOPIC_STOPWORDS.has(key)) {
+      m.set(key, { key, name, isEntity: true });
+    }
+    return m;
+  }
+  return extractTermCandidates(doc, nodeToDomainEntities, nodeById);
+}
+
+function coreMemberWeight(members) {
+  let core = 0;
+  for (const n of members) {
+    if (n.kind !== "event" && n.kind !== "conversation") core += 1;
+  }
+  return core > 0 ? core : Math.max(1, members.length);
+}
+
+function countActiveFactsIn(members) {
+  let cnt = 0;
+  for (const n of members) {
+    if (n.kind === "fact" && n.is_active !== false && !n.superseded_by) cnt += 1;
+  }
+  return cnt;
+}
+
+function collectTermSetOfMembers(members, nodeToDomainEntities, nodeById) {
+  const set = new Set();
+  for (const n of members) {
+    if (n.kind !== "fact" && n.kind !== "entity" && n.kind !== "note" && n.kind !== "notebook") continue;
+    for (const key of extractDocTerms(n, nodeToDomainEntities, nodeById).keys()) {
+      set.add(key);
+    }
+  }
+  return set;
+}
+
+function flattenRawSubBuckets(rawList, nodeToDomainEntities, nodeById, maxSubs = 4) {
+  const items = rawList
+    .filter((rb) => Array.isArray(rb.members) && rb.members.length > 0)
+    .map((rb) => ({
+      key: rb.key,
+      origIndex: rb.origIndex,
+      members: [...rb.members],
+    }));
+
+  const sortSubs = () => {
+    items.sort(
+      (a, b) =>
+        countActiveFactsIn(b.members) - countActiveFactsIn(a.members) ||
+        b.members.length - a.members.length ||
+        compareId(a.key, b.key)
+    );
+  };
+
+  sortSubs();
+  while (items.length > maxSubs) {
+    const smallest = items.pop();
+    const smallTerms = collectTermSetOfMembers(smallest.members, nodeToDomainEntities, nodeById);
+    let bestIdx = 0;
+    let bestOverlap = -1;
+    for (let i = 0; i < items.length; i += 1) {
+      const candTerms = collectTermSetOfMembers(items[i].members, nodeToDomainEntities, nodeById);
+      let ov = 0;
+      for (const k of smallTerms) {
+        if (candTerms.has(k)) ov += 1;
+      }
+      if (ov > bestOverlap) {
+        bestOverlap = ov;
+        bestIdx = i;
+      }
+    }
+    const existingIds = new Set(items[bestIdx].members.map((m) => m.id));
+    for (const m of smallest.members) {
+      if (!existingIds.has(m.id)) {
+        items[bestIdx].members.push(m);
+        existingIds.add(m.id);
+      }
+    }
+    sortSubs();
+  }
+  return items;
+}
+
+function coalesceRelatedNebulae(
+  rawBuckets,
+  { coreIds, nodeTopicKeyList, nodeToDomainEntities, entityToFacts, structuralEdges, nodeById, topicMap }
+) {
+  if (!Array.isArray(rawBuckets) || rawBuckets.length <= 1) {
+    return (rawBuckets || []).map((b) => ({
+      ...b,
+      _rawSubBuckets: [{ key: b.key, origIndex: b.origIndex, members: [...b.members] }],
+    }));
+  }
+
+  const buckets = rawBuckets.map((b) => ({
+    key: b.key,
+    origIndex: b.origIndex,
+    sourceIndices: new Set(Number.isInteger(b.origIndex) ? [b.origIndex] : []),
+    coord:
+      Array.isArray(b.coord) && b.coord.length >= 2 && Number.isFinite(b.coord[0]) && Number.isFinite(b.coord[1])
+        ? [b.coord[0], b.coord[1]]
+        : null,
+    members: [...b.members],
+    splitDepth: b.splitDepth || 0,
+    _rawSubBuckets: [{ key: b.key, origIndex: b.origIndex, members: [...b.members] }],
+  }));
+
+  const computeBucketProfiles = () => {
+    const m = buckets.length;
+    const globalDf = new Map();
+    const profiles = new Array(m);
+    let totalDocs = 0;
+
+    for (let i = 0; i < m; i += 1) {
+      const b = buckets[i];
+      const activeFacts = [];
+      const domainEntityIds = new Set();
+      const entNodeFactCounts = new Map();
+
+      for (const n of b.members) {
+        if (n.kind === "fact" && n.is_active !== false && !n.superseded_by) {
+          activeFacts.push(n);
+        } else if (n.kind === "entity" && !coreIds.has(n.id)) {
+          domainEntityIds.add(n.id);
+          entNodeFactCounts.set(n.id, (entNodeFactCounts.get(n.id) || 0) + 0.5);
+        }
+      }
+
+      const docs =
+        activeFacts.length > 0
+          ? activeFacts
+          : b.members.filter(
+              (n) => n.kind === "fact" || n.kind === "entity" || n.kind === "note" || n.kind === "notebook"
+            );
+
+      const activeFactSet = new Set(activeFacts.map((f) => f.id));
+      const termTable = new Map();
+      const activeFactTermCounts = new Map();
+      const allTerms = new Set();
+      const entityKeys = new Set();
+
+      for (const f of activeFacts) {
+        const linked = nodeToDomainEntities.get(f.id);
+        if (linked) {
+          for (const eid of linked) {
+            if (!coreIds.has(eid)) {
+              domainEntityIds.add(eid);
+              entNodeFactCounts.set(eid, (entNodeFactCounts.get(eid) || 0) + 1);
+            }
+          }
+        }
+      }
+
+      for (const doc of docs) {
+        totalDocs += 1;
+        const isActiveFact = activeFactSet.has(doc.id);
+        const terms = extractDocTerms(doc, nodeToDomainEntities, nodeById);
+        for (const [key, item] of terms) {
+          let entry = termTable.get(key);
+          if (!entry) {
+            entry = { key, name: item.name, count: 0, isEntity: item.isEntity };
+            termTable.set(key, entry);
+          }
+          entry.count += 1;
+          if (item.isEntity) {
+            entry.isEntity = true;
+            entityKeys.add(key);
+          }
+          allTerms.add(key);
+          if (isActiveFact) {
+            activeFactTermCounts.set(key, (activeFactTermCounts.get(key) || 0) + 1);
+          }
+          globalDf.set(key, (globalDf.get(key) || 0) + 1);
+        }
+      }
+
+      let topEntityNodeId = null;
+      let bestEntCnt = -1;
+      for (const [eid, cnt] of entNodeFactCounts) {
+        if (cnt > bestEntCnt || (cnt === bestEntCnt && compareId(eid, topEntityNodeId) < 0)) {
+          bestEntCnt = cnt;
+          topEntityNodeId = eid;
+        }
+      }
+
+      profiles[i] = {
+        bucket: b,
+        activeFacts,
+        docsLen: docs.length,
+        termTable,
+        activeFactTermCounts,
+        allTerms,
+        entityKeys,
+        domainEntityIds,
+        topEntityNodeId,
+        prelimTerms: [],
+        prelimTermKeys: new Set(),
+        topTermKey: "",
+        top2TermKeys: [],
+        topEntityKey: "",
+        primaryRepoSlug: "",
+      };
+    }
+
+    const rawBucketDf = new Map();
+    const sigBucketDf = new Map();
+    for (let i = 0; i < m; i += 1) {
+      const p = profiles[i];
+      const docsLen = Math.max(1, p.docsLen);
+      for (const [tk, entry] of p.termTable) {
+        rawBucketDf.set(tk, (rawBucketDf.get(tk) || 0) + 1);
+        const ratio = entry.count / docsLen;
+        if (ratio >= 0.15 || (entry.count >= 4 && ratio >= 0.08)) {
+          sigBucketDf.set(tk, (sigBucketDf.get(tk) || 0) + 1);
+        }
+      }
+
+      const entries = [...p.termTable.values()];
+      const score = (t) =>
+        t.count *
+        Math.log(1 + Math.max(1, totalDocs) / Math.max(1, globalDf.get(t.key) || 1)) *
+        (t.isEntity ? 1.15 : 1.0);
+      entries.sort((a, b) => score(b) - score(a) || compareId(a.key, b.key));
+      p.prelimTerms = entries.slice(0, 4);
+      p.prelimTermKeys = new Set(p.prelimTerms.map((t) => t.key));
+      p.topTermKey = p.prelimTerms[0]?.key || "";
+      p.top2TermKeys = p.prelimTerms.slice(0, 2).map((t) => t.key);
+      p.topEntityKey = entries.find((t) => t.isEntity)?.key || "";
+      const factDenom = Math.max(1, p.activeFacts.length);
+      const repoCand = entries
+        .filter(
+          (t) =>
+            t.isEntity &&
+            isHyphenatedRepoSlug(t.key) &&
+            (p.activeFacts.length === 0 || (p.activeFactTermCounts.get(t.key) || 0) / factDenom >= 0.40)
+        )
+        .sort(
+          (a, b) =>
+            (p.activeFactTermCounts.get(b.key) || 0) - (p.activeFactTermCounts.get(a.key) || 0) ||
+            score(b) - score(a) ||
+            compareId(a.key, b.key)
+        )[0];
+      p.primaryRepoSlug = repoCand?.key || "";
+    }
+
+    // Pairwise inter-bucket cosine & normalized structural affinity (no fake same-source-index bonus!)
+    const keyToIdx = new Map();
+    for (let i = 0; i < m; i += 1) keyToIdx.set(buckets[i].key, i);
+
+    const cosineMat = Array.from({ length: m }, () => new Float64Array(m));
+    const rawAff = Array.from({ length: m }, () => new Float64Array(m));
+    const addSym = (i, j, w) => {
+      if (i === j || i < 0 || j < 0 || i >= m || j >= m || !Number.isFinite(w) || w <= 0) return;
+      rawAff[i][j] += w;
+      rawAff[j][i] += w;
+    };
+
+    if (Array.isArray(topicMap?.topic_affinity)) {
+      for (let i = 0; i < m; i += 1) {
+        for (let j = i + 1; j < m; j += 1) {
+          let bestCos = 0;
+          for (const si of buckets[i].sourceIndices) {
+            const row = topicMap.topic_affinity[si];
+            if (!Array.isArray(row)) continue;
+            for (const sj of buckets[j].sourceIndices) {
+              if (si === sj) continue;
+              const val = Number(row[sj]);
+              if (Number.isFinite(val) && val > bestCos) bestCos = val;
+            }
+          }
+          if (bestCos > 0) {
+            cosineMat[i][j] = bestCos;
+            cosineMat[j][i] = bestCos;
+            addSym(i, j, bestCos * 4.0);
+          }
+        }
+      }
+    }
+
+    for (const [nid, list] of nodeTopicKeyList) {
+      if (!list || list.length < 2) continue;
+      const node = nodeById.get(nid);
+      const w = node?.kind === "fact" || node?.kind === "entity" ? 2.2 : 1.1;
+      const localSet = [];
+      for (const tKey of list) {
+        const li = keyToIdx.get(tKey);
+        if (li !== undefined && !localSet.includes(li)) localSet.push(li);
+      }
+      for (let a = 0; a < localSet.length; a += 1) {
+        for (let b = a + 1; b < localSet.length; b += 1) {
+          addSym(localSet[a], localSet[b], w);
+        }
+      }
+    }
+
+    for (const [, factIds] of entityToFacts) {
+      if (factIds.size < 2) continue;
+      const bucketCounts = new Map();
+      let total = 0;
+      for (const fid of factIds) {
+        const list = nodeTopicKeyList.get(fid);
+        if (!list || list.length === 0) continue;
+        const li = keyToIdx.get(list[0]);
+        if (li === undefined) continue;
+        bucketCounts.set(li, (bucketCounts.get(li) || 0) + 1);
+        total += 1;
+      }
+      if (bucketCounts.size < 2) continue;
+      const entries = [...bucketCounts.entries()];
+      const denom = Math.sqrt(Math.max(1, total));
+      for (let a = 0; a < entries.length; a += 1) {
+        for (let b = a + 1; b < entries.length; b += 1) {
+          const [li, ci] = entries[a];
+          const [lj, cj] = entries[b];
+          addSym(li, lj, (3.2 * Math.min(ci, cj)) / denom);
+        }
+      }
+    }
+
+    for (const e of structuralEdges) {
+      if (e.kind !== "evidence" && e.kind !== "fact_link" && e.kind !== "supersedes") continue;
+      const [srcId, dstId] = resolveEdgeEndpointIds(e);
+      const listA = nodeTopicKeyList.get(srcId);
+      const listB = nodeTopicKeyList.get(dstId);
+      if (!listA?.length || !listB?.length) continue;
+      const li = keyToIdx.get(listA[0]);
+      const lj = keyToIdx.get(listB[0]);
+      if (li === undefined || lj === undefined || li === lj) continue;
+      addSym(li, lj, e.kind === "evidence" ? 1.5 : 2.5);
+    }
+
+    const normAff = Array.from({ length: m }, () => new Float64Array(m));
+    let maxVal = 0;
+    for (let i = 0; i < m; i += 1) {
+      for (let j = i + 1; j < m; j += 1) {
+        const sizeNorm = Math.sqrt(Math.max(1, buckets[i].members.length * buckets[j].members.length));
+        const v = rawAff[i][j] + (1.5 * rawAff[i][j]) / Math.sqrt(sizeNorm);
+        normAff[i][j] = v;
+        normAff[j][i] = v;
+        if (v > maxVal) maxVal = v;
+      }
+    }
+    const normDenom = Math.max(maxVal, 3.0);
+    for (let i = 0; i < m; i += 1) {
+      for (let j = 0; j < m; j += 1) {
+        normAff[i][j] /= normDenom;
+      }
+    }
+
+    return { profiles, cosineMat, normAff, rawBucketDf, sigBucketDf };
+  };
+
+  while (buckets.length > 1) {
+    const { profiles, cosineMat, normAff, rawBucketDf, sigBucketDf } = computeBucketProfiles();
+    const maxRawBucketDf = Math.max(4, Math.floor(buckets.length * 0.35));
+    const isBucketSpecificTerm = (tk) =>
+      Boolean(tk) &&
+      !TOPIC_STOPWORDS.has(tk) &&
+      (sigBucketDf.get(tk) || 0) <= 2 &&
+      (rawBucketDf.get(tk) || 0) <= maxRawBucketDf;
+    let bestMerge = null;
+
+    for (let i = 0; i < buckets.length; i += 1) {
+      for (let j = i + 1; j < buckets.length; j += 1) {
+        const pi = profiles[i];
+        const pj = profiles[j];
+
+        // Order (A, B) so A is the larger/primary bucket and B is the smaller/subordinate bucket
+        const cmpOrder =
+          pj.activeFacts.length - pi.activeFacts.length ||
+          pj.bucket.members.length - pi.bucket.members.length ||
+          compareId(pi.bucket.key, pj.bucket.key);
+        const idxA = cmpOrder <= 0 ? i : j;
+        const idxB = cmpOrder <= 0 ? j : i;
+        const pA = profiles[idxA];
+        const pB = profiles[idxB];
+
+        // Hard guard 1: never merge buckets with zero entity/tag overlap
+        let sharedTermCount = 0;
+        for (const k of pB.allTerms) {
+          if (pA.allTerms.has(k)) sharedTermCount += 1;
+        }
+        let sharedEntKeyCount = 0;
+        for (const k of pB.entityKeys) {
+          if (pA.entityKeys.has(k)) sharedEntKeyCount += 1;
+        }
+        let sharedEntIdCount = 0;
+        for (const eid of pB.domainEntityIds) {
+          if (pA.domainEntityIds.has(eid)) sharedEntIdCount += 1;
+        }
+        if (sharedTermCount === 0 && sharedEntIdCount === 0) continue;
+
+        // Hard guard 2: protect distinct hyphenated sibling projects/repos (e.g. hakimi-memory vs hakimi-surf)
+        if (
+          isDistinctSiblingRepoPair(pA.topTermKey, pB.topTermKey) ||
+          isDistinctSiblingRepoPair(pA.topEntityKey, pB.topEntityKey) ||
+          isDistinctSiblingRepoPair(pA.primaryRepoSlug, pB.primaryRepoSlug)
+        ) {
+          continue;
+        }
+
+        let sameSourceTopic = false;
+        for (const si of pA.bucket.sourceIndices) {
+          if (pB.bucket.sourceIndices.has(si)) {
+            sameSourceTopic = true;
+            break;
+          }
+        }
+        const topicCosine = cosineMat[idxA][idxB];
+        const interAffinityNorm = normAff[idxA][idxB];
+        const minEntKeys = Math.min(pA.entityKeys.size, pB.entityKeys.size);
+        const minEntIds = Math.min(pA.domainEntityIds.size, pB.domainEntityIds.size);
+        const sharedEntityRatio = Math.max(
+          minEntKeys > 0 ? sharedEntKeyCount / minEntKeys : 0,
+          minEntIds > 0 ? sharedEntIdCount / minEntIds : 0
+        );
+        const sameTopEntityNode = Boolean(pA.topEntityNodeId && pA.topEntityNodeId === pB.topEntityNodeId);
+        const topEntNode = sameTopEntityNode ? nodeById.get(pA.topEntityNodeId) : null;
+        const topEntNodeKey = topEntNode
+          ? cleanDisplayName(topEntNode.meta?.entity_name || topEntNode.label).toLowerCase()
+          : "";
+        const entityTagOverlapB =
+          pB.allTerms.size > 0
+            ? sharedTermCount / pB.allTerms.size
+            : pB.domainEntityIds.size > 0
+              ? sharedEntIdCount / pB.domainEntityIds.size
+              : 0;
+
+        const aFactCnt = pA.activeFacts.length;
+        const bFactCnt = pB.activeFacts.length;
+        // Gate Rule (b) ratios strictly on bucket-specific domain terms so cross-cutting infra hubs
+        // (e.g. DX4600, Antigravity) never cause unrelated projects (Codex, Hermes, GPT, Gemini) to merge
+        let aInBRatio = 0;
+        if (bFactCnt > 0) {
+          for (const tk of pA.top2TermKeys) {
+            if (!isBucketSpecificTerm(tk)) continue;
+            const ratio = (pB.activeFactTermCounts.get(tk) || 0) / bFactCnt;
+            if (ratio > aInBRatio) aInBRatio = ratio;
+          }
+        }
+        const bInARatio =
+          pB.topTermKey && aFactCnt > 0 && isBucketSpecificTerm(pB.topTermKey)
+            ? (pA.activeFactTermCounts.get(pB.topTermKey) || 0) / aFactCnt
+            : 0;
+        const sameDominantHub =
+          sameTopEntityNode &&
+          Boolean(topEntNodeKey) &&
+          !TOPIC_STOPWORDS.has(topEntNodeKey) &&
+          (sigBucketDf.get(topEntNodeKey) || 0) <= 3 &&
+          aFactCnt > 0 &&
+          bFactCnt > 0 &&
+          (pA.activeFactTermCounts.get(topEntNodeKey) || 0) / aFactCnt >= 0.55 &&
+          (pB.activeFactTermCounts.get(topEntNodeKey) || 0) / bFactCnt >= 0.55;
+
+        // Same-source umbrella re-coalescence: if purity fission split two facets of one semantic topic
+        // (e.g. WDC & InSituAVE sharing 硕士论文, or win-pc & Blender sharing 3D Blocking), re-unify them
+        // into one parent nebula with [A, B] preserved as subClusters when they share a bucket-specific domain term
+        let sameSourceUmbrellaCov = 0;
+        if (sameSourceTopic && aFactCnt > 0 && bFactCnt > 0) {
+          for (const tk of pB.allTerms) {
+            if (!pA.allTerms.has(tk) || !isBucketSpecificTerm(tk)) continue;
+            const covA = (pA.activeFactTermCounts.get(tk) || 0) / aFactCnt;
+            const covB = (pB.activeFactTermCounts.get(tk) || 0) / bFactCnt;
+            const inBothTop4 = pA.prelimTermKeys.has(tk) && pB.prelimTermKeys.has(tk);
+            if ((covA >= 0.15 && covB >= 0.15) || inBothTop4) {
+              const scoreCov = Math.max(Math.min(covA, covB), inBothTop4 ? 0.15 : 0);
+              if (scoreCov > sameSourceUmbrellaCov) sameSourceUmbrellaCov = scoreCov;
+            }
+          }
+        }
+
+        let mergeScore = -1;
+        // (a) Identical Top-1 Term or Same Dominant Split-Hub Entity
+        if (
+          ((pA.topTermKey && pA.topTermKey === pB.topTermKey) || sameDominantHub) &&
+          (sameSourceTopic || topicCosine >= 0.22 || sharedEntityRatio >= 0.10 || sameTopEntityNode)
+        ) {
+          mergeScore = 3.0 + topicCosine + sharedEntityRatio + (sameTopEntityNode ? 0.5 : 0);
+        }
+        // (d) Same-Source Umbrella Re-Coalescence (preserves split facets as subClusters)
+        else if (sameSourceUmbrellaCov > 0) {
+          mergeScore = 2.4 + sameSourceUmbrellaCov;
+        }
+        // (b) Subordinate Dataset / Component Absorption (bucket-specific terms + semantic affinity)
+        else if (
+          aFactCnt >= 15 &&
+          bFactCnt > 0 &&
+          bFactCnt <= aFactCnt * 0.72 &&
+          ((aInBRatio >= 0.26 && (sameSourceTopic || topicCosine >= 0.30 || interAffinityNorm >= 0.32)) ||
+            (bInARatio >= 0.20 && (topicCosine >= 0.35 || interAffinityNorm >= 0.35)))
+        ) {
+          mergeScore = 2.0 + Math.max(aInBRatio, bInARatio) + topicCosine * 0.5 + interAffinityNorm * 0.5;
+        }
+        // (c) Tiny Fragment Absorption
+        else if (
+          bFactCnt <= 2 &&
+          pB.bucket.members.length <= 5 &&
+          (entityTagOverlapB >= 0.35 || topicCosine >= 0.52)
+        ) {
+          mergeScore = 1.0 + entityTagOverlapB + topicCosine;
+        }
+
+        if (mergeScore > 0) {
+          const better =
+            !bestMerge ||
+            mergeScore > bestMerge.score + 1e-9 ||
+            (Math.abs(mergeScore - bestMerge.score) <= 1e-9 &&
+              (compareId(pA.bucket.key, bestMerge.keyA) || compareId(pB.bucket.key, bestMerge.keyB)) < 0);
+          if (better) {
+            bestMerge = { idxA, idxB, score: mergeScore, keyA: pA.bucket.key, keyB: pB.bucket.key };
+          }
+        }
+      }
+    }
+
+    if (!bestMerge) break;
+
+    const bA = buckets[bestMerge.idxA];
+    const bB = buckets[bestMerge.idxB];
+
+    // Combine _topicCoord by member-weighted average (using core weight for Tier-1/Tier-2 stability)
+    if (bA.coord && bB.coord) {
+      const wA = coreMemberWeight(bA.members);
+      const wB = coreMemberWeight(bB.members);
+      bA.coord = [
+        (bA.coord[0] * wA + bB.coord[0] * wB) / (wA + wB),
+        (bA.coord[1] * wA + bB.coord[1] * wB) / (wA + wB),
+      ];
+    } else if (!bA.coord && bB.coord) {
+      bA.coord = [bB.coord[0], bB.coord[1]];
+    }
+
+    for (const si of bB.sourceIndices) bA.sourceIndices.add(si);
+
+    const existingMemberIds = new Set(bA.members.map((m) => m.id));
+    for (const m of bB.members) {
+      if (!existingMemberIds.has(m.id)) {
+        bA.members.push(m);
+        existingMemberIds.add(m.id);
+      }
+    }
+
+    bA._rawSubBuckets = flattenRawSubBuckets(
+      [...bA._rawSubBuckets, ...bB._rawSubBuckets],
+      nodeToDomainEntities,
+      nodeById,
+      4
+    );
+
+    // Remap B.key -> A.key across nodeTopicKeyList (deduplicating order-preservingly)
+    for (const [nid, list] of nodeTopicKeyList) {
+      if (!list || !list.includes(bB.key)) continue;
+      const mapped = [];
+      for (const tk of list) {
+        const nk = tk === bB.key ? bA.key : tk;
+        if (!mapped.includes(nk)) mapped.push(nk);
+      }
+      nodeTopicKeyList.set(nid, mapped);
+    }
+
+    buckets.splice(bestMerge.idxB, 1);
+  }
+
+  return buckets;
+}
+
+/* ---------- Hierarchical Sub-Cluster Finalization (2-Level Zoom LOD) ---------- */
+
+const SUB_CLUSTER_HUE_OFFSETS = [-16, 18, -32, 34];
+const SUB_CLUSTER_FALLBACK_ROLES = ["核心脉络", "延伸分支", "专题子群", "次级星团"];
+
+function buildNebulaSubClusters(neb, members, { coreIds, nodeToDomainEntities, eventToFacts, nodeById, effDegree }) {
+  if (!Array.isArray(members) || members.length === 0) return [];
+
+  const parentNameKeys = new Set();
+  const rawParentName = String(neb.name || "").trim();
+  const fullParentKey = normalizeSubClusterNameKey(rawParentName);
+  if (fullParentKey) {
+    parentNameKeys.add(fullParentKey);
+    if (rawParentName.includes(" · ")) {
+      const basePart = normalizeSubClusterNameKey(rawParentName.split(" · ")[0]);
+      if (basePart) parentNameKeys.add(basePart);
+    }
+  }
+
+  const placedById = new Map(members.map((m) => [m.id, m]));
+  let subGroups = [];
+
+  if (Array.isArray(neb._rawSubBuckets) && neb._rawSubBuckets.length >= 2) {
+    const rawMatched = neb._rawSubBuckets.map((rb) => {
+      const list = [];
+      const seen = new Set();
+      for (const m of rb.members || []) {
+        const placed = placedById.get(m.id);
+        if (placed && !seen.has(placed.id)) {
+          seen.add(placed.id);
+          list.push(placed);
+        }
+      }
+      return { key: rb.key, members: list, seen };
+    });
+
+    const assignedIds = new Set();
+    for (const g of rawMatched) {
+      for (const id of g.seen) assignedIds.add(id);
+    }
+
+    const nonEmpty = rawMatched.filter((g) => g.members.length > 0);
+    if (nonEmpty.length >= 2) {
+      // Assign any placed members that drifted into this nebula to the nearest sub-group centroid
+      const centroids = nonEmpty.map((g) => {
+        let sx = 0;
+        let sy = 0;
+        let cnt = 0;
+        for (const m of g.members) {
+          if (Number.isFinite(m.homeX) && Number.isFinite(m.homeY)) {
+            sx += m.homeX;
+            sy += m.homeY;
+            cnt += 1;
+          }
+        }
+        return cnt > 0 ? [sx / cnt, sy / cnt] : [neb.x, neb.y];
+      });
+
+      for (const m of members) {
+        if (assignedIds.has(m.id)) continue;
+        let bestIdx = 0;
+        let bestD = Infinity;
+        if (Number.isFinite(m.homeX) && Number.isFinite(m.homeY)) {
+          for (let i = 0; i < centroids.length; i += 1) {
+            const d = Math.hypot(m.homeX - centroids[i][0], m.homeY - centroids[i][1]);
+            if (d < bestD) {
+              bestD = d;
+              bestIdx = i;
+            }
+          }
+        }
+        nonEmpty[bestIdx].members.push(m);
+        assignedIds.add(m.id);
+      }
+
+      // Fold any tiny fragment (< 3 active facts) that has zero distinguishing non-parent terms
+      const kept = nonEmpty.map((g) => ({ key: g.key, members: g.members }));
+      for (let idx = kept.length - 1; idx >= 0 && kept.length >= 2; idx -= 1) {
+        const g = kept[idx];
+        const af = countActiveFactsIn(g.members);
+        if (af >= 3) continue;
+        const terms = collectTermSetOfMembers(g.members, nodeToDomainEntities, nodeById);
+        let hasDistinct = false;
+        for (const tk of terms) {
+          if (!parentNameKeys.has(normalizeSubClusterNameKey(tk))) {
+            hasDistinct = true;
+            break;
+          }
+        }
+        if (!hasDistinct) {
+          const [removed] = kept.splice(idx, 1);
+          kept[0].members.push(...removed.members);
+        }
+      }
+      subGroups = kept;
+    }
+  } else {
+    // Large monolithic single-bucket nebula: discover 2..4 distinct secondary landmark sub-knots
+    const activeFacts = members.filter((n) => n.kind === "fact" && n.is_active !== false && !n.superseded_by);
+    if (activeFacts.length >= 24 && members.length >= 36) {
+      const localEntities = members.filter((n) => n.kind === "entity" && !coreIds.has(n.id));
+      const entFacts = new Map();
+      const entNameKeyById = new Map();
+      for (const e of localEntities) {
+        const name = cleanDisplayName(e.meta?.entity_name || e.label);
+        const lowerKey = name.toLowerCase();
+        const normKey = normalizeSubClusterNameKey(name);
+        if (!normKey || parentNameKeys.has(normKey) || TOPIC_STOPWORDS.has(lowerKey) || /\d{6}/.test(name)) continue;
+        entNameKeyById.set(e.id, normKey);
+      }
+      for (const f of activeFacts) {
+        const linked = nodeToDomainEntities.get(f.id);
+        if (!linked) continue;
+        for (const eid of linked) {
+          if (entNameKeyById.has(eid)) addMapSet(entFacts, eid, f.id);
+        }
+      }
+
+      const rankedSeeds = localEntities
+        .filter((e) => (entFacts.get(e.id)?.size || 0) >= 4)
+        .sort(
+          (a, b) =>
+            (entFacts.get(b.id)?.size || 0) - (entFacts.get(a.id)?.size || 0) ||
+            effDegree(b) - effDegree(a) ||
+            compareId(a.id, b.id)
+        );
+
+      const chosenSeeds = [];
+      const chosenNameKeys = new Set();
+      for (const cand of rankedSeeds) {
+        const nk = entNameKeyById.get(cand.id);
+        if (chosenNameKeys.has(nk)) continue;
+        const setC = entFacts.get(cand.id);
+        let tooClose = false;
+        for (const prev of chosenSeeds) {
+          const setP = entFacts.get(prev.id);
+          let inter = 0;
+          for (const fid of setC) {
+            if (setP.has(fid)) inter += 1;
+          }
+          const union = setC.size + setP.size - inter;
+          if (union > 0 && inter / union >= 0.35) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (!tooClose) {
+          chosenSeeds.push(cand);
+          chosenNameKeys.add(nk);
+          if (chosenSeeds.length >= 4) break;
+        }
+      }
+
+      if (chosenSeeds.length >= 2) {
+        const seedIdToSlot = new Map(chosenSeeds.map((e, i) => [e.id, i]));
+        const seedKeyToSlot = new Map(chosenSeeds.map((e, i) => [entNameKeyById.get(e.id), i]));
+        // Map whitespace-equivalent alias entity nodes (e.g. "B 站" -> "B站") onto the same seed slot
+        for (const [eid, nk] of entNameKeyById) {
+          if (!seedIdToSlot.has(eid) && seedKeyToSlot.has(nk)) {
+            seedIdToSlot.set(eid, seedKeyToSlot.get(nk));
+          }
+        }
+        const seedDeg = chosenSeeds.map((e) => entFacts.get(e.id)?.size || 1);
+        const groups = chosenSeeds.map((e) => ({ key: e.id, members: [] }));
+        const nodeSlot = new Map();
+
+        const nearestSeedSlot = (n) => {
+          if (!Number.isFinite(n.homeX) || !Number.isFinite(n.homeY)) return 0;
+          let best = 0;
+          let bestD = Infinity;
+          for (let i = 0; i < chosenSeeds.length; i += 1) {
+            const s = chosenSeeds[i];
+            const d = Math.hypot(n.homeX - (s.homeX || 0), n.homeY - (s.homeY || 0));
+            if (d < bestD) {
+              bestD = d;
+              best = i;
+            }
+          }
+          return best;
+        };
+
+        // Assign seed entities first
+        for (let i = 0; i < chosenSeeds.length; i += 1) {
+          nodeSlot.set(chosenSeeds[i].id, i);
+          groups[i].members.push(chosenSeeds[i]);
+        }
+
+        // Assign facts / notes / notebooks
+        for (const n of members) {
+          if (nodeSlot.has(n.id)) continue;
+          if (n.kind !== "fact" && n.kind !== "note" && n.kind !== "notebook") continue;
+          let pick = -1;
+          let bestSpecificity = Infinity;
+          const linked = nodeToDomainEntities.get(n.id);
+          if (linked) {
+            for (const eid of linked) {
+              const sl = seedIdToSlot.get(eid);
+              if (sl !== undefined && seedDeg[sl] < bestSpecificity) {
+                bestSpecificity = seedDeg[sl];
+                pick = sl;
+              }
+            }
+          }
+          if (pick === -1) {
+            for (const rawTerm of [...(n.entities || []), ...(n.tags || [])]) {
+              const tk = normalizeSubClusterNameKey(cleanDisplayName(rawTerm));
+              const sl = seedKeyToSlot.get(tk);
+              if (sl !== undefined && seedDeg[sl] < bestSpecificity) {
+                bestSpecificity = seedDeg[sl];
+                pick = sl;
+              }
+            }
+          }
+          if (pick === -1) pick = nearestSeedSlot(n);
+          nodeSlot.set(n.id, pick);
+          groups[pick].members.push(n);
+        }
+
+        // Assign remaining members (events, conversations, secondary entities, episodes)
+        for (const n of members) {
+          if (nodeSlot.has(n.id)) continue;
+          let pick = -1;
+          if (n.kind === "event") {
+            const cited = eventToFacts.get(n.id);
+            if (cited) {
+              for (const fid of cited) {
+                if (nodeSlot.has(fid)) {
+                  pick = nodeSlot.get(fid);
+                  break;
+                }
+              }
+            }
+          }
+          if (pick === -1) pick = nearestSeedSlot(n);
+          nodeSlot.set(n.id, pick);
+          groups[pick].members.push(n);
+        }
+
+        // Prune undersized sub-knots (< 4 members or < 3 active facts)
+        const surviving = [];
+        const dropped = [];
+        for (const g of groups) {
+          if (g.members.length >= 4 && countActiveFactsIn(g.members) >= 3) surviving.push(g);
+          else dropped.push(g);
+        }
+        if (surviving.length >= 2) {
+          for (const dg of dropped) {
+            for (const m of dg.members) {
+              let best = 0;
+              let bestD = Infinity;
+              for (let i = 0; i < surviving.length; i += 1) {
+                const ref = surviving[i].members[0];
+                const d = Math.hypot((m.homeX || 0) - (ref.homeX || 0), (m.homeY || 0) - (ref.homeY || 0));
+                if (d < bestD) {
+                  bestD = d;
+                  best = i;
+                }
+              }
+              surviving[best].members.push(m);
+            }
+          }
+          subGroups = surviving;
+        }
+      }
+    }
+  }
+
+  if (subGroups.length < 2) return [];
+
+  // Sort sub-groups deterministically (largest active-fact count first)
+  subGroups.sort(
+    (a, b) =>
+      countActiveFactsIn(b.members) - countActiveFactsIn(a.members) ||
+      b.members.length - a.members.length ||
+      compareId(a.key, b.key)
+  );
+
+  // Local TF-IDF across sibling sub-groups inside this nebula
+  const subDf = new Map();
+  const perSubTables = new Array(subGroups.length);
+  let subTotalDocs = 0;
+
+  for (let i = 0; i < subGroups.length; i += 1) {
+    const sg = subGroups[i];
+    const activeFacts = sg.members.filter((n) => n.kind === "fact" && n.is_active !== false && !n.superseded_by);
+    const docs =
+      activeFacts.length > 0
+        ? activeFacts
+        : sg.members.filter((n) => n.kind === "fact" || n.kind === "entity" || n.kind === "note" || n.kind === "notebook");
+    const table = new Map();
+    perSubTables[i] = table;
+
+    for (const doc of docs) {
+      subTotalDocs += 1;
+      const seenDocNormKeys = new Set();
+      for (const [, item] of extractDocTerms(doc, nodeToDomainEntities, nodeById)) {
+        const normKey = normalizeSubClusterNameKey(item.name);
+        if (!normKey || seenDocNormKeys.has(normKey)) continue;
+        seenDocNormKeys.add(normKey);
+        let entry = table.get(normKey);
+        if (!entry) {
+          entry = { key: normKey, name: item.name, count: 0, isEntity: item.isEntity };
+          table.set(normKey, entry);
+        } else if (item.name.length < entry.name.length) {
+          // Prefer compact display form (e.g. "B站" over "B 站")
+          entry.name = item.name;
+        }
+        entry.count += 1;
+        if (item.isEntity) entry.isEntity = true;
+        subDf.set(normKey, (subDf.get(normKey) || 0) + 1);
+      }
+    }
+  }
+
+  const rankedPerSub = perSubTables.map((table) => {
+    const entries = [...table.values()];
+    const score = (t) =>
+      t.count *
+      Math.log(1 + Math.max(1, subTotalDocs) / Math.max(1, subDf.get(t.key) || 1)) *
+      (t.isEntity ? 1.2 : 1.0);
+    entries.sort((a, b) => score(b) - score(a) || compareId(a.key, b.key));
+    return entries;
+  });
+
+  const distLists = rankedPerSub.map((entries) => entries.filter((t) => !parentNameKeys.has(t.key)));
+  const distFreq = new Map();
+  for (const list of distLists) {
+    for (const t of list.slice(0, 6)) {
+      distFreq.set(t.key, (distFreq.get(t.key) || 0) + 1);
+    }
+  }
+
+  const usedNames = new Set(parentNameKeys);
+  const pickedNames = new Array(subGroups.length).fill(null);
+
+  // Pass 1: unique top distinguishing local term
+  for (let i = 0; i < subGroups.length; i += 1) {
+    const pick = distLists[i].find((t) => distFreq.get(t.key) === 1 && !usedNames.has(t.key));
+    if (pick) {
+      pickedNames[i] = pick.name;
+      usedNames.add(pick.key);
+    }
+  }
+  // Pass 2: any unused distinguishing local term
+  for (let i = 0; i < subGroups.length; i += 1) {
+    if (pickedNames[i]) continue;
+    const pick = distLists[i].find((t) => !usedNames.has(t.key));
+    if (pick) {
+      pickedNames[i] = pick.name;
+      usedNames.add(pick.key);
+    }
+  }
+  // Pass 3: scan any non-parent entity label or tag across all sub-group members
+  for (let i = 0; i < subGroups.length; i += 1) {
+    if (pickedNames[i]) continue;
+    for (const m of subGroups[i].members) {
+      const rawCandidates =
+        m.kind === "entity"
+          ? [m.meta?.entity_name || m.label]
+          : [...(m.entities || []), ...(m.tags || [])];
+      for (const raw of rawCandidates) {
+        const name = cleanDisplayName(raw);
+        const lowerKey = name.toLowerCase();
+        const normKey = normalizeSubClusterNameKey(name);
+        if (!name || !normKey || name.length > 24 || /\d{6}/.test(name) || TOPIC_STOPWORDS.has(lowerKey) || usedNames.has(normKey)) {
+          continue;
+        }
+        pickedNames[i] = name;
+        usedNames.add(normKey);
+        break;
+      }
+      if (pickedNames[i]) break;
+    }
+  }
+  // Pass 4: guaranteed non-numbered, non-parent fallback role label
+  for (let i = 0; i < subGroups.length; i += 1) {
+    if (pickedNames[i]) continue;
+    const role =
+      SUB_CLUSTER_FALLBACK_ROLES.find((r) => !usedNames.has(normalizeSubClusterNameKey(r))) ||
+      SUB_CLUSTER_FALLBACK_ROLES[i % SUB_CLUSTER_FALLBACK_ROLES.length];
+    pickedNames[i] = role;
+    usedNames.add(normalizeSubClusterNameKey(role));
+  }
+
+  const maxSubRx = Math.max(95, neb.rx * 0.72);
+  const maxSubRy = Math.max(75, neb.ry * 0.85);
+  const subClusters = [];
+
+  for (let slot = 0; slot < subGroups.length; slot += 1) {
+    const subMembers = subGroups[slot].members;
+    const subKey = `${neb.key}:sub${slot}`;
+    const subName = pickedNames[slot];
+
+    const termNames = [];
+    const seenTermKeys = new Set();
+    const pushTermName = (nm) => {
+      const k = normalizeSubClusterNameKey(nm);
+      if (!k || seenTermKeys.has(k) || termNames.length >= 3) return;
+      seenTermKeys.add(k);
+      termNames.push(nm);
+    };
+    pushTermName(subName);
+    for (const t of distLists[slot]) pushTermName(t.name);
+    for (const t of rankedPerSub[slot]) pushTermName(t.name);
+
+    // Core-weighted centroid of placed members
+    let sumX = 0;
+    let sumY = 0;
+    let sumW = 0;
+    for (const m of subMembers) {
+      if (!Number.isFinite(m.homeX) || !Number.isFinite(m.homeY)) continue;
+      const w = m.galaxyRole === "sun" ? 2.4 : m.galaxyRole === "planet" ? 1.4 : 0.25;
+      sumX += m.homeX * w;
+      sumY += m.homeY * w;
+      sumW += w;
+    }
+    const sx = sumW > 0 ? sumX / sumW : neb.x;
+    const sy = sumW > 0 ? sumY / sumW : neb.y;
+
+    let varX = 0;
+    let varY = 0;
+    let maxDx = 0;
+    let maxDy = 0;
+    let validCnt = 0;
+    for (const m of subMembers) {
+      if (!Number.isFinite(m.homeX) || !Number.isFinite(m.homeY)) continue;
+      const dx = Math.abs(m.homeX - sx);
+      const dy = Math.abs(m.homeY - sy);
+      varX += dx * dx;
+      varY += dy * dy;
+      if (dx > maxDx) maxDx = dx;
+      if (dy > maxDy) maxDy = dy;
+      validCnt += 1;
+    }
+    const stdX = validCnt > 0 ? Math.sqrt(varX / validCnt) : 60;
+    const stdY = validCnt > 0 ? Math.sqrt(varY / validCnt) : 50;
+    const rx = Math.round(clamp(Math.max(stdX * 1.55 + 42, maxDx * 0.85 + 24), 95, maxSubRx));
+    const ry = Math.round(clamp(Math.max(stdY * 1.55 + 34, maxDy * 0.85 + 20), 75, maxSubRy));
+    const hueOffset = SUB_CLUSTER_HUE_OFFSETS[slot % SUB_CLUSTER_HUE_OFFSETS.length];
+    const hue = Math.round((((neb.hue + hueOffset) % 360) + 360) % 360);
+
+    const memberIds = new Set();
+    for (const m of subMembers) {
+      memberIds.add(m.id);
+      m.nebulaSubTopic = subKey;
+    }
+
+    subClusters.push({
+      key: subKey,
+      parentKey: neb.key,
+      parentName: neb.name,
+      slot,
+      name: subName,
+      terms: termNames,
+      hue,
+      x: sx,
+      y: sy,
+      rx,
+      ry,
+      count: subMembers.length,
+      memberIds,
+      members: subMembers,
+    });
+  }
+
+  return subClusters;
 }
 
 function buildInterTopicAffinity(nebulae, topicKeyToLocal, nodeTopicKeyList, entityToFacts, structuralEdges, nodeById, topicMap) {
@@ -1361,9 +2572,9 @@ function buildNebulaSpineGeom(cx, cy, estRadius, key, hasSpur) {
   const seedP = hashString(`${seedKey}:pitch`);
   const seedJ = hashString(`${seedKey}:jit`);
 
-  const spineHalfLen = clamp(estRadius * (1.24 + 0.32 * seedA), 180, 460);
+  const spineHalfLen = clamp(estRadius * (1.24 + 0.32 * seedA), 180, 520);
   const aspectTarget = 2.15 + 0.65 * seedB; // [2.15, 2.80]
-  const crossWidth = clamp(spineHalfLen / aspectTarget, 78, 185);
+  const crossWidth = clamp(spineHalfLen / aspectTarget, 78, 208);
   const bend = (0.16 + 0.16 * seedC) * spineHalfLen;
 
   const radialAng = Math.atan2(cy || 0, cx || 1);
@@ -1595,7 +2806,7 @@ function positionNebulaCenters(nebulae, topicMap, affinityNorm, rNebula, baseAng
     return { coreCount, moonCount, effCore, hasSpur };
   });
 
-  const estRadii = memberStats.map(({ effCore }) => clamp(142 + Math.sqrt(effCore) * 26, 155, 340));
+  const estRadii = memberStats.map(({ effCore }) => clamp(142 + Math.sqrt(effCore) * 26, 155, 410));
 
   const dustLane = Math.round(175 * coreScale);
   const affinityPad = Math.round(68 * coreScale);
@@ -2192,6 +3403,7 @@ function applyKnowledgeRingNodes(result, knowledgeNodes, knowledgeEdges, innerNo
     kn.ringAccentHue = pos ? pos.accentHue : 40;
     kn.galaxyRole = "knowledge_ring";
     kn.nebulaTopic = null;
+    kn.nebulaSubTopic = null;
     kn.anchorStrength = 0.24;
     kn.chargeScale = 0;
     kn.radialStrength = 0;
@@ -2459,6 +3671,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     boiserNode.orbit = binaryRadius;
     boiserNode.galaxyRole = "core_boiser";
     boiserNode.nebulaTopic = null;
+    boiserNode.nebulaSubTopic = null;
     boiserNode.chargeScale = 0;
     boiserNode.anchorStrength = 0;
     boiserNode.radialStrength = 0;
@@ -2473,6 +3686,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     hakimiNode.orbit = binaryRadius;
     hakimiNode.galaxyRole = "core_hakimi";
     hakimiNode.nebulaTopic = null;
+    hakimiNode.nebulaSubTopic = null;
     hakimiNode.chargeScale = 0;
     hakimiNode.anchorStrength = 0;
     hakimiNode.radialStrength = 0;
@@ -2515,6 +3729,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     n.orbit = r;
     n.galaxyRole = "corona";
     n.nebulaTopic = null;
+    n.nebulaSubTopic = null;
     n.anchorStrength = 0.09;
     n.chargeScale = 0.65;
     n.radialStrength = 0;
@@ -2554,6 +3769,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     ev.orbit = r;
     ev.galaxyRole = "corona";
     ev.nebulaTopic = null;
+    ev.nebulaSubTopic = null;
     ev.anchorStrength = 0.09;
     ev.chargeScale = 0.65;
     ev.radialStrength = 0;
@@ -2691,13 +3907,13 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
       };
     });
 
-    const finalBuckets = [];
-    const MAX_ACTIVE_TOPICS = 14;
+    const splitBuckets = [];
+    const MAX_ACTIVE_TOPICS = 24;
     while (fissionQueue.length > 0) {
       const bucket = fissionQueue.shift();
-      const totalActiveNow = finalBuckets.length + fissionQueue.length + 1;
+      const totalActiveNow = splitBuckets.length + fissionQueue.length + 1;
       let split = null;
-      if (totalActiveNow < MAX_ACTIVE_TOPICS && (bucket.splitDepth || 0) < 2) {
+      if (totalActiveNow < MAX_ACTIVE_TOPICS && (bucket.splitDepth || 0) < 3) {
         split = trySplitMixedTopic(bucket, {
           coreIds,
           nodeToDomainEntities,
@@ -2720,14 +3936,26 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         }
         fissionQueue.unshift(bA, bB);
       } else {
-        finalBuckets.push(bucket);
+        splitBuckets.push(bucket);
       }
     }
+
+    // C1a-ter. Project-Anchor & Same-Hub Coalescence (preserving constituent raw sub-buckets for 2-level LOD)
+    const finalBuckets = coalesceRelatedNebulae(splitBuckets, {
+      coreIds,
+      nodeTopicKeyList,
+      nodeToDomainEntities,
+      entityToFacts,
+      structuralEdges,
+      nodeById,
+      topicMap: usingBackendTopics ? topicMap : null,
+    });
 
     // Build stable nebula descriptors with unique keys & indices
     const usedIndices = new Set();
     let nextSynthIndex = activeTopicIndices.reduce((mx, v) => Math.max(mx, v), -1) + 1;
     const topicKeyToLocal = new Map();
+    const nodeRawSubIdx = new Map();
     // A topic can split into several nebulae. The primary keeps the matched
     // atlas colour, while the extra regions use distinct unused swatches.
     const hues = usingBackendTopics ? options.topicHues : null;
@@ -2740,12 +3968,21 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
       }
       usedIndices.add(idx);
       topicKeyToLocal.set(b.key, slot);
+      const rawSubs = Array.isArray(b._rawSubBuckets) ? b._rawSubBuckets : [];
+      if (rawSubs.length >= 2) {
+        rawSubs.forEach((rb, subIdx) => {
+          for (const m of rb.members || []) {
+            if (!nodeRawSubIdx.has(m.id)) nodeRawSubIdx.set(m.id, subIdx);
+          }
+        });
+      }
       nebulae.push({
         key: b.key,
         index: idx,
         slot,
         _sourceIndex: b.origIndex,
         _topicCoord: b.coord,
+        _rawSubBuckets: rawSubs,
         name: "",
         terms: [],
         hue: (idx === b.origIndex ? hues?.get(idx) : hues && extras.shift())
@@ -2756,9 +3993,12 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         ry: 180,
         count: 0,
         primaryEntities: [],
+        subClusters: [],
         members: b.members,
       });
     });
+
+    for (const n of zoneCNodes) n.nebulaSubTopic = null;
 
     // C1b. Compute clean TF-IDF titles
     computeNebulaTitles(nebulae, nodeToDomainEntities, nodeById);
@@ -2825,6 +4065,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
       .sort((a, b) => effDegree(b) - effDegree(a) || compareId(a.id, b.id));
 
     const nebulaSunCount = new Map();
+    const nebulaSubSunCount = new Map();
     const sunState = [];
 
     for (const ent of suns) {
@@ -2881,7 +4122,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         const zigSign = slot % 2 === 0 ? 1 : -1;
         const useSpur = Boolean(geom.spur) && (slot === 3 || (slot >= 7 && slot % 5 === 3));
 
-        if (useSpur) {
+        if (useSpur && !(homeNeb._rawSubBuckets?.length >= 2)) {
           const spurIdx = slot === 3 ? 0 : Math.floor((slot - 3) / 5);
           const uBase =
             spurIdx === 0
@@ -2893,7 +4134,47 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
           sy = sp.y + sp.ny * zigSign * zigMag;
         } else {
           let sKnot;
-          if (slot === 0) {
+          const rawSubCnt = homeNeb._rawSubBuckets?.length || 0;
+          if (rawSubCnt >= 2) {
+            // Separate coalesced sub-buckets along distinct curved spiral-arm spine sectors
+            let subIdx = nodeRawSubIdx.get(ent.id);
+            if (subIdx === undefined && linkedNodeIds && linkedNodeIds.size > 0) {
+              const subVotes = new Map();
+              for (const fid of linkedNodeIds) {
+                const si = nodeRawSubIdx.get(fid);
+                if (si !== undefined) subVotes.set(si, (subVotes.get(si) || 0) + 1);
+              }
+              if (subVotes.size > 0) {
+                subIdx = [...subVotes.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0];
+              }
+            }
+            subIdx = clamp(subIdx ?? 0, 0, rawSubCnt - 1);
+            const subKeySlot = `${homeKey}:${subIdx}`;
+            const subSlot = nebulaSubSunCount.get(subKeySlot) || 0;
+            nebulaSubSunCount.set(subKeySlot, subSlot + 1);
+
+            let sectorCenters;
+            if (rawSubCnt === 2) {
+              const c0 = homeNeb._rawSubBuckets[0]?.members?.length || 1;
+              const c1 = homeNeb._rawSubBuckets[1]?.members?.length || 1;
+              sectorCenters = c0 > c1 * 1.6 ? [-0.30, 0.54] : [-0.46, 0.46];
+            } else if (rawSubCnt === 3) {
+              sectorCenters = [-0.58, 0.0, 0.58];
+            } else {
+              sectorCenters = [-0.66, -0.22, 0.22, 0.66];
+            }
+            const centerS = sectorCenters[subIdx] ?? 0;
+            const halfSpan = rawSubCnt === 2 ? 0.28 : rawSubCnt === 3 ? 0.22 : 0.17;
+            let localOff;
+            if (subSlot === 0) {
+              localOff = (seedKnot - 0.5) * halfSpan * 0.45;
+            } else {
+              const dir = subSlot % 2 === 1 ? 1 : -1;
+              const mag = Math.min(1, 0.35 + Math.ceil(subSlot / 2) * 0.28);
+              localOff = dir * mag * halfSpan + (seedKnot - 0.5) * halfSpan * 0.25;
+            }
+            sKnot = clamp(centerS + localOff, -0.84, 0.84);
+          } else if (slot === 0) {
             sKnot = (seedKnot - 0.5) * 0.20;
           } else if (slot === 1) {
             sKnot = 0.44 + (seedKnot - 0.5) * 0.16;
@@ -2915,7 +4196,8 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
 
           if (sumW > 0 && hasAnyNodeCoord) {
             const semProj = projectOntoSpine(geom, sumX / sumW, sumY / sumW);
-            sKnot = clamp(sKnot * 0.68 + clamp(semProj.s, -0.78, 0.78) * 0.32, -0.78, 0.78);
+            const blend = rawSubCnt >= 2 ? 0.20 : 0.32;
+            sKnot = clamp(sKnot * (1 - blend) + clamp(semProj.s, -0.82, 0.82) * blend, -0.84, 0.84);
           }
 
           const pt = evalSpinePoint(geom, sKnot);
@@ -3710,8 +4992,8 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
 
         const baseHalfLen = geom ? geom.spineHalfLen : initialEstRx.get(neb.key) || 260;
         const baseCrossW = geom ? geom.crossWidth : Math.round(baseHalfLen / 2.3);
-        const maxAlongR = Math.min(545, Math.round(baseHalfLen * 1.20 + 42));
-        const maxCrossR = Math.min(265, Math.round(baseCrossW * 1.38 + 38));
+        const maxAlongR = Math.min(620, Math.round(baseHalfLen * 1.20 + 42));
+        const maxCrossR = Math.min(285, Math.round(baseCrossW * 1.38 + 38));
         // Principal-axis bounding envelope WITHOUT artificial 1.45 circular clamp
         const rx = clamp(
           Math.max(stdAlong * 1.52 + 62, absAlong[p92Idx] + 46, baseHalfLen * 1.14),
@@ -3757,8 +5039,18 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         ];
       }
 
+      // Build hierarchical 2-level zoom LOD subClusters from placed member coordinates
+      neb.subClusters = buildNebulaSubClusters(neb, members, {
+        coreIds,
+        nodeToDomainEntities,
+        eventToFacts,
+        nodeById,
+        effDegree,
+      });
+
       // Remove internal temporary fields before exposing clean public object
       delete neb._geom;
+      delete neb._rawSubBuckets;
       delete neb.members;
       delete neb.slot;
       delete neb._sourceIndex;
@@ -3794,6 +5086,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     s.orbit = sessRadius;
     s.galaxyRole = "satellite_session";
     s.nebulaTopic = null;
+    s.nebulaSubTopic = null;
     s.anchorStrength = 0.16;
     s.chargeScale = 0.8;
     s.radialStrength = 0;
