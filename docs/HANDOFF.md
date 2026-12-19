@@ -2,6 +2,18 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-19 22:09 DX4600 上线知识舱 PDF、置顶与体检修复（`191160b`）
+
+**发布范围**　基于 `e3f14f4`，仅重建 `hakimi-memory`。新导入的 PDF 按页树归并内容流，保留空白页的位置，超过 6 页仍跳过原生多模态嵌入。搜索后置顶或取消置顶保留当前文档和切片。体检在只读快照里逐个读取知识舱密文的 6 字节前缀。未变更依赖、网络或数据库结构，未重新嵌入历史文档。
+
+**本地验证**　提交副本通过 Ruff 检查、91 项 Node 测试和 667 项 Python 测试（另有 16 个子测试通过）。与基线相同，唯一失败项为 `test_all_layers_without_a_sql_parameter_ceiling`，本次保留原有 SQL 批量逻辑。Chrome 桌面和手机宽度下验证了置顶、取消置顶、切换切片和归档后回退。12 个 1 MiB 合成附件的体检期间，`tracemalloc` 峰值由 16.03 MiB 降至 0.034 MiB。
+
+**隔离验证**　将 9 个库的加密快照恢复到断网容器的临时目录，初始化和星图查询前后 66 张表行数一致。临时样本通过 1、6、7 页 PDF 分流测试和大附件前缀异常检测，使用模拟向量服务。
+
+**线上验证**　镜像 `hakimi-memory:knowledge-fixes-20261219-191160b`（`7ff236c14cdf`）健康。82 个运行文件在 Git、NAS 源码目录、容器源码及安装包中一致。Edge 原标签页刷新后显示 30 篇文档、90 个切片、向量覆盖率 100%，静态版本 `10bdc2d3b29a0341`。存储体检正常，未认证的知识统计与星图请求均返回 401。Hermes MCP 能发现知识读写工具。组网双端口与公网 API 健康检查均返回 200。NAS 本机通过局域网地址自测正常，当前 Mac 直连该地址在切换前后均无响应。
+
+**回退**　DX4600 的 `/volume2/docker/hakimi/memory/rollbacks/knowledge-fixes-20261219-191160b/` 保留已校验的 `preflight.vault`、源码、清单及 `rollback.sh`。脚本会核对当前版本，只恢复此次改动的源码、测试和旧镜像 `b29d8ba8fd12`，保留在线数据。
+
 ## 2026-12-19 21:02 DX4600 上线全仓 17 项代码审查修复（Zone K 大资产/熔断/缓存/CSRF/星图 LOD 与小 Air 节流，`review-remediation-20261219`）
 
 **发布范围**　在 `adaptive-lod-20261219`（`3f066b268417`）基线上合入全仓 17 项代码审查修复（主提交 `d321a31`，共 43 个文件，并已关闭本地 `:18151–18159` 全部临时预览代理），同步 `src/`、`scripts/`、`tests/` 与 `docs/` 至 DX4600 `/volume2/docker/hakimi/memory/app/`。仅平滑重建 `hakimi-memory` 容器，未触碰 `clients/`、本机 `memory-keeper` 插件、`.env`、`compose.yaml`、`compose.tailscale.yaml`、`/run/secrets`、在线 SQLite 数据库及所有关联容器。
