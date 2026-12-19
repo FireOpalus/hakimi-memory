@@ -887,3 +887,32 @@ Physically backed ONLY by `data/workspaces/<sha256(workspace_id)>.sqlite3` (`0o7
 
 - `MemoryExporter` snapshots `workspaces/*.sqlite3` alongside `owner.sqlite3`, `world.sqlite3`, and `sessions/*.sqlite3` inside admin/owner encrypted backups (`POST /v1/admin/backup`).
 - `MemoryExporter.restore_encrypted_backup(...)` verifies every SQLite member via `PRAGMA integrity_check`, enforces `0o700`/`0o600` and symlink refusal, and remains backward-compatible with legacy pre-V2 backups that contain no `workspaces/` directory.
+
+---
+
+## 11. Zone K — Isolated Multimodal Knowledge Vault (`/v1/knowledge/*` & Inspector `/api/knowledge/*`)
+
+Physically isolated in `data/knowledge.sqlite3` (`0o600`, Fernet-encrypted payloads & vectors, symlink refusal, WAL + `BEGIN IMMEDIATE`). Zone K shares the `gemini-embedding-2` (768d) embedding backbone while staying strictly separated from `owner.sqlite3` (`SessionStart` pre-recall NEVER injects Zone K items).
+
+### 11.1 Authorization & Isolation
+
+- Requires `zone in {"owner", "admin"}` on `/v1/knowledge/*` (and Inspector auth cookie/bearer on `/api/knowledge/*`).
+- `world`, `session`, and `workspace` tokens always receive `403 zone_forbidden` on `/v1/knowledge/*`.
+- `MemoryExporter` includes `knowledge.sqlite3` in encrypted backups and restores it with `PRAGMA integrity_check` while remaining backward-compatible with pre-Zone-K backups.
+
+### 11.2 REST & Inspector Endpoints
+
+- `GET /v1/knowledge/stats` (Inspector: `GET /api/knowledge/stats`) — counts by `origin`, `category`, `modality`, total chunks, and embedding coverage.
+- `GET /v1/knowledge/docs` (Inspector: `GET /api/knowledge/docs`) — list/filter documents (`origin?`, `category?`, `modality?`, `tag?`, `include_archived=false`, `limit`, `offset`).
+- `GET /v1/knowledge/docs/{doc_id}` (Inspector: `GET /api/knowledge/docs/{doc_id}`) — full decrypted knowledge document, chunks, formula/code metadata, and Layer 0 evidence provenance IDs.
+- `POST /v1/knowledge/search` (Inspector: `POST /api/knowledge/search`) — hybrid CJK FTS5 + 768d multimodal semantic RRF search (`query`, `top_k`, `origin?`, `category?`, `modality?`, `tag?`).
+- `POST /v1/knowledge/upload` (Inspector: `POST /api/knowledge/upload`) — multipart upload & multimodal ingestion (Markdown, PDF, LaTeX/BibTeX, code, images up to `HAKIMI_KNOWLEDGE_MAX_UPLOAD_BYTES`, default 15 MiB).
+- `POST /v1/knowledge/ingest-text` (Inspector: `POST /api/knowledge/ingest-text`) — save structured Markdown/LaTeX/code knowledge cards directly.
+- `POST /v1/knowledge/distill` (Inspector: `POST /api/knowledge/distill`) — trigger strict manual/batch distillation from recent Layer 0 dialogues into durable `auto_distilled` cards.
+- `PATCH /v1/knowledge/docs/{doc_id}` / `DELETE /v1/knowledge/docs/{doc_id}` (and Inspector mirrors) — pin/archive/update metadata or delete documents.
+- `GET /api/graph/constellation?include_knowledge=true|false` (default `true`) — projects Zone K documents onto the outer Knowledge Star Ring as `zone=4` `knowledge_card` / `knowledge_doc` nodes with `knowledge_evidence` / `knowledge_entity` provenance edges without altering inner `topic_map` clustering.
+
+### 11.3 MCP Tools (Total: 13 Tools)
+
+- `memory_search_knowledge` — hybrid CJK FTS5 + 768d multimodal semantic search over Zone K (`query`, `top_k`, `origin?`, `category?`, `modality?`, `tag?`).
+- `memory_save_knowledge` — save a durable curated Markdown/LaTeX/code knowledge card into `knowledge.sqlite3` without polluting `SessionStart` context.

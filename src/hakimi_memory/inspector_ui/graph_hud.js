@@ -994,7 +994,7 @@ export function createGraphHudController({
         if (scaleStatus) {
           scaleStatus.textContent = "第 3/3 层 · 星图已载入，后台同步健康体检…";
         }
-        const yieldMs = xrayActive || activeLens === "issues" ? 0 : 120;
+        const yieldMs = xrayActive || activeLens === "issues" ? 0 : 950;
         void runBackgroundCheckup(req, fullData, yieldMs);
       }
 
@@ -2148,14 +2148,21 @@ export function createGraphHudController({
       const chipWrap = el("div", { className: "flex flex-wrap gap-1 mb-3" });
       for (const t of node.tags || []) chipWrap.appendChild(badge(`#${t}`));
       for (const ent of node.entities || []) {
+        const rawEnt = String(ent || "").trim();
+        if (!rawEnt) continue;
+        const shownEnt = rawEnt === "哈基米" ? "Hakimi" : rawEnt;
         chipWrap.appendChild(
           el("button", {
             type: "button",
             className: "badge badge-warn ni-click-badge",
-            text: `@${ent}`,
+            text: `@${shownEnt}`,
             onClick: () => {
               const target = graph.nodes.find(
-                (x) => x.kind === "entity" && x.label.toLowerCase() === `@${String(ent).toLowerCase()}`
+                (x) =>
+                  x.kind === "entity" &&
+                  (x.label.toLowerCase() === `@${rawEnt.toLowerCase()}` ||
+                    x.label.toLowerCase() === `@${shownEnt.toLowerCase()}` ||
+                    String(x.meta?.entity_name || "").toLowerCase() === rawEnt.toLowerCase())
               );
               if (target) jumpToNode(target.id);
             },
@@ -2309,20 +2316,28 @@ export function createGraphHudController({
   function renderEntityInspectorSection(node, container) {
     const fids = node.meta?.fact_ids || [];
     const isCore = isBinaryCoreNode(node);
+    const nbCount = Number(node.meta?.tidal_notebook_count) || 0;
+    const explicitCount = Number(node.meta?.explicit_fact_count ?? fids.length);
+    const tidalFactCount = Number(node.meta?.tidal_fact_count) || 0;
+    const hasTidalBridge = isCore && (tidalFactCount > 0 || nbCount > 0);
     const sec = el(
       "div",
       { className: isCore ? "ni-section ni-binary-core-note" : "ni-section" },
       el("div", {
         className: "ni-label",
         text: isCore
-          ? `双生视界引力核心 · 关联 ${fids.length} 条语义事实`
+          ? `双生视界引力核心 · 关联 ${fids.length} 条语义事实${nbCount > 0 ? ` · ${nbCount} 则常青小本本` : ""}`
           : `1-Hop 实体枢纽 · 关联 ${fids.length} 条语义事实`,
       }),
       el("div", {
         className: "text-xs muted",
-        text: isCore
-          ? "星系中心的双生黑洞视界实体。默认隐藏海量星系连线以保持语义星云清澈，悬停或选中时将点亮潮汐引力弧线，并完整保留 1-Hop 图谱检索扩散。"
-          : "检索命中任一关联事实时，1-Hop 图谱会通过此实体枢纽自动扩散加权给其他同实体事实。",
+        text: hasTidalBridge
+          ? `含 ${explicitCount} 条显式实体绑定、${tidalFactCount} 条偏好/决策/协同潮汐归属${
+              nbCount > 0 ? `与 ${nbCount} 则随身小本本` : ""
+            }（星图展示层引力桥接，零改库且不稀释 1-Hop 检索精度；悬停或选中时点亮主次分层潮汐流线）。`
+          : isCore
+            ? "星系中心的双生黑洞视界实体。默认隐藏海量星系连线以保持语义星云清澈，悬停或选中时将点亮潮汐引力弧线，并完整保留 1-Hop 图谱检索扩散。"
+            : "检索命中任一关联事实时，1-Hop 图谱会通过此实体枢纽自动扩散加权给其他同实体事实。",
       })
     );
     container.appendChild(sec);
@@ -2471,13 +2486,14 @@ export function createGraphHudController({
   function collectNeighbors(nodeId) {
     const out = [];
     const seen = new Set();
+    const isCoreFocus = isBinaryCoreNode(graph.nodeById.get(nodeId));
     for (const e of graph.edges) {
       if (e.xray_only && !xrayActive) continue;
       let peerId = null;
       if (e.source === nodeId) peerId = e.target;
       else if (e.target === nodeId) peerId = e.source;
       if (!peerId || seen.has(peerId)) continue;
-      if (e.kind === "episode_thread" && !graph.isEdgeVisible(e)) continue;
+      if ((e.kind === "episode_thread" || e.kind === "core_affinity") && !graph.isEdgeVisible(e)) continue;
       const peer = graph.nodeById.get(peerId);
       if (!peer || !graph.isNodeVisible(peer)) continue;
       seen.add(peerId);
@@ -2495,8 +2511,28 @@ export function createGraphHudController({
         relation = e.source === nodeId ? "引用原话证据" : "知识蒸馏溯源";
       } else if (e.kind === "knowledge_entity") {
         relation = e.source === nodeId ? "关联知识实体" : "关联星环知识";
+      } else if (e.kind === "core_affinity") {
+        relation = e.relation || "潮汐归属";
       }
-      out.push({ node: peer, relation });
+      let rank = 2;
+      if (isCoreFocus) {
+        if (peer.kind === "notebook") {
+          rank = peer.pinned ? 0 : 1;
+        } else if (
+          (e.kind === "has_entity" && peer.category !== "turn_recap") ||
+          (e.kind === "core_affinity" && e.meta?.salience === "primary")
+        ) {
+          rank = 1;
+        } else if (e.kind === "core_affinity") {
+          rank = 2;
+        } else {
+          rank = 3;
+        }
+      }
+      out.push({ node: peer, relation, _rank: rank });
+    }
+    if (isCoreFocus && out.length > 1) {
+      out.sort((a, b) => a._rank - b._rank || (Number(b.node.heat) || 0) - (Number(a.node.heat) || 0));
     }
     return out;
   }

@@ -20,7 +20,7 @@ const NEBULA_HUES = [196, 268, 33, 158, 338, 218, 48, 294, 178, 12, 86, 312, 140
 const CORE_BOISER_PRIMARY = "boiser";
 const CORE_BOISER_ALIASES = new Set(["主人"]);
 const CORE_HAKIMI_PRIMARY = "哈基米";
-const CORE_HAKIMI_ALIASES = new Set(["hakimi", "咕咕噜·吉米尼·吉米奈", "吉米奈"]);
+const CORE_HAKIMI_ALIASES = new Set(["hakimi", "geminy", "咕咕噜·吉米尼·吉米奈", "吉米奈"]);
 
 const TOPIC_STOPWORDS = new Set([
   "boiser",
@@ -191,6 +191,251 @@ export function resolveBinaryCore(nodes) {
   if (hakimiNode) coreIds.add(hakimiNode.id);
 
   return { boiserNode, hakimiNode, coreIds };
+}
+
+/* ---------- 1b. Pure Display-Layer Binary Core Tidal Affinity Bridge ---------- */
+
+const BOISER_MENTION_RE = /(?:^|[^A-Za-z0-9_./\\@-])boiser(?![A-Za-z0-9_./\\-])/i;
+const USER_SUBJECT_RE =
+  /(?:^|[，,。；;：:\s（(])(?:应|经|针对)?用户(?:明确|主动|偏好|喜欢|不喜欢|习惯|希望|决定|认为|要求|选择|倾向|担心|提出|确认|同意|表示|坦言|自述|本机|想|不想|打算|计划|约定|反映|发现|询问|发送|看过|以[“"])/;
+const HAKIMI_AVATAR_ALIASES = new Set(["吉米奈", "咕咕噜·吉米尼·吉米奈"]);
+const HAKIMI_PERSONA_RE =
+  /吉米奈|咕咕噜|本喵|猫耳|小小姐|暖光猫|安全岛|灵魂契约|永恒契约|双形态|重力展开|人设规范|人设与平台/;
+const HAKIMI_NAME_RE = /(?:^|[^/\\])哈基米(?!记忆中枢)/;
+const ASST_COLLAB_RE =
+  /(?:^|[，,。；;：:\s（(])(?:经|由|让)?助手(?:提议|建议|核查|排查|分析|指出|提醒|回应|陪伴|约定|承诺|守护|说明|告知|协助|据此|随后|已将|已完成|完成|在|按|为|拉起|观看)|(?:与|和|及|跟|让)(?:当前)?助手/;
+
+function isLogOrRecapFact(node) {
+  const cat = String(node?.category || "").trim().toLowerCase();
+  const src = String(node?.source || "").trim().toLowerCase();
+  return cat === "turn_recap" || src === "minecraft" || src.startsWith("chat:");
+}
+
+/**
+ * Synthesize pure display-layer `core_affinity` tidal edges linking distilled
+ * personal preference/decision/persona/collaboration facts and Layer 1 notebooks
+ * to the binary black hole protagonists (`@BOISER` and `@哈基米`), without
+ * mutating `rawEdges` or touching backend storage / 1-Hop retrieval indices.
+ *
+ * Updates summary metadata (`meta`, `degree`, `subtitle`, `preview`) only on
+ * the cloned protagonist node objects passed in `nodes` when synthetic edges
+ * are added.
+ *
+ * @param {Array<object>} nodes
+ * @param {Array<object>} rawEdges
+ * @returns {Array<object>}
+ */
+export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
+  if (!Array.isArray(nodes) || nodes.length === 0) return [];
+  const { boiserNode, hakimiNode } = resolveBinaryCore(nodes);
+  if (!boiserNode && !hakimiNode) return [];
+
+  if (hakimiNode) {
+    const rawEntName =
+      hakimiNode.meta?.entity_name || cleanDisplayName(hakimiNode.label) || "哈基米";
+    hakimiNode.meta = {
+      ...(hakimiNode.meta || {}),
+      entity_name: rawEntName,
+      display_name: "Hakimi",
+    };
+    hakimiNode.label = "@Hakimi";
+  }
+
+  const nodeById = new Map();
+  const eventById = new Map();
+  for (const n of nodes) {
+    if (!n || !n.id) continue;
+    nodeById.set(n.id, n);
+    if (n.kind === "event") {
+      eventById.set(n.id, n);
+      if (n.raw_id) eventById.set(String(n.raw_id), n);
+    }
+  }
+
+  const boiserConnected = new Set();
+  const hakimiConnected = new Set();
+  const boiserExplicitFactIds = new Set(
+    Array.isArray(boiserNode?.meta?.explicit_fact_ids)
+      ? boiserNode.meta.explicit_fact_ids
+      : Array.isArray(boiserNode?.meta?.fact_ids)
+        ? boiserNode.meta.fact_ids
+        : []
+  );
+  const hakimiExplicitFactIds = new Set(
+    Array.isArray(hakimiNode?.meta?.explicit_fact_ids)
+      ? hakimiNode.meta.explicit_fact_ids
+      : Array.isArray(hakimiNode?.meta?.fact_ids)
+        ? hakimiNode.meta.fact_ids
+        : []
+  );
+
+  for (const e of Array.isArray(rawEdges) ? rawEdges : []) {
+    if (!e || e.xray_only || e.kind === "episode_thread") continue;
+    const [srcId, dstId] = resolveEdgeEndpointIds(e);
+    if (!srcId || !dstId || srcId === dstId) continue;
+
+    if (boiserNode && (srcId === boiserNode.id || dstId === boiserNode.id)) {
+      const peerId = srcId === boiserNode.id ? dstId : srcId;
+      boiserConnected.add(peerId);
+      if (e.kind === "has_entity") {
+        const peer = nodeById.get(peerId);
+        if (peer?.kind === "fact") {
+          boiserExplicitFactIds.add(String(peer.raw_id || peer.id.replace(/^fact:/, "")));
+        }
+      }
+    }
+    if (hakimiNode && (srcId === hakimiNode.id || dstId === hakimiNode.id)) {
+      const peerId = srcId === hakimiNode.id ? dstId : srcId;
+      hakimiConnected.add(peerId);
+      if (e.kind === "has_entity") {
+        const peer = nodeById.get(peerId);
+        if (peer?.kind === "fact") {
+          hakimiExplicitFactIds.add(String(peer.raw_id || peer.id.replace(/^fact:/, "")));
+        }
+      }
+    }
+  }
+
+  const isAllQqGroupEvidence = (fact) => {
+    const evIds = Array.isArray(fact?.evidence_event_ids) ? fact.evidence_event_ids : [];
+    if (evIds.length === 0) return false;
+    let found = 0;
+    for (const eid of evIds) {
+      const ev = eventById.get(String(eid)) || eventById.get(`event:${eid}`);
+      if (!ev) continue;
+      found += 1;
+      if (String(ev.source || "").trim().toLowerCase() !== "qq_group") return false;
+    }
+    return found > 0;
+  };
+
+  const synthEdges = [];
+  const boiserAddedFacts = [];
+  const hakimiAddedFacts = [];
+  let boiserAddedNotebooks = 0;
+  let hakimiAddedNotebooks = 0;
+
+  const pushCoreEdge = (sourceId, targetNode, relation, salience, weight) => {
+    const idx = synthEdges.length;
+    synthEdges.push({
+      id: `e:core:${idx}`,
+      source: sourceId,
+      target: targetNode.id,
+      kind: "core_affinity",
+      relation,
+      weight,
+      directed: false,
+      xray_only: false,
+      meta: { salience, origin: "tidal_bridge" },
+    });
+  };
+
+  for (const n of nodes) {
+    if (!n || !n.id || !isZone2(n)) continue;
+
+    if (n.kind === "fact") {
+      if (isLogOrRecapFact(n)) continue;
+      const lbl = String(n.label || "");
+      const txt = String(n.text || n.preview || "");
+      const doc = `${lbl}\n${txt}`;
+      const cat = String(n.category || "").trim().toLowerCase();
+      const entsNorm = Array.isArray(n.entities)
+        ? n.entities.map((x) => normalizeEntityToken(x)).filter(Boolean)
+        : [];
+      const factRawId = String(n.raw_id || n.id.replace(/^fact:/, ""));
+      const allQqGroup = isAllQqGroupEvidence(n);
+
+      if (boiserNode && !boiserConnected.has(n.id)) {
+        let match = null;
+        if (cat === "preference") {
+          match = { relation: "偏好归属", salience: "primary", weight: 0.72 };
+        } else if (BOISER_MENTION_RE.test(doc)) {
+          match = { relation: "核心主语", salience: "primary", weight: 0.76 };
+        } else if (!allQqGroup && cat === "decision") {
+          match = { relation: "决策归属", salience: "secondary", weight: 0.54 };
+        } else if (!allQqGroup && (lbl.startsWith("用户") || USER_SUBJECT_RE.test(doc))) {
+          match = { relation: "用户主体", salience: "secondary", weight: 0.48 };
+        }
+        if (match) {
+          boiserConnected.add(n.id);
+          boiserAddedFacts.push(factRawId);
+          pushCoreEdge(n.id, boiserNode, match.relation, match.salience, match.weight);
+        }
+      }
+
+      if (hakimiNode && !hakimiConnected.has(n.id)) {
+        let match = null;
+        if (entsNorm.some((ent) => HAKIMI_AVATAR_ALIASES.has(ent))) {
+          match = { relation: "化身归属", salience: "primary", weight: 0.78 };
+        } else if (HAKIMI_PERSONA_RE.test(doc) || HAKIMI_NAME_RE.test(doc)) {
+          match = { relation: "人设与羁绊", salience: "primary", weight: 0.74 };
+        } else if (lbl.startsWith("助手") || ASST_COLLAB_RE.test(doc)) {
+          match = { relation: "助手协同", salience: "secondary", weight: 0.48 };
+        }
+        if (match) {
+          hakimiConnected.add(n.id);
+          hakimiAddedFacts.push(factRawId);
+          pushCoreEdge(n.id, hakimiNode, match.relation, match.salience, match.weight);
+        }
+      }
+    } else if (n.kind === "notebook") {
+      if (String(n.label || "").trim() === "legacy_index_row") continue;
+      if (hakimiNode && !hakimiConnected.has(n.id)) {
+        hakimiConnected.add(n.id);
+        hakimiAddedNotebooks += 1;
+        pushCoreEdge(n.id, hakimiNode, "随身小本本", "primary", 0.8);
+      }
+      if (boiserNode && !boiserConnected.has(n.id)) {
+        boiserConnected.add(n.id);
+        boiserAddedNotebooks += 1;
+        pushCoreEdge(n.id, boiserNode, n.pinned ? "常青契约" : "手工备忘", "primary", 0.8);
+      }
+    }
+  }
+
+  const updateCoreSummary = (coreNode, explicitFactSet, addedFactIds, addedNbCount, connectedSet) => {
+    if (!coreNode || (addedFactIds.length === 0 && addedNbCount === 0)) return;
+    const explicitIds = [...explicitFactSet];
+    const mergedSet = new Set(explicitIds);
+    for (const fid of addedFactIds) mergedSet.add(fid);
+    const mergedFactIds = [...mergedSet];
+    const explicitCount = explicitIds.length;
+    const tidalFactCount = Math.max(0, mergedFactIds.length - explicitCount);
+
+    coreNode.meta = {
+      ...(coreNode.meta || {}),
+      explicit_fact_ids: explicitIds,
+      explicit_fact_count: explicitCount,
+      tidal_fact_count: tidalFactCount,
+      tidal_notebook_count: addedNbCount,
+      fact_ids: mergedFactIds,
+      fact_count: mergedFactIds.length,
+    };
+    coreNode.degree = Math.max(Number(coreNode.degree) || 0, connectedSet.size);
+    coreNode.subtitle = `双生视界核心 · 关联 ${mergedFactIds.length} 条事实${
+      addedNbCount > 0 ? ` · ${addedNbCount} 则小本本` : ""
+    }`;
+    coreNode.preview = `双生视界核心 ${coreNode.label}：显式绑定 ${explicitCount} 条事实，潮汐归属 ${tidalFactCount} 条偏好/决策/协同事实${
+      addedNbCount > 0 ? `与 ${addedNbCount} 则常青小本本` : ""
+    }。`;
+  };
+
+  updateCoreSummary(
+    boiserNode,
+    boiserExplicitFactIds,
+    boiserAddedFacts,
+    boiserAddedNotebooks,
+    boiserConnected
+  );
+  updateCoreSummary(
+    hakimiNode,
+    hakimiExplicitFactIds,
+    hakimiAddedFacts,
+    hakimiAddedNotebooks,
+    hakimiConnected
+  );
+
+  return synthEdges;
 }
 
 /* ---------- Internal Topic Extraction, Naming & Manifold Placement ---------- */
@@ -2061,8 +2306,12 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     addMapSet(allAdj, srcId, dstId);
     addMapSet(allAdj, dstId, srcId);
 
-    // Entity connections (has_entity or tag_affinity to an entity)
-    if (e.kind === "has_entity" || e.kind === "tag_affinity") {
+    // Entity connections (has_entity, tag_affinity, or primary display-layer core_affinity)
+    if (
+      e.kind === "has_entity" ||
+      e.kind === "tag_affinity" ||
+      (e.kind === "core_affinity" && e.meta?.salience === "primary")
+    ) {
       let ent = null;
       let other = null;
       if (dst.kind === "entity" && src.kind !== "entity") {

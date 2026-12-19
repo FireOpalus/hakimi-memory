@@ -14,6 +14,7 @@ import {
   applyGalaxyForces,
   seedSemanticGalaxy,
   stepBinaryCoreOrbit,
+  synthesizeBinaryCoreTidalEdges,
 } from "./galaxy_layout.js";
 import { isKnowledgeEdge, isKnowledgeNode } from "./knowledge_ring.js";
 import { TopicAtlas } from "./topic_map.js";
@@ -1998,6 +1999,7 @@ export class ConstellationGraph {
     this.bloomActive = false;
     this.bloomStartMs = 0;
     this.inflowActive = false;
+    this._inflowClockMs = 0;
     this._bloomNodeMs = BLOOM_NODE_MS;
     this._bloomTotalMs = BLOOM_TOTAL_MS;
     this._expectedNodeCount = 0;
@@ -2294,6 +2296,8 @@ export class ConstellationGraph {
 
     const prev = this._lastFrameTime || now;
     const dt = clamp((now - prev) * 0.001, 0.001, 0.08);
+    const inflowDt = clamp((now - prev) * 0.001, 0.001, 0.034);
+    this._inflowClockMs = (this._inflowClockMs || 0) + inflowDt * 1000;
     this._lastFrameTime = now;
     if (!this.reducedMotion) {
       this.clock += dt;
@@ -2314,7 +2318,7 @@ export class ConstellationGraph {
 
     const renderFrame = () => this._render(now, dt);
     const renderWithInflow = () =>
-      this.inflowActive ? this._paintWithInflow(now, renderFrame) : renderFrame();
+      this.inflowActive ? this._paintWithInflow(this._inflowClockMs, renderFrame) : renderFrame();
     if (this.flight) paintFlight(this, now, renderWithInflow);
     else renderWithInflow();
     this._scheduleNextFrame();
@@ -2385,6 +2389,7 @@ export class ConstellationGraph {
       for (const n of this.nodes) {
         if (n._inflow) {
           n._inflow = null;
+          n._inflowU = null;
           n.bloomAlpha = 1;
           n._bloomScale = 1;
         }
@@ -2403,6 +2408,7 @@ export class ConstellationGraph {
       const elapsed = now - inf.startMs - (inf.delayMs || 0);
       if (elapsed >= inf.durationMs) {
         n._inflow = null;
+        n._inflowU = null;
         n.bloomAlpha = 1;
         n._bloomScale = 1;
         continue;
@@ -2416,13 +2422,15 @@ export class ConstellationGraph {
         n.y = inf.fromY;
         n.bloomAlpha = 0;
         n._bloomScale = 0.58;
+        n._inflowU = 0;
       } else {
         const u = elapsed / inf.durationMs;
-        const ease = 1 - (1 - u) ** 3;
+        const ease = 1 - (1 - u) ** 2.35;
         n.x = inf.fromX + (origX - inf.fromX) * ease;
         n.y = inf.fromY + (origY - inf.fromY) * ease;
         n.bloomAlpha = smoothstep(0, 0.38, u);
         n._bloomScale = 0.62 + 0.38 * ease;
+        n._inflowU = u;
       }
     }
 
@@ -2434,6 +2442,7 @@ export class ConstellationGraph {
         const s = saved[i];
         s.node.x = s.x;
         s.node.y = s.y;
+        s.node._inflowU = null;
       }
     }
   }
@@ -2444,8 +2453,8 @@ export class ConstellationGraph {
     const result = new Map();
     for (const n of this.nodes) {
       if (this.atlas.focus && !this.atlas.focus.members.has(n.id)) continue;
-      const { x, y, homeX, homeY, topicHome, pinnedPos, fx, fy, renderAlpha, renderScale, labelAlpha } = n;
-      result.set(n.id, { x, y, homeX, homeY, topicHome, pinnedPos, fx, fy, renderAlpha, renderScale, labelAlpha });
+      const { x, y, homeX, homeY, topicHome, pinnedPos, fx, fy, renderAlpha, renderScale, labelAlpha, _inflow, bloomAlpha, _bloomScale } = n;
+      result.set(n.id, { x, y, homeX, homeY, topicHome, pinnedPos, fx, fy, renderAlpha, renderScale, labelAlpha, _inflow, bloomAlpha, _bloomScale });
     }
     return result;
   }
@@ -2570,6 +2579,7 @@ export class ConstellationGraph {
         _bloomScale: 1,
         _secondaryBloom: false,
         _inflow: null,
+        _inflowU: null,
       };
       this.nodes.push(node);
       this.nodeById.set(node.id, node);
@@ -2578,7 +2588,9 @@ export class ConstellationGraph {
     this.edges = [];
     this.adjacency.clear();
     this.duplicateNodes = new Set();
-    for (const re of rawEdges) {
+    const synthCoreEdges = synthesizeBinaryCoreTidalEdges(this.nodes, rawEdges);
+    const allRawEdges = synthCoreEdges.length ? [...rawEdges, ...synthCoreEdges] : rawEdges;
+    for (const re of allRawEdges) {
       const src = this.nodeById.get(re.source);
       const dst = this.nodeById.get(re.target);
       if (!src || !dst) continue;
@@ -2689,9 +2701,17 @@ export class ConstellationGraph {
       const newlyArrived = [];
       for (const n of this.nodes) {
         if (prevPos.has(n.id)) {
-          n._inflow = null;
-          n.bloomAlpha = 1;
-          n._bloomScale = 1;
+          const prev = prevPos.get(n.id);
+          if (prev?._inflow) {
+            n._inflow = { ...prev._inflow };
+            n.bloomAlpha = prev.bloomAlpha ?? 0;
+            n._bloomScale = prev._bloomScale ?? 0.62;
+            this.inflowActive = true;
+          } else {
+            n._inflow = null;
+            n.bloomAlpha = 1;
+            n._bloomScale = 1;
+          }
         } else {
           newlyArrived.push(n);
         }
@@ -2810,10 +2830,13 @@ export class ConstellationGraph {
     if (!this.visibleKinds.has(node.kind)) return false;
     if (this.onlyIssues) {
       if (node.issues && node.issues.length > 0) return true;
+      const coreIds = this.galaxyState?.core?.coreIds;
+      if (coreIds?.has(node.id)) return false;
       // Keep direct partner/canonical facts of duplicate issues visible too
       const adj = this.adjacency.get(node.id);
       if (adj) {
         for (const nid of adj) {
+          if (coreIds?.has(nid)) continue;
           const peer = this.nodeById.get(nid);
           if (peer?.issues?.length > 0) return true;
         }
@@ -2825,6 +2848,7 @@ export class ConstellationGraph {
 
   isEdgeVisible(edge) {
     if (edge.xray_only && !this.xrayMode && !this.onlyIssues) return false;
+    if (edge.kind === "core_affinity" && this.atlas?.enabled) return false;
     if (isKnowledgeEdge(edge) && (!this.showKnowledgeRing || this.atlas?.enabled)) return false;
     if (!this.isNodeVisible(edge.srcNode) || !this.isNodeVisible(edge.dstNode)) return false;
     if (edge.meta?.conversation_key && !this.visibleKinds.has("conversation")) return false;
@@ -2899,7 +2923,6 @@ export class ConstellationGraph {
     const before = this.asOfTs;
     this.asOfTs = tsOrNull === null || tsOrNull === undefined ? null : Number(tsOrNull);
     if (before !== this.asOfTs) {
-      const now = performance.now();
       const newlyBorn = [];
       let maxDist = 1;
       for (const n of this.nodes) {
@@ -2908,6 +2931,7 @@ export class ConstellationGraph {
         if (!this.getNodeTemporalState(n).visible) {
           n.appeared = null;
           n._inflow = null;
+          n._inflowU = null;
           n.bloomAlpha = 1;
           n._bloomScale = 1;
         } else if (before !== null && birth > before && !this.reducedMotion && !this.physicsPaused) {
@@ -2931,7 +2955,7 @@ export class ConstellationGraph {
           inwardSweepMs: 0,
           maxDelayMs: 75,
           durationMs: 440,
-          startMs: now,
+          startMs: null,
         });
       }
       this.traceLight = null;
@@ -3324,9 +3348,12 @@ export class ConstellationGraph {
       return;
     }
     const isKNode = isKnowledgeNode(node);
+    const coreIds = !this.atlas?.enabled ? this.galaxyState?.core?.coreIds : null;
+    const isCoreTarget = Boolean(coreIds?.has(node.id));
     let dx = isKNode ? 220 : 150;
     let dy = isKNode ? 220 : 150;
     for (const id of this.adjacency.get(nodeId) || []) {
+      if (!isCoreTarget && coreIds?.has(id)) continue;
       const peer = this.nodeById.get(id);
       if (!this.isNodeVisible(peer)) continue;
       const adx = Math.abs(peer.x - node.x);
@@ -3334,11 +3361,13 @@ export class ConstellationGraph {
       dx = Math.max(dx, isKNode ? Math.min(adx, 420) : adx);
       dy = Math.max(dy, isKNode ? Math.min(ady, 420) : ady);
     }
-    const minScale = isKNode
-      ? Math.max(Math.min(0.68, Math.min(w, h) / 1100), (this.fitScale || 0.35) * 1.45)
-      : Math.min(0.6, Math.min(w, h) / 1200);
+    const minScale = isCoreTarget
+      ? Math.max(0.18, (this.fitScale || 0.32) * 0.94)
+      : isKNode
+        ? Math.max(Math.min(0.68, Math.min(w, h) / 1100), (this.fitScale || 0.35) * 1.45)
+        : Math.min(0.6, Math.min(w, h) / 1200);
     const focusScale = clamp(Math.min((w - 80) / (2 * dx), (h - 78) / (2 * dy)), minScale, 1.25);
-    const desiredScale = targetScale ?? Math.max(this.cam.scale, focusScale);
+    const desiredScale = targetScale ?? (isCoreTarget ? focusScale : Math.max(this.cam.scale, focusScale));
     const targetScreenX = (left + this.width - right) / 2;
     const targetScreenY = (top + this.height - bottom) / 2;
     this._animateCamera(
@@ -3688,7 +3717,7 @@ export class ConstellationGraph {
 
       const activeSet = new Set(activeNodes);
       for (const e of this.edges) {
-        if (e.xray_only || e.kind === "episode_thread") continue;
+        if (e.xray_only || e.kind === "episode_thread" || e.kind === "core_affinity") continue;
         const src = e.srcNode;
         const dst = e.dstNode;
         if (!activeSet.has(src) || !activeSet.has(dst)) continue;
@@ -4966,7 +4995,7 @@ export class ConstellationGraph {
     const starplates = [];
     const members = [
       boiser ? { node: boiser, isBoiser: true, label: "BOISER" } : null,
-      hakimi ? { node: hakimi, isBoiser: false, label: "哈基米" } : null,
+      hakimi ? { node: hakimi, isBoiser: false, label: "Hakimi" } : null,
     ].filter(Boolean);
 
     for (const m of members) {
@@ -5281,35 +5310,54 @@ export class ConstellationGraph {
       grad.addColorStop(1, "rgba(190, 24, 93, 0.14)");
     }
 
+    const isStarFocused =
+      starEnd.id === this.hoveredId ||
+      starEnd.id === this.selectedId ||
+      Boolean(this.searchHits?.has(starEnd.id));
+    const isPrimary =
+      isStarFocused ||
+      e.kind === "has_entity" ||
+      starEnd.kind === "notebook" ||
+      e.meta?.salience === "primary";
+    const coreDeg = Math.max(1, Number(coreEnd.degree) || 1);
+    const seedBucket = Math.floor((e.idSeed || 0) * 97);
+
     ctx.save();
     ctx.lineCap = "round";
-    if (isDark) {
-      ctx.globalAlpha = alpha * 0.24;
+    if (isDark && (isPrimary || coreDeg <= 30)) {
+      ctx.globalAlpha = isPrimary
+        ? alpha * (isStarFocused ? 0.28 : coreDeg > 45 ? 0.14 : 0.24)
+        : alpha * 0.12;
       ctx.strokeStyle = grad;
-      ctx.lineWidth = 3.6 / scaleSqrt;
+      ctx.lineWidth = (isPrimary ? (isStarFocused ? 3.8 : 3.0) : 2.4) / scaleSqrt;
       ctx.beginPath();
       ctx.moveTo(seg.x0, seg.y0);
       ctx.quadraticCurveTo(seg.cx, seg.cy, seg.x1, seg.y1);
       ctx.stroke();
     }
 
-    ctx.globalAlpha = alpha * 0.92;
+    ctx.globalAlpha = isPrimary
+      ? alpha * (isStarFocused ? 0.95 : coreDeg > 45 ? 0.8 : 0.92)
+      : alpha * (coreDeg > 90 ? 0.34 : 0.44);
     ctx.strokeStyle = grad;
-    ctx.lineWidth = (isDark ? 1.45 : 1.3) / scaleSqrt;
+    ctx.lineWidth = (isPrimary ? (isDark ? 1.42 : 1.28) : isDark ? 0.94 : 0.86) / scaleSqrt;
     ctx.beginPath();
     ctx.moveTo(seg.x0, seg.y0);
     ctx.quadraticCurveTo(seg.cx, seg.cy, seg.x1, seg.y1);
     ctx.stroke();
 
     // Subtle flowing tidal pulse bead falling INWARD from outer star toward the black hole
-    if (isDark && !reduced && alpha > 0.35) {
+    const showBead = isPrimary
+      ? isStarFocused || coreDeg <= 36 || seedBucket % 2 === 0
+      : seedBucket % 5 === 0;
+    if (isDark && !reduced && showBead && alpha > 0.35) {
       this._hasActiveFlowOrbs = true;
       const pT = 1 - ((t * 0.36 + (e.idSeed || 0)) % 1);
       const pt = quadPoint(seg.x0, seg.y0, seg.cx, seg.cy, seg.x1, seg.y1, pT);
       ctx.fillStyle = isBoiserCore ? "#fef3c7" : "#fae8ff";
-      ctx.globalAlpha = alpha * (1 - Math.abs(pT - 0.45) * 1.4) * 0.75;
+      ctx.globalAlpha = alpha * (1 - Math.abs(pT - 0.45) * 1.4) * (isPrimary ? 0.75 : 0.52);
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 1.55 / scaleSqrt, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y, (isPrimary ? 1.55 : 1.2) / scaleSqrt, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
@@ -5681,28 +5729,14 @@ export class ConstellationGraph {
             }
           }
         }
-        if (!chosen) {
-          if (!item.isHov) continue;
-          const cx = clamp(topSc.x, bounds.left + boxW * 0.5 + 6, bounds.right - boxW * 0.5 - 6);
-          const by = clamp(topSc.y - boxH - 4, bounds.top + 4, bounds.bottom - boxH - 4);
-          chosen = { cx, bx: cx - boxW * 0.5, by, cy: by + boxH * 0.5 };
-        }
+        if (!chosen) continue;
         const { cx, bx, by, cy } = chosen;
         placedHeaders.push({ x: bx, y: by, w: boxW, h: boxH });
 
         const hue = item.hue;
-        const alpha = item.isHov ? Math.max(headerAlpha, 0.96) : headerAlpha;
+        const alpha = headerAlpha;
         ctx.save();
         ctx.globalAlpha = alpha;
-
-        if (item.isHov) {
-          drawRoundedRect(ctx, bx - 4, by - 3, boxW + 8, boxH + 6, 9);
-          ctx.fillStyle = isDark ? "rgba(8, 15, 30, 0.78)" : "rgba(250, 245, 232, 0.90)";
-          ctx.fill();
-          ctx.strokeStyle = isDark ? `hsla(${hue}, 78%, 72%, 0.52)` : `hsla(${hue}, 52%, 34%, 0.45)`;
-          ctx.lineWidth = 1;
-          ctx.stroke();
-        }
 
         const titleY = subTxt ? by + 11 : cy;
         const dotX = cx - titleW * 0.5 - 6;
@@ -5719,13 +5753,7 @@ export class ConstellationGraph {
         ctx.lineWidth = 3.2;
         ctx.strokeStyle = pal.labelHalo;
         ctx.strokeText(titleTxt, cx + 4, titleY);
-        ctx.fillStyle = isDark
-          ? item.isHov
-            ? `hsl(${hue}, 86%, 88%)`
-            : `hsla(${hue}, 70%, 84%, 0.92)`
-          : item.isHov
-            ? `hsl(${hue}, 60%, 24%)`
-            : `hsla(${hue}, 46%, 28%, 0.90)`;
+        ctx.fillStyle = isDark ? `hsla(${hue}, 70%, 84%, 0.92)` : `hsla(${hue}, 46%, 28%, 0.90)`;
         ctx.fillText(titleTxt, cx + 4, titleY);
 
         if (subTxt) {
@@ -5738,7 +5766,6 @@ export class ConstellationGraph {
         }
         ctx.restore();
 
-        this.nebulaHitTargets.push({ x: bx - 4, y: by - 3, w: boxW + 8, h: boxH + 6, nebula: neb });
         if (alpha > 0.35 && placedLabelRects) {
           placedLabelRects.push({ x: bx, y: by, w: boxW, h: boxH });
         }
@@ -6037,6 +6064,16 @@ export class ConstellationGraph {
           !isFocusEdge && !isSearchPath && !isDup) continue;
 
       const isConvFocused = isFocusEdge || isSearchPath || isHoveredEdge;
+
+      if (isGalaxy) {
+        const activeSearchEdge =
+          isSearchPath ||
+          (hasSearch && this.searchHits.has(e.source) && this.searchHits.has(e.target));
+        const activeXrayDup = isDup && (this.xrayMode || this.onlyIssues);
+        if (!isFocusEdge && !isHoveredEdge && !activeSearchEdge && !activeXrayDup) {
+          continue;
+        }
+      }
 
       // LOD: hide unfocused dense edges & macro conversation cobweb when zoomed out
       if (isGalaxy) {
@@ -6520,11 +6557,14 @@ export class ConstellationGraph {
         if (temporal.supersededGhost) {
           this._drawGhostNode(ctx, n, Math.max(vr, 4.8), pal, isDark);
         } else if (useMoonDust) {
-          const dustR = Math.max(1.05, vr * 0.45);
+          const inflowBoost =
+            n._inflowU !== null && n._inflowU !== undefined ? 1 - n._inflowU : 0;
+          const dustR = Math.max(1.05, vr * 0.45) * (1 + 0.35 * inflowBoost);
           const dustBaseA =
-            n.kind === "conversation"
+            (n.kind === "conversation"
               ? (isDark ? 0.24 : 0.26)
-              : (isDark ? 0.16 : 0.18);
+              : (isDark ? 0.16 : 0.18)) +
+            0.24 * inflowBoost;
           const dustAlpha = alpha * dustBaseA;
 
           // Far-View Star-Dust Sparse Wink: ~13.5% deterministic slow variable dust stars
