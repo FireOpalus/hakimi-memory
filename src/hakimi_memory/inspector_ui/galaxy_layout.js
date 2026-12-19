@@ -2479,6 +2479,10 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     const usedIndices = new Set();
     let nextSynthIndex = activeTopicIndices.reduce((mx, v) => Math.max(mx, v), -1) + 1;
     const topicKeyToLocal = new Map();
+    // A topic can split into several nebulae. The primary keeps the matched
+    // atlas colour, while the extra regions use distinct unused swatches.
+    const hues = usingBackendTopics ? options.topicHues : null;
+    const extras = [48, 86, 316, 156];
     finalBuckets.forEach((b, slot) => {
       let idx = b.origIndex;
       if (usedIndices.has(idx)) {
@@ -2495,7 +2499,8 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         _topicCoord: b.coord,
         name: "",
         terms: [],
-        hue: NEBULA_HUES[slot % NEBULA_HUES.length],
+        hue: (idx === b.origIndex ? hues?.get(idx) : hues && extras.shift())
+          ?? NEBULA_HUES[slot % NEBULA_HUES.length],
         x: 0,
         y: 0,
         rx: 180,

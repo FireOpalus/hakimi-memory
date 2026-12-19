@@ -104,7 +104,7 @@ export function indexTopics(data, nodes, previous = null) {
   if (data?.version !== 1 || !Number.isInteger(data.group_count) ||
       data.group_count < 1 || data.group_count > 128 || !data.by_node) return null;
   const group = (key, hue) => ({ key, hue, primary: [], members: new Set(), facts: [] });
-  const main = Array.from({ length: data.group_count }, () => group(null));
+  const main = Array.from({ length: data.group_count }, (_, sourceIndex) => ({ ...group(null), sourceIndex }));
   const other = group(OTHER, 210);
   const sessions = group(SESSIONS, 255);
   const byNode = new Map();

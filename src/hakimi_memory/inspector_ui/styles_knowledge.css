@@ -20,12 +20,12 @@
   --kv-teal-soft: rgba(45, 212, 191, 0.14);
   --kv-teal-border: rgba(45, 212, 191, 0.36);
 
-  --kv-card-bg: rgba(18, 22, 33, 0.78);
-  --kv-card-hover: rgba(28, 35, 54, 0.92);
-  --kv-card-selected: rgba(99, 102, 241, 0.14);
-  --kv-card-selected-border: rgba(129, 140, 248, 0.56);
+  --kv-card-bg: rgba(16, 28, 48, 0.78);
+  --kv-card-hover: rgba(22, 37, 59, 0.92);
+  --kv-card-selected: var(--accent-soft);
+  --kv-card-selected-border: var(--accent-border);
 
-  --kv-formula-bg: rgba(11, 15, 28, 0.88);
+  --kv-formula-bg: rgba(9, 21, 39, 0.88);
   --kv-formula-border: rgba(245, 185, 66, 0.34);
   --kv-formula-head: rgba(245, 185, 66, 0.08);
 
@@ -55,8 +55,8 @@
 
   --kv-card-bg: rgba(255, 255, 255, 0.92);
   --kv-card-hover: rgba(241, 245, 255, 0.98);
-  --kv-card-selected: rgba(79, 70, 229, 0.08);
-  --kv-card-selected-border: rgba(79, 70, 229, 0.45);
+  --kv-card-selected: var(--accent-soft);
+  --kv-card-selected-border: var(--accent-border);
 
   --kv-formula-bg: #faf8f2;
   --kv-formula-border: rgba(180, 93, 20, 0.28);
@@ -1395,6 +1395,18 @@
   }
   .kv-archive-toggle {
     margin-left: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  #toggle-knowledge-ring {
+    padding: 0 6px;
+    margin-left: 2px;
+    gap: 4px;
+  }
+  #toggle-knowledge-ring .kv-ring-count,
+  #toggle-knowledge-ring .ring-count {
+    display: none;
   }
 }
 

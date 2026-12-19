@@ -16,6 +16,7 @@ import {
   partitionKnowledgeGraph,
   sanitizePreviewDataUrl,
 } from "../src/hakimi_memory/inspector_ui/knowledge_ring.js";
+import { placeLabels } from "../src/hakimi_memory/inspector_ui/nebula_labels.js";
 import { parseHash, serializeRoute } from "../src/hakimi_memory/inspector_ui/router.js";
 import { TopicAtlas } from "../src/hakimi_memory/inspector_ui/topic_map.js";
 
@@ -519,6 +520,10 @@ test("sanitizePreviewDataUrl and static CSP security audit enforce ZERO unsafe H
     "graph_hud.js",
     "router.js",
     "app.js",
+    "nebula_labels.js",
+    "sky_motion.js",
+    "activity_window.js",
+    "explorer_controls.js",
   ]) {
     const src = fs.readFileSync(path.join(UI_DIR, file), "utf8");
     assert.equal(forbiddenDomSinks.test(src), false, `Unsafe HTML/eval sink found in ${file}`);
@@ -526,4 +531,41 @@ test("sanitizePreviewDataUrl and static CSP security audit enforce ZERO unsafe H
 
   const indexHtml = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
   assert.equal(/\bon[a-z]+\s*=/i.test(indexHtml), false, "Inline on*= event attribute found in index.html");
+});
+
+test("merged Observatory outer nebula labels clear the Zone K astrolabe ring on desktop viewports", () => {
+  const { nodes, edges, topicMap } = makeInnerFixture();
+  const { knowledgeNodes, knowledgeEdges } = makeKnowledgeFixture();
+  const galaxyWithK = seedSemanticGalaxy([...nodes, ...knowledgeNodes], [...edges, ...knowledgeEdges], topicMap);
+  const ringOuterR = galaxyWithK.knowledgeRing.outerR;
+  assert(ringOuterR > galaxyWithK.chartRadius);
+
+  const bounds = { left: 16, top: 70, right: 1424, bottom: 820 };
+  const center = { x: (bounds.left + bounds.right) / 2, y: (bounds.top + bounds.bottom) / 2 };
+  const availH = bounds.bottom - bounds.top - 48;
+  const scale = Math.min(availH / (2 * (ringOuterR + 64)), 1.45);
+  const ringScreenR = ringOuterR * scale;
+
+  const items = galaxyWithK.nebulae.map((neb, slot) => ({
+    slot,
+    neb,
+    name: neb.name || `星云 ${slot + 1}`,
+    count: 20 - slot,
+    x: center.x + neb.x * scale,
+    y: center.y + neb.y * scale,
+  }));
+  const measure = (text, font = 16) =>
+    [...text].reduce((w, ch) => w + (ch.charCodeAt(0) < 128 ? 0.6 : 1) * font, 0);
+
+  const placed = placeLabels(items, bounds, center, ringScreenR, measure);
+  assert.equal(placed.length, items.length);
+  for (const p of placed) {
+    const dy = Math.abs(p.pinY - center.y);
+    const ringChordHalfWidth =
+      dy < ringScreenR ? Math.sqrt(Math.max(0, ringScreenR * ringScreenR - dy * dy)) : 0;
+    assert(
+      Math.abs(p.pinX - center.x) > ringChordHalfWidth,
+      `expected outer label "${p.name}" pinX (${p.pinX.toFixed(1)}) outside Zone K ring chord (${ringChordHalfWidth.toFixed(1)})`
+    );
+  }
 });
