@@ -4125,14 +4125,9 @@ class MemoryDiagnostics:
 
         # 6. Zone 1 Isolated Sessions (outer-orbit isolated nodes)
         if tier == "core":
-            if (
-                self.sessions.sessions_dir.exists()
-                and not self.sessions.sessions_dir.is_symlink()
-            ):
+            if self.sessions.sessions_dir.exists() and not self.sessions.sessions_dir.is_symlink():
                 pending_sessions = sum(
-                    1
-                    for p in self.sessions.sessions_dir.glob("*.sqlite3")
-                    if not p.is_symlink()
+                    1 for p in self.sessions.sessions_dir.glob("*.sqlite3") if not p.is_symlink()
                 )
             if max_sessions is not None:
                 pending_sessions = min(pending_sessions, max_sessions)

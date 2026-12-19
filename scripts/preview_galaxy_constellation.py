@@ -181,9 +181,7 @@ def _proxy_auth_cache_key(headers: Mapping[str, str]) -> str | None:
 
 def _canonical_constellation_query(request: Request) -> str:
     filtered = [
-        (k, v)
-        for k, v in request.query_params.multi_items()
-        if k not in _PROXY_ONLY_QUERY_PARAMS
+        (k, v) for k, v in request.query_params.multi_items() if k not in _PROXY_ONLY_QUERY_PARAMS
     ]
     filtered.sort()
     return urlencode(filtered)
