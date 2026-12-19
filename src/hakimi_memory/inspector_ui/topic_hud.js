@@ -93,6 +93,7 @@ export function createTopicHud(graph, choose) {
     topics.setAttribute("aria-pressed", String(atlas.enabled || busy));
     topics.setAttribute("aria-busy", String(busy));
     tools.hidden = !atlas.enabled || busy;
+    $("label-tools").hidden = atlas.enabled || busy;
     labels.hidden = !atlas.overview || busy;
     back.hidden = !atlas.focus;
     if (busy) showInfo("正在按已有向量整理话题…");

@@ -9,7 +9,6 @@ import { AmbientStarfield, ConstellationGraph } from "./constellation.js";
 import { createGraphHudController } from "./graph_hud.js";
 import { createRouter } from "./router.js";
 import {
-  EPISODES,
   ApiClient,
   createFocusTrap,
   formatUptime,
@@ -31,26 +30,11 @@ import {
 } from "./views_explorer.js";
 
 const OVERLAY_META = {
-  overview: {
-    title: "三区全景总览",
-    subtitle: "Zone 2/1/0 存储指标、多端活跃度、向量覆盖率与安全运维",
-  },
-  debugger: {
-    title: "混合检索实验室",
-    subtitle: "4-Way RRF + 1-Hop 实体图谱 + 双时态回溯与通道消融拆解",
-  },
-  checkup: {
-    title: "8 维记忆健康体检",
-    subtitle: "双时态冲突裁决、重复事实、碎片、证据链、图谱卫生、向量与加密隔离审计",
-  },
-  explorer: {
-    title: "三区结构化记忆列表",
-    subtitle: `Layer 0/1/2 原话/事实/${EPISODES ? "情景/" : ""}小本本/笔记 · Workspaces · 演化时间线 · 候选审阅 · Zone 1/0`,
-  },
-  benchmark: {
-    title: "离线召回基准评测",
-    subtitle: "4 模式消融对比与逐用例 Recall@K / MRR / NDCG@5 诊断",
-  },
+  overview: { title: "记忆总览", subtitle: "近期变化与分区存储" },
+  debugger: { title: "检索实验室", subtitle: "比较召回通道和证据" },
+  checkup: { title: "记忆体检", subtitle: "诊断与修复建议" },
+  explorer: { title: "记忆列表", subtitle: "浏览原话、事实和笔记" },
+  benchmark: { title: "召回评测", subtitle: "离线对照与用例分析" },
 };
 
 const bootScreen = document.getElementById("boot-screen");
@@ -145,7 +129,11 @@ const evidenceDrawer = createEvidenceDrawer({
 });
 
 const overviewCtrl = createOverviewController({
-  api,
+  api, graph,
+  onJumpToFact: id => {
+    closeOverlay();
+    graphHud.focusFactById(id);
+  },
   onMetadataUpdate: (data) => {
     if (data.version && badgeVersion) badgeVersion.textContent = `v${data.version}`;
     const port = data.ports?.inspector_port;
@@ -215,6 +203,7 @@ const graphHud = createGraphHudController({
   api,
   graph,
   onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
+  onGraphReady: () => overviewCtrl.updateActivity(),
   onOpenSupersede: (dupId, canonId) => checkupCtrl.openSupersedeDryRun(dupId, canonId),
   onOpenOverlay: (name, subtab = null) => openOverlay(name, { subtab }),
   onHealthUpdate: (report) => updateHealthIndicator(report.status, report.health_score),
@@ -434,6 +423,8 @@ function showLoginGate(errorMessage = "") {
     evidenceDrawer.close();
     closeOverlay({ updateHistory: false });
     graphHud.reset();
+    updateHealthIndicator("pending");
+    if (xrayScoreText) xrayScoreText.textContent = "--分";
   });
   activeEvidenceId = null;
   activeExplorerFactId = null;
@@ -482,6 +473,10 @@ function openOverlay(
   closeMoreMenu();
   closeMobileLeftRail();
   graphHud.hideTooltip();
+  if (activeOverlay !== name) {
+    studioOverlay.querySelector(".filter-sheet[open]")?.close();
+    studioOverlay.querySelector(".overlay-body").scrollTop = 0;
+  }
   activeOverlay = name;
   studioOverlay.hidden = false;
   setGraphSuspended(true);
@@ -502,6 +497,7 @@ function openOverlay(
     panel.classList.toggle("active", panel.id === `view-${name}`);
   }
 
+  if (name === "overview") overviewCtrl.updateActivity();
   overlayFocusTrap?.activate();
 
   withRouteSyncSuppressed(() => {
@@ -548,6 +544,7 @@ function openOverlay(
 function closeOverlay({ updateHistory = true } = {}) {
   const wasOpen = Boolean(activeOverlay);
   activeOverlay = null;
+  studioOverlay?.querySelector(".filter-sheet[open]")?.close();
   if (studioOverlay) studioOverlay.hidden = true;
   for (const btn of overlayTriggers) btn.classList.remove("active");
   for (const btn of overlayTabBtns) {
@@ -726,6 +723,7 @@ function isGraphShortcutContext() {
 }
 
 document.addEventListener("keydown", (ev) => {
+  if (document.querySelector(".filter-sheet[open]")) return;
   // Cmd+K / Ctrl+K focuses Spotlight search on the starfield
   if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
     if (appShell && !appShell.hidden) {
@@ -801,7 +799,7 @@ async function boot() {
       if (hudUptime && h?.uptime_seconds !== undefined) {
         hudUptime.textContent = `UP ${formatUptime(h.uptime_seconds)}`;
       }
-      updateHealthIndicator(h?.status || "ok");
+      // Service reachability is independent of the memory checkup score.
     })
     .catch(() => {
       updateHealthIndicator("error");

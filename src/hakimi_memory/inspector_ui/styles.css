@@ -59,11 +59,11 @@
 [data-theme="dark"] {
   color-scheme: dark;
   --bg-app: #090b10;
-  --bg-surface: #121621;
-  --bg-surface-2: #181d2c;
-  --bg-surface-3: #202639;
-  --bg-input: #0b0e15;
-  --bg-code: #0b0e15;
+  --bg-surface: #101c30;
+  --bg-surface-2: #16253b;
+  --bg-surface-3: #20324e;
+  --bg-input: #091527;
+  --bg-code: #091527;
   --bg-overlay: rgba(5, 7, 12, 0.72);
 
   --glass-bg: rgba(11, 16, 30, 0.72);
@@ -82,13 +82,13 @@
   --text-muted: #8293b0;
   --text-inverse: #090b10;
 
-  --accent: #6366f1;
-  --accent-hover: #818cf8;
-  --accent-soft: rgba(99, 102, 241, 0.16);
-  --accent-border: rgba(129, 140, 248, 0.38);
-  --on-accent: #ffffff;
-  --btn-primary-bg: #4f46e5;
-  --btn-primary-hover: #5b57ef;
+  --accent: #90c8ff;
+  --accent-hover: #b0dbff;
+  --accent-soft: rgba(125, 189, 252, 0.12);
+  --accent-border: rgba(146, 199, 252, 0.34);
+  --on-accent: #07162b;
+  --btn-primary-bg: #a1cdff;
+  --btn-primary-hover: #b6d9ff;
   --btn-danger-hover-bg: #e11d48;
 
   --violet: #a78bfa;
@@ -185,13 +185,13 @@
   --text-muted: #55657d;
   --text-inverse: #ffffff;
 
-  --accent: #4f46e5;
-  --accent-hover: #4338ca;
-  --accent-soft: rgba(79, 70, 229, 0.1);
-  --accent-border: rgba(79, 70, 229, 0.3);
+  --accent: #205e98;
+  --accent-hover: #103f72;
+  --accent-soft: rgba(29, 100, 180, 0.09);
+  --accent-border: rgba(45, 109, 187, 0.30);
   --on-accent: #ffffff;
-  --btn-primary-bg: #4f46e5;
-  --btn-primary-hover: #4338ca;
+  --btn-primary-bg: #225e99;
+  --btn-primary-hover: #174878;
   --btn-danger-hover-bg: #e11d48;
 
   --violet: #7c3aed;
@@ -2063,6 +2063,19 @@ code, pre, .mono {
   animation: fadeIn 0.15s ease-out;
 }
 
+@media (min-width: 761px) {
+  .spotlight-tray {
+    position: fixed;
+    top: calc(var(--hud-top-h) + 10px);
+    left: 14px;
+    right: auto;
+    width: clamp(310px, 29vw, 390px);
+  }
+  .spotlight-tray .spotlight-tray-body {
+    max-height: calc(100dvh - var(--hud-top-h) - 148px);
+  }
+  #app-shell:has(#spotlight-tray:not([hidden])) .hud-left-rail { display: none; }
+}
 .spotlight-tray-head {
   display: flex;
   align-items: center;
@@ -2518,10 +2531,18 @@ code, pre, .mono {
   height: 24px;
   border-bottom: 1px solid currentColor;
   color: var(--text-secondary);
-  opacity: 0.56;
+  opacity: .75;
   pointer-events: none;
 }
 
+#timeline-play { flex: none; width: 30px; height: 31px; }
+#timeline-play.active { color: var(--kind-conversation); }
+#timeline-play:disabled { opacity: .45; cursor: default; }
+.timeline-all { color: var(--text-muted); opacity: .54; }
+#timeline-elapsed { color: var(--kind-conversation); opacity: .88; }
+#timeline-live-btn.active ~ .timeline-track-wrap #timeline-elapsed { opacity: .21; }
+.timeline-info { min-width: 0; }
+.timeline-count { overflow: hidden; max-width: 100%; text-overflow: ellipsis; }
 .timeline-slider {
   appearance: none;
   position: absolute;
@@ -3084,8 +3105,9 @@ code, pre, .mono {
     flex-wrap: wrap;
   }
   .spotlight-tray-body {
-    max-height: 45vh;
+    max-height: min(27dvh, 250px);
   }
+  #app-shell:has(#spotlight-tray:not([hidden])) .map-layout { visibility: hidden; }
   .hud-xray-banner {
     left: 10px;
     right: 10px;
@@ -4149,10 +4171,44 @@ code, pre, .mono {
   margin-left: 9px;
   padding-block: 5px;
 }
-.ct-reader li:has(.ct-date)::before { top: 10px; }
 .ct-reader li:has(+ .ct-break) { border-color: transparent; }
 .ct-reader li.ct-break .ct-date { color: var(--text-secondary); }
-.ct-reader .et-turn { scroll-margin-block: 70px; }
+.ct-reader .et-turn { scroll-margin-block: 66px; padding: 10px; }
+.ct-reader .et-meta .ct-step { color: var(--text-muted); }
+.ct-reader .et-turn[aria-expanded="false"] .ct-step { display: none; }
+.ct-reader .et-timeline li::before {
+  width: 7px;
+  height: 7px;
+  top: 16px;
+  background: var(--bg-surface);
+  border: 1.5px solid var(--text-muted);
+}
+.ct-reader .et-timeline li:has([aria-current="step"])::before {
+  background: var(--kind-conversation);
+  box-shadow: 0 0 9px color-mix(in srgb, var(--kind-conversation) 60%, transparent);
+  border-color: var(--kind-conversation);
+}
+.ct-reader .et-timeline li:has([aria-current="step"]):not(.ct-break) {
+  border-left-color: var(--kind-conversation);
+}
+.ct-reader .et-turn[aria-current="step"] {
+  border-radius: 11px 11px 0 0;
+  background: color-mix(in srgb, var(--kind-conversation) 10%, transparent);
+}
+.ct-reader .et-raw {
+  padding: 11px 12px;
+  background: color-mix(in srgb, var(--kind-conversation) 4%, transparent);
+  border-radius: 0 0 11px 11px;
+}
+.ct-reader .et-preview { margin-top: 6px; font-size: 15px; line-height: 1.6; }
+.ct-reader .et-timeline { margin-top: 3px; }
+.ct-reader .ct-picker { width: 100%; font-size: 13px; min-height: 34px; }
+.ct-reader li:has(.ct-date)::before { top: 11px; }
+.et-raw .et-user .et-verbatim { font-size: 16px; line-height: 1.65; font-weight: 550; }
+.et-raw .et-assistant { border-top: 1px solid var(--border-subtle); padding-top: 7px; margin-top: 10px; }
+.et-raw .et-assistant strong { color: var(--atlas-accent); }
+.et-raw .et-assistant .et-verbatim { font-size: 14px; line-height: 1.8; color: var(--text-secondary); }
+.et-raw .et-link { margin-top: 6px; }
 .ct-reader .et-meta { flex-wrap: wrap; row-gap: 4px; }
 .ct-replies {
   font-size: 11px;
@@ -4342,13 +4398,13 @@ code, pre, .mono {
   margin-bottom: 5px;
 }
 @media (max-width: 760px) {
-  .node-inspector:has(.et-reader-head) {
+  .node-inspector:has(.et-reader-head,.ct-reader) {
     bottom: 62px;
     height: min(55dvh, calc(100dvh - var(--hud-top-h) - 135px));
     max-height: none;
   }
-  .node-inspector:has(.et-reader-head) .ni-header { padding-block: 9px 8px; }
-  .node-inspector:has(.et-reader-head) .ni-title {
+  .node-inspector:has(.et-reader-head,.ct-reader) .ni-header { padding-block: 9px 8px; }
+  .node-inspector:has(.et-reader-head,.ct-reader) .ni-title {
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
@@ -4357,10 +4413,39 @@ code, pre, .mono {
   .et-meta { gap: 7px; }
 }
 @media (max-height: 640px) and (max-width: 760px) {
-  .node-inspector:has(.et-reader-head) { height: calc(100dvh - var(--hud-top-h) - 90px); }
+  .node-inspector:has(.et-reader-head,.ct-reader) { height: calc(100dvh - var(--hud-top-h) - 90px); }
   .node-inspector:has(.ct-reader) { height: min(56dvh, calc(100dvh - var(--hud-top-h) - 166px)); }
-  .node-inspector:has(.ct-reader) #node-inspector-badges .badge:nth-child(2) { display: none; }
+  .ct-reader .ct-picker { font-size: 16px; min-height: 44px; }
+  .ct-reader .et-head { flex-wrap: wrap; }
   .et-reader-head:not(.ct-reader-head) { position: relative; top: auto; }
+}
+
+/* A short landscape viewport has room beside the chart, but not for
+   stacked search, map and camera toolbars above and below it. */
+@media (min-width: 500px) and (max-width: 760px) and (max-height: 520px) {
+  .hud-topbar { flex-wrap: nowrap; top: 6px; }
+  .hud-brand-meta, .dialogue-toggle span { display: none; }
+  .hud-brand-island { padding: 0; }
+  .hud-spotlight-wrap { order: 0; flex: 1; width: auto; }
+  .hud-camera-dock { gap: 1px; bottom: 7px; }
+  .hud-camera-dock .hud-icon-btn { width: 29px; }
+  .hud-timeline { bottom: 7px; right: 239px; padding: 4px 8px; gap: 5px; }
+  .hud-left-rail.mobile-open { bottom: 58px; max-height: calc(100dvh - var(--hud-top-h) - 70px); }
+  .node-inspector, .node-inspector:has(.et-reader-head,.ct-reader), .node-inspector:has(.ct-reader) {
+    top: calc(var(--hud-top-h) + 8px);
+    bottom: 60px;
+    height: auto;
+    max-height: none;
+    width: min(54vw, 360px);
+    left: auto;
+  }
+  #app-shell:has(.node-inspector:not([hidden])) .map-layout { visibility: hidden; }
+  .spotlight-tray-body { max-height: 34dvh; }
+}
+@media (min-width: 500px) and (max-width: 600px) and (max-height: 520px) {
+  .hud-timeline { right: 237px; }
+  .timeline-info .timeline-count { display: none; }
+  .timeline-info { max-width: 38%; }
 }
 
 /* Keep the old controls out of the tab order even with legacy saved preferences. */
@@ -4393,6 +4478,7 @@ html[data-episodes="off"] :is(#episode-mode, [for="scale-max-episodes"], [data-l
   box-shadow: 0 6px 18px rgba(32, 24, 12, 0.08), inset 0 1px 0 var(--atlas-inner-highlight);
 }
 .map-layout button,
+#nebula-more,
 #topic-picker {
   cursor: pointer;
   display: inline-flex;
@@ -4409,6 +4495,7 @@ html[data-episodes="off"] :is(#episode-mode, [for="scale-max-episodes"], [data-l
   gap: 6px;
 }
 .map-layout button:hover,
+#nebula-more:hover,
 #topic-picker:hover { color: var(--text-primary); background: var(--glass-bg-hover); }
 .map-layout button[aria-pressed="true"] {
   color: var(--text-primary);
@@ -4416,7 +4503,9 @@ html[data-episodes="off"] :is(#episode-mode, [for="scale-max-episodes"], [data-l
   box-shadow: inset 0 0 0 1px var(--atlas-edge);
 }
 .map-layout button[aria-busy="true"] { cursor: progress; }
-#topic-tools { display: flex; align-items: center; gap: 2px; }
+#label-tools, #topic-tools { display: flex; align-items: center; gap: 2px; }
+#label-tools button { min-width: 44px; }
+#label-tools::before,
 #topic-tools::before {
   content: "";
   height: 17px;
@@ -4425,7 +4514,8 @@ html[data-episodes="off"] :is(#episode-mode, [for="scale-max-episodes"], [data-l
 }
 #topic-back { width: 27px; padding: 0; }
 #topic-picker { padding: 0 6px; max-width: 190px; color: var(--atlas-accent); }
-#topic-picker option { color: var(--text-primary); background: var(--bg-surface); }
+#nebula-more { width: 46px; padding: 0 3px; color: var(--atlas-accent); font-variant-numeric: tabular-nums; }
+#nebula-more option, #topic-picker option { color: var(--text-primary); background: var(--bg-surface); }
 #topic-info {
   z-index: calc(var(--z-hud) - 2);
   position: fixed;
@@ -4438,12 +4528,65 @@ html[data-episodes="off"] :is(#episode-mode, [for="scale-max-episodes"], [data-l
   max-width: min(94vw, 530px);
   text-shadow: 0 1px 4px var(--bg-app), 0 0 8px var(--bg-app);
 }
+#nebula-labels,
 #topic-labels {
   position: fixed;
   z-index: calc(var(--z-canvas) + 1);
   inset: 0;
   pointer-events: none;
   overflow: hidden;
+}
+/* The labels have real focus and tap targets. Their guides are part of the
+   same camera frame, drawn on the canvas below these controls. */
+.nebula-caption {
+  --tint: hsl(var(--topic-hue) 70% 81%);
+  display: flex;
+  flex-direction: column;
+  position: absolute;
+  inset: 0 auto auto 0;
+  height: 44px;
+  padding: 2px 6px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 9px;
+  color: var(--tint);
+  background: transparent;
+  font: 600 16px/20px var(--font-sans);
+  text-shadow: 0 0 6px var(--bg-app), 0 1px 2px var(--bg-app);
+  cursor: pointer;
+  white-space: nowrap;
+  pointer-events: auto;
+  touch-action: manipulation;
+  transition: opacity .17s, background-color .17s;
+}
+[data-theme="light"] .nebula-caption { --tint: hsl(var(--topic-hue) 54% 29%); }
+.nebula-caption small {
+  font: 400 13px/20px var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+.nebula-caption.compact small { display: none; }
+.nebula-caption[data-side="left"] { align-items: flex-end; padding-right: 20px; }
+.nebula-caption[data-side="right"] { align-items: flex-start; padding-left: 20px; }
+.nebula-caption::before {
+  content: "";
+  position: absolute;
+  border-radius: 50%;
+  width: 6px;
+  height: 6px;
+  top: 9px;
+  background: var(--tint);
+  box-shadow: 0 0 9px color-mix(in srgb, var(--tint) 52%, transparent);
+}
+.nebula-caption.compact::before { top: 19px; }
+.nebula-caption[data-side="left"]::before { right: 4px; }
+.nebula-caption[data-side="right"]::before { left: 4px; }
+.nebula-caption[data-side="top"]::before { top: 35px; }
+.nebula-caption[data-side="bottom"]::before { top: 3px; }
+#nebula-labels.previewing .nebula-caption:not(:focus-visible,:hover) { opacity: .45; }
+.nebula-caption:is(:focus-visible,:hover) {
+  background-color: color-mix(in srgb, var(--tint) 9%, transparent);
 }
 .topic-caption {
   --topic-color: hsl(var(--topic-hue) 74% 80%);
@@ -4609,7 +4752,7 @@ html[data-episodes="off"] :is(#episode-mode, [for="scale-max-episodes"], [data-l
 
 .timeline-chains-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
   gap: var(--space-2_5);
 }
 
