@@ -32,6 +32,18 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
+from .api.routes_knowledge import (
+    decode_upload_b64,
+    run_knowledge_distill,
+    run_knowledge_search,
+)
+from .api.schemas import (
+    KnowledgeDistillRequest,
+    KnowledgeIngestTextRequest,
+    KnowledgeSearchRequest,
+    KnowledgeUpdateRequest,
+    KnowledgeUploadRequest,
+)
 from .app import MemoryService
 from .auth import ApiError, new_request_id
 from .config import Settings
@@ -360,17 +372,18 @@ def create_inspector_app(
         is_api = request.url.path.startswith("/api/")
 
         content_length = request.headers.get("content-length")
+        max_bytes = cfg.memory_max_body_bytes
+        if request.url.path == "/api/knowledge/upload":
+            max_bytes = max(max_bytes, int(cfg.knowledge_max_upload_bytes * 1.4) + 131072)
         if content_length:
             try:
-                if int(content_length) > cfg.memory_max_body_bytes:
+                if int(content_length) > max_bytes:
                     resp = JSONResponse(
                         status_code=413,
                         content={
                             "error": {
                                 "code": "payload_too_large",
-                                "message": (
-                                    f"Request body exceeds {cfg.memory_max_body_bytes} bytes."
-                                ),
+                                "message": f"Request body exceeds {max_bytes} bytes.",
                                 "request_id": req_id,
                             }
                         },
@@ -379,13 +392,13 @@ def create_inspector_app(
             except ValueError:
                 pass
         body = await request.body()
-        if len(body) > cfg.memory_max_body_bytes:
+        if len(body) > max_bytes:
             resp = JSONResponse(
                 status_code=413,
                 content={
                     "error": {
                         "code": "payload_too_large",
-                        "message": f"Request body exceeds {cfg.memory_max_body_bytes} bytes.",
+                        "message": f"Request body exceeds {max_bytes} bytes.",
                         "request_id": req_id,
                     }
                 },
@@ -578,6 +591,11 @@ def create_inspector_app(
                 ),
             },
             "world": svc.world.stats(now=now),
+            "knowledge": (
+                svc.knowledge.stats()
+                if (cfg.knowledge_enabled and getattr(svc, "knowledge", None) is not None)
+                else {}
+            ),
             "snapshot": svc.retriever.snapshot_stats(now=now),
             "storage": diag.storage_summary(),
             "pipeline": {
@@ -608,6 +626,7 @@ def create_inspector_app(
         max_sessions: int | None = Query(default=None, ge=1),
         compact_events: bool = Query(default=False),
         include_topics: bool = Query(default=False),
+        include_knowledge: bool = Query(default=True),
         tier: Literal["core", "full"] = Query(default="full"),
         include_checkup: bool = Query(default=True),
     ) -> Response:
@@ -622,6 +641,7 @@ def create_inspector_app(
             max_sessions=max_sessions,
             compact_events=compact_events,
             include_topics=include_topics,
+            include_knowledge=include_knowledge,
             tier=tier,
             include_checkup=include_checkup,
         )
@@ -984,6 +1004,141 @@ def create_inspector_app(
         return result
 
     # ------------------------------------------------------------------
+    # Protected Zone K Knowledge Vault Routes
+    # ------------------------------------------------------------------
+
+    def _require_knowledge() -> Any:
+        if not cfg.knowledge_enabled or getattr(svc, "knowledge", None) is None:
+            raise ApiError(503, "knowledge_disabled", "Zone K Knowledge Vault is disabled.")
+        return svc.knowledge
+
+    @app.get("/api/knowledge/docs")
+    async def api_knowledge_list_docs(
+        _auth: str = Depends(require_inspector_auth),
+        origin: str | None = Query(default=None),
+        category: str | None = Query(default=None),
+        modality: str | None = Query(default=None),
+        tag: str | None = Query(default=None),
+        include_archived: bool = Query(default=False),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        store = _require_knowledge()
+        stats = await asyncio.to_thread(store.stats)
+        items = await asyncio.to_thread(
+            store.list_documents,
+            origin=origin or None,
+            category=category or None,
+            modality=modality or None,
+            tag=tag or None,
+            include_archived=include_archived,
+            limit=limit,
+            offset=offset,
+        )
+        return {"stats": stats, "items": items}
+
+    @app.get("/api/knowledge/docs/{doc_id}")
+    async def api_knowledge_get_doc(
+        doc_id: str,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        store = _require_knowledge()
+        doc = await asyncio.to_thread(store.get_document, doc_id, include_chunks=True)
+        if doc is None:
+            raise ApiError(404, "knowledge_doc_not_found", f"Knowledge doc '{doc_id}' not found.")
+        chunks = doc.pop("chunks", [])
+        return {"doc": doc, "chunks": chunks}
+
+    @app.post("/api/knowledge/search")
+    async def api_knowledge_search(
+        body: KnowledgeSearchRequest,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        _require_knowledge()
+        return await run_knowledge_search(svc, body)
+
+    @app.post("/api/knowledge/upload")
+    async def api_knowledge_upload(
+        body: KnowledgeUploadRequest,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        _require_knowledge()
+        raw_bytes = decode_upload_b64(body.content_b64, max_bytes=cfg.knowledge_max_upload_bytes)
+        return await svc.knowledge_ingestor.ingest_file(
+            body.filename,
+            raw_bytes,
+            mime_type=body.mime_type,
+            title=body.title,
+            category=body.category,
+            tags=body.tags,
+            entities=body.entities,
+            caption=body.caption,
+            source_uri=body.source_uri,
+            pinned=body.pinned,
+        )
+
+    @app.post("/api/knowledge/ingest-text")
+    async def api_knowledge_ingest_text(
+        body: KnowledgeIngestTextRequest,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        _require_knowledge()
+        return await svc.knowledge_ingestor.ingest_text(
+            title=body.title,
+            content=body.content,
+            summary=body.summary,
+            origin=body.origin,
+            category=body.category,
+            modality=body.modality,
+            tags=body.tags,
+            entities=body.entities,
+            evidence_event_ids=body.evidence_event_ids,
+            source_uri=body.source_uri,
+            formula_latex=body.formula_latex,
+            pinned=body.pinned,
+        )
+
+    @app.post("/api/knowledge/distill")
+    async def api_knowledge_distill(
+        body: KnowledgeDistillRequest | None = None,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        _require_knowledge()
+        return await run_knowledge_distill(svc, body or KnowledgeDistillRequest())
+
+    @app.patch("/api/knowledge/docs/{doc_id}")
+    async def api_knowledge_update_doc(
+        doc_id: str,
+        body: KnowledgeUpdateRequest,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        store = _require_knowledge()
+        updated = await asyncio.to_thread(
+            store.update_document,
+            doc_id,
+            pinned=body.pinned,
+            archived=body.archived,
+            category=body.category,
+            tags=body.tags,
+            title=body.title,
+            summary=body.summary,
+        )
+        if updated is None:
+            raise ApiError(404, "knowledge_doc_not_found", f"Knowledge doc '{doc_id}' not found.")
+        return {"status": "ok", "doc": updated}
+
+    @app.delete("/api/knowledge/docs/{doc_id}")
+    async def api_knowledge_delete_doc(
+        doc_id: str,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        store = _require_knowledge()
+        deleted = await asyncio.to_thread(store.delete_document, doc_id)
+        if not deleted:
+            raise ApiError(404, "knowledge_doc_not_found", f"Knowledge doc '{doc_id}' not found.")
+        return {"status": "ok", "deleted": True, "doc_id": doc_id}
+
+    # ------------------------------------------------------------------
     # Benchmark & Safe Admin Operations
     # ------------------------------------------------------------------
 
@@ -1021,6 +1176,9 @@ def create_inspector_app(
         workspaces_updated = 0
         if hasattr(svc.workers, "run_workspace_backfill_pass"):
             workspaces_updated = int(await svc.workers.run_workspace_backfill_pass(limit=limit))
+        knowledge_updated = 0
+        if hasattr(svc.workers, "run_knowledge_backfill_pass"):
+            knowledge_updated = int(await svc.workers.run_knowledge_backfill_pass(limit=limit))
 
         if owner_updated > 0:
             svc.retriever.invalidate()
@@ -1036,8 +1194,15 @@ def create_inspector_app(
             if hasattr(svc.workspaces, "list_backfill_entries")
             else 0
         )
-        total_updated = owner_updated + sessions_updated + workspaces_updated
-        total_remaining = owner_remaining + sessions_remaining + workspaces_remaining
+        knowledge_remaining = (
+            len(svc.knowledge.list_backfill_chunks(limit=100))
+            if (cfg.knowledge_enabled and getattr(svc, "knowledge", None) is not None)
+            else 0
+        )
+        total_updated = owner_updated + sessions_updated + workspaces_updated + knowledge_updated
+        total_remaining = (
+            owner_remaining + sessions_remaining + workspaces_remaining + knowledge_remaining
+        )
         return {
             "action": "backfill",
             "updated": total_updated,
@@ -1045,15 +1210,18 @@ def create_inspector_app(
                 "owner": owner_updated,
                 "sessions": sessions_updated,
                 "workspaces": workspaces_updated,
+                "knowledge": knowledge_updated,
             },
             "owner_updated": owner_updated,
             "sessions_updated": sessions_updated,
             "workspaces_updated": workspaces_updated,
+            "knowledge_updated": knowledge_updated,
             "remaining": total_remaining,
             "remaining_by_zone": {
                 "owner": owner_remaining,
                 "sessions": sessions_remaining,
                 "workspaces": workspaces_remaining,
+                "knowledge": knowledge_remaining,
             },
         }
 

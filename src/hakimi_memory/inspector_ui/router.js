@@ -98,6 +98,18 @@ export function parseHash(hash) {
     return withEv({ view: head });
   }
 
+  if (head === "knowledge") {
+    if (segments.length === 1) {
+      return withEv({ view: "knowledge" });
+    }
+    if (segments.length === 2) {
+      const docId = safeDecode(segments[1]);
+      if (!docId || !docId.trim()) return { view: "graph" };
+      return withEv({ view: "knowledge", docId: docId.trim() });
+    }
+    return { view: "graph" };
+  }
+
   if (head === "explorer") {
     if (segments.length === 1) {
       return withEv({ view: "explorer", subtab: "events" });
@@ -132,6 +144,9 @@ export function serializeRoute(route) {
     base = nodeId ? `#/node/${encodeURIComponent(nodeId)}` : "#/";
   } else if (OVERLAY_ONLY_VIEWS.has(r.view)) {
     base = `#/${r.view}`;
+  } else if (r.view === "knowledge") {
+    const docId = typeof r.docId === "string" ? r.docId.trim() : "";
+    base = docId ? `#/knowledge/${encodeURIComponent(docId)}` : "#/knowledge";
   } else if (r.view === "explorer") {
     const subtab = EXPLORER_SUBTABS.includes(r.subtab) ? r.subtab : "events";
     const factId = typeof r.factId === "string" ? r.factId.trim() : "";

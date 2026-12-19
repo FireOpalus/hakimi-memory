@@ -365,7 +365,7 @@ class WorldEventCreateRequest(BaseModel):
 
 class BackfillRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    zone: Literal["owner", "sessions", "workspaces", "all"] = "owner"
+    zone: Literal["owner", "sessions", "workspaces", "knowledge", "all"] = "owner"
     limit: int = Field(default=50, ge=1, le=500)
 
 
@@ -416,3 +416,75 @@ class WorkspaceSupersedeRequest(BaseModel):
     superseded_by: str = Field(min_length=1, max_length=128)
     harness: str = Field(default="", max_length=64)
     now: float | None = Field(default=None, allow_inf_nan=False)
+
+
+# ---- Zone K Isolated Knowledge Vault Schemas ----
+
+KnowledgeOrigin = Literal["auto_distilled", "imported_file", "manual_note"]
+KnowledgeCategory = Literal[
+    "thesis",
+    "research",
+    "engineering_pitfall",
+    "architecture",
+    "concept",
+    "idea",
+]
+KnowledgeModality = Literal["markdown", "pdf", "latex", "image", "code"]
+
+
+class KnowledgeSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    query: str = Field(default="", max_length=2000)
+    top_k: int = Field(default=10, ge=1, le=50)
+    origin: str | None = Field(default=None, max_length=32)
+    category: str | None = Field(default=None, max_length=32)
+    modality: str | None = Field(default=None, max_length=32)
+    tag: str | None = Field(default=None, max_length=64)
+    include_archived: bool = False
+
+
+class KnowledgeUploadRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    filename: str = Field(min_length=1, max_length=255)
+    content_b64: str = Field(min_length=1)
+    mime_type: str | None = Field(default=None, max_length=128)
+    title: str | None = Field(default=None, max_length=200)
+    category: KnowledgeCategory = "research"
+    tags: list[str] = Field(default_factory=list, max_length=16)
+    entities: list[str] = Field(default_factory=list, max_length=24)
+    caption: str = Field(default="", max_length=2000)
+    source_uri: str = Field(default="", max_length=500)
+    pinned: bool = False
+
+
+class KnowledgeIngestTextRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    title: str = Field(min_length=1, max_length=200)
+    content: str = Field(min_length=1, max_length=500000)
+    summary: str = Field(default="", max_length=800)
+    origin: KnowledgeOrigin = "manual_note"
+    category: KnowledgeCategory = "concept"
+    modality: KnowledgeModality = "markdown"
+    tags: list[str] = Field(default_factory=list, max_length=16)
+    entities: list[str] = Field(default_factory=list, max_length=24)
+    evidence_event_ids: list[str] = Field(default_factory=list, max_length=64)
+    source_uri: str = Field(default="", max_length=500)
+    formula_latex: str = Field(default="", max_length=4000)
+    pinned: bool = False
+
+
+class KnowledgeDistillRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    event_ids: list[str] | None = Field(default=None, max_length=100)
+    limit: int = Field(default=30, ge=1, le=100)
+    dry_run: bool = False
+
+
+class KnowledgeUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    pinned: bool | None = None
+    archived: bool | None = None
+    category: KnowledgeCategory | None = None
+    tags: list[str] | None = Field(default=None, max_length=16)
+    title: str | None = Field(default=None, max_length=200)
+    summary: str | None = Field(default=None, max_length=800)

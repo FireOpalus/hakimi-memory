@@ -978,8 +978,8 @@ def test_mcp_11_tools_list_and_dispatch_latest_focus_and_entity_timeline(
     )
     hdr = auth_header(OWNER_TOKEN)
 
-    # 1. tools/list advertises all 11 tools (9 existing + 2 new)
-    assert len(MCP_TOOLS) == 11
+    # 1. tools/list advertises all 13 tools (11 core + 2 Zone K knowledge tools)
+    assert len(MCP_TOOLS) == 13
     listed = client.post(
         "/mcp",
         headers=hdr,
@@ -987,7 +987,7 @@ def test_mcp_11_tools_list_and_dispatch_latest_focus_and_entity_timeline(
     )
     assert listed.status_code == 200
     tools = {t["name"]: t for t in listed.json()["result"]["tools"]}
-    assert len(tools) == 11
+    assert len(tools) == 13
     expected_names = {
         "memory_recall",
         "memory_read_conversation",
@@ -1000,6 +1000,8 @@ def test_mcp_11_tools_list_and_dispatch_latest_focus_and_entity_timeline(
         "memory_amend_event",
         "memory_latest_focus",
         "memory_entity_timeline",
+        "memory_search_knowledge",
+        "memory_save_knowledge",
     }
     assert set(tools) == expected_names
     assert tools["memory_entity_timeline"]["inputSchema"]["required"] == ["entity"]

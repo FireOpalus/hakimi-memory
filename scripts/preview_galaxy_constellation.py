@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import logging
 import math
@@ -40,10 +41,25 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import SecretStr
 
+from hakimi_memory.api.routes_knowledge import decode_upload_b64
+from hakimi_memory.api.schemas import (
+    KnowledgeIngestTextRequest,
+    KnowledgeSearchRequest,
+    KnowledgeUpdateRequest,
+    KnowledgeUploadRequest,
+)
 from hakimi_memory.app import MemoryService
+from hakimi_memory.auth import ApiError
 from hakimi_memory.config import Settings, source_badge_for
 from hakimi_memory.inspector_app import CSP_HEADER, create_inspector_app
-from hakimi_memory.vault import SEMANTIC_MAGIC, Vault, pack_semantic_vector
+from hakimi_memory.pipeline.knowledge_ingestor import KnowledgeIngestor
+from hakimi_memory.storage.knowledge_store import KnowledgeStore, sanitize_preview_data_url
+from hakimi_memory.vault import (
+    SEMANTIC_MAGIC,
+    Vault,
+    pack_semantic_vector,
+    tokenize_cjk_terms,
+)
 
 log = logging.getLogger("hakimi_memory.preview_galaxy")
 
@@ -57,6 +73,7 @@ _ALLOWED_PROXY_POST_PATHS = frozenset(
         "/api/auth/login",
         "/api/auth/logout",
         "/api/debug/search",
+        "/api/knowledge/search",
     }
 )
 _HOP_BY_HOP_HEADERS = frozenset(
@@ -86,7 +103,9 @@ _MIME_OVERRIDES: dict[str, str] = {
     ".ico": "image/x-icon",
 }
 _PROXY_ONLY_QUERY_PARAMS = frozenset({"tier", "include_checkup", "refresh"})
-_CORE_NODE_KINDS = frozenset({"fact", "entity", "notebook", "note"})
+_CORE_NODE_KINDS = frozenset(
+    {"fact", "entity", "notebook", "note", "knowledge_card", "knowledge_doc"}
+)
 _SNAPSHOT_CACHE_MAX_ENTRIES = 4
 _SNAPSHOT_CACHE_TTL_SECONDS = 60.0
 _SYNTH_MAX_FACT_PAGES = 20
@@ -829,12 +848,312 @@ def create_proxy_app(
     *,
     ui_dir: Path | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    local_knowledge_dir: Path | None = None,
 ) -> FastAPI:
-    """Serve worktree inspector_ui/ statically and proxy only safe read-only + auth APIs."""
+    """Serve worktree inspector_ui/ statically and proxy only safe read-only + auth APIs.
+
+    When ``local_knowledge_dir`` is set, ``/api/knowledge/*`` is served from an isolated local
+    Zone K ``knowledge.sqlite3`` store (still gated by upstream Inspector authentication) without
+    ever issuing mutations to the upstream server.
+    """
     upstream_base = str(upstream).strip().rstrip("/")
     if not upstream_base.startswith(("http://", "https://")):
         raise ValueError(f"Invalid upstream URL: {upstream!r}")
     static_root = (Path(ui_dir) if ui_dir is not None else WORKTREE_UI_DIR).resolve()
+
+    local_k_cfg: Settings | None = None
+    local_k_store: KnowledgeStore | None = None
+    local_k_embedder: DemoDeterministicEmbedder | None = None
+    local_k_ingestor: KnowledgeIngestor | None = None
+    if local_knowledge_dir is not None:
+        local_k_cfg = build_demo_settings(local_knowledge_dir, demo_token="proxy-local-zone-k")
+        local_k_vault = Vault(local_k_cfg.effective_encryption_key)
+        local_k_store = KnowledgeStore(local_k_cfg, local_k_vault)
+        local_k_embedder = DemoDeterministicEmbedder(dim=local_k_cfg.embedding_dim)
+        local_k_ingestor = KnowledgeIngestor(local_k_cfg, local_k_store, local_k_embedder)
+
+    def _overlay_local_knowledge_on_graph(payload: dict[str, Any]) -> dict[str, Any]:
+        if local_k_store is None:
+            return payload
+        existing_nodes = payload.get("nodes") or []
+        if any(isinstance(n, dict) and n.get("zone") == 4 for n in existing_nodes):
+            return payload
+        k_items = local_k_store.load_graph_items()
+        if not k_items:
+            return payload
+        out = dict(payload)
+        nodes = list(existing_nodes)
+        edges = list(payload.get("edges") or [])
+        entity_node_by_name: dict[str, str] = {}
+        for n in nodes:
+            if isinstance(n, dict) and n.get("kind") == "entity":
+                ename = str((n.get("meta") or {}).get("entity_name") or n.get("text") or "").strip()
+                if ename:
+                    entity_node_by_name[ename.casefold()] = str(n["id"])
+        category_angles: dict[str, float] = {
+            "thesis": 0.0,
+            "research": math.pi / 3.0,
+            "architecture": 2.0 * math.pi / 3.0,
+            "engineering_pitfall": math.pi,
+            "concept": -2.0 * math.pi / 3.0,
+            "idea": -math.pi / 3.0,
+        }
+        by_kind = dict((payload.get("counts") or {}).get("by_kind") or {})
+        for kdoc in k_items:
+            doc_id = str(kdoc["id"])
+            nid = f"knowledge:{doc_id}"
+            origin = str(kdoc["origin"])
+            kind = "knowledge_doc" if origin == "imported_file" else "knowledge_card"
+            k_ents = list(kdoc.get("entities") or ())
+            k_eids = list(kdoc.get("evidence_event_ids") or ())
+            deg = 0
+            for ent in k_ents:
+                enid = entity_node_by_name.get(str(ent).strip().casefold())
+                if enid:
+                    edges.append(
+                        {
+                            "id": f"e:zk:{len(edges)}",
+                            "source": nid,
+                            "target": enid,
+                            "kind": "knowledge_entity",
+                            "relation": "references_entity",
+                            "weight": 0.65,
+                            "directed": False,
+                            "xray_only": False,
+                            "meta": {},
+                        }
+                    )
+                    deg += 1
+            base_ang = category_angles.get(str(kdoc["category"]), 0.0)
+            jitter_h = int(hashlib.blake2s(doc_id.encode("utf-8"), digest_size=2).hexdigest(), 16)
+            ang = round(base_ang + ((jitter_h / 65535.0) - 0.5) * 0.45, 4)
+            nodes.append(
+                {
+                    "id": nid,
+                    "raw_id": doc_id,
+                    "kind": kind,
+                    "zone": 4,
+                    "label": kdoc["title"],
+                    "subtitle": f"Zone K · {kdoc['category']} · {kdoc['modality']}",
+                    "preview": kdoc["summary"][:260],
+                    "text": kdoc["summary"],
+                    "category": kdoc["category"],
+                    "source": origin,
+                    "source_badge": "[ZK]",
+                    "tags": list(kdoc.get("tags") or ()),
+                    "entities": k_ents,
+                    "heat": int(kdoc.get("heat") or 1),
+                    "pinned": bool(kdoc.get("pinned")),
+                    "vector_kind": str(kdoc.get("vector_kind") or "none"),
+                    "created_at": kdoc["created_at"],
+                    "updated_at": kdoc["updated_at"],
+                    "valid_from": kdoc["created_at"],
+                    "valid_until": None,
+                    "superseded_by": None,
+                    "is_active": True,
+                    "evidence_event_ids": k_eids,
+                    "issues": [],
+                    "degree": deg,
+                    "meta": {
+                        "doc_id": doc_id,
+                        "origin": origin,
+                        "category": kdoc["category"],
+                        "modality": kdoc["modality"],
+                        "chunk_count": int(kdoc.get("chunk_count") or 0),
+                        "source_uri": str(kdoc.get("source_uri") or ""),
+                        "pinned": bool(kdoc.get("pinned")),
+                        "preview_data_url": str(kdoc.get("preview_data_url") or ""),
+                        "evidence_event_ids": k_eids,
+                        "primary_topic_id": None,
+                        "topic_affinity_angle": ang,
+                        "formula_latex": str(kdoc.get("formula_latex") or ""),
+                    },
+                }
+            )
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+        counts = dict(payload.get("counts") or {})
+        counts["nodes"] = len(nodes)
+        counts["edges"] = len(edges)
+        counts["by_kind"] = by_kind
+        out["nodes"] = nodes
+        out["edges"] = edges
+        out["counts"] = counts
+        out["expected_node_count"] = max(len(nodes), int(out.get("expected_node_count") or 0))
+        return out
+
+    async def _verify_upstream_auth(
+        client: httpx.AsyncClient, fwd_headers: Mapping[str, str]
+    ) -> bool:
+        auth_hdrs = {k: v for k, v in fwd_headers.items() if k in {"cookie", "authorization"}}
+        if not auth_hdrs:
+            return False
+        try:
+            resp = await client.get("/api/auth/status", headers=auth_hdrs)
+            if resp.status_code != 200:
+                return False
+            data = resp.json()
+            return bool(isinstance(data, dict) and data.get("authenticated"))
+        except (httpx.HTTPError, ValueError):
+            return False
+
+    async def _handle_local_knowledge(
+        api_path: str, method: str, request: Request, fwd_headers: Mapping[str, str]
+    ) -> Response:
+        assert local_k_store is not None
+        assert local_k_cfg is not None
+        assert local_k_embedder is not None
+        assert local_k_ingestor is not None
+        client: httpx.AsyncClient = request.app.state.upstream_client
+        if not await _verify_upstream_auth(client, fwd_headers):
+            return JSONResponse(
+                {"error": {"code": "unauthorized", "message": "Inspector auth required."}},
+                status_code=401,
+            )
+        sub = api_path.removeprefix("knowledge").lstrip("/")
+        try:
+            if method == "GET" and sub == "docs":
+                qp = request.query_params
+                stats = await asyncio.to_thread(local_k_store.stats)
+                items = await asyncio.to_thread(
+                    local_k_store.list_documents,
+                    origin=qp.get("origin") or None,
+                    category=qp.get("category") or None,
+                    modality=qp.get("modality") or None,
+                    tag=qp.get("tag") or None,
+                    include_archived=_parse_bool_param(qp.get("include_archived"), default=False),
+                    limit=max(1, min(500, int(qp.get("limit") or 100))),
+                    offset=max(0, int(qp.get("offset") or 0)),
+                )
+                return JSONResponse({"stats": stats, "items": items})
+
+            if method == "GET" and sub.startswith("docs/"):
+                doc_id = sub.removeprefix("docs/").strip("/")
+                doc = await asyncio.to_thread(local_k_store.get_document, doc_id, True)
+                if doc is None:
+                    return JSONResponse(
+                        {"error": {"code": "knowledge_doc_not_found", "message": "Not found."}},
+                        status_code=404,
+                    )
+                chunks = doc.pop("chunks", [])
+                return JSONResponse({"doc": doc, "chunks": chunks})
+
+            if method == "POST" and sub == "search":
+                started = time.monotonic()
+                body_obj = KnowledgeSearchRequest.model_validate(await request.json())
+                q_vec = await local_k_embedder.embed_one(body_obj.query)
+                hits = await asyncio.to_thread(
+                    local_k_store.search,
+                    body_obj.query,
+                    query_vec=q_vec,
+                    top_k=body_obj.top_k,
+                    origin=body_obj.origin or None,
+                    category=body_obj.category or None,
+                    modality=body_obj.modality or None,
+                    tag=body_obj.tag or None,
+                    include_archived=body_obj.include_archived,
+                )
+                return JSONResponse(
+                    {
+                        "query": body_obj.query,
+                        "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+                        "hits": hits,
+                    }
+                )
+
+            if method == "POST" and sub == "upload":
+                body_obj = KnowledgeUploadRequest.model_validate(await request.json())
+                raw_bytes = decode_upload_b64(
+                    body_obj.content_b64, max_bytes=local_k_cfg.knowledge_max_upload_bytes
+                )
+                res = await local_k_ingestor.ingest_file(
+                    body_obj.filename,
+                    raw_bytes,
+                    mime_type=body_obj.mime_type,
+                    title=body_obj.title,
+                    category=body_obj.category,
+                    tags=body_obj.tags,
+                    entities=body_obj.entities,
+                    caption=body_obj.caption,
+                    source_uri=body_obj.source_uri,
+                    pinned=body_obj.pinned,
+                )
+                return JSONResponse(res)
+
+            if method == "POST" and sub == "ingest-text":
+                body_obj = KnowledgeIngestTextRequest.model_validate(await request.json())
+                res = await local_k_ingestor.ingest_text(
+                    title=body_obj.title,
+                    content=body_obj.content,
+                    summary=body_obj.summary,
+                    origin=body_obj.origin,
+                    category=body_obj.category,
+                    modality=body_obj.modality,
+                    tags=body_obj.tags,
+                    entities=body_obj.entities,
+                    evidence_event_ids=body_obj.evidence_event_ids,
+                    source_uri=body_obj.source_uri,
+                    formula_latex=body_obj.formula_latex,
+                    pinned=body_obj.pinned,
+                )
+                return JSONResponse(res)
+
+            if method == "POST" and sub == "distill":
+                raw_json = await request.json() if (await request.body()) else {}
+                dry_run = bool(isinstance(raw_json, dict) and raw_json.get("dry_run"))
+                return JSONResponse(
+                    {
+                        "status": "ok",
+                        "mode": "strict",
+                        "dry_run": dry_run,
+                        "scanned_events": 0,
+                        "accepted": 0,
+                        "rejected": 0,
+                        "rejected_reasons": [],
+                        "cards": [],
+                    }
+                )
+
+            if method == "PATCH" and sub.startswith("docs/"):
+                doc_id = sub.removeprefix("docs/").strip("/")
+                body_obj = KnowledgeUpdateRequest.model_validate(await request.json())
+                updated = await asyncio.to_thread(
+                    local_k_store.update_document,
+                    doc_id,
+                    pinned=body_obj.pinned,
+                    archived=body_obj.archived,
+                    category=body_obj.category,
+                    tags=body_obj.tags,
+                    title=body_obj.title,
+                    summary=body_obj.summary,
+                )
+                if updated is None:
+                    return JSONResponse(
+                        {"error": {"code": "knowledge_doc_not_found", "message": "Not found."}},
+                        status_code=404,
+                    )
+                return JSONResponse({"status": "ok", "doc": updated})
+
+            if method == "DELETE" and sub.startswith("docs/"):
+                doc_id = sub.removeprefix("docs/").strip("/")
+                deleted = await asyncio.to_thread(local_k_store.delete_document, doc_id)
+                if not deleted:
+                    return JSONResponse(
+                        {"error": {"code": "knowledge_doc_not_found", "message": "Not found."}},
+                        status_code=404,
+                    )
+                return JSONResponse({"status": "ok", "deleted": True, "doc_id": doc_id})
+
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        except ApiError as exc:
+            return JSONResponse(
+                {"error": {"code": exc.code, "message": exc.error_message}},
+                status_code=exc.status_code,
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"error": {"code": "validation_error", "message": str(exc)}},
+                status_code=422,
+            )
 
     snapshot_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
     inflight_fetches: dict[tuple[str, str], asyncio.Task[_UpstreamFetchResult]] = {}
@@ -996,17 +1315,22 @@ def create_proxy_app(
     async def proxy_api(api_path: str, request: Request) -> Response:
         full_path = f"/api/{api_path}"
         method = request.method.upper()
-        is_allowed = method in {"GET", "HEAD"} or (
-            method == "POST" and full_path in _ALLOWED_PROXY_POST_PATHS
-        )
-        if not is_allowed:
-            return JSONResponse({"error": "read_only_preview"}, status_code=403)
-
         fwd_headers: dict[str, str] = {}
         for header_name in ("cookie", "authorization", "content-type", "accept"):
             val = request.headers.get(header_name)
             if val is not None:
                 fwd_headers[header_name] = val
+
+        if local_k_store is not None and (
+            full_path == "/api/knowledge" or full_path.startswith("/api/knowledge/")
+        ):
+            return await _handle_local_knowledge(api_path, method, request, fwd_headers)
+
+        is_allowed = method in {"GET", "HEAD"} or (
+            method == "POST" and full_path in _ALLOWED_PROXY_POST_PATHS
+        )
+        if not is_allowed:
+            return JSONResponse({"error": "read_only_preview"}, status_code=403)
 
         client: httpx.AsyncClient = request.app.state.upstream_client
 
@@ -1017,6 +1341,9 @@ def create_proxy_app(
         if method == "GET" and full_path == "/api/graph/constellation":
             auth_key = _proxy_auth_cache_key(request.headers)
             tier_param = request.query_params.get("tier", "full")
+            include_knowledge = _parse_bool_param(
+                request.query_params.get("include_knowledge"), default=True
+            )
             parsed_limits: dict[str, int | None] = {}
             valid_limits = True
             for scale_key in _SCALE_QUERY_KEYS:
@@ -1025,6 +1352,9 @@ def create_proxy_app(
                     valid_limits = False
                     break
                 parsed_limits[scale_key.removeprefix("max_")] = parsed_val
+
+            def _maybe_overlay_zk(payload: dict[str, Any]) -> dict[str, Any]:
+                return _overlay_local_knowledge_on_graph(payload) if include_knowledge else payload
 
             if auth_key is not None and valid_limits and tier_param in {"core", "full"}:
                 base_query = _canonical_constellation_query(request)
@@ -1045,8 +1375,10 @@ def create_proxy_app(
                         cached = _get_cached_snapshot(cache_key)
                         if cached is not None:
                             return _json_response_with_cookies(
-                                _slice_core_from_full_payload(
-                                    cached, include_checkup=include_checkup
+                                _maybe_overlay_zk(
+                                    _slice_core_from_full_payload(
+                                        cached, include_checkup=include_checkup
+                                    )
                                 )
                             )
 
@@ -1083,8 +1415,10 @@ def create_proxy_app(
                         res = full_task.result()
                         if res.status_code == 200 and isinstance(res.payload, dict):
                             return _json_response_with_cookies(
-                                _slice_core_from_full_payload(
-                                    res.payload, include_checkup=include_checkup
+                                _maybe_overlay_zk(
+                                    _slice_core_from_full_payload(
+                                        res.payload, include_checkup=include_checkup
+                                    )
                                 ),
                                 res.set_cookies or (),
                             )
@@ -1093,15 +1427,17 @@ def create_proxy_app(
                     synth_res = synth_task.result()
                     if synth_res is not None:
                         if synth_res.status_code == 200 and isinstance(synth_res.payload, dict):
-                            return _json_response_with_cookies(synth_res.payload)
+                            return _json_response_with_cookies(_maybe_overlay_zk(synth_res.payload))
                         if synth_res.status_code in {401, 403}:
                             return _result_to_response(synth_res)
 
                     res = await asyncio.shield(full_task)
                     if res.status_code == 200 and isinstance(res.payload, dict):
                         return _json_response_with_cookies(
-                            _slice_core_from_full_payload(
-                                res.payload, include_checkup=include_checkup
+                            _maybe_overlay_zk(
+                                _slice_core_from_full_payload(
+                                    res.payload, include_checkup=include_checkup
+                                )
                             ),
                             res.set_cookies or (),
                         )
@@ -1111,7 +1447,9 @@ def create_proxy_app(
                 if not force_refresh:
                     cached = _get_cached_snapshot(cache_key)
                     if cached is not None:
-                        return _json_response_with_cookies(_annotate_full_payload(cached))
+                        return _json_response_with_cookies(
+                            _maybe_overlay_zk(_annotate_full_payload(cached))
+                        )
 
                 full_task = _start_or_join_full_fetch(
                     client,
@@ -1123,7 +1461,7 @@ def create_proxy_app(
                 res = await asyncio.shield(full_task)
                 if res.status_code == 200 and isinstance(res.payload, dict):
                     return _json_response_with_cookies(
-                        _annotate_full_payload(res.payload),
+                        _maybe_overlay_zk(_annotate_full_payload(res.payload)),
                         res.set_cookies or (),
                     )
                 return _result_to_response(res)
@@ -1238,6 +1576,9 @@ def _wipe_demo_storage(data_dir: Path) -> None:
         "world.sqlite3",
         "world.sqlite3-wal",
         "world.sqlite3-shm",
+        "knowledge.sqlite3",
+        "knowledge.sqlite3-wal",
+        "knowledge.sqlite3-shm",
     ):
         target = data_dir / name
         if target.exists() and not target.is_symlink():
@@ -3219,13 +3560,36 @@ def _seed_compact_demo_database(settings: Settings, *, reset: bool = False) -> d
             )
         session_count += 1
 
+    compact_facet_events: dict[str, list[str]] = {
+        "memory": topic_event_ids[0],
+        "antigravity": topic_event_ids[1],
+        "ramdisk": topic_event_ids[1],
+        "surf": topic_event_ids[2],
+        "hermes": topic_event_ids[2],
+        "sefa": topic_event_ids[3],
+        "thesis": topic_event_ids[4],
+        "blender": topic_event_ids[5],
+        "codex": topic_event_ids[5],
+        "minecraft": topic_event_ids[6],
+    }
+    knowledge_count = seed_demo_knowledge_vault(
+        service,
+        facet_event_ids=compact_facet_events,
+        bond_event_ids=bond_event_ids,
+        now_ts=now_ts,
+        start_ts=start_ts,
+        compact=True,
+    )
+
     log.info(
-        "event=demo_db_seeded facts=%d events=%d notebooks=%d notes=%d sessions=%d data_dir=%s",
+        "event=demo_db_seeded facts=%d events=%d notebooks=%d notes=%d sessions=%d "
+        "knowledge=%d data_dir=%s",
         fact_count,
         event_count,
         notebook_count,
         note_count,
         session_count,
+        knowledge_count,
         settings.memory_data_dir,
     )
     return {
@@ -3235,6 +3599,7 @@ def _seed_compact_demo_database(settings: Settings, *, reset: bool = False) -> d
         "notebooks": notebook_count,
         "notes": note_count,
         "sessions": session_count,
+        "knowledge": knowledge_count,
     }
 
 
@@ -4684,6 +5049,82 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
             )
             event_noise_scales.append(0.32)
 
+    # 1d. 3 recent high-density technical dialogues (distinct from the 32 pre-seeded Zone K docs)
+    # so clicking "✨ 严格蒸馏近轮对话" in --mode demo scans 40 turns, strictly rejects ~37 routine
+    # turns, and previews 3 crisp high-density candidate cards ready for one-click commit.
+    distill_candidates: list[tuple[str, str, str, str, str]] = [
+        (
+            "demo_r_ev_distill_wal_00",
+            "hakimi-memory",
+            "memory",
+            "DX4600 在高并发只读排查期间 SQLite WAL 文件偶发膨胀到 40MB，分析一下 checkpoint 饥"
+            "饿根因和并发读锁调优处方。",
+            "根因是长时间持有的只读事务（例如星图全量快照未关闭游标）会钉住 WAL 读标记，导致 PA"
+            "SSIVE 模式 "
+            "PRAGMA wal_autocheckpoint 无法回写主库，进而引发 WAL 持续增长。工程处方包含三条核"
+            "心不变量："
+            "(1) 所有只读查询在单次短事务内拉完数据并立即 close 连接，禁止跨异步 await 持有 SQL"
+            "ite 游标；"
+            "(2) 将 PRAGMA wal_autocheckpoint 固定为 1000 页并开启 busy_timeout=5000ms，避免并"
+            "发写锁超时；"
+            "(3) 后台每日冷备前执行 TRUNCATE checkpoint 回收 WAL 空间，确保 DX4600 磁盘占用与读"
+            "取尾延迟双稳。",
+        ),
+        (
+            "demo_r_ev_distill_hidpi_01",
+            "antigravity",
+            "antigravity",
+            "MacBook Air 视网膜屏上 Canvas 2D 星云与星环文字偶尔发虚，离屏位图缓存与 devicePixe"
+            "lRatio 抗锯齿优化的架构原则是什么？",
+            "根因是离屏缓存画布按 CSS 逻辑像素分配而未乘以 clamped DPR（min(devicePixelRatio, 2"
+            ")），导致高分屏"
+            "合成时触发双线性放大模糊。优化架构不变量如下：(1) 离屏星云纹理层仅在画布尺寸、主题"
+            "或布局变化时重绘，"
+            "按 dpr=Math.min(window.devicePixelRatio||1, 2) 缩放离屏缓冲，24fps 帧循环仅执行 O("
+            "1) drawImage 贴图；"
+            "(2) 星环刻度线与中文标签对齐 0.5px 像素中心并启用 miterLimit 约束，在被动散热红线"
+            "下兼顾印刷级锐度"
+            "与低 GPU 功耗。",
+        ),
+        (
+            "demo_r_ev_distill_threadpool_02",
+            "hermes",
+            "hermes",
+            "FastAPI 异步路由调用同步 SQLite 和 NumPy RRF 检索时，asyncio.to_thread 线程池背压"
+            "控制与事件循环防阻塞机理怎么设计？",
+            "根因是默认 ThreadPoolExecutor 无界排队叠加同步 FTS5/NumPy 计算，容易在突发并发请求"
+            "下打满工作线程"
+            "并拖慢健康探针心跳。架构处方与并发不变量：(1) 所有超过 5ms 的 SQLite 解密与 768d "
+            "向量矩阵乘法统一"
+            "下沉 asyncio.to_thread，严禁在主事件循环直接执行同步 I/O 或密集浮点计算；(2) 为检"
+            "索快照引入游标指纹"
+            "热缓存与单飞合并（singleflight），重复查询零锁命中内存矩阵；(3) 对重型导出与体检任"
+            "务施加信号量并发"
+            "上限，确保 /api/healthz 与主查询链路恒定亚秒级响应。",
+        ),
+    ]
+    for d_idx, (ev_id, d_tag, d_ckey, u_txt, a_txt) in enumerate(distill_candidates):
+        event_specs.append(
+            {
+                "event_id": ev_id,
+                "dedupe_key": ev_id,
+                "source_client": "antigravity_mac",
+                "conversation_id": "demo_r_conv_recent_engineering_00",
+                "user_text": u_txt,
+                "assistant_text": a_txt,
+                "tag": d_tag,
+                "timestamp_utc": now_ts - (1500.0 - d_idx * 420.0),
+                "metadata": {
+                    "user_step": d_idx * 4,
+                    "assistant_step": d_idx * 4 + 1,
+                    "previous_user_step": (d_idx - 1) * 4 if d_idx > 0 else -1,
+                },
+            }
+        )
+        event_signal_rows.append(0.18 * base + 0.76 * cluster_dirs[d_ckey])
+        event_noise_scales.append(0.26)
+        facet_event_ids[d_ckey].append(ev_id)
+
     # Vectorize all ~2,050 event embeddings in one NumPy matrix op and ingest in one batch
     n_events = len(event_specs)
     ev_noise = rng.normal(size=(n_events, EMBEDDING_DIM))
@@ -5265,16 +5706,27 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
             )
         session_count += 1
 
+    # 6. Seed Zone K Knowledge Vault (~32 rich domain-authentic entries)
+    knowledge_count = seed_demo_knowledge_vault(
+        service,
+        facet_event_ids=facet_event_ids,
+        bond_event_ids=bond_event_ids,
+        now_ts=now_ts,
+        start_ts=start_ts,
+        compact=False,
+    )
+
     elapsed = time.perf_counter() - t0
     log.info(
         "event=demo_db_seeded density=realistic elapsed_s=%.3f facts=%d events=%d "
-        "notebooks=%d notes=%d sessions=%d data_dir=%s",
+        "notebooks=%d notes=%d sessions=%d knowledge=%d data_dir=%s",
         elapsed,
         fact_count,
         event_count,
         notebook_count,
         note_count,
         session_count,
+        knowledge_count,
         settings.memory_data_dir,
     )
     return {
@@ -5284,7 +5736,2467 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
         "notebooks": notebook_count,
         "notes": note_count,
         "sessions": session_count,
+        "knowledge": knowledge_count,
     }
+
+
+# ---------------------------------------------------------------------------
+# Zone K Deterministic Offline Embedder, Safe Static SVG Figures & Demo Seeder
+# ---------------------------------------------------------------------------
+
+_CLUSTER_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "memory": (
+        "dx4600",
+        "sqlite",
+        "fts5",
+        "rrf",
+        "fernet",
+        "zone k",
+        "knowledge",
+        "双时态",
+        "or-set",
+        "layer 0",
+        "星图",
+        "星云",
+        "黑洞",
+        "k-means",
+        "球面",
+        "向量",
+        "embedding",
+        "emb2",
+        "emb001",
+        "非对称",
+        "子空间",
+        "hakimi-memory",
+        "纯度分裂",
+        "召回",
+        "wal",
+    ),
+    "thesis": (
+        "insituave",
+        "论文",
+        "盲审",
+        "latex",
+        "bibtex",
+        "定义域",
+        "约束优化",
+        "消融",
+        "象棋",
+        "7.54e39",
+        "长捉",
+        "多粒度",
+        "跨模态",
+        "thesis",
+        "chapter",
+        "第四章",
+        "显著性",
+    ),
+    "hermes": (
+        "hermes",
+        "google-genai",
+        "3.12.0",
+        "list[str]",
+        "types.content",
+        "tool router",
+        "mrl",
+        "1536d",
+        "768d",
+        "熔断",
+        "令牌桶",
+        "推理网关",
+        "批融合",
+        "嵌入合批",
+        "to_thread",
+    ),
+    "surf": (
+        "tailscale",
+        "ml-kem",
+        "x25519",
+        "后量子",
+        "wireguard",
+        "fips 203",
+        "hakimi-surf",
+        "onebot",
+        "tencent-cloud-kr",
+        "mesh",
+        "加密隧道",
+        "握手",
+    ),
+    "antigravity": (
+        "antigravity",
+        "macbook air",
+        "被动散热",
+        "24fps",
+        "离屏",
+        "canvas",
+        "hidpi",
+        "memory-keeper",
+        "swarm",
+        "lod",
+        "工作树",
+        "worktree",
+    ),
+    "ramdisk": (
+        "ramdisk",
+        "temp-workspace",
+        "租约",
+        "双轨缓存",
+        "四级",
+        "路由",
+        "tmpfs",
+        "内存盘",
+        "交接卡片",
+    ),
+    "codex": (
+        "codex",
+        "gpt image",
+        "视觉锚点",
+        "线程轮换",
+        "沙盒",
+        "蒙版",
+        "成本收敛",
+    ),
+    "blender": (
+        "vggt",
+        "gvhmr",
+        "fk模型人",
+        "rtx 5080",
+        "blender",
+        "动捕",
+        "地平面",
+        "滑步",
+        "smpl-x",
+        "30mbps",
+        "四关",
+        "sam2",
+        "yolo11",
+    ),
+    "minecraft": (
+        "minecraft",
+        "樱花山谷",
+        "庇护所",
+        "红石",
+        "矿道",
+    ),
+    "sefa": (
+        "sefa",
+        "1:20:240",
+        "火漆",
+        "币制",
+        "小酒馆",
+        "低魔",
+        "商道",
+        "物价",
+        "奇幻",
+    ),
+    "bond": (
+        "boiser",
+        "哈基米",
+        "双生",
+        "羁绊",
+        "守护",
+    ),
+}
+
+
+class DemoDeterministicEmbedder:
+    """Fast, offline 768d deterministic embedder aligned to the demo galaxy's semantic centroids.
+
+    Produces official ``E1`` float16 semantic blobs so interactive search, file upload,
+    card creation, and strict auto-distillation work live on 127.0.0.1 with zero remote keys.
+    """
+
+    def __init__(self, *, dim: int = EMBEDDING_DIM) -> None:
+        self.dim = int(dim)
+        rng = np.random.default_rng(20261219)
+        self._base, self._cluster_dirs = _make_realistic_vectors(rng)
+
+    def _token_vector(self, text: str) -> np.ndarray:
+        vec = np.zeros(self.dim, dtype=np.float64)
+        terms = tokenize_cjk_terms(text)
+        if not terms:
+            digest = hashlib.blake2s(str(text or "empty").encode("utf-8"), digest_size=8).digest()
+            idx = int.from_bytes(digest[:4], "little") % self.dim
+            vec[idx] = 1.0
+            return vec
+        for term in sorted(terms)[:256]:
+            digest = hashlib.blake2s(term.encode("utf-8"), digest_size=12).digest()
+            idx1 = int.from_bytes(digest[0:4], "little") % self.dim
+            idx2 = int.from_bytes(digest[4:8], "little") % self.dim
+            sign1 = 1.0 if (digest[8] & 1) else -1.0
+            sign2 = 1.0 if (digest[9] & 1) else -1.0
+            w = 1.35 if len(term) >= 3 else 0.9
+            vec[idx1] += sign1 * w
+            vec[idx2] += sign2 * (0.7 * w)
+        norm = float(np.linalg.norm(vec))
+        if norm > 1e-9:
+            vec /= norm
+        return vec
+
+    def _topic_vector(self, text: str, *, cluster_hint: str | None = None) -> np.ndarray:
+        low = str(text or "").casefold()
+        acc = np.zeros(self.dim, dtype=np.float64)
+        if cluster_hint and cluster_hint in self._cluster_dirs:
+            acc += 1.6 * self._cluster_dirs[cluster_hint]
+        for ckey, keywords in _CLUSTER_KEYWORDS.items():
+            hits = sum(1 for kw in keywords if kw in low)
+            if hits > 0:
+                acc += min(2.4, 0.55 * hits) * self._cluster_dirs[ckey]
+        norm = float(np.linalg.norm(acc))
+        if norm > 1e-9:
+            return acc / norm
+        return self._cluster_dirs["memory"]
+
+    def embed_text_sync(self, text: str, *, cluster_hint: str | None = None) -> bytes:
+        topic_vec = self._topic_vector(text, cluster_hint=cluster_hint)
+        tok_vec = self._token_vector(text)
+        combined = 0.18 * self._base + 0.62 * topic_vec + 0.50 * tok_vec
+        norm = float(np.linalg.norm(combined))
+        if norm > 1e-9:
+            combined /= norm
+        return pack_semantic_vector(combined.tolist())
+
+    async def embed_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        task_type: str = "RETRIEVAL_DOCUMENT",
+        use_owner_cache: bool = True,
+    ) -> list[bytes | None]:
+        del task_type, use_owner_cache
+        return [self.embed_text_sync(str(t or "")) for t in texts]
+
+    async def embed_one(
+        self,
+        text: str,
+        *,
+        task_type: str = "RETRIEVAL_QUERY",
+        use_owner_cache: bool = True,
+    ) -> bytes | None:
+        del task_type, use_owner_cache
+        clean = str(text or "").strip()
+        if not clean:
+            return None
+        return self.embed_text_sync(clean)
+
+    async def embed_media_bytes(
+        self,
+        data: bytes,
+        *,
+        mime_type: str,
+        caption: str | None = None,
+    ) -> bytes | None:
+        digest = hashlib.sha256(bytes(data or b"")).hexdigest()[:16]
+        seed_text = f"{caption or ''} {mime_type} media_{digest}".strip()
+        return self.embed_text_sync(seed_text)
+
+    async def close(self) -> None:
+        return None
+
+
+def _svg_to_safe_data_url(svg_markup: str) -> str:
+    """Encode a pure static SVG into a CSP-verified base64 data URL (<= 16 KB)."""
+    raw = svg_markup.strip().encode("utf-8")
+    url = "data:image/svg+xml;base64," + base64.b64encode(raw).decode("ascii")
+    safe = sanitize_preview_data_url(url)
+    if not safe:
+        raise ValueError("Generated demo SVG failed sanitize_preview_data_url validation.")
+    if len(safe) > 16384:
+        raise ValueError(f"Generated demo SVG exceeds 16 KB target ({len(safe)} chars).")
+    return safe
+
+
+def _build_demo_svg_figures() -> dict[str, str]:
+    """Generate 6 crisp static SVG architecture/research diagrams (<= 16 KB each)."""
+    fig_twin_ring = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 420" width="720" height="420">
+  <defs>
+    <radialGradient id="bg1" cx="50%" cy="50%" r="70%">
+      <stop offset="0%" stop-color="#131c38"/>
+      <stop offset="65%" stop-color="#0a0f22"/>
+      <stop offset="100%" stop-color="#050814"/>
+    </radialGradient>
+    <radialGradient id="bhGold" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#05070e"/>
+      <stop offset="52%" stop-color="#0b1020"/>
+      <stop offset="76%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bhPink" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#05070e"/>
+      <stop offset="52%" stop-color="#120b24"/>
+      <stop offset="76%" stop-color="#ec4899"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="720" height="420" fill="url(#bg1)" rx="14"/>
+  <text x="26" y="34" fill="#e2e8f0" font-family="system-ui,sans-serif" font-size="16"
+    font-weight="700">
+    双生黑洞 × 外环知识星环拓扑 (Zone 2 + Zone K)</text>
+  <text x="26" y="54" fill="#94a3b8" font-family="monospace" font-size="11">
+    INNER PERSONAL GALAXY (0.0000px SHIFT INVARIANT) · OUTER ASTROLABE RING 1.24R–1.44R</text>
+  <g transform="translate(360,222)">
+    <circle r="158" fill="none" stroke="#38bdf8" stroke-opacity="0.32" stroke-width="1.3"
+      stroke-dasharray="5 4"/>
+    <circle r="136" fill="none" stroke="#fbbf24" stroke-opacity="0.38" stroke-width="1.2"
+      stroke-dasharray="3 4"/>
+    <circle r="102" fill="none" stroke="#64748b" stroke-opacity="0.25" stroke-width="1"/>
+    <ellipse cx="-68" cy="-32" rx="34" ry="20" fill="#38bdf8" fill-opacity="0.14"
+      stroke="#38bdf8" stroke-opacity="0.4"/>
+    <ellipse cx="66" cy="-38" rx="32" ry="20" fill="#f59e0b" fill-opacity="0.14"
+      stroke="#f59e0b" stroke-opacity="0.4"/>
+    <ellipse cx="74" cy="34" rx="32" ry="19" fill="#a855f7" fill-opacity="0.14" stroke="#a855f7"
+      stroke-opacity="0.4"/>
+    <ellipse cx="-62" cy="40" rx="33" ry="20" fill="#10b981" fill-opacity="0.14"
+      stroke="#10b981" stroke-opacity="0.4"/>
+    <path d="M -20 0 C -10 -18 10 -18 20 0 C 10 18 -10 18 -20 0 Z" fill="none" stroke="#e2e8f0"
+      stroke-opacity="0.45" stroke-width="1.2"/>
+    <circle cx="-20" cy="0" r="19" fill="url(#bhGold)"/>
+    <circle cx="20" cy="0" r="19" fill="url(#bhPink)"/>
+    <text x="-20" y="31" text-anchor="middle" fill="#fbbf24" font-family="monospace"
+      font-size="10">
+      BOISER</text>
+    <text x="20" y="31" text-anchor="middle" fill="#f472b6" font-family="sans-serif"
+      font-size="10">
+      哈基米</text>
+    <path d="M -126 -54 Q -92 -48 -68 -32" fill="none" stroke="#fbbf24" stroke-width="1.6"
+      stroke-opacity="0.8"/>
+    <path d="M 134 -68 Q 98 -56 66 -38" fill="none" stroke="#38bdf8" stroke-width="1.6"
+      stroke-opacity="0.8"/>
+    <path d="M 142 66 Q 108 50 74 34" fill="none" stroke="#c084fc" stroke-width="1.6"
+      stroke-opacity="0.8"/>
+    <polygon points="-126,-62 -119,-54 -126,-46 -133,-54" fill="#fbbf24" stroke="#fef3c7"
+      stroke-width="1"/>
+    <polygon points="118,-72 125,-64 118,-56 111,-64" fill="#34d399" stroke="#d1fae5"
+      stroke-width="1"/>
+    <polygon points="-112,72 -105,80 -112,88 -119,80" fill="#fbbf24" stroke="#fef3c7"
+      stroke-width="1"/>
+    <polygon points="134,-76 142,-72 142,-62 134,-58 126,-62 126,-72" fill="#0f172a"
+      stroke="#f59e0b" stroke-width="2"/>
+    <polygon points="142,58 150,62 150,72 142,76 134,72 134,62" fill="#0f172a" stroke="#a855f7"
+      stroke-width="2"/>
+    <circle cx="142" cy="67" r="2.5" fill="#e879f9"/>
+    <polygon points="-146,56 -138,60 -138,70 -146,74 -154,70 -154,60" fill="#0f172a"
+      stroke="#06b6d4" stroke-width="2"/>
+    <text x="0" y="-166" text-anchor="middle" fill="#cbd5e1" font-family="monospace"
+      font-size="10">
+      ASTROLABE OUTER TRACK · ZONE K KNOWLEDGE VAULT</text>
+  </g>
+  <g transform="translate(26,386)" font-family="sans-serif" font-size="11" fill="#cbd5e1">
+    <polygon points="6,-8 12,-2 6,4 0,-2" fill="#fbbf24"/>
+    <text x="18" y="2">严格蒸馏卡 (1.28R)</text>
+    <polygon points="154,-8 160,-5 160,1 154,4 148,1 148,-5" fill="#0f172a" stroke="#f59e0b"
+      stroke-width="1.6"/>
+    <text x="168" y="2">PDF/LaTeX 文献 (1.39R)</text>
+    <polygon points="328,-8 334,-5 334,1 328,4 322,1 322,-5" fill="#0f172a" stroke="#a855f7"
+      stroke-width="1.6"/>
+    <text x="342" y="2">多模态图表 (1.42R)</text>
+    <line x1="472" y1="-2" x2="502" y2="-2" stroke="#38bdf8" stroke-width="1.8"/>
+    <text x="510" y="2">悬停点亮溯源光弧</text>
+  </g>
+</svg>"""
+
+    fig_ablation = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 420" width="720" height="420">
+  <rect width="720" height="420" fill="#0b1120" rx="14"/>
+  <text x="28" y="34" fill="#f1f5f9" font-family="system-ui,sans-serif" font-size="16"
+    font-weight="700">
+    emb001 vs emb2 三路召回消融对比曲线 (Zero-Overlap &amp; 8K Tail)</text>
+  <text x="28" y="54" fill="#94a3b8" font-family="monospace" font-size="11">
+    METRIC: MRR / NDCG@5 · LIVE VERTEX GLOBAL 768d / 1536d · QUESTION ANSWERING PREFIX</text>
+  <rect x="526" y="18" width="168" height="42" rx="8" fill="#172554" stroke="#38bdf8"
+    stroke-opacity="0.6"/>
+  <text x="610" y="36" text-anchor="middle" fill="#38bdf8" font-family="monospace"
+    font-size="12" font-weight="700">
+    +0.084 MRR GAIN</text>
+  <text x="610" y="52" text-anchor="middle" fill="#cbd5e1" font-family="monospace"
+    font-size="10">
+    768d MRL = 99.1% of 1536d</text>
+  <g stroke="#1e293b" stroke-width="1">
+    <line x1="76" y1="90" x2="676" y2="90"/><line x1="76" y1="145" x2="676" y2="145"/>
+    <line x1="76" y1="200" x2="676" y2="200"/><line x1="76" y1="255" x2="676" y2="255"/>
+    <line x1="76" y1="310" x2="676" y2="310"/>
+  </g>
+  <g fill="#94a3b8" font-family="monospace" font-size="11" text-anchor="end">
+    <text x="66" y="94">1.00</text>
+    <text x="66" y="149">0.75</text>
+    <text x="66" y="204">0.50</text>
+    <text x="66" y="259">0.25</text>
+    <text x="66" y="314">0.00</text>
+  </g>
+  <line x1="76" y1="86" x2="76" y2="312" stroke="#475569" stroke-width="1.5"/>
+  <line x1="76" y1="310" x2="676" y2="310" stroke="#475569" stroke-width="1.5"/>
+  <g fill="#cbd5e1" font-family="monospace" font-size="11" text-anchor="middle">
+    <text x="150" y="334">FTS Only</text><text x="300" y="334">Vector Only</text>
+    <text x="450" y="334">No Graph</text><text x="600" y="334">Full Hybrid RRF</text>
+  </g>
+  <polyline fill="none" stroke="#64748b" stroke-width="2.6" stroke-dasharray="5 4"
+    points="150,218 300,156 450,136 600,124"/>
+  <polyline fill="none" stroke="#38bdf8" stroke-width="3.2"
+    points="150,218 300,126 450,111 600,99"/>
+  <polyline fill="none" stroke="#f59e0b" stroke-width="2.4"
+    points="150,218 300,123 450,109 600,97"/>
+  <g>
+    <circle cx="150" cy="218" r="5" fill="#64748b"/>
+    <circle cx="300" cy="156" r="5" fill="#64748b"/>
+    <circle cx="450" cy="136" r="5" fill="#64748b"/>
+    <circle cx="600" cy="124" r="5" fill="#64748b"/>
+    <circle cx="300" cy="126" r="5.5" fill="#38bdf8"/>
+    <circle cx="450" cy="111" r="5.5" fill="#38bdf8"/>
+    <circle cx="600" cy="99" r="6" fill="#38bdf8" stroke="#e0f2fe" stroke-width="1.5"/>
+    <circle cx="600" cy="97" r="4.5" fill="#f59e0b"/>
+  </g>
+  <g font-family="monospace" font-size="10">
+    <text x="150" y="206" text-anchor="middle" fill="#94a3b8">0.42</text>
+    <text x="300" y="172" text-anchor="middle" fill="#94a3b8">0.70</text>
+    <text x="300" y="114" text-anchor="middle" fill="#38bdf8">0.84</text>
+    <text x="450" y="99" text-anchor="middle" fill="#38bdf8">0.91</text>
+    <text x="600" y="86" text-anchor="middle" fill="#38bdf8" font-weight="700">0.96</text>
+    <text x="600" y="140" text-anchor="middle" fill="#94a3b8">0.85</text>
+  </g>
+  <g transform="translate(76,374)" font-family="sans-serif" font-size="12" fill="#e2e8f0">
+    <line x1="0" y1="-4" x2="26" y2="-4" stroke="#64748b" stroke-width="2.6"
+      stroke-dasharray="5 4"/>
+    <text x="34" y="0">gemini-embedding-001 (768d, 2K cap)</text>
+    <line x1="274" y1="-4" x2="300" y2="-4" stroke="#38bdf8" stroke-width="3.2"/>
+    <text x="308" y="0">gemini-embedding-2 (768d, 8K)</text>
+    <line x1="510" y1="-4" x2="536" y2="-4" stroke="#f59e0b" stroke-width="2.4"/>
+    <text x="544" y="0">emb2 (1536d)</text>
+  </g>
+</svg>"""
+
+    fig_4tier = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 420" width="720" height="420">
+  <rect width="720" height="420" fill="#0a0f1e" rx="14"/>
+  <text x="26" y="34" fill="#f1f5f9" font-family="system-ui,sans-serif" font-size="16"
+    font-weight="700">
+    四级智能路由与 RamDisk 双轨缓存架构</text>
+  <text x="26" y="54" fill="#94a3b8" font-family="monospace" font-size="11">
+    MACBOOK AIR PASSIVE-THERMAL CLIENT · TAILSCALE ML-KEM MESH · DX4600 FERNET VAULT</text>
+  <rect x="28" y="82" width="178" height="106" rx="10" fill="#111c33" stroke="#38bdf8"
+    stroke-width="1.5"/>
+  <text x="42" y="106" fill="#38bdf8" font-family="monospace" font-size="11" font-weight="700">
+    TIER 1 · LOCAL LAN</text>
+  <text x="42" y="128" fill="#e2e8f0" font-family="sans-serif" font-size="12">
+    局域网直连 DX4600</text>
+  <text x="42" y="148" fill="#94a3b8" font-family="monospace" font-size="10">
+    RTT &lt; 8ms · 首轮预算 850ms</text>
+  <text x="42" y="168" fill="#34d399" font-family="monospace" font-size="10">
+    Hybrid Semantic 768d</text>
+  <rect x="224" y="82" width="212" height="106" rx="10" fill="#111c33" stroke="#a855f7"
+    stroke-width="1.5"/>
+  <text x="238" y="106" fill="#c084fc" font-family="monospace" font-size="11" font-weight="700">
+    TIER 2 · TAILSCALE MESH</text>
+  <text x="238" y="128" fill="#e2e8f0" font-family="sans-serif" font-size="12">
+    X25519 + ML-KEM-768 隧道</text>
+  <text x="238" y="148" fill="#94a3b8" font-family="monospace" font-size="10">
+    实测 511ms 冷 / 524ms 热</text>
+  <text x="238" y="168" fill="#c084fc" font-family="monospace" font-size="10">
+    Zero Fallback · TLS/WireGuard</text>
+  <rect x="454" y="82" width="238" height="106" rx="10" fill="#111c33" stroke="#f59e0b"
+    stroke-width="1.5"/>
+  <text x="468" y="106" fill="#fbbf24" font-family="monospace" font-size="11" font-weight="700">
+    TIER 3/4 · RAMDISK HOT CACHE</text>
+  <text x="468" y="128" fill="#e2e8f0" font-family="sans-serif" font-size="12">
+    RamDisk.app + temp-workspace</text>
+  <text x="468" y="148" fill="#94a3b8" font-family="monospace" font-size="10">
+    毫秒级 WAL 状态 · 零 SSD 擦写</text>
+  <text x="468" y="168" fill="#fbbf24" font-family="monospace" font-size="10">
+    未挂载自动降级 /tmp · 重启即净</text>
+  <line x1="206" y1="135" x2="224" y2="135" stroke="#64748b" stroke-width="2"/>
+  <line x1="436" y1="135" x2="454" y2="135" stroke="#64748b" stroke-width="2"/>
+  <line x1="330" y1="188" x2="330" y2="232" stroke="#38bdf8" stroke-width="2"
+    stroke-dasharray="4 3"/>
+  <rect x="28" y="234" width="664" height="156" rx="12" fill="#0f172a" stroke="#334155"
+    stroke-width="1.4"/>
+  <text x="46" y="260" fill="#e2e8f0" font-family="sans-serif" font-size="13" font-weight="700">
+    DX4600 物理隔离四区加密存储底座 (Fernet AAD + 0600 权限)</text>
+  <rect x="46" y="278" width="144" height="92" rx="8" fill="#172554" stroke="#38bdf8"/>
+  <text x="60" y="302" fill="#38bdf8" font-family="monospace" font-size="11" font-weight="700">
+    Zone 2 Owner</text>
+  <text x="60" y="324" fill="#cbd5e1" font-family="monospace" font-size="10">
+    owner.sqlite3</text>
+  <text x="60" y="344" fill="#94a3b8" font-family="sans-serif" font-size="10">
+    Layer 0/1/2 私人核心</text>
+  <rect x="206" y="278" width="144" height="92" rx="8" fill="#1e1b4b" stroke="#818cf8"/>
+  <text x="220" y="302" fill="#a5b4fc" font-family="monospace" font-size="11" font-weight="700">
+    Zone 1 Sessions</text>
+  <text x="220" y="324" fill="#cbd5e1" font-family="monospace" font-size="10">
+    sessions/*.sqlite3</text>
+  <text x="220" y="344" fill="#94a3b8" font-family="sans-serif" font-size="10">
+    每群独立作用域隔离</text>
+  <rect x="366" y="278" width="144" height="92" rx="8" fill="#1f2937" stroke="#64748b"/>
+  <text x="380" y="302" fill="#cbd5e1" font-family="monospace" font-size="11" font-weight="700">
+    Zone 0 World</text>
+  <text x="380" y="324" fill="#cbd5e1" font-family="monospace" font-size="10">
+    world.sqlite3</text>
+  <text x="380" y="344" fill="#94a3b8" font-family="sans-serif" font-size="10">
+    公开互动与待确认队列</text>
+  <rect x="526" y="278" width="148" height="92" rx="8" fill="#2a1c08" stroke="#f59e0b"
+    stroke-width="1.8"/>
+  <text x="540" y="302" fill="#fbbf24" font-family="monospace" font-size="11" font-weight="700">
+    Zone K Vault</text>
+  <text x="540" y="324" fill="#fde68a" font-family="monospace" font-size="10">
+    knowledge.sqlite3</text>
+  <text x="540" y="344" fill="#fcd34d" font-family="sans-serif" font-size="10">
+    严格蒸馏 + 多模态外环</text>
+</svg>"""
+
+    fig_kmeans = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 420" width="720" height="420">
+  <rect width="720" height="420" fill="#090d1a" rx="14"/>
+  <text x="26" y="34" fill="#f1f5f9" font-family="system-ui,sans-serif" font-size="16"
+    font-weight="700">
+    球面 K-means 10 话题星云分布与纯度分裂示意</text>
+  <text x="26" y="54" fill="#94a3b8" font-family="monospace" font-size="11">
+    SPHERICAL K-MEANS (k=10) + ENTITY CO-OCCURRENCE PURITY FISSION (ZERO RAW VECTOR LEAK)</text>
+  <g transform="translate(260,230)">
+    <circle r="144" fill="none" stroke="#1e293b" stroke-width="1.2"/>
+    <circle r="92" fill="none" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 4"/>
+    <ellipse cx="-82" cy="-58" rx="44" ry="26" fill="#38bdf8" fill-opacity="0.18"
+      stroke="#38bdf8"/>
+    <text x="-82" y="-54" text-anchor="middle" fill="#e0f2fe" font-family="sans-serif"
+      font-size="11">
+      hakimi-memory</text>
+    <ellipse cx="-96" cy="24" rx="40" ry="24" fill="#10b981" fill-opacity="0.18"
+      stroke="#10b981"/>
+    <text x="-96" y="28" text-anchor="middle" fill="#d1fae5" font-family="sans-serif"
+      font-size="10">
+      Antigravity/RamDisk</text>
+    <ellipse cx="-24" cy="96" rx="42" ry="22" fill="#06b6d4" fill-opacity="0.18"
+      stroke="#06b6d4"/>
+    <text x="-24" y="100" text-anchor="middle" fill="#cffafe" font-family="sans-serif"
+      font-size="10">
+      hakimi-surf</text>
+    <ellipse cx="64" cy="78" rx="38" ry="22" fill="#818cf8" fill-opacity="0.18"
+      stroke="#818cf8"/>
+    <text x="64" y="82" text-anchor="middle" fill="#e0e7ff" font-family="sans-serif"
+      font-size="10">
+      Hermes / Codex</text>
+    <ellipse cx="86" cy="-6" rx="38" ry="22" fill="#f472b6" fill-opacity="0.18"
+      stroke="#f472b6"/>
+    <text x="86" y="-2" text-anchor="middle" fill="#fce7f3" font-family="sans-serif"
+      font-size="10">
+      Blender / MC</text>
+    <ellipse cx="14" cy="-94" rx="34" ry="20" fill="#f59e0b" fill-opacity="0.22"
+      stroke="#fbbf24" stroke-width="1.5"/>
+    <text x="14" y="-90" text-anchor="middle" fill="#fef3c7" font-family="sans-serif"
+      font-size="10">
+      硕士论文</text>
+    <ellipse cx="92" cy="-78" rx="34" ry="20" fill="#c084fc" fill-opacity="0.22"
+      stroke="#c084fc" stroke-width="1.5"/>
+    <text x="92" y="-74" text-anchor="middle" fill="#f3e8ff" font-family="sans-serif"
+      font-size="10">
+      《Sefa》小说</text>
+    <line x1="48" y1="-90" x2="58" y2="-84" stroke="#fb7185" stroke-width="2"
+      stroke-dasharray="3 2"/>
+  </g>
+  <rect x="466" y="92" width="228" height="278" rx="10" fill="#111827" stroke="#334155"/>
+  <text x="482" y="120" fill="#fbbf24" font-family="sans-serif" font-size="13"
+    font-weight="700">
+    实体共现纯度分裂机制</text>
+  <text x="482" y="146" fill="#cbd5e1" font-family="monospace" font-size="11">
+    cos(thesis, sefa) = 0.78</text>
+  <text x="482" y="170" fill="#94a3b8" font-family="sans-serif" font-size="11">
+    同属长文写作语义簇，</text>
+  <text x="482" y="188" fill="#94a3b8" font-family="sans-serif" font-size="11">
+    但实体图谱割边密度 = 0：</text>
+  <rect x="482" y="206" width="196" height="44" rx="6" fill="#1e293b" stroke="#f59e0b"/>
+  <text x="492" y="224" fill="#fde68a" font-family="monospace" font-size="10">
+    InSituAVE · LaTeX · 盲审</text>
+  <text x="492" y="240" fill="#94a3b8" font-family="monospace" font-size="10">
+    → 独立姊妹星云 A</text>
+  <rect x="482" y="262" width="196" height="44" rx="6" fill="#1e293b" stroke="#c084fc"/>
+  <text x="492" y="280" fill="#f3e8ff" font-family="monospace" font-size="10">
+    Sefa · 1:20:240 · 火漆信匣</text>
+  <text x="492" y="296" fill="#94a3b8" font-family="monospace" font-size="10">
+    → 独立姊妹星云 B</text>
+  <text x="482" y="338" fill="#34d399" font-family="monospace" font-size="10">
+    Zone K 严格不参与 K-means 拟合</text>
+  <text x="482" y="356" fill="#34d399" font-family="monospace" font-size="10">
+    仅以只读余弦投影至外环星带</text>
+</svg>"""
+
+    fig_insituave = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 420" width="720" height="420">
+  <rect width="720" height="420" fill="#0c1222" rx="14"/>
+  <text x="26" y="34" fill="#f1f5f9" font-family="system-ui,sans-serif" font-size="16"
+    font-weight="700">
+    InSituAVE 多粒度跨模态双向注意力与约束优化框架</text>
+  <text x="26" y="54" fill="#94a3b8" font-family="monospace" font-size="11">
+    THESIS CH.3–CH.4 · CONSTRAINED SIMPLEX ALIGNMENT &amp; LONG-TAIL ATTRIBUTE DECODER</text>
+  <rect x="34" y="96" width="150" height="74" rx="9" fill="#172554" stroke="#38bdf8"
+    stroke-width="1.5"/>
+  <text x="109" y="124" text-anchor="middle" fill="#e0f2fe" font-family="sans-serif"
+    font-size="12" font-weight="700">
+    视觉版式编码器</text>
+  <text x="109" y="146" text-anchor="middle" fill="#94a3b8" font-family="monospace"
+    font-size="10">
+    RoI + 2D BBox (V)</text>
+  <rect x="34" y="220" width="150" height="74" rx="9" fill="#1e1b4b" stroke="#a855f7"
+    stroke-width="1.5"/>
+  <text x="109" y="248" text-anchor="middle" fill="#f3e8ff" font-family="sans-serif"
+    font-size="12" font-weight="700">
+    文本槽位编码器</text>
+  <text x="109" y="270" text-anchor="middle" fill="#94a3b8" font-family="monospace"
+    font-size="10">
+    Token + Schema (T)</text>
+  <rect x="242" y="138" width="194" height="114" rx="11" fill="#1e293b" stroke="#fbbf24"
+    stroke-width="1.8"/>
+  <text x="339" y="166" text-anchor="middle" fill="#fde68a" font-family="sans-serif"
+    font-size="13" font-weight="700">
+    双向跨模态注意力</text>
+  <text x="339" y="190" text-anchor="middle" fill="#cbd5e1" font-family="monospace"
+    font-size="10">
+    Attn(V→T) ⊕ Attn(T→V)</text>
+  <text x="339" y="212" text-anchor="middle" fill="#fbbf24" font-family="monospace"
+    font-size="10">
+    s.t. Σ α_ij = 1, α_ij ≥ 0</text>
+  <text x="339" y="234" text-anchor="middle" fill="#94a3b8" font-family="monospace"
+    font-size="10">
+    Simplex Projected Grad</text>
+  <rect x="494" y="138" width="192" height="114" rx="11" fill="#064e3b" stroke="#34d399"
+    stroke-width="1.6"/>
+  <text x="590" y="166" text-anchor="middle" fill="#d1fae5" font-family="sans-serif"
+    font-size="13" font-weight="700">
+    原位属性解码与校核</text>
+  <text x="590" y="190" text-anchor="middle" fill="#a7f3d0" font-family="monospace"
+    font-size="10">
+    Span Pointer + Unit Norm</text>
+  <text x="590" y="214" text-anchor="middle" fill="#34d399" font-family="monospace"
+    font-size="11" font-weight="700">
+    Long-Tail F1 +4.8%</text>
+  <text x="590" y="236" text-anchor="middle" fill="#cbd5e1" font-family="monospace"
+    font-size="10">
+    5-Seed Paired t-test p&lt;0.01</text>
+  <line x1="184" y1="133" x2="242" y2="176" stroke="#38bdf8" stroke-width="2"/>
+  <line x1="184" y1="257" x2="242" y2="214" stroke="#a855f7" stroke-width="2"/>
+  <line x1="436" y1="195" x2="494" y2="195" stroke="#fbbf24" stroke-width="2.2"/>
+  <rect x="34" y="330" width="652" height="60" rx="8" fill="#111827" stroke="#334155"/>
+  <text x="52" y="356" fill="#fbbf24" font-family="monospace" font-size="11">
+    OBJECTIVE: min_{θ∈Θ} L_slot(θ) + λ_align ||W_align||_F² + λ_occl L_trunc(θ)</text>
+  <text x="52" y="376" fill="#94a3b8" font-family="sans-serif" font-size="11">
+    盲审代码对齐核验：定义域 Θ 严格映射到投影单纯形，与 Ch.4 公式 (4.12) 符号零冲突。</text>
+</svg>"""
+
+    fig_video3d = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 420" width="720" height="420">
+  <rect width="720" height="420" fill="#0b1020" rx="14"/>
+  <text x="26" y="34" fill="#f1f5f9" font-family="system-ui,sans-serif" font-size="16"
+    font-weight="700">
+    Video-to-3D Blocking v4 管线与四关原生 24fps 质检闸门</text>
+  <text x="26" y="54" fill="#94a3b8" font-family="monospace" font-size="11">
+    RTX 5080 BF16 · ZERO-JSON UNIFIED PIPELINE · 30Mbps CBR 11-ITEM QC</text>
+  <g font-family="sans-serif">
+    <rect x="26" y="92" width="150" height="104" rx="10" fill="#172554" stroke="#38bdf8"
+      stroke-width="1.5"/>
+    <text x="101" y="118" text-anchor="middle" fill="#38bdf8" font-family="monospace"
+      font-size="12" font-weight="700">
+      STAGE 1</text>
+    <text x="101" y="142" text-anchor="middle" fill="#f1f5f9" font-size="13" font-weight="700">
+      VGGT-1B</text>
+    <text x="101" y="164" text-anchor="middle" fill="#94a3b8" font-size="10">单目相机轨迹</text>
+    <text x="101" y="180" text-anchor="middle" fill="#94a3b8" font-size="10">
+      RANSAC 地平面法向</text>
+    <rect x="198" y="92" width="150" height="104" rx="10" fill="#1e1b4b" stroke="#818cf8"
+      stroke-width="1.5"/>
+    <text x="273" y="118" text-anchor="middle" fill="#a5b4fc" font-family="monospace"
+      font-size="12" font-weight="700">
+      STAGE 2</text>
+    <text x="273" y="142" text-anchor="middle" fill="#f1f5f9" font-size="13" font-weight="700">
+      YOLO11 + SAM2</text>
+    <text x="273" y="164" text-anchor="middle" fill="#94a3b8" font-size="10">
+      多角色双向追踪</text>
+    <text x="273" y="180" text-anchor="middle" fill="#94a3b8" font-size="10">
+      遮挡 ID 稳定锁定</text>
+    <rect x="370" y="92" width="150" height="104" rx="10" fill="#2e1065" stroke="#c084fc"
+      stroke-width="1.5"/>
+    <text x="445" y="118" text-anchor="middle" fill="#e879f9" font-family="monospace"
+      font-size="12" font-weight="700">
+      STAGE 3</text>
+    <text x="445" y="142" text-anchor="middle" fill="#f1f5f9" font-size="13" font-weight="700">
+      GVHMR MoCap</text>
+    <text x="445" y="164" text-anchor="middle" fill="#94a3b8" font-size="10">
+      Gravity-View SMPL-X</text>
+    <text x="445" y="180" text-anchor="middle" fill="#94a3b8" font-size="10">
+      足部接触接地滤波</text>
+    <rect x="542" y="92" width="152" height="104" rx="10" fill="#064e3b" stroke="#34d399"
+      stroke-width="1.5"/>
+    <text x="618" y="118" text-anchor="middle" fill="#34d399" font-family="monospace"
+      font-size="12" font-weight="700">
+      STAGE 4</text>
+    <text x="618" y="142" text-anchor="middle" fill="#f1f5f9" font-size="13" font-weight="700">
+      FK模型人.blend</text>
+    <text x="618" y="164" text-anchor="middle" fill="#94a3b8" font-size="10">
+      骨骼轴向重定向</text>
+    <text x="618" y="180" text-anchor="middle" fill="#94a3b8" font-size="10">
+      OptiX 30Mbps CBR</text>
+  </g>
+  <line x1="176" y1="144" x2="198" y2="144" stroke="#64748b" stroke-width="2"/>
+  <line x1="348" y1="144" x2="370" y2="144" stroke="#64748b" stroke-width="2"/>
+  <line x1="520" y1="144" x2="542" y2="144" stroke="#64748b" stroke-width="2"/>
+  <rect x="26" y="232" width="668" height="156" rx="12" fill="#111827" stroke="#f59e0b"
+    stroke-opacity="0.7"/>
+  <text x="44" y="260" fill="#fbbf24" font-family="sans-serif" font-size="13" font-weight="700">
+    原生 24fps 四关视觉闸门 (Check-Fix-Reverify 闭环)</text>
+  <g font-family="monospace" font-size="11">
+    <rect x="44" y="278" width="146" height="88" rx="8" fill="#1e293b" stroke="#38bdf8"/>
+    <text x="56" y="302" fill="#38bdf8" font-weight="700">Gate A · Cut</text>
+    <text x="56" y="324" fill="#cbd5e1">镜头切点核验</text>
+    <text x="56" y="346" fill="#94a3b8">原生 24fps 慢放</text>
+    <rect x="206" y="278" width="146" height="88" rx="8" fill="#1e293b" stroke="#a855f7"/>
+    <text x="218" y="302" fill="#c084fc" font-weight="700">Gate B · Track</text>
+    <text x="218" y="324" fill="#cbd5e1">多角色 ID 锁定</text>
+    <text x="218" y="346" fill="#94a3b8">四视图接触表</text>
+    <rect x="368" y="278" width="146" height="88" rx="8" fill="#1e293b" stroke="#fbbf24"/>
+    <text x="380" y="302" fill="#fbbf24" font-weight="700">Gate C · Foot</text>
+    <text x="380" y="324" fill="#cbd5e1">地平面与防滑步</text>
+    <text x="380" y="346" fill="#94a3b8">参数化覆盖微调</text>
+    <rect x="530" y="278" width="146" height="88" rx="8" fill="#1e293b" stroke="#34d399"/>
+    <text x="542" y="302" fill="#34d399" font-weight="700">Gate D · Final</text>
+    <text x="542" y="324" fill="#cbd5e1">11 项成品终检</text>
+    <text x="542" y="346" fill="#94a3b8">零穿模 30Mbps</text>
+  </g>
+</svg>"""
+
+    return {
+        "twin_ring": _svg_to_safe_data_url(fig_twin_ring),
+        "ablation": _svg_to_safe_data_url(fig_ablation),
+        "four_tier": _svg_to_safe_data_url(fig_4tier),
+        "kmeans": _svg_to_safe_data_url(fig_kmeans),
+        "insituave": _svg_to_safe_data_url(fig_insituave),
+        "video3d": _svg_to_safe_data_url(fig_video3d),
+    }
+
+
+def _demo_knowledge_specs(svg_figures: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Return 32 rich, domain-authentic Zone K knowledge specs (12 distilled + 14 docs + 6 figs)."""
+    return [
+        # --- A. 12 Strict Auto-Distilled Cards (origin="auto_distilled") ---
+        {
+            "doc_id": "kdoc_distill_xiangqi_01",
+            "origin": "auto_distilled",
+            "category": "research",
+            "modality": "markdown",
+            "cluster": "thesis",
+            "pinned": True,
+            "heat": 9,
+            "title": "中国象棋状态空间复杂度 7.54e39 与长捉图循环判定",
+            "summary": (
+                "基于合法棋子组合上界与九宫/过河约束，中国象棋状态空间约 7.54e39；长捉判例需在"
+                "局面有向循环图中区分有根子、闲着与单方面持续攻击。"
+            ),
+            "tags": ["xiangqi", "state-space", "graph-cycle", "game-theory"],
+            "entities": ["硕士论文", "显著性统计检验"],
+            "formula_latex": (
+                r"|\mathcal{S}_{\text{Xiangqi}}| \approx 7.54 \times 10^{39},\quad "
+                r"C_{\text{chase}}(G) = \{v_0 \to \dots \to v_k = v_0 \mid "
+                r"\forall i,\;\text{unprotected\_attack}(v_i, v_{i+1}) = 1\}"
+            ),
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "状态空间组合上界与长捉循环判例机理",
+                    "text": (
+                        "## 核心推导\n\n"
+                        "中国象棋棋盘含 90 个交叉点，将帅受限于各自 9 点九宫、士象受限于特定格"
+                        "位、未过河兵卒仅占半盘，"
+                        "结合吃子单调递减与王不见王约束，精确估算状态空间复杂度约为 $7.54 \\tim"
+                        "es 10^{39}$"
+                        "（博弈树复杂度约 $10^{150}$）。\n\n"
+                        "## 亚洲棋规长捉图循环判定\n\n"
+                        "在搜索引擎（Alpha-Beta / MCTS）中，不能仅以 Zobrist 哈希重复即判和棋，"
+                        "而必须构造循环子图 "
+                        "$G=(V, E)$ 并检验每一步着法是否构成对无根子或高价值子的连续威胁（一将"
+                        "一捉、长捉均属禁着判负，"
+                        "双方互捉或捉兵卒则判不变作和）。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_distill_genai_batch_02",
+            "origin": "auto_distilled",
+            "category": "engineering_pitfall",
+            "modality": "code",
+            "cluster": "hermes",
+            "pinned": True,
+            "heat": 10,
+            "title": ("google-genai 3.12.0 list[str] 多模态批融合根因与 list[types.Content] 处方"),
+            "summary": (
+                "向 gemini-embedding-2 批量传入 list[str] 时，google-genai SDK 会将其折叠为单个"
+                "多段 Content，仅返回 1 条融合向量；必须显式包裹为 list[types.Content] 并做长度"
+                "强校验。"
+            ),
+            "tags": ["google-genai", "gemini-embedding-2", "pitfall", "batch-embed"],
+            "entities": ["Hermes", "批量嵌入合批", "Tool Router"],
+            "chunks": [
+                {
+                    "modality": "code",
+                    "section_heading": "根因定位与安全批嵌入处方",
+                    "text": (
+                        "## 隐蔽踩坑根因\n\n"
+                        "`google-genai 3.12.0` 的 `t_contents` 适配器在检测到 `gemini-embedding"
+                        "-2` 多模态模型时，"
+                        "会将 `contents=['doc1', 'doc2', ...]` 误判为同一条多模态文档的多个文本"
+                        " Part，导致服务端只返回"
+                        "长度为 1 的融合向量而非逐条向量。\n\n"
+                        "```python\n"
+                        "from google.genai import types\n\n"
+                        "wire_contents = [\n"
+                        "    types.Content(parts=[types.Part(text=t)]) for t in wire_texts\n"
+                        "]\n"
+                        "resp = await client.aio.models.embed_content(\n"
+                        "    model='gemini-embedding-2',\n"
+                        "    contents=wire_contents,\n"
+                        "    config=types.EmbedContentConfig(output_dimensionality=768),\n"
+                        ")\n"
+                        "assert len(resp.embeddings) == len(wire_texts)\n"
+                        "```\n\n"
+                        "## 防御性不变量\n\n"
+                        "对所有 `len(wire_texts) > 1` 的批量请求强制包裹 `list[types.Content]`"
+                        "，并在返回处执行"
+                        "`len(embeddings) == len(wire_texts)` 无条件断言，杜绝静默错位污染索引"
+                        "库。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_distill_emb2_prefix_03",
+            "origin": "auto_distilled",
+            "category": "research",
+            "modality": "markdown",
+            "cluster": "memory",
+            "pinned": True,
+            "heat": 9,
+            "title": "gemini-embedding-2 内联前缀激活非对称子空间实测定律",
+            "summary": (
+                "Live Vertex 实测证明 gemini-embedding-2 在不加前缀时 RETRIEVAL_QUERY 与 RETRIE"
+                "VAL_DOCUMENT 退化为近似对称空间；注入标准内联前缀可显式激活非对称检索子空间。"
+            ),
+            "tags": ["gemini-embedding-2", "asymmetric-retrieval", "prefix", "vertex"],
+            "entities": ["DX4600", "语义向量召回", "hakimi-memory"],
+            "formula_latex": (
+                r"\mathbf{e}_q = f(\text{``task: question answering | query: ''} \Vert q),\quad"
+                r" "
+                r"\mathbf{e}_d = f(\text{``title: ''} \Vert \tau \Vert \text{`` | text: ''} \Ve"
+                r"rt d)"
+            ),
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "非对称子空间实测数据与前缀规范",
+                    "text": (
+                        "## 实测定律\n\n"
+                        "在 Vertex AI `global` 端点对 `gemini-embedding-2` (768d) 执行同句不同 "
+                        "`task_type` "
+                        "两两余弦检验发现：仅传 API 参数而不写内联指令前缀时，查询与文档向量余"
+                        "弦逼近 `0.999+`；"
+                        "改用 Google 官方内联格式 `task: question answering | query: {q}` 与 "
+                        "`title: {title_or_none} | text: {body}` 后，查询-文档子空间显著分离，"
+                        "零词面重叠中文改写与"
+                        "长尾 8K 针捞取 MRR 提升 `+0.084`。\n\n"
+                        "## 工程落地红线\n\n"
+                        "1. FTS5 词法索引与 Fernet 密文原文绝不混入前缀，仅在 Wire 嵌入层注入。"
+                        "\n"
+                        "2. 原生多模态 PDF/Image `Part.from_bytes` 不拼接文本任务前缀。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_distill_insituave_ch4_04",
+            "origin": "auto_distilled",
+            "category": "thesis",
+            "modality": "markdown",
+            "cluster": "thesis",
+            "pinned": True,
+            "heat": 9,
+            "title": "InSituAVE 第四章约束优化定义域与代码对齐盲审结论",
+            "summary": (
+                "盲审修回阶段逐行比对第四章约束优化目标函数与训练代码，确立概率单纯形投影定义域"
+                "与正则化项系数口径完全一致，并补齐 5 种子配对显著性检验。"
+            ),
+            "tags": ["insituave", "thesis", "constrained-optimization", "blind-review"],
+            "entities": ["InSituAVE", "盲审修订", "符号体系一致性"],
+            "formula_latex": (
+                r"\min_{\theta \in \Theta}\;\mathcal{L}_{\text{slot}}(\theta) "
+                r"+ \lambda \|\mathbf{W}_{\text{align}}\|_F^2 \quad "
+                r"\text{s.t.}\;\sum_{j=1}^{M}\alpha_{ij}=1,\;\alpha_{ij}\ge 0"
+            ),
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "定义域对齐与盲审逐条闭环结论",
+                    "text": (
+                        "## 盲审核心问题定位\n\n"
+                        "初稿第四章公式 (4.12) 将注意力权重矩阵 $\\mathbf{A}$ 写作无约束实数域"
+                        "，而实际 PyTorch "
+                        "实现中经由温度缩放 Softmax 约束于概率单纯形 $\\Delta^{M-1}$。修订版显"
+                        "式声明了定义域 "
+                        "$\\alpha_{ij} \\in [0,1],\\;\\sum_j \\alpha_{ij}=1$，并统一全章下标符"
+                        "号 ($i$ 表槽位、$j$ 表视觉区域)。\n\n"
+                        "## 定量复核\n\n"
+                        "五组随机种子均值±标准差复现结果经配对 t 检验 ($p < 0.01$)，长尾属性 F1"
+                        " 较最强基线稳定提升 "
+                        "`+4.8%`，与实验账本编号完全一一对应。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_distill_orset_layer0_05",
+            "origin": "auto_distilled",
+            "category": "architecture",
+            "modality": "markdown",
+            "cluster": "memory",
+            "pinned": False,
+            "heat": 8,
+            "title": "双时态记忆 OR-Set 防复活同步与 Layer 0 触发器不变量",
+            "summary": (
+                "跨端双向同步采用 Observed-Remove Set 逻辑时钟墓碑彻底杜绝已删条目复活；Layer 0"
+                " 原话表由 SQLite BEFORE UPDATE/DELETE 触发器硬锁死为只追加账本。"
+            ),
+            "tags": ["bitemporal", "or-set", "layer0", "immutability", "crdt"],
+            "entities": ["DX4600", "双时态事实演进", "原话证据链"],
+            "formula_latex": (
+                r"S_{\text{live}} = \{e \mid \exists \tau,\;(e,\tau)\in A \land (e,\tau)\notin "
+                r"R\},"
+                r"\quad \text{Layer 0} \models \text{APPEND\_ONLY}"
+            ),
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "OR-Set 防复活代数与 Layer 0 硬不变量",
+                    "text": (
+                        "## 架构不变量\n\n"
+                        "1. **Layer 0 绝对不可变**：`events` 表在 SQLite schema 中挂有 `BEFORE "
+                        "UPDATE` 与 "
+                        "`BEFORE DELETE` `RAISE(ABORT)` 触发器；即使执行向量迁移或修订，也仅允"
+                        "许通过独立扩展表或"
+                        "`event_amendments` 追加。\n"
+                        "2. **OR-Set 无损合并**：本地与云端双轨同步为每条可变记录绑定唯一写入标"
+                        "签 $\\tau$，"
+                        "删除操作仅将观测到的 $(e, \\tau)$ 写入墓碑集 $R$，避免旧设备离线重连时"
+                        "把已删除条目重新复活。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_distill_mba_24fps_06",
+            "origin": "auto_distilled",
+            "category": "architecture",
+            "modality": "markdown",
+            "cluster": "antigravity",
+            "pinned": False,
+            "heat": 8,
+            "title": "MacBook Air 被动散热算力红线与 24fps 离屏星云缓存架构",
+            "summary": (
+                "无风扇 MacBook Air 上 3,200 节点星图禁止 60fps 全量重绘星云渐变；采用 24fps 节"
+                "流微闪、离屏星云纹理缓存与三级 LOD，把空载 CPU 压至 < 6%。"
+            ),
+            "tags": ["macbook-air", "canvas2d", "24fps", "offscreen-cache", "lod"],
+            "entities": ["Antigravity", "Inspector 星图", "多级星等 LOD"],
+            "formula_latex": (
+                r"T_{\text{frame}} = T_{\text{offscreen\_blit}} + T_{\text{star\_lod}} "
+                r"\le 41.6\,\text{ms}\;\;(24\,\text{fps})"
+            ),
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "被动散热约束下的星图渲染管线分层",
+                    "text": (
+                        "## 性能红线\n\n"
+                        "MacBook Air 被动散热机箱在持续 > 40% 单核+GPU 负载 3 分钟后会触发温控"
+                        "降频。"
+                        "实测 3,200 节点若每帧重算 10 片径向渐变星云与全量标签碰撞，单帧耗时突"
+                        "破 55ms。\n\n"
+                        "## 三级优化架构\n\n"
+                        "- **静态离屏缓存**：10 片语义星云与暗尘通道仅在布局/缩放跨越阈值或切换"
+                        "主题时绘制至离屏 Canvas。\n"
+                        "- **24fps 天文台微闪**：物理静止后降频至 24fps 节流渲染，打开工作台浮"
+                        "层立即 `setSuspended(true)` 停帧。\n"
+                        "- **三级星等 LOD**：1x 俯瞰仅渲染星云地标太阳与外环星环符号，微观叶节"
+                        "点按缩放倍率渐进显隐。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_distill_tailscale_pq_07",
+            "origin": "auto_distilled",
+            "category": "architecture",
+            "modality": "markdown",
+            "cluster": "surf",
+            "pinned": False,
+            "heat": 8,
+            "title": "Tailscale 后量子混合密钥协商 X25519+ML-KEM-768 握手机理",
+            "summary": (
+                "跨地域 Mesh 隧道通过 X25519 经典 ECDH 与 NIST FIPS 203 ML-KEM-768 格基封装双重"
+                "拼接注入 HKDF，抵御「先截获、后量子解密」威胁同时保持亚毫秒握手开销。"
+            ),
+            "tags": ["tailscale", "post-quantum", "ml-kem-768", "x25519", "mesh"],
+            "entities": ["hakimi-surf", "Mesh 加密隧道", "tencent-cloud-KR"],
+            "formula_latex": (
+                r"K_{\text{session}} = \text{HKDF}\!\Big("
+                r"\text{ECDH}_{\text{X25519}}(sk, pk) \;\Vert\; "
+                r"\text{ML-KEM-768.Decap}(dk, ct)\Big)"
+            ),
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "混合后量子握手协议与零明文隧道边界",
+                    "text": (
+                        "## 混合密钥派生机理\n\n"
+                        "单独依赖 X25519 在未来容错量子计算机 Shor 算法面前存在历史密文回溯破解"
+                        "风险；"
+                        "而纯格基算法尚需长期密码分析检验。混合方案同时执行 X25519 与 ML-KEM-76"
+                        "8 (1,184B 公钥 / "
+                        "1,088B 密文)，通过 HKDF 将两路共享秘密不可逆混合——只要两者中任意一个保"
+                        "持安全，会话密钥即不可破。\n\n"
+                        "## DX4600 ↔ Mac / KR 实测\n\n"
+                        "在 `hakimi-memory` Tier-2 Mesh 链路下，结合持久连接池实测 `session_sta"
+                        "rt_context` 冷启动 "
+                        "`511.7ms`、热连接 `524.5ms`，稳居 850ms 预算以内。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_distill_fts5_rrf_08",
+            "origin": "auto_distilled",
+            "category": "research",
+            "modality": "markdown",
+            "cluster": "memory",
+            "pinned": False,
+            "heat": 8,
+            "title": "SQLite FTS5 CJK 二元组分词与 RRF 饱和校准工程定律",
+            "summary": (
+                "内存态 SQLite FTS5 注入 CJK Bigram + ASCII 词项解决中文无空格切分痛点，通过 k="
+                "60 倒数秩融合 (RRF) 与长度阻尼避免长原话虚高。"
+            ),
+            "tags": ["sqlite-fts5", "cjk-bigram", "rrf", "hybrid-search"],
+            "entities": ["SQLite FTS5", "BM25 长度阻尼", "CJK 二元组分词"],
+            "formula_latex": (
+                r"\text{RRF}(d) = \sum_{r \in \{\text{vec},\,\text{fts},\,\text{graph}\}} "
+                r"\frac{w_r}{k + \text{rank}_r(d)},\qquad k = 60"
+            ),
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "零明文落盘的混合检索引擎设计",
+                    "text": (
+                        "## 为什么使用内存态 `:memory:` FTS5\n\n"
+                        "若将 FTS5 虚拟表持久化在磁盘 SQLite 中，会直接泄漏解密后的明文词元，违"
+                        "背 Fernet 零明文落盘铁律。"
+                        "因此在内存中按 `meta.cursor` 指纹按需构建 `:memory:` FTS5 `unicode61` "
+                        "表，并将连续汉字切分为重叠"
+                        "二元组，辅以 `float32` NumPy 768d 矩阵余弦点积做 RRF 融合。\n\n"
+                        "## 饱和校准\n\n"
+                        "引入平滑长度阻尼抑制数千字长对话在词频上的天然优势，保证精炼知识卡与事"
+                        "实优先排入 Top-5。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_distill_vggt_foot_09",
+            "origin": "auto_distilled",
+            "category": "engineering_pitfall",
+            "modality": "markdown",
+            "cluster": "blender",
+            "pinned": False,
+            "heat": 7,
+            "title": "VGGT-1B + GVHMR 单目三维动捕地平面法向校准与足部防滑步处方",
+            "summary": (
+                "单目重建点云若跳过 RANSAC 地平面法向对齐，角色重心会沿伪斜坡持续漂移；结合足底"
+                "接触速度门控滤波与 24fps 四关视觉闸门可彻底消除瞬时滑步。"
+            ),
+            "tags": ["vggt-1b", "gvhmr", "foot-sliding", "ground-plane", "blender"],
+            "entities": ["VGGT-1B", "GVHMR", "地平面法向对齐", "FK模型人"],
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "地平面漂移根因与四关质检闭环",
+                    "text": (
+                        "## 踩坑现象与根因\n\n"
+                        "VGGT-1B 估计的相机外参在长镜头缓推时容易出现 3°–6° 的倾角累积误差；直"
+                        "接送入 GVHMR 后，"
+                        "虽然局部 SMPL-X 姿态合理，但世界根轨迹会逐步陷入地板或悬空。\n\n"
+                        "## 可复现避坑处方\n\n"
+                        "1. 对稠密点云底部 15% 采样点运行 RANSAC 平面拟合，求解旋转矩阵将法向量"
+                        "强制对齐世界 `+Z` 轴。\n"
+                        "2. 在 `FK模型人.blend` 重定向前应用足跟/足尖接触速度阈值滤波，锁定支撑"
+                        "脚世界坐标。\n"
+                        "3. 严禁用 1fps 抽帧替代质检，必须输出原生 24fps 慢放与 30Mbps CBR 对比"
+                        "片通过 Gate A/B/C/D。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_distill_worktree_lease_10",
+            "origin": "auto_distilled",
+            "category": "architecture",
+            "modality": "markdown",
+            "cluster": "ramdisk",
+            "pinned": False,
+            "heat": 7,
+            "title": "Antigravity Worktree 隔离与 temp-workspace 路径租约防碰撞不变量",
+            "summary": (
+                "多代理与跨 Harness (Antigravity + Codex) 并发研发时，通过 sibling git worktree"
+                " 隔离代码分支并借助 RamDisk 上的 temp-workspace 路径租约杜绝双写踩踏。"
+            ),
+            "tags": ["worktree", "temp-workspace", "ramdisk", "multi-agent"],
+            "entities": ["RamDisk.app", "temp-workspace", "路径租约协议", "Antigravity"],
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "三步协同协议与零重叠文件边界",
+                    "text": (
+                        "## 协同防碰撞不变量\n\n"
+                        "当同一仓库同时运行多个 AI Harness 时，共享工作目录极易产生未提交改动覆"
+                        "盖或缓存锁争用。"
+                        "确立两条硬规范：\n\n"
+                        "1. **开工必检**：任何实质写操作前先执行 `temp-workspace brief`，发现活"
+                        "跃租约严禁触碰冲突目录，"
+                        "改用 `git worktree add` 独立兄弟工作树并共享只读 `.venv` 符号链接。\n"
+                        "2. **三步闭环**：`claim` 声明路径租约 → 完成构建回归后 `post` 交接卡片"
+                        " → `release` 释放租约，"
+                        "所有中间状态落在 RamDisk.app 高速临时卷中，重启即净。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_distill_codex_anchor_11",
+            "origin": "auto_distilled",
+            "category": "engineering_pitfall",
+            "modality": "markdown",
+            "cluster": "codex",
+            "pinned": False,
+            "heat": 6,
+            "title": "Codex 多轮图像精修线程轮换与 -i 视觉锚点成本收敛规律",
+            "summary": (
+                "持续复用同一 Codex 长会话精修图像会导致上下文 Token 呈平方级膨胀；短轮复用 3–4"
+                " 轮后主动切新线程并传入 -i 最新视觉锚图，可节省 60% 以上开销且锁定画风。"
+            ),
+            "tags": ["codex", "gpt-image", "visual-anchor", "cost-control"],
+            "entities": ["Codex", "GPT Image", "长会话轮换", "参考图锚点输入"],
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "会话生命周期与视觉闭环策略",
+                    "text": (
+                        "## 成本膨胀根因\n\n"
+                        "`codex exec resume` 在连续 8 轮以上多模态改图后，历史对话中的多张高分"
+                        "辨率中间图与长提示词"
+                        "会在每轮重复计费，且容易触发注意力漂移导致细节退化。\n\n"
+                        "## 线程轮换处方\n\n"
+                        "- 局部微调 1–3 轮内复用当前线程；一旦切换主体构图或轮次超过 4 轮，立即"
+                        "旋转至全新线程。\n"
+                        "- 通过 `-i best_anchor.png` 仅注入当前最佳参考图作为视觉锚点，生成后自"
+                        "动执行 `read_file` "
+                        "读图校验透明通道与构图比例，实现低成本高一致闭环。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_distill_sefa_currency_12",
+            "origin": "auto_distilled",
+            "category": "concept",
+            "modality": "markdown",
+            "cluster": "sefa",
+            "pinned": False,
+            "heat": 7,
+            "title": "低魔写实奇幻 1:20:240 币制物价锚点与叙事经济自洽模型",
+            "summary": (
+                "借鉴中世纪镑-先令-便士 1:20:240 十二进制混合币制，用三枚日常物价锚点（麦酒热汤"
+                "、驿站单间、商会火漆期票）构建具备高度历史质感与自洽性的故事经济系统。"
+            ),
+            "tags": ["sefa", "worldbuilding", "currency-1-20-240", "narrative-design"],
+            "entities": ["Sefa", "1:20:240 货币体系", "火漆信匣"],
+            "formula_latex": (
+                r"1\,\text{金币 (Crown)} = 20\,\text{银币 (Shilling)} = 240\,\text{铜币 (Penny)"
+                r"}"
+            ),
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "非十进制币制的叙事张力与物价刻度",
+                    "text": (
+                        "## 为什么放弃 1:100 十进制\n\n"
+                        "十进制金币容易让读者瞬间出戏至现代网游数值表；而 `1:20:240` 三阶币制天"
+                        "然支持按 2、3、4、6、12 "
+                        "整除拆分，使酒馆找零争执、钱庄金币剪边税、行商汇票贴水都成为推进剧情与"
+                        "塑造人物的有机戏眼。\n\n"
+                        "## 卷一物价基线\n\n"
+                        "- 雨夜小酒馆热汤配黑麦面包：`3 铜币`\n"
+                        "- 边境驿站单人间宿费：`1 银币`（12 铜币）\n"
+                        "- 商会加急深绯火漆密匣押运赏金：`2 金币 5 银币`"
+                    ),
+                }
+            ],
+        },
+        # --- B. 14 Imported Academic PDF / LaTeX / BibTeX Reference Docs (multi-chunk 2..4) ---
+        {
+            "doc_id": "kdoc_pdf_insituave_thesis_13",
+            "origin": "imported_file",
+            "category": "thesis",
+            "modality": "pdf",
+            "cluster": "thesis",
+            "pinned": True,
+            "heat": 9,
+            "filename": "InSituAVE_Thesis_Ch3_Ch4_v2026.pdf",
+            "source_uri": "thesis/chapters/InSituAVE_Thesis_Ch3_Ch4_v2026.pdf",
+            "title": (
+                "InSituAVE: Multi-Granularity Cross-Modal Attribute-Value Extraction (Thesis Ch"
+                ".3-4)"
+            ),
+            "summary": (
+                "硕士论文第三、四章完整定稿：阐述复杂文档版式下的原位跨模态属性抽取框架、单纯形"
+                "约束优化目标与 5 种子消融实验矩阵。"
+            ),
+            "tags": ["insituave", "thesis", "pdf", "cross-modal", "ablation"],
+            "entities": ["InSituAVE", "多粒度跨模态对齐", "消融实验矩阵"],
+            "formula_latex": (
+                r"\mathbf{H}_{\text{fused}} = \text{LayerNorm}\!\left("
+                r"\mathbf{H}_T + \text{Softmax}\!\left(\frac{\mathbf{Q}_T\mathbf{K}_V^\top}{\sq"
+                r"rt{d}}\right)\mathbf{V}_V\right)"
+            ),
+            "chunks": [
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "3.1 Problem Formulation & In-Situ Layout Graph",
+                    "page_number": 18,
+                    "text": (
+                        "In complex commercial and scientific documents, target attribute-value"
+                        " pairs are "
+                        "anchored in multi-column tables, callout boxes, and figure captions. I"
+                        "nSituAVE "
+                        "represents each page as a unified layout-token graph preserving 2D rel"
+                        "ative bounding "
+                        "box geometry without flattening reading order."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "3.3 Bi-Directional Multi-Granularity Cross-Attention",
+                    "page_number": 22,
+                    "formula_latex": (
+                        r"\mathbf{H}_{\text{fused}} = \text{LayerNorm}\!\left("
+                        r"\mathbf{H}_T + \text{Softmax}\!\left(\frac{\mathbf{Q}_T\mathbf{K}_V^"
+                        r"\top}{\sqrt{d}}\right)\mathbf{V}_V\right)"
+                    ),
+                    "text": (
+                        "Token-level textual queries attend over both coarse region proposals a"
+                        "nd fine OCR "
+                        "patches simultaneously. Dual gating suppresses background border artif"
+                        "acts while "
+                        "preserving unit-conversion cues (e.g., mm vs cm, mAh vs Wh)."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "4.2 Constrained Simplex Alignment Optimization",
+                    "page_number": 26,
+                    "formula_latex": (
+                        r"\min_{\theta \in \Theta}\;\mathcal{L}_{\text{slot}}(\theta) "
+                        r"+ \lambda_1 \|\mathbf{W}_{\text{align}}\|_F^2 + \lambda_2 \mathcal{L}"
+                        r"_{\text{occl}}(\theta)"
+                    ),
+                    "text": (
+                        "To resolve occlusion and multi-object ambiguity, slot assignment weigh"
+                        "ts are "
+                        "projected onto the probability simplex during training, ensuring calib"
+                        "rated mass "
+                        "conservation across candidate spans."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": (
+                        "4.4 Multi-Seed Ablation Matrix & Paired Significance Tests"
+                    ),
+                    "page_number": 29,
+                    "text": (
+                        "Across 5 random seeds (42, 107, 2026, 3141, 8888), full InSituAVE reac"
+                        "hes "
+                        "89.42 ± 0.31 Macro-F1 (+4.8% on long-tail attributes, paired t-test p "
+                        "= 0.0032), "
+                        "with 18.4ms median inference latency and 4.1 GB peak VRAM."
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_pdf_spherical_kmeans_14",
+            "origin": "imported_file",
+            "category": "research",
+            "modality": "pdf",
+            "cluster": "memory",
+            "pinned": False,
+            "heat": 8,
+            "filename": "Spherical_KMeans_Purity_Fission_2025.pdf",
+            "source_uri": "papers/clustering/Spherical_KMeans_Purity_Fission_2025.pdf",
+            "title": (
+                "Spherical K-Means & Spectral Purity Fission for Anisotropic High-Dimensional E"
+                "mbeddings"
+            ),
+            "summary": (
+                "阐述各向异性文本嵌入均值中心化后的球面 K-means 聚类与基于实体共现图割的纯度分"
+                "裂算法，防止语体接近但领域无关的长文簇混叠。"
+            ),
+            "tags": ["spherical-kmeans", "purity-fission", "manifold", "pdf"],
+            "entities": ["Inspector 星图", "星云纯度分裂", "星系流形坐标"],
+            "formula_latex": (
+                r"\tilde{\mathbf{u}}_i = \frac{\mathbf{v}_i - \bar{\mathbf{v}}}{\|\mathbf{v}_i "
+                r"- \bar{\mathbf{v}}\|_2},\quad "
+                r"\mathcal{J} = \sum_{k=1}^{K}\sum_{i \in C_k} \tilde{\mathbf{u}}_i^\top \bolds"
+                r"ymbol{\mu}_k"
+            ),
+            "chunks": [
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "1. Anisotropy & Mean-Shift Preconditioning",
+                    "page_number": 1,
+                    "formula_latex": (
+                        r"\tilde{\mathbf{u}}_i = \frac{\mathbf{v}_i - \bar{\mathbf{v}}}{\|\math"
+                        r"bf{v}_i - \bar{\mathbf{v}}\|_2}"
+                    ),
+                    "text": (
+                        "Dense neural embeddings occupy a narrow cone in R^768. Subtracting the"
+                        " empirical "
+                        "corpus centroid before L2 re-normalization restores angular isotropy a"
+                        "nd doubles "
+                        "silhouette separation across technical and creative topics."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "3. Entity Co-Occurrence Purity Fission",
+                    "page_number": 6,
+                    "text": (
+                        "When two semantically stylistic clusters (such as academic thesis draf"
+                        "ting and "
+                        "long-form fiction) share cosine >= 0.75, k-means merges them into one "
+                        "bucket. "
+                        "Building an intra-cluster entity co-occurrence graph and detecting nea"
+                        "r-zero "
+                        "normalized cut cleanly splits sister nebulae without disturbing other "
+                        "centroids."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "5. Privacy-Preserving 2D SVD Projection",
+                    "page_number": 11,
+                    "text": (
+                        "Projecting topic centroids via truncated 2D SVD with deterministic sig"
+                        "n canonicalization "
+                        "yields stable 4-decimal coordinates while guaranteeing zero 768d raw v"
+                        "ector exposure "
+                        "over client APIs."
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_pdf_mrl_subspace_15",
+            "origin": "imported_file",
+            "category": "research",
+            "modality": "pdf",
+            "cluster": "hermes",
+            "pinned": False,
+            "heat": 8,
+            "filename": "MRL_768d_vs_1536d_Retention_Benchmark.pdf",
+            "source_uri": "papers/embeddings/MRL_768d_vs_1536d_Retention_Benchmark.pdf",
+            "title": (
+                "Matryoshka Representation Learning (MRL): 768d vs 1536d Subspace Retention Study"
+            ),
+            "summary": (
+                "对比 gemini-embedding-2 在 768d 与 1536d 截断维度下的召回精度、float16 体积与"
+                "内存带宽权衡，证实 768d 保留 99.1% NDCG@5 且减半存储占用。"
+            ),
+            "tags": ["mrl", "matryoshka", "768d", "1536d", "benchmark"],
+            "entities": ["Hermes", "语义向量召回", "批量嵌入合批"],
+            "formula_latex": (
+                r"\mathcal{L}_{\text{MRL}} = \sum_{m \in \{256, 768, 1536, 3072\}} "
+                r"c_m \cdot \mathcal{L}_{\text{CL}}\!\left(\text{Norm}(\mathbf{z}_{1:m})\right)"
+            ),
+            "chunks": [
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "2. Nested Prefix Information Packing",
+                    "page_number": 2,
+                    "formula_latex": (
+                        r"\mathcal{L}_{\text{MRL}} = \sum_{m \in \{256, 768, 1536, 3072\}} "
+                        r"c_m \cdot \mathcal{L}_{\text{CL}}\!\left(\text{Norm}(\mathbf{z}_{1:m}"
+                        r")\right)"
+                    ),
+                    "text": (
+                        "Matryoshka training optimizes contrastive loss simultaneously across n"
+                        "ested prefix "
+                        "dimensions. Post-truncation L2 normalization is mandatory to preserve "
+                        "spherical "
+                        "cosine geometry."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "4. CJK & Code-to-NL Ablation Results",
+                    "page_number": 6,
+                    "text": (
+                        "On zero-lexical-overlap Chinese paraphrase and NL-to-code suites, 768d"
+                        " achieves "
+                        "0.958 MRR vs 0.966 for 1536d (< 0.9% delta) while keeping E1 float16 b"
+                        "lobs at "
+                        "1,540 bytes per record for sub-2ms NumPy matrix scans."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "5. Production Cutover Recommendation",
+                    "page_number": 9,
+                    "text": (
+                        "Standardize on 768d float16 across Zone 2 Owner, Zone 1 Sessions, and "
+                        "Zone K "
+                        "Knowledge Vault so all cross-zone vector codecs remain bit-compatible."
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_pdf_rrf_hybrid_16",
+            "origin": "imported_file",
+            "category": "research",
+            "modality": "pdf",
+            "cluster": "memory",
+            "pinned": False,
+            "heat": 7,
+            "filename": "RRF_vs_Convex_Hybrid_Retrieval_2024.pdf",
+            "source_uri": "papers/retrieval/RRF_vs_Convex_Hybrid_Retrieval_2024.pdf",
+            "title": (
+                "Reciprocal Rank Fusion (RRF) vs Convex Score Combination in Hybrid Dense-Spars"
+                "e Retrieval"
+            ),
+            "summary": (
+                "系统分析密文稠密向量召回与稀疏 BM25/FTS5 融合中量纲漂移问题，证明 RRF 在跨模态"
+                "和长尾专有名词查询上鲁棒性显著优于线性加权。"
+            ),
+            "tags": ["rrf", "bm25", "dense-sparse", "retrieval", "pdf"],
+            "entities": ["SQLite FTS5", "语义向量召回", "BM25 长度阻尼"],
+            "formula_latex": (
+                r"\text{Score}_{\text{RRF}}(d) = \frac{w_{\text{vec}}}{60 + r_{\text{vec}}(d)} "
+                r"+ \frac{w_{\text{lex}}}{60 + r_{\text{lex}}(d)}"
+            ),
+            "chunks": [
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "2. Score Distribution Mismatch",
+                    "page_number": 2,
+                    "text": (
+                        "Cosine similarity concentrates in [0.55, 0.88] while BM25 scores are u"
+                        "nbounded "
+                        "and query-length dependent. Naive min-max normalization breaks when a "
+                        "query "
+                        "returns only 1-2 lexical matches."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "4. Rank-Based Stability Analysis",
+                    "page_number": 7,
+                    "formula_latex": (
+                        r"\text{Score}_{\text{RRF}}(d) = \frac{w_{\text{vec}}}{60 + r_{\text{ve"
+                        r"c}}(d)} "
+                        r"+ \frac{w_{\text{lex}}}{60 + r_{\text{lex}}(d)}"
+                    ),
+                    "text": (
+                        "Reciprocal Rank Fusion with smoothing constant k=60 eliminates cross-c"
+                        "hannel scale "
+                        "calibration sensitivity and boosts documents corroborated by both dens"
+                        "e semantics "
+                        "and exact technical identifiers (e.g., error codes, model versions)."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "6. Tie-Breaking & Exact Lexical Boost",
+                    "page_number": 10,
+                    "text": (
+                        "Combining RRF with mild recency/pin priority and deterministic doc_id "
+                        "tie-breaks "
+                        "guarantees reproducible Top-K rankings across restarts."
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_pdf_bitemporal_kg_17",
+            "origin": "imported_file",
+            "category": "architecture",
+            "modality": "pdf",
+            "cluster": "memory",
+            "pinned": False,
+            "heat": 7,
+            "filename": "BiTemporal_Knowledge_Graphs_Semantics.pdf",
+            "source_uri": "papers/storage/BiTemporal_Knowledge_Graphs_Semantics.pdf",
+            "title": (
+                "Bi-Temporal Knowledge Graphs: Valid-Time vs Transaction-Time Supersession Sema"
+                "ntics"
+            ),
+            "summary": (
+                "形式化定义有效时间 (valid_from/valid_until) 与事务时间 (created_at/superseded_"
+                "by) 双时间轴，构建零物理删除的知识图谱演进与任意时刻回放机制。"
+            ),
+            "tags": ["bitemporal", "knowledge-graph", "supersedes", "time-travel"],
+            "entities": ["双时态事实演进", "时间旅行回放", "原话证据链"],
+            "formula_latex": (
+                r"\text{Active}(f, t) \iff \text{valid\_from}(f) \le t "
+                r"\land \big(\text{valid\_until}(f) = \infty \lor t < \text{valid\_until}(f)\bi"
+                r"g)"
+            ),
+            "chunks": [
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "2. Orthogonal Time Axes",
+                    "page_number": 4,
+                    "formula_latex": (
+                        r"\text{Active}(f, t) \iff \text{valid\_from}(f) \le t "
+                        r"\land \big(\text{valid\_until}(f) = \infty \lor t < \text{valid\_unti"
+                        r"l}(f)\big)"
+                    ),
+                    "text": (
+                        "Separating valid time (when a fact held true in the world) from transa"
+                        "ction time "
+                        "(when it was recorded or superseded in the vault) enables auditing bot"
+                        "h historical "
+                        "beliefs and real-world state transitions."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "4. Directed Supersession Chains",
+                    "page_number": 9,
+                    "text": (
+                        "When a new engineering decision replaces an older one, the engine clos"
+                        "es "
+                        "valid_until on the legacy node and inserts a directed supersedes edge "
+                        "rather "
+                        "than mutating or deleting prior records."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "6. Immutable Provenance Anchoring",
+                    "page_number": 14,
+                    "text": (
+                        "Every derived fact or Zone K card links back to immutable Layer 0 even"
+                        "t IDs, "
+                        "allowing one-click verification of original user statements."
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_pdf_gvhmr_18",
+            "origin": "imported_file",
+            "category": "research",
+            "modality": "pdf",
+            "cluster": "blender",
+            "pinned": False,
+            "heat": 7,
+            "filename": "GVHMR_World_Grounded_Motion_Recovery.pdf",
+            "source_uri": "papers/3d/GVHMR_World_Grounded_Motion_Recovery.pdf",
+            "title": ("GVHMR: World-Grounded Human Motion Recovery with Gravity-View Coordinates"),
+            "summary": (
+                "解析 Gravity-View 坐标系如何解耦相机俯仰抖动与人体重力方向，实现单目视频中稳定"
+                "的 SMPL-X 全球根轨迹与接地姿态解算。"
+            ),
+            "tags": ["gvhmr", "smpl-x", "mocap", "gravity-view", "pdf"],
+            "entities": ["GVHMR", "SMPL-X 骨架解算", "世界根轨迹融合"],
+            "formula_latex": (
+                r"\mathbf{R}_{\text{GV}} = \text{Align}\!\left(\mathbf{g}_{\text{cam}},\, -\mat"
+                r"hbf{e}_y\right),\quad "
+                r"\mathbf{p}_t^{\text{world}} = \mathbf{p}_{t-1}^{\text{world}} + \mathbf{R}_t "
+                r"\Delta \mathbf{v}_t"
+            ),
+            "chunks": [
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "2. Gravity-View Coordinate System",
+                    "page_number": 3,
+                    "formula_latex": (
+                        r"\mathbf{R}_{\text{GV}} = \text{Align}\!\left(\mathbf{g}_{\text{cam}},"
+                        r"\, -\mathbf{e}_y\right)"
+                    ),
+                    "text": (
+                        "Standard camera-space regressors fail under handheld camera tilt. Grav"
+                        "ity-View "
+                        "coordinates align the vertical axis with estimated gravity while prese"
+                        "rving camera "
+                        "yaw, removing pitch/roll ambiguity from pose estimation."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "4. Stationary Foot Contact Supervision",
+                    "page_number": 8,
+                    "text": (
+                        "Predicting per-frame toe and heel contact probabilities prevents root "
+                        "velocity "
+                        "drift during walking, pivoting, and crouching transitions."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "5. Retargeting to Custom FK Rigs",
+                    "page_number": 12,
+                    "text": (
+                        "Converting SMPL-X axis-angle rotations to Blender rest-pose local Eule"
+                        "r frames "
+                        "requires clavicle roll stabilization and gimbal-lock avoidance on shou"
+                        "lder chains."
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_pdf_vggt1b_19",
+            "origin": "imported_file",
+            "category": "research",
+            "modality": "pdf",
+            "cluster": "blender",
+            "pinned": False,
+            "heat": 7,
+            "filename": "VGGT_1B_Visual_Geometry_Transformer.pdf",
+            "source_uri": "papers/3d/VGGT_1B_Visual_Geometry_Transformer.pdf",
+            "title": (
+                "VGGT-1B: Visual Geometry Grounded Transformer for Feed-Forward 3D Reconstruction"
+            ),
+            "summary": (
+                "介绍 1B 参数前馈视觉几何 Transformer 如何单次推理联合预测相机内外参、深度图与"
+                "稠密点云，为单目 3D Blocking 提供高精度镜头尺度锚定。"
+            ),
+            "tags": ["vggt-1b", "3d-reconstruction", "camera-pose", "transformer", "pdf"],
+            "entities": ["VGGT-1B", "单目相机轨迹估计", "稠密点云尺度锚定"],
+            "formula_latex": (
+                r"\{\mathbf{K}_t, \mathbf{T}_t, \mathbf{D}_t, \mathbf{P}_t\}_{t=1}^{N} "
+                r"= \text{VGGT}_{\text{1B}}\!\left(\{\mathbf{I}_t\}_{t=1}^{N}\right)"
+            ),
+            "chunks": [
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "1. Feed-Forward Alternating Attention",
+                    "page_number": 2,
+                    "formula_latex": (
+                        r"\{\mathbf{K}_t, \mathbf{T}_t, \mathbf{D}_t, \mathbf{P}_t\}_{t=1}^{N} "
+                        r"= \text{VGGT}_{\text{1B}}\!\left(\{\mathbf{I}_t\}_{t=1}^{N}\right)"
+                    ),
+                    "text": (
+                        "Alternating frame-wise and global self-attention layers enable direct "
+                        "multi-view "
+                        "geometry reasoning in seconds on an RTX 5080 under BF16 precision with"
+                        "out slow "
+                        "iterative bundle adjustment."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "3. Metric Scale & Ground Plane Alignment",
+                    "page_number": 6,
+                    "text": (
+                        "Because monocular geometry is recovered up to an unknown global scale,"
+                        " anchoring "
+                        "camera translation against human height priors and RANSAC floor normal"
+                        "s produces "
+                        "metric-accurate Blender Blocking scenes."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "5. Staged VRAM Release for Long Clips",
+                    "page_number": 10,
+                    "text": (
+                        "Processing keyframe windows and flushing CUDA tensors between Stage 1 "
+                        "(VGGT) and "
+                        "Stage 3 (GVHMR) keeps peak memory safely below 16 GB."
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_pdf_fips203_mlkem_20",
+            "origin": "imported_file",
+            "category": "architecture",
+            "modality": "pdf",
+            "cluster": "surf",
+            "pinned": False,
+            "heat": 7,
+            "filename": "NIST_FIPS_203_ML_KEM_768_Summary.pdf",
+            "source_uri": "papers/security/NIST_FIPS_203_ML_KEM_768_Summary.pdf",
+            "title": (
+                "NIST FIPS 203 (ML-KEM-768) Lattice Key Encapsulation & WireGuard Mesh Integration"
+            ),
+            "summary": (
+                "提炼 NIST FIPS 203 ML-KEM-768 模块格密码参数集、封装/解封开销及与 WireGuard/Ta"
+                "ilscale 混合隧道集成的安全边界。"
+            ),
+            "tags": ["fips-203", "ml-kem-768", "lattice-crypto", "wireguard", "pdf"],
+            "entities": ["Mesh 加密隧道", "hakimi-surf", "tencent-cloud-KR"],
+            "formula_latex": (
+                r"\mathbf{t} = \mathbf{A}\mathbf{s} + \mathbf{e} \pmod{q},\qquad "
+                r"q = 3329,\; n = 256,\; k = 3"
+            ),
+            "chunks": [
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "3. Module-LWE Parameters (ML-KEM-768)",
+                    "page_number": 7,
+                    "formula_latex": (
+                        r"\mathbf{t} = \mathbf{A}\mathbf{s} + \mathbf{e} \pmod{q},\qquad "
+                        r"q = 3329,\; n = 256,\; k = 3"
+                    ),
+                    "text": (
+                        "ML-KEM-768 targets NIST Security Category 3 (~AES-192 equivalent), ope"
+                        "rating over "
+                        "polynomial ring Z_3329[X]/(X^256+1) with module rank k=3, encapsulatio"
+                        "n key 1,184B, "
+                        "and ciphertext 1,088B."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "5. Hybrid Handshake Wire Budget",
+                    "page_number": 14,
+                    "text": (
+                        "Combined X25519 + ML-KEM-768 key exchange adds < 0.4ms CPU overhead pe"
+                        "r rekey "
+                        "and fits cleanly inside UDP fragmentation limits over Tailscale DERP a"
+                        "nd direct "
+                        "WireGuard peers."
+                    ),
+                },
+                {
+                    "modality": "pdf_page",
+                    "section_heading": "7. Zero-Trust Deployment Checklist",
+                    "page_number": 19,
+                    "text": (
+                        "Pair transport-layer post-quantum tunnels with application-layer Ferne"
+                        "t encryption "
+                        "and scoped bearer tokens so NAS storage remains protected even under h"
+                        "ost capture."
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_tex_ch4_opt_21",
+            "origin": "imported_file",
+            "category": "thesis",
+            "modality": "latex",
+            "cluster": "thesis",
+            "pinned": False,
+            "heat": 8,
+            "filename": "ch4_constrained_opt.tex",
+            "source_uri": "thesis/latex/ch4_constrained_opt.tex",
+            "title": "InSituAVE 第四章核心定理与约束优化推导 (ch4_constrained_opt.tex)",
+            "summary": (
+                "论文第四章原始 LaTeX 源码切片：包含单纯形约束对偶拉格朗日推导、收敛性定理与三"
+                "线表超参设定。"
+            ),
+            "tags": ["latex", "thesis", "insituave", "lagrangian", "optimization"],
+            "entities": ["InSituAVE", "LaTeX 排版", "符号体系一致性"],
+            "formula_latex": (
+                r"\begin{align}"
+                r"\mathcal{L}(\boldsymbol{\alpha}, \boldsymbol{\nu}, \boldsymbol{\mu}) &= "
+                r"-\sum_{i,j} y_{ij}\log \alpha_{ij} + \sum_i \nu_i \Big(\sum_j \alpha_{ij} - 1"
+                r"\Big) "
+                r"- \sum_{i,j} \mu_{ij}\alpha_{ij}"
+                r"\end{align}"
+            ),
+            "chunks": [
+                {
+                    "modality": "formula",
+                    "section_heading": "4.2.1 约束单纯形拉格朗日对偶形式",
+                    "formula_latex": (
+                        r"\begin{align}"
+                        r"\mathcal{L}(\boldsymbol{\alpha}, \boldsymbol{\nu}, \boldsymbol{\mu}) "
+                        r"&= "
+                        r"-\sum_{i,j} y_{ij}\log \alpha_{ij} + \sum_i \nu_i \Big(\sum_j \alpha_"
+                        r"{ij} - 1\Big) "
+                        r"- \sum_{i,j} \mu_{ij}\alpha_{ij}"
+                        r"\end{align}"
+                    ),
+                    "text": (
+                        "\\section{约束单纯形拉格朗日对偶形式}\n"
+                        "给定第 $i$ 个属性槽位对 $M$ 个视觉候选区域的对齐概率向量 $\\boldsymbol"
+                        "{\\alpha}_i \\in \\Delta^{M-1}$，"
+                        "引入拉格朗日乘子 $\\nu_i \\in \\mathbb{R}$ 与 $\\mu_{ij} \\ge 0$，由 K"
+                        "KT 互补松弛条件可知最优解严格位于"
+                        "相对内部且与温度缩放 Softmax 解析等价。"
+                    ),
+                },
+                {
+                    "modality": "text",
+                    "section_heading": "4.2.2 梯度范数上界与学习率预热定理",
+                    "formula_latex": (
+                        r"\|\nabla_{\theta}\mathcal{L}_{\text{total}}\|_2 \le "
+                        r"L_{\text{slot}} + 2\lambda \|\mathbf{W}_{\text{align}}\|_F"
+                    ),
+                    "text": (
+                        "\\subsection{梯度范数上界与学习率预热}\n"
+                        "前 8% 迭代步执行线性 Warmup 可避免初期跨模态注意力的梯度爆炸，确保多种"
+                        "子训练轨迹稳定收敛。"
+                    ),
+                },
+                {
+                    "modality": "text",
+                    "section_heading": "4.3 学位模板三线表与矢量图排版约定",
+                    "text": (
+                        "\\subsection{排版与复现规范}\n"
+                        "全部消融表格采用 `booktabs` 三线表，插图统一导出 PDF 矢量图经 XeLaTeX "
+                        "双编译流核验，"
+                        "彻底杜绝位图锯齿与浮动体跨节错位。"
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_bib_whu_refs_22",
+            "origin": "imported_file",
+            "category": "thesis",
+            "modality": "latex",
+            "cluster": "thesis",
+            "pinned": False,
+            "heat": 7,
+            "filename": "whu_thesis_refs.bib",
+            "source_uri": "thesis/latex/whu_thesis_refs.bib",
+            "title": "硕士论文核心 BibTeX 参考文献总库 (whu_thesis_refs.bib)",
+            "summary": (
+                "已通过 DOI 与会议缩写一致性核验的硕士论文核心 BibTeX 条目，覆盖跨模态文档理解"
+                "、属性抽取、MRL 与混合检索基线。"
+            ),
+            "tags": ["bibtex", "thesis", "references", "doi-verified"],
+            "entities": ["BibTeX 文献校验", "硕士论文", "InSituAVE"],
+            "chunks": [
+                {
+                    "modality": "text",
+                    "section_heading": "@huang2022layoutlmv3, @xu2021layoutlmv2",
+                    "text": (
+                        "[inproceedings] huang2022layoutlmv3\n"
+                        "Title: LayoutLMv3: Pre-training for Document AI with Unified Text and "
+                        "Image Masking\n"
+                        "Venue: ACM MM 2022\n\n"
+                        "@inproceedings{huang2022layoutlmv3,\n"
+                        "  title={LayoutLMv3: Pre-training for Document AI with Unified Text an"
+                        "d Image Masking},\n"
+                        "  author={Huang, Yupan and Lv, Tengchao and Cui, Lei and Lu, Yutong an"
+                        "d Wei, Furu},\n"
+                        "  booktitle={ACM MM},\n"
+                        "  year={2022}\n"
+                        "}"
+                    ),
+                },
+                {
+                    "modality": "text",
+                    "section_heading": "@yang2023mave, @sabeh2024ave",
+                    "text": (
+                        "[inproceedings] yang2023mave\n"
+                        "Title: MAVE: A Product Dataset for Multi-source Attribute Value Extrac"
+                        "tion\n"
+                        "Venue: WSDM 2022\n\n"
+                        "@inproceedings{yang2022mave,\n"
+                        "  title={MAVE: A Product Dataset for Multi-source Attribute Value Extr"
+                        "action},\n"
+                        "  author={Yang, Li and Wang, Qifan and Yu, Zac and Kulkarni, Anand},\n"
+                        "  booktitle={WSDM},\n"
+                        "  year={2022}\n"
+                        "}"
+                    ),
+                },
+                {
+                    "modality": "text",
+                    "section_heading": "@kusupati2022matryoshka, @cormack2009rrf",
+                    "text": (
+                        "[inproceedings] kusupati2022matryoshka\n"
+                        "Title: Matryoshka Representation Learning\n"
+                        "Venue: NeurIPS 2022\n\n"
+                        "[inproceedings] cormack2009rrf\n"
+                        "Title: Reciprocal Rank Fusion Outperforms Condorcet and Individual Ran"
+                        "k Learning Methods\n"
+                        "Venue: SIGIR 2009"
+                    ),
+                },
+                {
+                    "modality": "text",
+                    "section_heading": "@shen2024gvhmr, @wang2025vggt",
+                    "text": (
+                        "[inproceedings] shen2024gvhmr\n"
+                        "Title: World-Grounded Human Motion Recovery via Gravity-View Coordinat"
+                        "es\n"
+                        "Venue: SIGGRAPH Asia 2024\n\n"
+                        "[inproceedings] wang2025vggt\n"
+                        "Title: VGGT: Visual Geometry Grounded Transformer\n"
+                        "Venue: CVPR 2025"
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_tex_zone_k_spec_23",
+            "origin": "imported_file",
+            "category": "architecture",
+            "modality": "latex",
+            "cluster": "memory",
+            "pinned": False,
+            "heat": 8,
+            "filename": "zone_k_spec.tex",
+            "source_uri": "docs/specs/zone_k_spec.tex",
+            "title": "Zone K 物理隔离加密存储协议与 Fernet AAD 形式化规约 (zone_k_spec.tex)",
+            "summary": (
+                "定义 Zone K 独立数据库 knowledge.sqlite3 的加密上下文绑定、四区权限隔离不变量"
+                "与零星系拟合污染原则。"
+            ),
+            "tags": ["zone-k", "fernet-aad", "security-spec", "latex"],
+            "entities": ["DX4600", "Fernet 密文库", "零明文落盘协议"],
+            "formula_latex": (
+                r"C_{\text{doc}} = \text{Fernet}_{K}\!\big(\text{AAD}=\text{``knowledge:doc:''}"
+                r"\Vert id,\; P\big),\quad "
+                r"\mathcal{P}_{\text{SessionStart}} \cap \mathcal{Z}_K = \emptyset"
+            ),
+            "chunks": [
+                {
+                    "modality": "formula",
+                    "section_heading": "1. 上下文绑定加密不变量 (Context-Bound Fernet AAD)",
+                    "formula_latex": (
+                        r"C_{\text{doc}} = \text{Fernet}_{K}\!\big(\text{AAD}=\text{``knowledge"
+                        r":doc:''}\Vert id,\; P\big)"
+                    ),
+                    "text": (
+                        "\\section{上下文绑定加密不变量}\n"
+                        "每条文档、切片与向量均绑定不可互换的 AAD 命名空间（`knowledge:doc:{id}"
+                        "` / "
+                        "`knowledge:chunk:{id}` / `knowledge:vec:{id}`），杜绝跨表密文移植重放"
+                        "攻击，"
+                        "数据库文件强制 `0600` 权限且拒绝一切符号链接。"
+                    ),
+                },
+                {
+                    "modality": "text",
+                    "section_heading": "2. 跨区最小权限与 SessionStart 零侵入",
+                    "text": (
+                        "\\section{跨区最小权限}\n"
+                        "Zone 0 (World)、Zone 1 (Session) 与 Workspace 令牌访问 `/v1/knowledge/"
+                        "*` 一律返回 `403`；"
+                        "`SessionStart` 首轮注入路径严禁查询 `knowledge.sqlite3`，确保首轮延迟"
+                        "预算与私人主脑纯粹性。"
+                    ),
+                },
+                {
+                    "modality": "text",
+                    "section_heading": "3. CSP 与预览缩略图安全门控",
+                    "text": (
+                        "\\section{CSP 与多模态安全门控}\n"
+                        "所有图片预览严格白名单校验 `^data:image/(png|jpeg|webp|svg+xml);base64"
+                        ",...` 且长度 <= 88 KB，"
+                        "SVG 解码后深度拦截 `<script`、`on*=`、`javascript:` 及 `<foreignObject"
+                        "`。"
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_tex_galaxy_potential_24",
+            "origin": "imported_file",
+            "category": "concept",
+            "modality": "latex",
+            "cluster": "memory",
+            "pinned": False,
+            "heat": 7,
+            "filename": "galaxy_potential.tex",
+            "source_uri": "docs/specs/galaxy_potential.tex",
+            "title": "双生视界星图力导向势能场与外环星环防重叠松弛方程 (galaxy_potential.tex)",
+            "summary": (
+                "推导双黑洞内环星图与 Zone K 外环星环的完全解耦分区规则，以及外环角向防碰撞松弛"
+                "与径向双轨道排布方程。"
+            ),
+            "tags": ["galaxy-layout", "knowledge-ring", "force-field", "latex"],
+            "entities": ["Inspector 星图", "双黑洞视界", "星系流形坐标"],
+            "formula_latex": (
+                r"R_{\text{inner}} = 1.24\,R_{\text{galaxy}},\quad R_{\text{outer}} = 1.44\,R_{"
+                r"\text{galaxy}},\quad "
+                r"\Delta\theta_i = \gamma(\theta_i^* - \theta_i) + \sum_{j \ne i}\psi_{\text{re"
+                r"p}}(\theta_i - \theta_j)"
+            ),
+            "chunks": [
+                {
+                    "modality": "formula",
+                    "section_heading": "1. 0.0000px 内环坐标不变性定理",
+                    "formula_latex": (
+                        r"(V_{\text{inner}}, E_{\text{inner}}) = \text{Partition}_{\text{Zone}"
+                        r"\neq 4}(V, E)"
+                    ),
+                    "text": (
+                        "\\section{内环坐标不变性}\n"
+                        "在进入内环双黑洞布局引擎前先将 `zone === 4` 的知识节点与 `knowledge_*`"
+                        " 边完全剥离，"
+                        "从而在数学上保证开启或关闭外环星环图书馆时，内环三千余颗星辰坐标变化严"
+                        "格为 `0.0000 px`。"
+                    ),
+                },
+                {
+                    "modality": "formula",
+                    "section_heading": "2. 双轨道星盘布局与角向松弛",
+                    "formula_latex": (
+                        r"R_{\text{inner}} = 1.24\,R_{\text{galaxy}},\quad R_{\text{outer}} = 1"
+                        r".44\,R_{\text{galaxy}},\quad "
+                        r"\Delta\theta_i = \gamma(\theta_i^* - \theta_i) + \sum_{j \ne i}\psi_{"
+                        r"\text{rep}}(\theta_i - \theta_j)"
+                    ),
+                    "text": (
+                        "\\section{双轨道星盘排布}\n"
+                        "严格自动蒸馏卡布置在内层星盘光轨 (`1.28R`)，导入多模态文献与图表布置在"
+                        "外层档案光轨 "
+                        "(`1.38R–1.44R`)；每个节点锚定其语义最亲和的内环话题星云方位角 $\\theta"
+                        "_i^*$ 并执行确定性角向排斥松弛。"
+                    ),
+                },
+                {
+                    "modality": "text",
+                    "section_heading": "3. 零毛线团溯源光弧交互",
+                    "text": (
+                        "\\section{溯源光弧按需点亮}\n"
+                        "全局俯瞰时将 `knowledge_evidence` 与 `knowledge_entity` 边维持极低透明"
+                        "度，仅在悬停或选中"
+                        "节点时点亮平滑贝塞尔光弧，兼顾秩序感与可追溯性。"
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_tex_hermes_fsm_25",
+            "origin": "imported_file",
+            "category": "architecture",
+            "modality": "latex",
+            "cluster": "hermes",
+            "pinned": False,
+            "heat": 7,
+            "filename": "hermes_fsm.tex",
+            "source_uri": "docs/specs/hermes_fsm.tex",
+            "title": "Hermes 隔离推理网关令牌桶与熔断半开状态机规范 (hermes_fsm.tex)",
+            "summary": (
+                "形式化描述 Hermes Tool Router 在上游 429/5xx 异常时的三态熔断器转移概率、退避"
+                "抖动公式与隔离配额守恒。"
+            ),
+            "tags": ["hermes", "circuit-breaker", "token-bucket", "latex"],
+            "entities": ["Hermes", "Tool Router", "多模型故障转移", "隔离推理网关"],
+            "formula_latex": (
+                r"t_{\text{backoff}}(n) = \min\!\big(T_{\max},\; t_0 \cdot 2^n\big)\cdot (0.75 "
+                r"+ 0.5\,U),\quad "
+                r"U \sim \mathcal{U}(0,1)"
+            ),
+            "chunks": [
+                {
+                    "modality": "formula",
+                    "section_heading": "1. 指数退避加权抖动与令牌桶速率控制",
+                    "formula_latex": (
+                        r"t_{\text{backoff}}(n) = \min\!\big(T_{\max},\; t_0 \cdot 2^n\big)\cdo"
+                        r"t (0.75 + 0.5\,U)"
+                    ),
+                    "text": (
+                        "\\section{退避与令牌桶}\n"
+                        "针对上游限流 `HTTP 429` 引入全抖动指数退避与信号量配额池，防止多代理并"
+                        "发重试引发惊群雪崩。"
+                    ),
+                },
+                {
+                    "modality": "text",
+                    "section_heading": "2. Closed / Open / Half-Open 熔断状态迁移",
+                    "text": (
+                        "\\section{三态熔断与隔离通道}\n"
+                        "主通道连续失败达到阈值进入 `OPEN` 状态并自动切入回退优先级矩阵，冷却窗"
+                        "口结束后放行单条探针"
+                        "验证 `HALF-OPEN` 恢复，同时严格隔离 Zone 1 群聊与 Zone 2 主脑推理配额"
+                        "。"
+                    ),
+                },
+            ],
+        },
+        {
+            "doc_id": "kdoc_tex_sefa_codex_26",
+            "origin": "imported_file",
+            "category": "idea",
+            "modality": "latex",
+            "cluster": "sefa",
+            "pinned": False,
+            "heat": 6,
+            "filename": "sefa_codex_refs.tex",
+            "source_uri": "novel/Sefa/codex/sefa_codex_refs.tex",
+            "title": "《Sefa》卷一古商道历法、货币兑换与风物考据索引 (sefa_codex_refs.tex)",
+            "summary": (
+                "整理《Sefa》低魔奇幻卷一的边境商道驿站里程换算、月相历法及深绯火漆纹章暗号谱系"
+                "，保持长篇设定零前后矛盾。"
+            ),
+            "tags": ["sefa", "codex", "calendar", "currency", "latex"],
+            "entities": ["Sefa", "1:20:240 货币体系", "边境商路群像"],
+            "formula_latex": (
+                r"D_{\text{march}} = v_{\text{wagon}} \cdot h_{\text{day}} \cdot (1 - \delta_{"
+                r"\text{rain}}),\quad "
+                r"v_{\text{wagon}} \approx 4.2\,\text{km/h}"
+            ),
+            "chunks": [
+                {
+                    "modality": "formula",
+                    "section_heading": "1. 商队马车日行里程与雨季折减公式",
+                    "formula_latex": (
+                        r"D_{\text{march}} = v_{\text{wagon}} \cdot h_{\text{day}} \cdot (1 - "
+                        r"\delta_{\text{rain}})"
+                    ),
+                    "text": (
+                        "\\section{商路里程与历法锚点}\n"
+                        "常规双马货车晴日日行约 28–32 公里；秋雨泥泞路段折减系数 $\\delta_{\\te"
+                        "xt{rain}} = 0.35$，"
+                        "确保卷一从雨夜小酒馆启程至边境驿站的三日行程与月相变化严丝合缝。"
+                    ),
+                },
+                {
+                    "modality": "text",
+                    "section_heading": "2. 深绯火漆双层封蜡与细银丝防篡改机关",
+                    "text": (
+                        "\\section{纹章与暗匣工艺}\n"
+                        "商会密信采用外层暗红蜡印加内嵌极细银丝的双层结构，强行加热揭封会触发银"
+                        "丝弹性微折痕，"
+                        "构成卷一第二章识破掉包信匣的核心物理伏笔。"
+                    ),
+                },
+            ],
+        },
+        # --- C. 6 Imported Multimodal Visual Figures (origin="imported_file", modality="image") ---
+        {
+            "doc_id": "kdoc_fig_twin_blackhole_27",
+            "origin": "imported_file",
+            "category": "architecture",
+            "modality": "image",
+            "cluster": "memory",
+            "pinned": True,
+            "heat": 10,
+            "filename": "fig_twin_blackhole_zone_k.svg",
+            "source_uri": "docs/figures/fig_twin_blackhole_zone_k.svg",
+            "mime_type": "image/svg+xml",
+            "preview_data_url": svg_figures["twin_ring"],
+            "title": "双生黑洞 × 外环知识星环拓扑图",
+            "summary": (
+                "展示 Zone 2 BOISER/哈基米双生视界黑洞星系与 1.24R–1.44R 外环星环图书馆 (Zone K"
+                ") 的双轨解耦拓扑与按需溯源光弧架构。"
+            ),
+            "tags": ["figure", "topology", "zone-k", "twin-blackhole", "svg"],
+            "entities": ["Inspector 星图", "双黑洞视界", "DX4600"],
+            "chunks": [
+                {
+                    "modality": "image",
+                    "section_heading": "Figure 1 · 双生黑洞与外环星环图书馆解耦拓扑",
+                    "caption": (
+                        "内环保持 0.0000px 坐标不变性；外环 1.28R 为严格自动蒸馏菱形卡，1.39R–1"
+                        ".42R 为多模态 PDF/LaTeX/图表六边形典籍。"
+                    ),
+                    "text": (
+                        "双生黑洞 × 外环知识星环拓扑图：Zone 2 BOISER 与哈基米双黑洞引力中心环"
+                        "绕 10 片语义星云，"
+                        "外环 1.24R–1.44R Astrolabe 知识星带承载 Zone K 严格自动蒸馏卡 (◆) 与导"
+                        "入文献图表 (⬢)，"
+                        "悬停时沿贝塞尔光弧点亮关联 Layer 0 原话证据与实体枢纽。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_fig_emb2_ablation_28",
+            "origin": "imported_file",
+            "category": "research",
+            "modality": "image",
+            "cluster": "hermes",
+            "pinned": True,
+            "heat": 9,
+            "filename": "fig_emb2_ablation_curve.svg",
+            "source_uri": "docs/figures/fig_emb2_ablation_curve.svg",
+            "mime_type": "image/svg+xml",
+            "preview_data_url": svg_figures["ablation"],
+            "title": "emb001 vs emb2 三路召回消融对比曲线",
+            "summary": (
+                "可视化 FTS Only / Vector Only / No Graph / Full Hybrid RRF 四种消融模式下 gemi"
+                "ni-embedding-001 (768d) 与 gemini-embedding-2 (768d/1536d) 的 MRR 跃升曲线。"
+            ),
+            "tags": ["figure", "ablation", "emb001", "emb2", "mrr", "svg"],
+            "entities": ["语义向量召回", "SQLite FTS5", "Hermes"],
+            "chunks": [
+                {
+                    "modality": "image",
+                    "section_heading": "Figure 2 · 四模式消融召回 MRR 对比曲线",
+                    "caption": (
+                        "gemini-embedding-2 768d 相比 emb001 全链路 MRR 提升 +0.084，且保留 153"
+                        "6d 99.1% 精度。"
+                    ),
+                    "text": (
+                        "emb001 vs emb2 三路召回消融对比曲线：FTS Only (0.42) → Vector Only (0."
+                        "70 vs 0.84) → "
+                        "No Graph (0.79 vs 0.91) → Full Hybrid RRF (0.85 vs 0.96)。验证 768d Ma"
+                        "tryoshka "
+                        "在零词面重叠中文改写与 8K 长文尾部针捞取中实现最佳性价比。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_fig_4tier_ramdisk_29",
+            "origin": "imported_file",
+            "category": "architecture",
+            "modality": "image",
+            "cluster": "ramdisk",
+            "pinned": False,
+            "heat": 8,
+            "filename": "fig_4tier_routing_ramdisk.svg",
+            "source_uri": "docs/figures/fig_4tier_routing_ramdisk.svg",
+            "mime_type": "image/svg+xml",
+            "preview_data_url": svg_figures["four_tier"],
+            "title": "四级智能路由与 RamDisk 双轨缓存架构图",
+            "summary": (
+                "刻画 MacBook Air 端经 Tier 1 LAN / Tier 2 Tailscale ML-KEM Mesh / Tier 3-4 Ram"
+                "Disk 热缓存对接 DX4600 四区加密 SQLite 底座的全链路架构。"
+            ),
+            "tags": ["figure", "routing", "ramdisk", "dx4600", "architecture", "svg"],
+            "entities": ["RamDisk.app", "memory-keeper", "DX4600", "Antigravity"],
+            "chunks": [
+                {
+                    "modality": "image",
+                    "section_heading": "Figure 3 · 四级路由与 DX4600 四区加密底座",
+                    "caption": (
+                        "Tier 1 LAN (<8ms) / Tier 2 Mesh (511ms) / Tier 3-4 RamDisk 双轨热缓存"
+                        "与物理隔离 Zone 2/1/0/K。"
+                    ),
+                    "text": (
+                        "四级智能路由与 RamDisk 双轨缓存架构图：完整呈现 memory-keeper 850ms 首"
+                        "轮延迟预算下的"
+                        "智能链路降级、RamDisk.app + temp-workspace 零 SSD 擦写协同总线，以及 D"
+                        "X4600 上物理隔离的 "
+                        "owner.sqlite3 / sessions / world.sqlite3 / knowledge.sqlite3。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_fig_spherical_kmeans_30",
+            "origin": "imported_file",
+            "category": "research",
+            "modality": "image",
+            "cluster": "memory",
+            "pinned": False,
+            "heat": 8,
+            "filename": "fig_spherical_kmeans_nebulae.svg",
+            "source_uri": "docs/figures/fig_spherical_kmeans_nebulae.svg",
+            "mime_type": "image/svg+xml",
+            "preview_data_url": svg_figures["kmeans"],
+            "title": "球面 K-means 10 话题星云分布与纯度分裂图",
+            "summary": (
+                "展示 768d 语义向量在 2D SVD 流形上的 10 话题星云分布，重点解析 cos=0.78 的硕士"
+                "论文与《Sefa》小说如何经实体共现纯度分裂解耦为两片洁净姊妹星云。"
+            ),
+            "tags": ["figure", "spherical-kmeans", "purity-fission", "nebula", "svg"],
+            "entities": ["星云纯度分裂", "星系流形坐标", "Inspector 星图"],
+            "chunks": [
+                {
+                    "modality": "image",
+                    "section_heading": "Figure 4 · 球面 K-means 星云流形与姊妹星云分裂",
+                    "caption": (
+                        "cos(thesis, sefa)=0.78 的长文簇经零割边实体图谱自动分裂，且 Zone K 严"
+                        "禁参与 K-means 拟合。"
+                    ),
+                    "text": (
+                        "球面 K-means 10 话题星云分布图：覆盖 hakimi-memory、Antigravity/RamDis"
+                        "k、hakimi-surf、"
+                        "Hermes/Codex、Blender/MC、硕士论文与《Sefa》小说；右侧剖析实体共现纯度"
+                        "分裂机制与 "
+                        "Zone K 仅作只读余弦投影的外环不变量。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_fig_insituave_arch_31",
+            "origin": "imported_file",
+            "category": "thesis",
+            "modality": "image",
+            "cluster": "thesis",
+            "pinned": False,
+            "heat": 8,
+            "filename": "fig_insituave_arch.svg",
+            "source_uri": "thesis/figures/fig_insituave_arch.svg",
+            "mime_type": "image/svg+xml",
+            "preview_data_url": svg_figures["insituave"],
+            "title": "InSituAVE 多粒度跨模态双向注意力框架图",
+            "summary": (
+                "论文核心架构矢量图：展示视觉版式编码器与文本槽位编码器经双向跨模态注意力与单纯"
+                "形投影约束输出原位属性跨度的全流程。"
+            ),
+            "tags": ["figure", "insituave", "thesis", "cross-attention", "svg"],
+            "entities": ["InSituAVE", "多粒度跨模态对齐", "硕士论文"],
+            "chunks": [
+                {
+                    "modality": "image",
+                    "section_heading": "Figure 5 · InSituAVE 双向跨模态注意力与单纯形投影",
+                    "caption": (
+                        "长尾属性 F1 +4.8%，5 种子配对检验 p < 0.01，与第四章公式 (4.12) 严格对齐。"
+                    ),
+                    "text": (
+                        "InSituAVE 多粒度跨模态双向注意力框架图：视觉 RoI+2D BBox 编码流与文本 "
+                        "Token+Schema 编码流"
+                        "在双向跨模态注意力层融合，通过单纯形投影约束优化输出高精度原位属性跨度"
+                        "与单位归一化结果。"
+                    ),
+                }
+            ],
+        },
+        {
+            "doc_id": "kdoc_fig_video3d_gates_32",
+            "origin": "imported_file",
+            "category": "concept",
+            "modality": "image",
+            "cluster": "blender",
+            "pinned": False,
+            "heat": 7,
+            "filename": "fig_video_to_3d_gates.svg",
+            "source_uri": "docs/figures/fig_video_to_3d_gates.svg",
+            "mime_type": "image/svg+xml",
+            "preview_data_url": svg_figures["video3d"],
+            "title": "单目视频→VGGT-1B→GVHMR→FK模型人四关质检管线图",
+            "summary": (
+                "全链路展示 Video-to-3D Blocking v4 零 JSON 四阶段架构及原生 24fps Gate A/B/C/D"
+                " 视觉闸门 Check-Fix-Reverify 闭环。"
+            ),
+            "tags": ["figure", "video-to-3d", "vggt-1b", "gvhmr", "qc-gates", "svg"],
+            "entities": ["VGGT-1B", "GVHMR", "FK模型人", "四关视觉闸门"],
+            "chunks": [
+                {
+                    "modality": "image",
+                    "section_heading": "Figure 6 · Video-to-3D v4 与四关 24fps 质检闭环",
+                    "caption": (
+                        "RTX 5080 BF16 分阶段释放显存，输出 30Mbps CBR 11 项质检终版 .blend 场景。"
+                    ),
+                    "text": (
+                        "单目视频→VGGT-1B→GVHMR→FK模型人四关质检管线图：串联 Stage 1 VGGT-1B 相"
+                        "机与 RANSAC "
+                        "地平面、Stage 2 YOLO11+SAM2 双向追踪、Stage 3 GVHMR 重力视图解算、Stag"
+                        "e 4 FK模型人重定向，"
+                        "配合 Gate A/B/C/D 原生 24fps 视觉闸门完成参数化覆盖闭环。"
+                    ),
+                }
+            ],
+        },
+    ]
+
+
+def seed_demo_knowledge_vault(
+    service: MemoryService,
+    *,
+    facet_event_ids: Mapping[str, list[str]],
+    bond_event_ids: Sequence[str],
+    now_ts: float,
+    start_ts: float,
+    compact: bool = False,
+) -> int:
+    """Seed isolated Zone K `knowledge.sqlite3` with realistic 768d vectors & real inner links."""
+    embedder = DemoDeterministicEmbedder(dim=service.s.embedding_dim)
+    svg_figures = _build_demo_svg_figures()
+    all_specs = _demo_knowledge_specs(svg_figures)
+    if compact:
+        # Balanced 12-entry compact subset: 5 distilled + 4 PDF/LaTeX + 3 SVG figures
+        specs = [*all_specs[:5], *all_specs[12:16], *all_specs[26:29]]
+    else:
+        specs = all_specs
+
+    fallback_eids = list(bond_event_ids)
+    for pool in facet_event_ids.values():
+        if pool:
+            fallback_eids.extend(pool[:4])
+
+    seeded_count = 0
+    total = max(1, len(specs))
+    for idx, spec in enumerate(specs):
+        ckey = str(spec["cluster"])
+        ev_pool = list(facet_event_ids.get(ckey) or fallback_eids)
+        eids: list[str] = []
+        if ev_pool:
+            e1 = ev_pool[(idx * 5) % len(ev_pool)]
+            eids.append(e1)
+            if len(ev_pool) > 1 and (spec["origin"] == "auto_distilled" or idx % 2 == 0):
+                e2 = ev_pool[(idx * 5 + 11) % len(ev_pool)]
+                if e2 != e1:
+                    eids.append(e2)
+
+        tags = list(spec.get("tags") or ())
+        entities = list(spec.get("entities") or ())
+        title = str(spec["title"])
+        summary = str(spec.get("summary") or "")
+
+        prepared_chunks: list[dict[str, Any]] = []
+        for ch in spec["chunks"]:
+            embed_text = " ".join(
+                p
+                for p in (
+                    title,
+                    str(ch.get("section_heading") or ""),
+                    summary,
+                    str(ch.get("text") or ""),
+                    str(ch.get("caption") or ""),
+                    str(ch.get("formula_latex") or spec.get("formula_latex") or ""),
+                    " ".join(tags),
+                    " ".join(entities),
+                )
+                if p
+            )
+            vec_blob = embedder.embed_text_sync(embed_text, cluster_hint=ckey)
+            prepared_chunks.append(
+                {
+                    "modality": str(ch.get("modality") or "text"),
+                    "section_heading": str(ch.get("section_heading") or ""),
+                    "page_number": ch.get("page_number"),
+                    "text": str(ch.get("text") or ""),
+                    "formula_latex": str(ch.get("formula_latex") or ""),
+                    "caption": str(ch.get("caption") or ""),
+                    "vector": vec_blob,
+                }
+            )
+
+        doc_ts = start_ts + ((idx + 1) / (total + 1)) * max(86400.0, now_ts - start_ts - 3600.0)
+        service.knowledge.upsert_document_with_chunks(
+            doc_id=str(spec["doc_id"]),
+            dedupe_key=f"demo_zk:{spec['doc_id']}",
+            title=title,
+            chunks=prepared_chunks,
+            origin=str(spec["origin"]),
+            category=str(spec["category"]),
+            modality=str(spec["modality"]),
+            summary=summary,
+            source_uri=str(spec.get("source_uri") or ""),
+            filename=str(spec.get("filename") or ""),
+            mime_type=str(spec.get("mime_type") or ""),
+            tags=tags,
+            entities=entities,
+            evidence_event_ids=eids,
+            preview_data_url=str(spec.get("preview_data_url") or ""),
+            formula_latex=str(spec.get("formula_latex") or ""),
+            pinned=bool(spec.get("pinned", False)),
+            heat=int(spec.get("heat", 7)),
+            meta={"demo_cluster": ckey},
+            now=doc_ts,
+        )
+        seeded_count += 1
+
+    return seeded_count
 
 
 def seed_demo_database(
@@ -5351,8 +8263,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--demo-token",
+        "--token",
+        dest="demo_token",
         default="galaxy-preview",
         help="Inspector access token for --mode demo.",
+    )
+    parser.add_argument(
+        "--knowledge-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional isolated local Zone K knowledge.sqlite3 directory for --mode proxy "
+            "(serves /api/knowledge/* locally without mutating upstream)."
+        ),
     )
     parser.add_argument(
         "--reset",
@@ -5380,12 +8303,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     port = int(args.port) if args.port is not None else (18151 if args.mode == "proxy" else 18152)
 
     if args.mode == "proxy":
-        app = create_proxy_app(args.upstream, ui_dir=WORKTREE_UI_DIR)
+        app = create_proxy_app(
+            args.upstream,
+            ui_dir=WORKTREE_UI_DIR,
+            local_knowledge_dir=args.knowledge_dir,
+        )
         log.info(
-            "event=galaxy_preview_proxy_starting url=http://%s:%d upstream=%s ui_dir=%s",
+            "event=galaxy_preview_proxy_starting url=http://%s:%d upstream=%s "
+            "local_knowledge_dir=%s ui_dir=%s",
             host,
             port,
             args.upstream,
+            args.knowledge_dir,
             WORKTREE_UI_DIR,
         )
     else:
@@ -5396,7 +8325,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             port=port,
         )
         seed_demo_database(settings, reset=bool(args.reset), density=args.density)
-        app = create_inspector_app(settings, standalone=True, ui_dir=WORKTREE_UI_DIR)
+        demo_embedder = DemoDeterministicEmbedder(dim=settings.embedding_dim)
+        demo_service = MemoryService(settings, embedder=demo_embedder)
+        app = create_inspector_app(
+            settings,
+            service=demo_service,
+            manage_service_lifecycle=True,
+            standalone=True,
+            ui_dir=WORKTREE_UI_DIR,
+        )
         log.info(
             "event=galaxy_preview_demo_starting url=http://%s:%d density=%s data_dir=%s ui_dir=%s",
             host,

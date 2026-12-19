@@ -47,7 +47,7 @@ DRIVE_FILES_API = "https://www.googleapis.com/drive/v3/files"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 _BACKUP_MEMBER_RE = re.compile(
-    r"^(?:owner\.sqlite3|world\.sqlite3|(?:sessions|workspaces)/[A-Za-z0-9._-]+\.sqlite3)\Z"
+    r"^(?:owner\.sqlite3|world\.sqlite3|knowledge\.sqlite3|(?:sessions|workspaces)/[A-Za-z0-9._-]+\.sqlite3)\Z"
 )
 _FACT_CATEGORY_ORDER: tuple[str, ...] = (
     "preference",
@@ -638,6 +638,9 @@ class MemoryExporter:
                 sources.append((self.owner.db_path, "owner.sqlite3"))
             if self.world.db_path.exists():
                 sources.append((self.world.db_path, "world.sqlite3"))
+            if self.s.knowledge_db_path.exists() and not self.s.knowledge_db_path.is_symlink():
+                check_not_symlink(self.s.knowledge_db_path, root=self.s.memory_data_dir)
+                sources.append((self.s.knowledge_db_path, "knowledge.sqlite3"))
             if self.s.sessions_dir.exists() or self.s.sessions_dir.is_symlink():
                 check_not_symlink(self.s.sessions_dir, root=self.s.memory_data_dir)
                 for sp in sorted(self.s.sessions_dir.glob("*.sqlite3")):

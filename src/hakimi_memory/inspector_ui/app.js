@@ -29,6 +29,7 @@ import {
   createEvidenceDrawer,
   createExplorerController,
 } from "./views_explorer.js";
+import { createKnowledgeController } from "./views_knowledge.js";
 
 const OVERLAY_META = {
   overview: {
@@ -46,6 +47,10 @@ const OVERLAY_META = {
   explorer: {
     title: "三区结构化记忆列表",
     subtitle: `Layer 0/1/2 原话/事实/${EPISODES ? "情景/" : ""}小本本/笔记 · Workspaces · 演化时间线 · 候选审阅 · Zone 1/0`,
+  },
+  knowledge: {
+    title: "Zone K 独立知识舱",
+    subtitle: "严格精品自动蒸馏卡 · 多模态 PDF / LaTeX / 图表导入 · 768d 混合检索",
   },
   benchmark: {
     title: "离线召回基准评测",
@@ -99,6 +104,7 @@ const overlayFocusTrap = overlaySheet
 let activeOverlay = null;
 let activeExplorerSubtab = "events";
 let activeExplorerFactId = null;
+let activeKnowledgeDocId = null;
 let activeEvidenceId = null;
 let isAuthenticated = false;
 let authSessionSeq = 0;
@@ -211,12 +217,34 @@ const debuggerCtrl = createDebuggerController({
 
 const benchmarkCtrl = createBenchmarkController({ api });
 
+const knowledgeCtrl = createKnowledgeController({
+  container: document.getElementById("knowledge-content"),
+  api,
+  onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
+  onLocateInGalaxy: async (nodeId) => {
+    closeOverlay();
+    await graphHud.focusNodeById(nodeId);
+  },
+  onDocSelect: (docId) => {
+    activeKnowledgeDocId = docId || null;
+    if (activeOverlay === "knowledge") {
+      syncRoute("replace");
+    }
+  },
+  onDataMutated: () => {
+    loadedOverlays.delete("overview");
+    loadedOverlays.delete("checkup");
+    graphHud.load({ preservePositions: true, silent: true });
+  },
+});
+
 const graphHud = createGraphHudController({
   api,
   graph,
   onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
   onOpenSupersede: (dupId, canonId) => checkupCtrl.openSupersedeDryRun(dupId, canonId),
   onOpenOverlay: (name, subtab = null) => openOverlay(name, { subtab }),
+  onOpenKnowledgeDoc: (docId) => openOverlay("knowledge", { docId }),
   onHealthUpdate: (report) => updateHealthIndicator(report.status, report.health_score),
   onNodeSelectionChange: () => {
     if (!activeOverlay) {
@@ -263,6 +291,12 @@ function buildCurrentRoute() {
       if (ev) route.ev = ev;
       return route;
     }
+    if (activeOverlay === "knowledge") {
+      const route = { view: "knowledge" };
+      if (activeKnowledgeDocId) route.docId = activeKnowledgeDocId;
+      if (ev) route.ev = ev;
+      return route;
+    }
     const route = { view: activeOverlay };
     if (ev) route.ev = ev;
     return route;
@@ -306,6 +340,7 @@ async function applyRoute(route, _meta = {}) {
       openOverlay(route.view, {
         subtab: route.subtab || null,
         factId: route.factId || null,
+        docId: route.docId || null,
         updateHistory: false,
       });
     }
@@ -329,6 +364,8 @@ async function applyRoute(route, _meta = {}) {
       withRouteSyncSuppressed(() => {
         if (graph.nodeById.has(route.nodeId) || route.nodeId.startsWith("event:")) {
           graphHud.jumpToNode(route.nodeId);
+        } else if (route.nodeId.startsWith("knowledge:")) {
+          graphHud.focusNodeById(route.nodeId);
         } else if (
           (typeof graphHud.getSelectedNodeId === "function" && graphHud.getSelectedNodeId()) ||
           graph.selectedId
@@ -437,6 +474,7 @@ function showLoginGate(errorMessage = "") {
   });
   activeEvidenceId = null;
   activeExplorerFactId = null;
+  activeKnowledgeDocId = null;
   graph.stop();
   loadedOverlays.clear();
   ambientStarfield.start();
@@ -475,7 +513,7 @@ function enterAppShell() {
 
 function openOverlay(
   name,
-  { forceLoad = false, subtab = null, factId = null, updateHistory = true } = {}
+  { forceLoad = false, subtab = null, factId = null, docId = null, updateHistory = true } = {}
 ) {
   if (!OVERLAY_META[name] || !studioOverlay) return;
   const wasOverlayOpen = Boolean(activeOverlay);
@@ -536,6 +574,17 @@ function openOverlay(
       } else if (!alreadyLoaded || forceLoad) {
         activeExplorerSubtab = targetSubtab;
         explorerCtrl.loadCurrent();
+      }
+    } else if (name === "knowledge") {
+      const alreadyLoaded = loadedOverlays.has("knowledge");
+      loadedOverlays.add("knowledge");
+      activeKnowledgeDocId = docId || null;
+      if (!alreadyLoaded || forceLoad) {
+        knowledgeCtrl.load(docId || null);
+      } else if (docId) {
+        knowledgeCtrl.selectDoc(docId);
+      } else if (typeof knowledgeCtrl.refresh === "function") {
+        knowledgeCtrl.refresh();
       }
     }
   });

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 import re
 import sqlite3
 import stat
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -313,6 +316,7 @@ class MemoryDiagnostics:
     def storage_summary(self) -> dict[str, Any]:
         owner_sz = {**_db_file_sizes(self.owner.db_path), "encrypted": True}
         world_sz = {**_db_file_sizes(self.world.db_path), "encrypted": True}
+        knowledge_sz = {**_db_file_sizes(self.s.knowledge_db_path), "encrypted": True}
 
         sess_count = 0
         sess_db = 0
@@ -350,6 +354,9 @@ class MemoryDiagnostics:
             + world_sz["db_bytes"]
             + world_sz["wal_bytes"]
             + world_sz["shm_bytes"]
+            + knowledge_sz["db_bytes"]
+            + knowledge_sz["wal_bytes"]
+            + knowledge_sz["shm_bytes"]
             + sess_db
             + sess_wal
             + sess_shm
@@ -361,6 +368,7 @@ class MemoryDiagnostics:
             "data_dir": str(self.s.memory_data_dir),
             "owner": owner_sz,
             "world": world_sz,
+            "knowledge": knowledge_sz,
             "sessions": {
                 "count": sess_count,
                 "db_bytes": sess_db,
@@ -1687,6 +1695,54 @@ class MemoryDiagnostics:
             "coverage": ws_cov,
         }
 
+        k_counts = {"semantic": 0, "legacy_hash": 0, "none": 0}
+        k_db_path = self.s.knowledge_db_path
+        if k_db_path.exists() and not k_db_path.is_symlink():
+            k_conn: sqlite3.Connection | None = None
+            try:
+                k_conn = open_sqlite(
+                    k_db_path,
+                    readonly=True,
+                    durable=self.s.sqlite_durable,
+                    root=self.s.memory_data_dir,
+                )
+                has_k_chunks = (
+                    k_conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_chunks'"
+                    ).fetchone()
+                    is not None
+                )
+                if has_k_chunks:
+                    for kr in k_conn.execute(
+                        "SELECT c.vector_kind, COUNT(*) AS c "
+                        "FROM knowledge_chunks c "
+                        "JOIN knowledge_docs d ON d.id = c.doc_id "
+                        "WHERE d.archived = 0 GROUP BY c.vector_kind"
+                    ).fetchall():
+                        vk = str(kr["vector_kind"] or "none")
+                        c = int(kr["c"] or 0)
+                        if vk in k_counts:
+                            k_counts[vk] += c
+                        else:
+                            k_counts["none"] += c
+            except Exception:
+                pass
+            finally:
+                if k_conn is not None:
+                    k_conn.close()
+
+        k_total = sum(k_counts.values())
+        k_sem = k_counts["semantic"]
+        k_non_sem = k_total - k_sem
+        k_cov = round(k_sem / k_total, 4) if k_total else 1.0
+        layers_info["knowledge"] = {
+            "total": k_total,
+            "semantic": k_sem,
+            "legacy_hash": k_counts["legacy_hash"],
+            "none": k_counts["none"],
+            "coverage": k_cov,
+        }
+
         overall_cov = round(sem_all / total_all, 4) if total_all else 1.0
         sample_candidates = self.owner.select_backfill_candidates(limit=20)
         items: list[dict[str, Any]] = [
@@ -1711,6 +1767,21 @@ class MemoryDiagnostics:
                     "detail": (
                         f"Workspace V2 活跃条目语义向量覆盖率 {ws_cov * 100:.1f}% "
                         f"({ws_sem}/{ws_total})，离线 legacy_hash 卡片不计入健康扣分"
+                    ),
+                }
+            )
+        if k_non_sem > 0:
+            items.append(
+                {
+                    "layer": "knowledge",
+                    "item_id": "zone_k_knowledge",
+                    "severity": "info",
+                    "preview": (
+                        f"Zone K 知识舱共有 {k_non_sem}/{k_total} 个切片尚未补齐 E1 语义向量"
+                    ),
+                    "detail": (
+                        f"Zone K 活跃切片语义向量覆盖率 {k_cov * 100:.1f}% "
+                        f"({k_sem}/{k_total})，可运行 Backfill 补齐"
                     ),
                 }
             )
@@ -1752,6 +1823,9 @@ class MemoryDiagnostics:
                 "workspaces_entries_total": ws_total,
                 "workspaces_semantic_entries": ws_sem,
                 "workspaces_coverage": ws_cov,
+                "knowledge_chunks_total": k_total,
+                "knowledge_semantic_chunks": k_sem,
+                "knowledge_coverage": k_cov,
                 "layers": layers_info,
             },
             "items": items,
@@ -2434,6 +2508,99 @@ class MemoryDiagnostics:
             "checked": workspace_dbs_checked,
             "failed": workspace_dbs_failed,
         }
+
+        # 4b. Zone K (knowledge.sqlite3) symlink, permission, quick_check & Fernet audit
+        k_db_path = self.s.knowledge_db_path
+        if k_db_path.is_symlink():
+            db_checks["knowledge"] = {"ok": False, "result": "symlink_detected"}
+            items.append(
+                {
+                    "kind": "knowledge_symlink_detected",
+                    "target": "knowledge.sqlite3",
+                    "detail": "Zone K knowledge.sqlite3 检测到非法符号链接 (symlink)",
+                }
+            )
+        elif k_db_path.exists():
+            if os.name == "posix":
+                try:
+                    k_mode = stat.S_IMODE(k_db_path.lstat().st_mode) & 0o777
+                except OSError:
+                    k_mode = -1
+                if k_mode != 0o600:
+                    items.append(
+                        {
+                            "kind": "knowledge_permission_violation",
+                            "target": "knowledge.sqlite3",
+                            "detail": (
+                                "Zone K knowledge.sqlite3 文件权限异常 "
+                                f"({oct(k_mode) if k_mode >= 0 else 'unknown'})，必须为 0o600"
+                            ),
+                        }
+                    )
+            ok_k, msg_k = _quick_check_sqlite(
+                k_db_path, root=self.s.memory_data_dir, durable=self.s.sqlite_durable
+            )
+            db_checks["knowledge"] = {"ok": ok_k, "result": msg_k}
+            if not ok_k:
+                items.append(
+                    {
+                        "kind": "sqlite_integrity_failed",
+                        "target": "knowledge.sqlite3",
+                        "detail": f"knowledge.sqlite3 PRAGMA quick_check 失败: {msg_k}",
+                    }
+                )
+            else:
+                k_conn_sec: sqlite3.Connection | None = None
+                try:
+                    k_conn_sec = open_sqlite(
+                        k_db_path,
+                        readonly=True,
+                        durable=self.s.sqlite_durable,
+                        root=self.s.memory_data_dir,
+                    )
+                    k_tables = {
+                        str(r[0])
+                        for r in k_conn_sec.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        ).fetchall()
+                    }
+                    for tbl, col in (
+                        ("knowledge_docs", "payload_blob"),
+                        ("knowledge_chunks", "payload_blob"),
+                        ("knowledge_chunks", "vector_blob"),
+                    ):
+                        if tbl not in k_tables:
+                            continue
+                        for r in k_conn_sec.execute(
+                            f"SELECT {col} FROM {tbl} WHERE {col} IS NOT NULL LIMIT 200"
+                        ).fetchall():
+                            blobs_verified += 1
+                            if not bytes(r[0]).startswith(_FERNET_PREFIX):
+                                unencrypted_blobs += 1
+                                items.append(
+                                    {
+                                        "kind": "non_fernet_blob",
+                                        "target": f"knowledge.{tbl}.{col}",
+                                        "detail": (
+                                            "检测到非 Fernet 密文前缀的 payload "
+                                            f"(knowledge.{tbl}.{col})"
+                                        ),
+                                    }
+                                )
+                except Exception as exc:
+                    db_checks["knowledge"] = {"ok": False, "result": f"error:{type(exc).__name__}"}
+                    items.append(
+                        {
+                            "kind": "sqlite_integrity_failed",
+                            "target": "knowledge.sqlite3",
+                            "detail": f"Zone K 数据库审计读取失败: error:{type(exc).__name__}",
+                        }
+                    )
+                finally:
+                    if k_conn_sec is not None:
+                        k_conn_sec.close()
+        else:
+            db_checks["knowledge"] = {"ok": True, "result": "not_created"}
 
         # 5. Legacy frozen Drive folder safety check
         legacy_violation = False
@@ -3413,6 +3580,7 @@ class MemoryDiagnostics:
         max_sessions: int | None = None,
         compact_events: bool = False,
         include_topics: bool = False,
+        include_knowledge: bool = True,
         tier: Literal["core", "full"] = "full",
         include_checkup: bool = True,
         now: float | None = None,
@@ -4227,6 +4395,205 @@ class MemoryDiagnostics:
                     meta=dp,
                 )
 
+        # Build inner-galaxy topic_map BEFORE appending Zone K knowledge nodes.
+        # INVARIANT: Zone K knowledge docs NEVER enter topic_layout.py Spherical K-means!
+        topic_map_out: dict[str, Any] | None = (
+            build_topic_map(nodes_map, edges, topic_vectors) if include_topics else None
+        )
+
+        # 8. Zone K Outer Knowledge Ring (zone=4, strictly post-topic_layout projection)
+        if (
+            include_knowledge
+            and self.s.knowledge_enabled
+            and getattr(self.svc, "knowledge", None) is not None
+        ):
+            k_items = self.svc.knowledge.load_graph_items()
+            if k_items:
+                # Reconstruct topic centroids from fitted inner facts for read-only cosine affinity.
+                topic_centroids: np.ndarray | None = None
+                fact_mean_vec: np.ndarray | None = None
+                centroid_dim: int | None = None
+                topic_by_node: dict[str, list[int]] = (
+                    dict(topic_map_out.get("by_node") or {}) if topic_map_out is not None else {}
+                )
+                topic_coords: list[list[float]] = (
+                    list(topic_map_out.get("topic_coords") or [])
+                    if topic_map_out is not None
+                    else []
+                )
+                group_count = int(topic_map_out.get("group_count") or 0) if topic_map_out else 0
+
+                if group_count > 0 and topic_vectors:
+                    fact_vecs_by_key: dict[str, np.ndarray] = {}
+                    dim_counts: Counter[int] = Counter()
+                    for fk, fblob in topic_vectors.items():
+                        fnode = nodes_map.get(fk)
+                        if not fnode or fnode["kind"] != "fact" or not fnode["is_active"]:
+                            continue
+                        if fk not in topic_by_node:
+                            continue
+                        arr = semantic_blob_to_numpy(fblob)
+                        if arr is not None and bool(np.any(arr)):
+                            nrm = float(np.linalg.norm(arr))
+                            if math.isfinite(nrm) and nrm > 1e-8:
+                                u = (arr / nrm).astype(np.float64)
+                                fact_vecs_by_key[fk] = u
+                                dim_counts[len(u)] += 1
+                    if dim_counts:
+                        centroid_dim = dim_counts.most_common(1)[0][0]
+                        aligned_facts = [
+                            (fk, u) for fk, u in fact_vecs_by_key.items() if len(u) == centroid_dim
+                        ]
+                        if aligned_facts:
+                            mat = np.stack([u for _, u in aligned_facts], axis=0)
+                            fact_mean_vec = mat.mean(axis=0)
+                            c_rows = np.zeros((group_count, centroid_dim), dtype=np.float64)
+                            for fk, u in aligned_facts:
+                                gid = int(topic_by_node[fk][0])
+                                if 0 <= gid < group_count:
+                                    shifted = u - fact_mean_vec
+                                    sn = float(np.linalg.norm(shifted))
+                                    if sn > 1e-8:
+                                        c_rows[gid] += shifted / sn
+                            c_norms = np.linalg.norm(c_rows, axis=1, keepdims=True)
+                            valid_c = c_norms.squeeze(axis=1) > 1e-8
+                            if bool(np.any(valid_c)):
+                                topic_centroids = np.where(
+                                    c_norms > 1e-8, c_rows / np.maximum(1e-8, c_norms), 0.0
+                                )
+
+                resolver_names = getattr(getattr(self.owner, "entity_resolver", None), "_names", {})
+                category_angles: dict[str, float] = {
+                    "thesis": 0.0,
+                    "research": math.pi / 3.0,
+                    "architecture": 2.0 * math.pi / 3.0,
+                    "engineering_pitfall": math.pi,
+                    "concept": -2.0 * math.pi / 3.0,
+                    "idea": -math.pi / 3.0,
+                }
+
+                for kdoc in k_items:
+                    doc_id = str(kdoc["id"])
+                    nid = f"knowledge:{doc_id}"
+                    origin = str(kdoc["origin"])
+                    kind = "knowledge_doc" if origin == "imported_file" else "knowledge_card"
+                    k_eids = list(kdoc.get("evidence_event_ids") or ())
+                    k_ents = list(kdoc.get("entities") or ())
+
+                    matched_enids: list[str] = []
+                    for raw_ent in k_ents:
+                        ecf = str(raw_ent or "").strip().casefold()
+                        if not ecf:
+                            continue
+                        enid = entity_name_to_node.get(ecf)
+                        if enid is None and isinstance(resolver_names, dict):
+                            canon = resolver_names.get(ecf)
+                            if isinstance(canon, str):
+                                enid = entity_name_to_node.get(canon.strip().casefold())
+                        if enid is not None and enid in nodes_map and enid not in matched_enids:
+                            matched_enids.append(enid)
+
+                    for eid in k_eids:
+                        evnid = f"event:{eid}"
+                        if evnid in nodes_map:
+                            _add_edge(
+                                nid,
+                                evnid,
+                                "knowledge_evidence",
+                                "distilled_from",
+                                0.72,
+                                directed=True,
+                            )
+                    for enid in matched_enids:
+                        _add_edge(
+                            nid,
+                            enid,
+                            "knowledge_entity",
+                            "references_entity",
+                            0.65,
+                        )
+
+                    # Compute primary_topic_id via vector cosine or evidence/entity votes
+                    primary_topic_id: int | None = None
+                    vec_np = kdoc.get("vector_np")
+                    if (
+                        topic_centroids is not None
+                        and fact_mean_vec is not None
+                        and centroid_dim is not None
+                        and isinstance(vec_np, np.ndarray)
+                        and len(vec_np) == centroid_dim
+                    ):
+                        shifted_k = vec_np.astype(np.float64) - fact_mean_vec
+                        sn_k = float(np.linalg.norm(shifted_k))
+                        if math.isfinite(sn_k) and sn_k > 1e-8:
+                            scores_k = (shifted_k / sn_k) @ topic_centroids.T
+                            best_tid = int(np.argmax(scores_k))
+                            if float(scores_k[best_tid]) > 0.0:
+                                primary_topic_id = best_tid
+
+                    if primary_topic_id is None and topic_by_node:
+                        votes: Counter[int] = Counter()
+                        for eid in k_eids:
+                            for rank, gid in enumerate(topic_by_node.get(f"event:{eid}", ())):
+                                votes[int(gid)] += 2 if rank == 0 else 1
+                        for enid in matched_enids:
+                            for rank, gid in enumerate(topic_by_node.get(enid, ())):
+                                votes[int(gid)] += 2 if rank == 0 else 1
+                        if votes:
+                            primary_topic_id = sorted(votes, key=lambda g: (-votes[g], g))[0]
+
+                    if primary_topic_id is not None and 0 <= primary_topic_id < len(topic_coords):
+                        tx, ty = topic_coords[primary_topic_id]
+                        topic_affinity_angle = round(math.atan2(float(ty), float(tx)), 4)
+                    else:
+                        base_ang = category_angles.get(str(kdoc["category"]), 0.0)
+                        jitter_h = int(
+                            hashlib.blake2s(doc_id.encode("utf-8"), digest_size=2).hexdigest(), 16
+                        )
+                        jitter = ((jitter_h / 65535.0) - 0.5) * 0.45
+                        topic_affinity_angle = round(base_ang + jitter, 4)
+
+                    nodes_map[nid] = {
+                        "id": nid,
+                        "raw_id": doc_id,
+                        "kind": kind,
+                        "zone": 4,
+                        "label": kdoc["title"],
+                        "subtitle": f"Zone K · {kdoc['category']} · {kdoc['modality']}",
+                        "preview": kdoc["summary"][:260],
+                        "text": kdoc["summary"],
+                        "category": kdoc["category"],
+                        "source": origin,
+                        "source_badge": "[ZK]",
+                        "tags": list(kdoc.get("tags") or ()),
+                        "entities": k_ents,
+                        "heat": int(kdoc.get("heat") or 1),
+                        "pinned": bool(kdoc.get("pinned")),
+                        "vector_kind": str(kdoc.get("vector_kind") or "none"),
+                        "created_at": kdoc["created_at"],
+                        "updated_at": kdoc["updated_at"],
+                        "valid_from": kdoc["created_at"],
+                        "valid_until": None,
+                        "superseded_by": None,
+                        "is_active": True,
+                        "evidence_event_ids": k_eids,
+                        "issues": [],
+                        "meta": {
+                            "doc_id": doc_id,
+                            "origin": origin,
+                            "category": kdoc["category"],
+                            "modality": kdoc["modality"],
+                            "chunk_count": int(kdoc.get("chunk_count") or 0),
+                            "source_uri": str(kdoc.get("source_uri") or ""),
+                            "pinned": bool(kdoc.get("pinned")),
+                            "preview_data_url": str(kdoc.get("preview_data_url") or ""),
+                            "evidence_event_ids": k_eids,
+                            "primary_topic_id": primary_topic_id,
+                            "topic_affinity_angle": topic_affinity_angle,
+                            "formula_latex": str(kdoc.get("formula_latex") or ""),
+                        },
+                    }
+
         # Compute degree (normal edges only) & summary stats
         degree_counts: dict[str, int] = {}
         for e in edges:
@@ -4282,9 +4649,5 @@ class MemoryDiagnostics:
             "conversations": conversations,
             "duplicate_pairs": duplicate_pairs,
             "truncated": truncated,
-            **(
-                {"topic_map": build_topic_map(nodes_map, edges, topic_vectors)}
-                if include_topics
-                else {}
-            ),
+            **({"topic_map": topic_map_out} if topic_map_out is not None else {}),
         }

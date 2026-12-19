@@ -7,6 +7,7 @@
   <title>Hakimi Memory Constellation — 独立记忆星图与体检控制台</title>
   <link rel="icon" type="image/svg+xml" href="/static/constellation.svg">
   <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles_knowledge.css">
 </head>
 <body>
   <!-- Boot Splash -->
@@ -103,6 +104,14 @@
         <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
           <circle cx="6.5" cy="7" r="4.5"/><circle cx="15.5" cy="5" r="2"/><circle cx="13.5" cy="14" r="3.5"/><circle cx="5" cy="15" r="1.4" fill="currentColor"/>
         </svg>话题
+      </button>
+      <button id="toggle-knowledge-ring" type="button" aria-pressed="true" title="开关外环星环图书馆 (Zone K)">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" stroke-dasharray="3 2.5"/>
+          <path d="M12 5.2 14.1 9.9 18.8 12 14.1 14.1 12 18.8 9.9 14.1 5.2 12 9.9 9.9Z"/>
+        </svg>
+        <span id="toggle-knowledge-ring-label">知识星环</span>
+        <span id="toggle-knowledge-ring-count" class="kv-ring-count" hidden></span>
       </button>
       <div id="topic-tools" hidden>
         <button id="topic-back" type="button" title="返回全部话题 (Esc)" aria-label="返回全部话题" hidden>
@@ -226,6 +235,13 @@
             <path d="M3 12a9 3 0 0 0 18 0"></path>
           </svg>
           <span class="hud-pill-label">列表</span>
+        </button>
+        <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="knowledge" title="Zone K 独立知识舱（严格蒸馏卡 + 多模态文献图表）" aria-label="知识舱">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
+            <path d="M8 7h8M8 11h6"></path>
+          </svg>
+          <span class="hud-pill-label">知识舱</span>
         </button>
         <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="benchmark" title="4 模式离线召回消融基准" aria-label="评测">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -437,6 +453,7 @@
               <button type="button" id="overlay-tab-debugger" class="overlay-tab-btn" role="tab" aria-selected="false" aria-controls="view-debugger" data-overlay-tab="debugger">检索实验室</button>
               <button type="button" id="overlay-tab-checkup" class="overlay-tab-btn" role="tab" aria-selected="false" aria-controls="view-checkup" data-overlay-tab="checkup">健康体检</button>
               <button type="button" id="overlay-tab-explorer" class="overlay-tab-btn" role="tab" aria-selected="false" aria-controls="view-explorer" data-overlay-tab="explorer">记忆列表</button>
+              <button type="button" id="overlay-tab-knowledge" class="overlay-tab-btn" role="tab" aria-selected="false" aria-controls="view-knowledge" data-overlay-tab="knowledge">知识舱</button>
               <button type="button" id="overlay-tab-benchmark" class="overlay-tab-btn" role="tab" aria-selected="false" aria-controls="view-benchmark" data-overlay-tab="benchmark">召回评测</button>
             </div>
             <button type="button" id="studio-overlay-close" class="btn btn-sm" title="返回记忆星图 (Esc)">
@@ -606,6 +623,13 @@
             </div>
             <div id="explorer-content" role="tabpanel">
               <div class="loading-box"><span class="spinner"></span><span>加载记忆数据...</span></div>
+            </div>
+          </section>
+
+          <!-- Knowledge Vault Panel (Zone K) -->
+          <section id="view-knowledge" class="view-panel" role="tabpanel" aria-labelledby="overlay-tab-knowledge">
+            <div id="knowledge-content">
+              <div class="loading-box"><span class="spinner"></span><span>加载 Zone K 知识舱...</span></div>
             </div>
           </section>
 

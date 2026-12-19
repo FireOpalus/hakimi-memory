@@ -57,11 +57,14 @@ class EpisodeArchiver:
         owner_store: OwnerStore,
         llm_router: LLMRouter,
         embedder: EmbeddingService | None = None,
+        *,
+        knowledge_distiller: Any = None,
     ) -> None:
         self.s = settings
         self.owner = owner_store
         self.llm = llm_router
         self.embedder = embedder
+        self.knowledge_distiller = knowledge_distiller
         self._lock = asyncio.Lock()
         self._review_lock = asyncio.Lock()
         self._reviews: dict[str, asyncio.Task] = {}
@@ -119,6 +122,25 @@ class EpisodeArchiver:
                 )
                 if plan.earlier_reply_ids:
                     result["earlier_reply_count"] = len(plan.earlier_reply_ids)
+                if (
+                    self.knowledge_distiller is not None
+                    and self.s.knowledge_enabled
+                    and self.s.knowledge_auto_distill_enabled
+                    and plan.events
+                ):
+                    try:
+                        kd_res = await self.knowledge_distiller.distill_events(
+                            plan.events,
+                            dry_run=False,
+                            auto_mode=True,
+                            allow_heuristic_fallback=False,
+                        )
+                        result["knowledge_distilled"] = int(kd_res.get("accepted", 0))
+                    except Exception as exc:
+                        # INVARIANT: Zone K distill NEVER blocks/rolls back Layer 0 -> 2.
+                        log.warning(
+                            "event=knowledge_auto_distill_failed reason=%s", type(exc).__name__
+                        )
             else:
                 result["reason"] = "below_threshold" if plan.total else "no_active_events"
 

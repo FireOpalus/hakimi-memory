@@ -5,6 +5,13 @@
  * in browsers and Node.js (`node --test`). Never mutates `topicMap` or input arrays.
  */
 
+import {
+  isKnowledgeEdge,
+  isKnowledgeNode,
+  layoutKnowledgeRing,
+  partitionKnowledgeGraph,
+} from "./knowledge_ring.js";
+
 const TAU = Math.PI * 2;
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
 
@@ -1916,9 +1923,59 @@ function fitNebulaLobes(neb, members, geom) {
  * @param {Map<string, object>} [previous]
  * @param {object} [options]
  */
-export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(), options = {}) {
+function applyKnowledgeRingNodes(result, knowledgeNodes, knowledgeEdges, innerNodes, prevMap) {
+  if (!Array.isArray(knowledgeNodes) || knowledgeNodes.length === 0) {
+    result.knowledgeRing = null;
+    return result;
+  }
+  const { positions, ringMeta } = layoutKnowledgeRing(
+    knowledgeNodes,
+    knowledgeEdges,
+    result,
+    { innerNodes }
+  );
+  for (const kn of knowledgeNodes) {
+    const pos = positions.get(kn.id);
+    kn.homeX = pos ? pos.x : 0;
+    kn.homeY = pos ? pos.y : 0;
+    kn.x = kn.homeX;
+    kn.y = kn.homeY;
+    kn.orbit = pos ? pos.radius : ringMeta.midR;
+    kn.ringAngle = pos ? pos.angle : 0;
+    kn.ringTrack = pos ? pos.track : "inner";
+    kn.ringSectorLabel = pos ? pos.sectorLabel : "";
+    kn.ringAccentHue = pos ? pos.accentHue : 40;
+    kn.galaxyRole = "knowledge_ring";
+    kn.nebulaTopic = null;
+    kn.anchorStrength = 0.24;
+    kn.chargeScale = 0;
+    kn.radialStrength = 0;
+    if (!Number.isFinite(kn.vx)) kn.vx = 0;
+    if (!Number.isFinite(kn.vy)) kn.vy = 0;
+    const prev = prevMap.get(kn.id);
+    if (prev) {
+      if (Number.isFinite(prev.x)) kn.x = prev.x;
+      if (Number.isFinite(prev.y)) kn.y = prev.y;
+      if (prev.pinnedPos) {
+        kn.pinnedPos = true;
+        kn.fx = Number.isFinite(prev.fx) ? prev.fx : kn.x;
+        kn.fy = Number.isFinite(prev.fy) ? prev.fy : kn.y;
+      }
+    }
+  }
+  result.knowledgeRing = ringMeta;
+  return result;
+}
+
+export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new Map(), options = {}) {
   const prevMap = previous instanceof Map ? previous : new Map();
-  const nodeCount = Array.isArray(nodes) ? nodes.length : 0;
+  const {
+    innerNodes: nodes,
+    knowledgeNodes,
+    innerEdges: edges,
+    knowledgeEdges,
+  } = partitionKnowledgeGraph(rawNodes, rawEdges);
+  const nodeCount = nodes.length;
   const scaleBasisCount = Math.max(nodeCount, Number(options?.expectedNodeCount) || 0);
   const coreScale = clamp(Math.pow(Math.max(1, scaleBasisCount) / 260, 0.30), 1.0, 2.05);
   const exclusionRadius = Number.isFinite(options.exclusionRadius)
@@ -1933,8 +1990,8 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
   const baseAngle = Number.isFinite(options.baseAngle) ? options.baseAngle : -0.42;
   const omega = Number.isFinite(options.omega) ? options.omega : 0.048;
 
-  if (!Array.isArray(nodes) || nodes.length === 0) {
-    return {
+  if (nodes.length === 0) {
+    const emptyResult = {
       chartRadius: 620,
       core: {
         boiserNode: null,
@@ -1952,7 +2009,9 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
       nebulae: [],
       nodeNebula: new Map(),
       entityAnchor: new Map(),
+      knowledgeRing: null,
     };
+    return applyKnowledgeRingNodes(emptyResult, knowledgeNodes, knowledgeEdges, nodes, prevMap);
   }
 
   const nodeById = new Map();
@@ -3503,7 +3562,7 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
     }
   }
 
-  return {
+  const result = {
     chartRadius,
     core: {
       boiserNode,
@@ -3521,7 +3580,9 @@ export function seedSemanticGalaxy(nodes, edges, topicMap, previous = new Map(),
     nebulae,
     nodeNebula,
     entityAnchor,
+    knowledgeRing: null,
   };
+  return applyKnowledgeRingNodes(result, knowledgeNodes, knowledgeEdges, nodes, prevMap);
 }
 
 /* ---------- 3. Binary Core Orbital Stepping ---------- */
@@ -3607,7 +3668,7 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
       : 0;
 
   for (const n of activeNodes) {
-    if (coreIds.has(n.id)) continue;
+    if (coreIds.has(n.id) || isKnowledgeNode(n)) continue;
     const x = Number.isFinite(n.x) ? n.x : 0;
     const y = Number.isFinite(n.y) ? n.y : 0;
     const r = Math.hypot(x, y);
@@ -3640,7 +3701,7 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
   // 2) Springs on non-xray_only, non-episode_thread edges (SKIPPING ALL binary core & cross-nebula turn edges!)
   if (Array.isArray(edges)) {
     for (const e of edges) {
-      if (!e || e.xray_only || e.kind === "episode_thread") continue;
+      if (!e || e.xray_only || e.kind === "episode_thread" || isKnowledgeEdge(e)) continue;
       const [srcId, dstId] = resolveEdgeEndpointIds(e);
       if (!srcId || !dstId || srcId === dstId) continue;
       if (coreIds.has(srcId) || coreIds.has(dstId)) continue;
@@ -3648,6 +3709,7 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
       const src = activeById.get(srcId);
       const dst = activeById.get(dstId);
       if (!src || !dst) continue;
+      if (isKnowledgeNode(src) || isKnowledgeNode(dst)) continue;
 
       const dx = dst.x - src.x;
       const dy = dst.y - src.y;
