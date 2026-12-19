@@ -74,58 +74,6 @@
    Outer Knowledge Star Ring HUD Controls & Node Inspector Preview
    ========================================================================== */
 
-#toggle-knowledge-ring {
-  position: relative;
-  margin-left: 3px;
-  gap: 5px;
-  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
-}
-
-#toggle-knowledge-ring::before {
-  content: "";
-  position: absolute;
-  left: -3px;
-  top: 50%;
-  transform: translateY(-50%);
-  height: 16px;
-  border-left: 1px solid var(--atlas-edge, var(--border-default));
-  pointer-events: none;
-}
-
-#toggle-knowledge-ring[aria-pressed="true"] {
-  color: var(--kv-gold-text);
-  background: linear-gradient(
-    120deg,
-    var(--kv-ring-soft) 0%,
-    var(--violet-soft) 100%
-  );
-  box-shadow:
-    inset 0 0 0 1px var(--kv-ring-border),
-    0 0 14px rgba(251, 191, 36, 0.14);
-}
-
-[data-theme="light"] #toggle-knowledge-ring[aria-pressed="true"] {
-  color: var(--kv-gold-text);
-  box-shadow: inset 0 0 0 1px var(--kv-ring-border);
-}
-
-#toggle-knowledge-ring .kv-ring-count,
-#toggle-knowledge-ring .ring-count {
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  padding: 0 5px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-surface-2);
-  color: var(--text-secondary);
-  line-height: 1.5;
-}
-
-#toggle-knowledge-ring[aria-pressed="true"] .kv-ring-count,
-#toggle-knowledge-ring[aria-pressed="true"] .ring-count {
-  background: var(--kv-gold-soft);
-  color: var(--kv-gold-text);
-}
-
 .hud-pill-btn[data-overlay="knowledge"]:hover {
   border-color: var(--kv-ring-border);
 }
@@ -1379,10 +1327,6 @@
 }
 
 @media (max-width: 760px) {
-  #toggle-knowledge-ring {
-    padding: 0 8px;
-    font-size: var(--fs-xs);
-  }
   .kv-search-row {
     flex-wrap: wrap;
   }
@@ -1395,18 +1339,6 @@
   }
   .kv-archive-toggle {
     margin-left: 0;
-  }
-}
-
-@media (max-width: 640px) {
-  #toggle-knowledge-ring {
-    padding: 0 6px;
-    margin-left: 2px;
-    gap: 4px;
-  }
-  #toggle-knowledge-ring .kv-ring-count,
-  #toggle-knowledge-ring .ring-count {
-    display: none;
   }
 }
 

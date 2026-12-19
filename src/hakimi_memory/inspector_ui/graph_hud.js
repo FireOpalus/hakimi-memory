@@ -123,9 +123,6 @@ export function createGraphHudController({
   const leftRail = document.getElementById("hud-left-rail");
   const leftRailToggle = document.getElementById("hud-left-rail-toggle");
   const graphStatPill = document.getElementById("hud-graph-stats");
-  const knowledgeRingBtn = document.getElementById("toggle-knowledge-ring");
-  const knowledgeRingLabel = document.getElementById("toggle-knowledge-ring-label");
-  const knowledgeRingCount = document.getElementById("toggle-knowledge-ring-count");
 
   const scaleToggle = document.getElementById("hud-scale-toggle");
   const scalePanel = document.getElementById("hud-scale-panel");
@@ -173,7 +170,6 @@ export function createGraphHudController({
 
   let constellationData = null;
   let visibleKinds = new Set(ALL_KINDS);
-  let showKnowledgeRing = true;
   let activeLens = "all"; // "all" | "kg" | "issues"
   let xrayActive = false;
   let graphScale = { ...DEFAULT_GRAPH_SCALE };
@@ -289,7 +285,6 @@ export function createGraphHudController({
       const railCollapsed = Boolean(parsed.railCollapsed);
       const xray = Boolean(parsed.xray);
       const scale = sanitizeGraphScale(parsed.scale);
-      const ringOn = parsed.showKnowledgeRing !== false;
 
       return {
         visibleKinds: kinds,
@@ -299,7 +294,6 @@ export function createGraphHudController({
         scale,
         topics: parsed.topics === true,
         externalLabels: parsed.externalLabels !== false,
-        showKnowledgeRing: ringOn,
       };
     } catch {
       return null;
@@ -313,7 +307,6 @@ export function createGraphHudController({
       const payload = {
         conversationLayer: true,
         knowledgeLayer: true,
-        showKnowledgeRing: Boolean(showKnowledgeRing),
         topics: useTopics,
         externalLabels: graph.externalLabels,
         visibleKinds: ALL_KINDS.filter((k) => visibleKinds.has(k)),
@@ -346,13 +339,11 @@ export function createGraphHudController({
     const prefs = readHudPrefs();
     if (!prefs) {
       visibleKinds = new Set(ALL_KINDS);
-      showKnowledgeRing = true;
       activeLens = "all";
       xrayActive = false;
       graphScale = { ...DEFAULT_GRAPH_SCALE };
     } else {
       visibleKinds = new Set(prefs.visibleKinds);
-      showKnowledgeRing = prefs.showKnowledgeRing !== false;
       if (prefs.lens === "issues") {
         activeLens = "issues";
         xrayActive = true;
@@ -375,9 +366,8 @@ export function createGraphHudController({
     syncScaleControls();
     syncLensButtons();
     graph.setOnlyIssues(activeLens === "issues");
-    graph.setShowKnowledgeRing?.(showKnowledgeRing);
+    graph.setShowKnowledgeRing?.(true);
     graph.setVisibleKinds(visibleKinds);
-    syncKnowledgeRingUI();
     syncXrayUI();
     if (constellationData) {
       renderLayerFilters();
@@ -1033,81 +1023,10 @@ export function createGraphHudController({
     }
   }
 
-  function getKnowledgeNodeCount() {
-    if (typeof graph.getKnowledgeCount === "function") {
-      const live = graph.getKnowledgeCount();
-      if (live > 0 || (graph.nodes && graph.nodes.length > 0)) return live;
-    }
-    const byKind = constellationData?.counts?.by_kind || {};
-    return Number(byKind.knowledge_card || 0) + Number(byKind.knowledge_doc || 0);
-  }
-
-  function syncKnowledgeRingUI() {
-    if (!knowledgeRingBtn) return;
-    const count = getKnowledgeNodeCount();
-    const isEffectiveOn = Boolean(showKnowledgeRing && !useTopics);
-    knowledgeRingBtn.setAttribute("aria-pressed", String(isEffectiveOn));
-    knowledgeRingBtn.classList.toggle("active", isEffectiveOn);
-    if (knowledgeRingLabel) {
-      knowledgeRingLabel.textContent = "知识星环";
-    }
-    if (knowledgeRingCount) {
-      if (count > 0) {
-        knowledgeRingCount.textContent = `(${count})`;
-        knowledgeRingCount.hidden = false;
-      } else {
-        knowledgeRingCount.textContent = "";
-        knowledgeRingCount.hidden = true;
-      }
-    } else if (!knowledgeRingLabel) {
-      knowledgeRingBtn.textContent = count > 0 ? `📚 知识星环 (${count})` : "📚 知识星环";
-    }
-    knowledgeRingBtn.title = isEffectiveOn
-      ? `隐藏外环星环图书馆 (Zone K · ${count} 条知识)`
-      : `显示外环星环图书馆 (Zone K · ${count} 条知识)`;
-  }
-
-  if (knowledgeRingBtn) {
-    knowledgeRingBtn.addEventListener("click", () => {
-      if (useTopics) {
-        showKnowledgeRing = true;
-        if (!visibleKinds.has("knowledge_card") && !visibleKinds.has("knowledge_doc")) {
-          visibleKinds.add("knowledge_card");
-          visibleKinds.add("knowledge_doc");
-          graph.setVisibleKinds(visibleKinds);
-        }
-        graph.setShowKnowledgeRing?.(true);
-        chooseTopics(false);
-        syncKnowledgeRingUI();
-        renderLayerFilters();
-        updateGraphStats();
-        saveHudPrefs();
-        return;
-      }
-      showKnowledgeRing = !showKnowledgeRing;
-      if (showKnowledgeRing && !visibleKinds.has("knowledge_card") && !visibleKinds.has("knowledge_doc")) {
-        visibleKinds.add("knowledge_card");
-        visibleKinds.add("knowledge_doc");
-        graph.setVisibleKinds(visibleKinds);
-      }
-      graph.setShowKnowledgeRing?.(showKnowledgeRing);
-      respectSelectionFilters();
-      syncKnowledgeRingUI();
-      renderLayerFilters();
-      updateGraphStats();
-      saveHudPrefs();
-      if (!currentNode) {
-        syncViewportInsets();
-        graph.fitToView(true);
-      }
-    });
-  }
-
-  function updateGraphStats() {
+  function updateGraphStats({ skipNebulaRefresh = false } = {}) {
     if (!constellationData) return;
     topicHud.update();
-    nebulaLabels.refresh();
-    syncKnowledgeRingUI();
+    if (!skipNebulaRefresh) nebulaLabels.refresh();
     const vis = graph.getVisibleCounts();
     if (graphStatPill) {
       if (constellationData.tier === "core") {
@@ -1330,9 +1249,7 @@ export function createGraphHudController({
       }
       const meta = KIND_META[kind];
       const count = byKind[kind] || 0;
-      const isOn = isKnowledgeKind
-        ? visibleKinds.has(kind) && showKnowledgeRing
-        : visibleKinds.has(kind);
+      const isOn = visibleKinds.has(kind);
       const chip = el(
         "button",
         {
@@ -1341,25 +1258,7 @@ export function createGraphHudController({
           "aria-pressed": String(isOn),
           title: `${meta.label} (${meta.desc})`,
           onClick: () => {
-            if (isKnowledgeKind) {
-              if (isOn) {
-                if (visibleKinds.size === 1) {
-                  showToast("至少保留一个可见层级", "info", 1800);
-                  return;
-                }
-                visibleKinds.delete(kind);
-                if (!visibleKinds.has("knowledge_card") && !visibleKinds.has("knowledge_doc")) {
-                  showKnowledgeRing = false;
-                  graph.setShowKnowledgeRing?.(false);
-                }
-              } else {
-                visibleKinds.add(kind);
-                if (!showKnowledgeRing) {
-                  showKnowledgeRing = true;
-                  graph.setShowKnowledgeRing?.(true);
-                }
-              }
-            } else if (visibleKinds.has(kind)) {
+            if (visibleKinds.has(kind)) {
               if (visibleKinds.size === 1) {
                 showToast("至少保留一个可见层级", "info", 1800);
                 return;
@@ -1373,7 +1272,6 @@ export function createGraphHudController({
             graph.setOnlyIssues(false);
             graph.setVisibleKinds(visibleKinds);
             respectSelectionFilters();
-            syncKnowledgeRingUI();
             saveHudPrefs();
             renderLayerFilters();
             updateGraphStats();
@@ -1385,7 +1283,6 @@ export function createGraphHudController({
       );
       filterListEl.appendChild(chip);
     }
-    syncKnowledgeRingUI();
   }
 
   function syncLensButtons() {
@@ -1808,7 +1705,7 @@ export function createGraphHudController({
     timelineElapsed.style.clipPath = "inset(0 " + (100 - Number(timelineSlider.value) / 10) + "% 0 0)";
   }
 
-  function applySliderValue(val) {
+  function applySliderValue(val, { skipNebulaRefresh = false } = {}) {
     const tr = constellationData?.time_range;
     if (!tr) return;
     const v = Number(val);
@@ -1845,7 +1742,7 @@ export function createGraphHudController({
       graph.clearSearchOverlay();
     }
     respectSelectionFilters();
-    updateGraphStats();
+    updateGraphStats({ skipNebulaRefresh });
     if (currentNode) {
       openNodeInspector(currentNode);
     }
@@ -1864,6 +1761,7 @@ export function createGraphHudController({
     window.cancelAnimationFrame(playbackFrame);
     playbackFrame = null;
     playState(false);
+    nebulaLabels.refresh();
   }
 
   timelinePlay.addEventListener("click", () => {
@@ -1880,12 +1778,15 @@ export function createGraphHudController({
     const from = asOfTs === null ? 0 : Number(timelineSlider.value);
     const start = performance.now();
     let last = -Infinity;
+    let lastNebula = -Infinity;
     const advance = now => {
       if (graph.suspended || document.hidden || !constellationData || currentNode) return stopPlayback();
       const value = Math.min(1000, from + Math.floor(Math.max(0, now - start) / 24));
-      if (now - last >= (graph.reducedMotion ? 400 : 120) || value === 1000) {
+      if (now - last >= (graph.reducedMotion ? 320 : 33) || value === 1000) {
+        const refreshNebula = value === 1000 || now - lastNebula >= 160;
+        if (refreshNebula) lastNebula = now;
         timelineSlider.value = String(value);
-        applySliderValue(value);
+        applySliderValue(value, { skipNebulaRefresh: !refreshNebula });
         last = now;
       }
       if (value === 1000) return stopPlayback();
@@ -2659,12 +2560,7 @@ export function createGraphHudController({
     }
     if (isKnowledgeNode(node)) {
       if (useTopics) chooseTopics(false);
-      if (!showKnowledgeRing) {
-        showKnowledgeRing = true;
-        graph.setShowKnowledgeRing?.(true);
-        syncKnowledgeRingUI();
-        saveHudPrefs();
-      }
+      graph.setShowKnowledgeRing?.(true);
       if (graph.onlyIssues) {
         graph.setOnlyIssues(false);
         activeLens = "custom";
@@ -2691,12 +2587,7 @@ export function createGraphHudController({
     if (!id) return false;
     if (id.startsWith("knowledge:")) {
       if (useTopics) chooseTopics(false);
-      if (!showKnowledgeRing) {
-        showKnowledgeRing = true;
-        graph.setShowKnowledgeRing?.(true);
-        syncKnowledgeRingUI();
-        saveHudPrefs();
-      }
+      graph.setShowKnowledgeRing?.(true);
       if (!graph.nodeById.has(id)) {
         await load({ preservePositions: true, silent: true });
       }
@@ -2789,9 +2680,7 @@ export function createGraphHudController({
       topicHud.reset();
       nebulaLabels.reset();
       graph.setAsOfTimestamp(null);
-      showKnowledgeRing = true;
       graph.setShowKnowledgeRing?.(true);
-      syncKnowledgeRingUI();
       xrayActive = false;
       asOfTs = null;
       syncXrayUI();
