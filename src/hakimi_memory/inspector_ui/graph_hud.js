@@ -10,6 +10,7 @@ import { createConversationController } from "./conversations.js";
 import { createDialogueController } from "./dialogues.js";
 import { createEpisodeController } from "./episode_threads.js";
 import { resolveBinaryCore } from "./galaxy_layout.js";
+import { mountNebulaLabels } from "./nebula_labels.js";
 import { createTopicHud } from "./topic_hud.js";
 import {
   EPISODES,
@@ -69,6 +70,7 @@ export function createGraphHudController({
   graph,
   onOpenEvidence,
   onOpenSupersede,
+  onGraphReady,
   onOpenOverlay,
   onHealthUpdate,
   onSendQueryToDebugger,
@@ -125,6 +127,9 @@ export function createGraphHudController({
 
   const timelineSlider = document.getElementById("timeline-slider");
   const timelineBars = document.getElementById("timeline-bars");
+  const timelineElapsed = document.getElementById("timeline-elapsed");
+  const timelinePlay = document.getElementById("timeline-play");
+  let playbackFrame = null;
   const timelineLiveBtn = document.getElementById("timeline-live-btn");
   const timelineReadout = document.getElementById("timeline-readout");
   const timelineCount = document.getElementById("timeline-count");
@@ -145,6 +150,8 @@ export function createGraphHudController({
   let loadingTopics = false;
   let orbitLoading = false;
   const topicHud = createTopicHud(graph, chooseTopics);
+  const nebulaLabels = mountNebulaLabels(graph,
+    document.getElementById("nebula-labels"), document.getElementById("nebula-more"));
   let scaleReloadTimer = null;
   const constellationReq = createLatestRequest();
   let lastSearchQuery = "";
@@ -176,7 +183,7 @@ export function createGraphHudController({
         searchSeq += 1;
         spotlightSubmitBtn.disabled = false;
       }
-      if (spotlightTray) spotlightTray.hidden = true;
+      showSearchTray(false);
       hideTooltip();
     },
   });
@@ -243,7 +250,8 @@ export function createGraphHudController({
       const xray = Boolean(parsed.xray);
       const scale = sanitizeGraphScale(parsed.scale);
 
-      return { visibleKinds: kinds, lens, railCollapsed, xray, scale, topics: parsed.topics === true };
+      return { visibleKinds: kinds, lens, railCollapsed, xray, scale, topics: parsed.topics === true,
+        externalLabels: parsed.externalLabels !== false };
     } catch {
       return null;
     }
@@ -256,6 +264,7 @@ export function createGraphHudController({
       const payload = {
         conversationLayer: true,
         topics: useTopics,
+        externalLabels: graph.externalLabels,
         visibleKinds: ALL_KINDS.filter((k) => visibleKinds.has(k)),
         lens: storedLens,
         railCollapsed: Boolean(leftRail && leftRail.classList.contains("collapsed")),
@@ -267,6 +276,20 @@ export function createGraphHudController({
       // Ignore storage quota or private-mode errors
     }
   }
+
+  const inlineLabels = document.getElementById("labels-inline");
+  const outerLabels = document.getElementById("labels-outer");
+
+  function setLabelMode(external) {
+    graph.externalLabels = external;
+    graph.hoveredNebula = null;
+    graph.nebulaHitTargets = [];
+    inlineLabels.setAttribute("aria-pressed", String(!external));
+    outerLabels.setAttribute("aria-pressed", String(external));
+    graph._requestRender();
+  }
+  inlineLabels.addEventListener("click", () => { setLabelMode(false); saveHudPrefs(); });
+  outerLabels.addEventListener("click", () => { setLabelMode(true); saveHudPrefs(); });
 
   function restorePreferences() {
     const prefs = readHudPrefs();
@@ -294,6 +317,7 @@ export function createGraphHudController({
 
     const layout = new URLSearchParams(window.location.search).get("layout");
     useTopics = layout === "topics" || (layout !== "orbit" && Boolean(prefs?.topics));
+    setLabelMode(prefs?.externalLabels !== false);
     setRailCollapsed(prefs?.railCollapsed ?? true);
     syncScaleControls();
     syncLensButtons();
@@ -439,14 +463,19 @@ export function createGraphHudController({
     let right = 16;
     if (inspectorEl && !inspectorEl.hidden) {
       const rect = inspectorEl.getBoundingClientRect();
-      if (window.innerWidth <= 760) {
+      if (window.innerWidth <= 760 && rect.left < 30) {
         bottom = Math.max(bottom, Math.ceil(vh - rect.top + 10));
       } else {
         right = Math.ceil(window.innerWidth - rect.left + 10);
       }
     }
     left = dialogues.layout({ top, right, bottom, left });
-    const mapTop = topicHud.inset({ top, left, right }, xrayBanner);
+    const tray = spotlightTray && !spotlightTray.hidden ? spotlightTray.getBoundingClientRect() : null;
+    const docked = window.innerWidth > 760;
+    if (docked && tray) left = Math.ceil(tray.right + 12);
+    const layoutTop = topicHud.inset({ top, left, right }, xrayBanner);
+    const sideReader = !docked && right > 16;
+    const mapTop = !docked && tray ? Math.max(layoutTop, tray.bottom + 8) : sideReader ? top + 6 : layoutTop;
     graph.setViewportInsets({ top: mapTop, right, bottom, left });
     return { top: mapTop, right, bottom, left };
   }
@@ -480,6 +509,7 @@ export function createGraphHudController({
   };
 
   graph.callbacks.onNodeSelect = (node) => {
+    showSearchTray(false);
     eventReq.cancel();
     if (graph.atlas.focus) updateGraphStats();
     openNodeInspector(node);
@@ -783,7 +813,11 @@ export function createGraphHudController({
   }
 
   async function load({ preservePositions = true, silent = false, forceRefresh = false } = {}) {
+    stopPlayback();
     const req = constellationReq.begin();
+    // A complete map is a better placeholder than throwing the conversation
+    // layer away on every refresh. Keep its positions until the new full frame.
+    const refreshing = preservePositions && constellationData?.tier === "full";
     const scaleParams = sanitizeGraphScale(graphScale);
     const baseQuery = {
       include_superseded: String(scaleParams.include_superseded),
@@ -799,27 +833,27 @@ export function createGraphHudController({
       }
     }
     setTierLoading(true);
-    if (scaleStatus) scaleStatus.textContent = "第 1/3 层 · 正在点亮核心星系…";
+    if (scaleStatus) scaleStatus.textContent = refreshing ? "同步星图中…" : "正在点亮核心星系…";
 
     let stage1Rendered = false;
     try {
       // Stage 1: Core Galaxy (facts, entities, notebook, notes; no checkup)
       const coreQuery = {
         ...baseQuery,
-        tier: "core",
+        tier: refreshing ? "full" : "core",
         include_checkup: "false",
         ...(forceRefresh ? { refresh: "1" } : {}),
       };
       const coreData = await api.get("/api/graph/constellation", coreQuery, {
         signal: req.signal,
-        timeoutMs: 60000,
+        timeoutMs: refreshing ? 120000 : 60000,
       });
       if (req.isStale()) return null;
 
       const coreNodeCount = Array.isArray(coreData?.nodes) ? coreData.nodes.length : 0;
       constellationData = coreData;
       syncViewportInsets();
-      graph.setData(coreData, { preservePositions, topics: useTopics });
+      graph.setData(coreData, { preservePositions, topics: useTopics, progressiveStage: refreshing ? "refresh" : null });
       stage1Rendered = true;
       if (coreNodeCount > 0) {
         hideGraphStateCard();
@@ -866,6 +900,7 @@ export function createGraphHudController({
       orbitLoading = false;
       topicHud.busy(false);
       rememberLayout();
+      if (lastSearchResponse) graph.setSearchOverlay(lastSearchResponse, { fly: false });
       conversations.update(fullData.conversations, asOfTs);
       episodes.update(fullData.episode_threads, asOfTs);
       dialogues.update(fullData.dialogue_turns, asOfTs);
@@ -878,6 +913,8 @@ export function createGraphHudController({
       renderLayerFilters();
       syncTimelineBounds();
       updateGraphStats();
+
+      onGraphReady?.();
 
       // If a node is currently selected, refresh its inspector card with fresh data
       if (currentNode) {
@@ -923,6 +960,11 @@ export function createGraphHudController({
       useTopics = graph.atlas.enabled;
       topicHud.busy(false);
       setTierLoading(false);
+      if (refreshing && constellationData) {
+        if (scaleStatus) scaleStatus.textContent = "同步失败，仍在显示上次的星图";
+        showToast("星图同步失败，已保留当前视图", "error");
+        return constellationData;
+      }
       if (stage1Rendered && constellationData) {
         if (scaleStatus) scaleStatus.textContent = "原话层加载失败，已保留核心星系";
         showToast(`完整星图加载失败：${err.message}`, "error");
@@ -938,11 +980,11 @@ export function createGraphHudController({
   function updateGraphStats() {
     if (!constellationData) return;
     topicHud.update();
+    nebulaLabels.refresh();
     const vis = graph.getVisibleCounts();
     if (graphStatPill) {
-      const expected = Number(constellationData.expected_node_count || 0);
-      if (constellationData.tier === "core" && expected > vis.nodes) {
-        graphStatPill.textContent = `${vis.nodes} / ${expected} 节点 · ${vis.edges} 连线`;
+      if (constellationData.tier === "core") {
+        graphStatPill.textContent = `${vis.nodes} 核心节点 · 载入原话中`;
       } else {
         graphStatPill.textContent = `${vis.nodes} 节点 · ${vis.edges} 连线`;
       }
@@ -1009,6 +1051,12 @@ export function createGraphHudController({
       return;
     }
     if (spotlightTray && !spotlightTray.hidden) {
+      tooltipEl.hidden = true;
+      return;
+    }
+    const inset = graph.viewportInsets;
+    if (sx < inset.left || sx > graph.width - inset.right || sy < inset.top || sy > graph.height - inset.bottom
+      || (currentNode && graph.width <= 760)) {
       tooltipEl.hidden = true;
       return;
     }
@@ -1331,6 +1379,12 @@ export function createGraphHudController({
 
   /* ---------- Spotlight Semantic Search on the Live Starfield ---------- */
 
+  function showSearchTray(open) {
+    if (!spotlightTray || spotlightTray.hidden === !open) return;
+    spotlightTray.hidden = !open;
+    syncViewportInsets();
+  }
+
   async function runSpotlightSearch(query) {
     dialogues.closeBrowser();
     const q = String(query || "").trim();
@@ -1385,11 +1439,12 @@ export function createGraphHudController({
         updateGraphStats();
       }
 
-      graph.setSearchOverlay(res);
-      renderSpotlightTray(res);
       if (currentNode) {
-        openNodeInspector(currentNode);
+        graph.clearSelection();
+        closeNodeInspector();
       }
+      renderSpotlightTray(res);
+      graph.setSearchOverlay(res);
     } catch (err) {
       if (mySeq !== searchSeq) return;
       showToast(`星图检索失败：${err.message}`, "error");
@@ -1407,7 +1462,7 @@ export function createGraphHudController({
     if (spotlightSubmitBtn) spotlightSubmitBtn.disabled = false;
     if (spotlightInput) spotlightInput.value = "";
     if (spotlightClearBtn) spotlightClearBtn.hidden = true;
-    if (spotlightTray) spotlightTray.hidden = true;
+    showSearchTray(false);
     graph.clearSearchOverlay();
     if (currentNode) openNodeInspector(currentNode);
   }
@@ -1424,7 +1479,7 @@ export function createGraphHudController({
         "div",
         { className: "spotlight-meta" },
         badge(`命中 ${results.length} 条`, results.length ? "badge-ok" : "badge-warn"),
-        badge(`向量: ${qa.vector_mode || "--"}`, qa.vector_mode === "semantic" ? "badge-ok" : "badge-warn"),
+        badge(qa.vector_mode === "semantic" ? "语义检索" : "向量 " + (qa.vector_mode || "未启用")),
         badge(`总耗时 ${formatMs(timing.total)}`, "badge-mono"),
         asOfTs !== null ? badge(`历史回溯 @ ${formatTimestamp(asOfTs).slice(0, 10)}`, "badge-accent") : null
       )
@@ -1443,7 +1498,7 @@ export function createGraphHudController({
         notes: "note",
       };
       const list = el("div", { className: "spotlight-hit-list" });
-      for (const r of results.slice(0, 8)) {
+      for (const r of results) {
         const nid = `${layerToPrefix[r.layer] || r.layer}:${r.id}`;
         const node = graph.nodeById.get(nid);
         const meta = KIND_META[layerToPrefix[r.layer] || "fact"] || KIND_META.fact;
@@ -1454,7 +1509,7 @@ export function createGraphHudController({
             className: "spotlight-hit-item",
             onClick: () => {
               if (node || r.layer === "events") {
-                if (spotlightTray) spotlightTray.hidden = true;
+                showSearchTray(false);
                 jumpToNode(nid);
               } else {
                 showToast("该命中项不在当前星图截断窗口内，可在检索实验室查看完整细节", "info");
@@ -1481,7 +1536,7 @@ export function createGraphHudController({
       }
       spotlightTrayBody.appendChild(list);
     }
-    spotlightTray.hidden = false;
+    showSearchTray(true);
     hideTooltip();
   }
 
@@ -1494,7 +1549,7 @@ export function createGraphHudController({
   if (spotlightInput) {
     spotlightInput.addEventListener("focus", () => {
       if (lastSearchResponse && spotlightTray) {
-        spotlightTray.hidden = false;
+        showSearchTray(true);
         hideTooltip();
       }
     });
@@ -1512,7 +1567,7 @@ export function createGraphHudController({
   }
   if (spotlightTrayClose) {
     spotlightTrayClose.addEventListener("click", () => {
-      if (spotlightTray) spotlightTray.hidden = true;
+      showSearchTray(false);
     });
   }
   if (spotlightOpenLabBtn) {
@@ -1549,20 +1604,31 @@ export function createGraphHudController({
 
   function syncTimelineBounds() {
     if (!timelineSlider || !constellationData) return;
+    const range = constellationData.time_range;
+    const end = range?.now_ts || range?.max_ts;
+    timelinePlay.disabled = !(end > range?.min_ts);
     if (asOfTs === null) {
       timelineSlider.value = "1000";
       if (timelineLiveBtn) timelineLiveBtn.classList.add("active");
       if (timelineReadout) timelineReadout.textContent = "";
       timelineSlider.setAttribute("aria-valuetext", "实时");
+    } else if (!timelinePlay.disabled) {
+      timelineSlider.value = String(Math.round(1000 * (asOfTs - range.min_ts) / (end - range.min_ts)));
     }
+    syncProgress();
     updateGraphStats();
+  }
+
+  function syncProgress() {
+    timelineElapsed.style.clipPath = "inset(0 " + (100 - Number(timelineSlider.value) / 10) + "% 0 0)";
   }
 
   function applySliderValue(val) {
     const tr = constellationData?.time_range;
     if (!tr) return;
     const v = Number(val);
-    if (v >= 995) {
+    syncProgress();
+    if (v >= 1000) {
       asOfTs = null;
       graph.setAsOfTimestamp(null);
       if (timelineLiveBtn) timelineLiveBtn.classList.add("active");
@@ -1589,7 +1655,7 @@ export function createGraphHudController({
       searchSeq += 1;
       lastSearchResponse = null;
       if (spotlightSubmitBtn) spotlightSubmitBtn.disabled = false;
-      if (spotlightTray) spotlightTray.hidden = true;
+      showSearchTray(false);
       clear(spotlightTrayBody);
       graph.clearSearchOverlay();
     }
@@ -1600,8 +1666,60 @@ export function createGraphHudController({
     }
   }
 
+  function playState(playing) {
+    const label = playing ? "暂停回放" : "播放记忆形成过程";
+    timelinePlay.title = label;
+    timelinePlay.setAttribute("aria-label", label);
+    timelinePlay.classList.toggle("active", playing);
+    timelinePlay.querySelector("path").setAttribute("d", playing ? "M5 4h3v12H5zM12 4h3v12h-3z" : "M5 3.5 16 10 5 16.5Z");
+  }
+
+  function stopPlayback() {
+    if (playbackFrame === null) return;
+    window.cancelAnimationFrame(playbackFrame);
+    playbackFrame = null;
+    playState(false);
+  }
+
+  timelinePlay.addEventListener("click", () => {
+    if (playbackFrame !== null) return stopPlayback();
+    if (!constellationData || timelinePlay.disabled) return;
+    // Play strictly from already-loaded data. Close readers to avoid any
+    // per-frame requests or displaying a detail from a later time.
+    if (currentNode) {
+      graph.clearSelection();
+      closeNodeInspector();
+    }
+    dialogues.closeBrowser();
+    if (lastSearchQuery || lastSearchResponse) clearSpotlight();
+    const from = asOfTs === null ? 0 : Number(timelineSlider.value);
+    const start = performance.now();
+    let last = -Infinity;
+    const advance = now => {
+      if (graph.suspended || document.hidden || !constellationData || currentNode) return stopPlayback();
+      const value = Math.min(1000, from + Math.floor(Math.max(0, now - start) / 24));
+      if (now - last >= (graph.reducedMotion ? 400 : 120) || value === 1000) {
+        timelineSlider.value = String(value);
+        applySliderValue(value);
+        last = now;
+      }
+      if (value === 1000) return stopPlayback();
+      playbackFrame = window.requestAnimationFrame(advance);
+    };
+    playState(true);
+    playbackFrame = window.requestAnimationFrame(advance);
+  });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) stopPlayback(); });
+  document.addEventListener("pointerdown", e => {
+    if (!timelinePlay.contains(e.target)) stopPlayback();
+  }, true);
+  document.addEventListener("keydown", e => {
+    if (e.target !== timelinePlay || e.key === "Escape") stopPlayback();
+  });
+
   if (timelineSlider) {
     timelineSlider.addEventListener("input", (e) => {
+      stopPlayback();
       applySliderValue(e.target.value);
     });
     timelineSlider.addEventListener("change", () => {
@@ -1613,6 +1731,7 @@ export function createGraphHudController({
 
   if (timelineLiveBtn) {
     timelineLiveBtn.addEventListener("click", () => {
+      stopPlayback();
       if (timelineSlider) timelineSlider.value = "1000";
       applySliderValue(1000);
       if (lastSearchQuery) runSpotlightSearch(lastSearchQuery);
@@ -2306,6 +2425,8 @@ export function createGraphHudController({
     fitToView,
     restorePreferences,
     reset() {
+      stopPlayback();
+      timelinePlay.disabled = true;
       if (scaleReloadTimer !== null) {
         window.clearTimeout(scaleReloadTimer);
         scaleReloadTimer = null;
@@ -2326,6 +2447,7 @@ export function createGraphHudController({
       loadingTopics = false;
       orbitLoading = false;
       topicHud.reset();
+      nebulaLabels.reset();
       graph.setAsOfTimestamp(null);
       xrayActive = false;
       asOfTs = null;
