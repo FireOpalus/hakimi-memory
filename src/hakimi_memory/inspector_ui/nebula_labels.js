@@ -1,0 +1,316 @@
+/**
+ * Screen-space callouts are navigation, never evidence. Their leader lines end
+ * short of the cluster and do not enter the graph, hit testing or retrieval.
+ */
+import { el } from "./utils.js";
+import { nameTopics } from "./topic_map.js";
+
+const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+const order = (a, b) => b.count - a.count || a.slot - b.slot;
+
+// Keep names such as "hakimi-sanctuary 1" and "hakimi-sanctuary 2" distinct.
+// Split by code point, not by UTF-16 unit or an assumed number of pixels.
+export function fitName(value, width, measure) {
+  if (measure(value) <= width) return value;
+  if (measure("…") > width) return "";
+  const chars = [...value];
+  const keep = Math.min(4, Math.floor(chars.length / 3));
+  const tail = chars.splice(chars.length - keep);
+  while (tail.length && measure("…" + tail.join("")) > width) tail.shift();
+  const suffix = "…" + tail.join("");
+  while (chars.length && measure(chars.join("") + suffix) > width) chars.pop();
+  return chars.join("") + suffix;
+}
+
+// On a bent spiral arm, angular order alone can cross two leaders. Swapping
+// the two assignments strictly shortens the sum of their distances.
+function untangle(points) {
+  const orientation = (a, b, c) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+  const swapSlot = (a, b) => {
+    [a.pinY, b.pinY] = [b.pinY, a.pinY];
+    [a.top, b.top] = [b.top, a.top];
+    [a.pinX, b.pinX] = [b.pinX, a.pinX];
+    for (const p of [a, b]) p.left = p.sign < 0 ? p.pinX - p.w + 7 : p.pinX - 7;
+  };
+  for (let pass = 0; pass < points.length; pass++) {
+    let changed = false;
+    for (let i = 0; i < points.length; i++) {
+      const a = points[i];
+      for (const b of points.slice(i + 1)) {
+        const u = { x: a.pinX, y: a.pinY }, v = { x: b.pinX, y: b.pinY };
+        if (orientation(a, u, b) * orientation(a, u, v) < 0 &&
+            orientation(b, v, a) * orientation(b, v, u) < 0) {
+          swapSlot(a, b);
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+}
+
+export function sideLabels(width, height) {
+  return (width >= 704 && width >= height * 1.02) || (width >= 475 && width >= height * 1.55);
+}
+
+// Rank the *labels* only. Nodes, topic membership and counts are untouched.
+// Distribute by polar angle, so two similarly high clusters don't swap places
+// as the force solver settles. Use the empty caps instead on portrait screens.
+export function placeLabels(items, bounds, center, radius, measure) {
+  const { left, top, right, bottom } = bounds;
+  const width = right - left, height = bottom - top;
+  if (height < 102 || width < 215) return [];
+  const sides = sideLabels(width, height);
+  const compact = sides && (width < 1060 || height < 440);
+  const font = sides ? (compact ? 14 : width >= 1280 ? 17 : 16) : (width < 350 ? 13 : 14);
+  const maxText = sides ? Math.min(260, width * .211) : Math.min(195, width * .43);
+  const size = name => measure(name, font);
+  const result = [];
+  const mid = (left + right) / 2;
+  for (const sign of [-1, 1]) {
+    const group = [];
+    for (const item of items) {
+      const { x, y } = item;
+      if (x < left || x > right || y < top || y > bottom || !item.count) continue;
+      const dx = x - center.x, dy = y - center.y;
+      const major = sides ? dx : dy;
+      if ((major < 0 ? -1 : 1) !== sign) continue;
+      const title = fitName(item.name, maxText, size);
+      const w = Math.max(sides ? 96 : 50, Math.ceil(size(title)) + (sides ? 31 : 14));
+      group.push({ ...item, title, sign, font, w, h: 44, angle: Math.atan2(sides ? dy : dx, Math.abs(major)) });
+    }
+    group.sort(order);
+    if (sides) {
+      const cap = Math.floor(height / (compact ? 48 : 54));
+      const shown = group.slice(0, cap).sort((a, b) => a.angle - b.angle);
+      const lane = [];
+      const laneWidth = Math.max(...shown.map(p => p.w), 0);
+      const spread = height / 2 - Math.min(44, (height - 46 * shown.length) / 2 + 21);
+      let previous = top - 24;
+      for (const [i, p] of shown.entries()) {
+        const step = shown.length === 1 ? 0 : 2 * i / (shown.length - 1) - 1;
+        const middle = (top + bottom) / 2;
+        // A sparsely populated replay should not stretch just two labels to
+        // opposite edges. Reserve enough room for the rest of the column.
+        const y = shown.length <= 3
+          ? clamp(p.y + (compact ? 0 : 10), previous + 47, bottom - 23 - 47 * (shown.length - i - 1))
+          : middle + step * spread;
+        previous = y;
+        const k = (y - middle) / Math.max(spread, 1);
+        const reach = Math.min(width * .38, radius + 54) * (1 - .19 * Math.min(1, k * k));
+        const pinX = mid + sign * Math.min(reach, width / 2 - laneWidth + 6);
+        const pinY = y - (compact ? 0 : 10);
+        lane.push({ ...p, compact, side: sign < 0 ? "left" : "right",
+          left: sign < 0 ? pinX - p.w + 7 : pinX - 7, top: y - 22, pinX, pinY });
+      }
+      untangle(lane);
+      result.push(...lane.sort((a, b) => a.top - b.top));
+    } else {
+      const shown = [];
+      let room = width;
+      for (const p of group) {
+        if (p.w > room) continue;
+        shown.push(p);
+        room -= p.w + 4;
+        if (shown.length >= (width < 540 ? 4 : 6)) break;
+      }
+      shown.sort((a, b) => a.angle - b.angle);
+      const gap = Math.min(32, (room + 4) / (shown.length + 1));
+      let x = left + (room + 4 - gap * (shown.length - 1)) / 2;
+      for (const p of shown) {
+        const pinX = x + p.w / 2;
+        const k = (pinX - mid) * 2 / width;
+        const inset = Math.min(68, Math.max(0, height - 180) * .16) * k * k;
+        const y = sign < 0 ? top + 22 + inset : bottom - 22 - inset;
+        result.push({ ...p, compact: true, side: sign < 0 ? "top" : "bottom",
+          left: x, top: y - 22, pinX, pinY: y - sign * 16 });
+        x += p.w + 4 + gap;
+      }
+    }
+  }
+  return result;
+}
+
+export function summarizeNebulae(graph, nebulae) {
+  const groups = new Map(nebulae.map((neb, slot) => [neb.key, {
+    neb, slot, name: neb.name, count: 0, facts: [], suns: [],
+  }]));
+  for (const n of graph.nodes) {
+    const g = groups.get(n.nebulaTopic);
+    if (!g || !graph.isNodeVisible(n)) continue;
+    g.count++;
+    if (n.kind === "fact") g.facts.push(n);
+    if (n.galaxyRole === "sun") g.suns.push(n);
+  }
+  for (const g of groups.values()) g.neb.shownCount = g.count;
+  const items = [...groups.values()].filter(g => g.count);
+  // Today's distinguishing term may not have been said yet during playback.
+  if (graph.asOfTs !== null) nameTopics(items, n => graph.getNodeTemporalState(n).activeAtTime);
+  for (const g of items) {
+    const median = key => g.suns.map(n => n[key]).sort((a, b) => a - b)[Math.floor(g.suns.length / 2)];
+    g.neb.historicalTitle = graph.asOfTs === null ? null : g.name;
+    g.wx = median("x") ?? g.neb.x;
+    g.wy = median("y") ?? g.neb.y;
+  }
+  return items;
+}
+
+function leader(ctx, p, dark, active, opacity) {
+  const { pinX, pinY, x, y, sign, side } = p;
+  const lateral = side === "left" || side === "right";
+  const d = Math.hypot(pinX - x, pinY - y);
+  if (d < 28) return;
+  const gap = Math.min(d * .35, p.compact ? 18 : 32);
+  const tx = x + (pinX - x) * gap / d, ty = y + (pinY - y) * gap / d;
+  const tint = a => "hsla(" + p.neb.hue + ", " + (dark ? "68%, 76%, " : "55%, 32%, ") + a + ")";
+  const ink = ctx.createLinearGradient(pinX, pinY, tx, ty);
+  ink.addColorStop(0, tint(.77));
+  ink.addColorStop(.65, tint(active ? .78 : .27));
+  ink.addColorStop(1, tint(.58));
+  ctx.save();
+  ctx.globalAlpha = opacity;
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = active ? 1.65 : 1;
+  ctx.lineJoin = ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(pinX, pinY);
+  if (lateral) ctx.lineTo(pinX - sign * Math.min(d * .22, 36), pinY);
+  else ctx.lineTo(pinX, pinY - sign * 9);
+  ctx.lineTo(tx, ty);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(tx, ty, active ? 4.5 : 2.75, 0, Math.PI * 2);
+  ctx.fillStyle = dark ? "#0b172a" : "#fffdf6";
+  ctx.fill();
+  ctx.strokeStyle = tint(.95);
+  ctx.stroke();
+  ctx.restore();
+}
+
+export function mountNebulaLabels(graph, root, more) {
+  let state, items = [], placements = [], frame = "", menuKey = "";
+  const buttons = new Map();
+  more.addEventListener("change", () => {
+    const item = items.find(g => String(g.slot) === more.value);
+    more.selectedIndex = 0;
+    if (item) {
+      preview(null);
+      graph.flyToNebula(item.neb);
+    }
+  });
+  function updateMenu(shown) {
+    const rest = items.filter(g => !shown.has(g.neb)).sort(order);
+    const key = JSON.stringify(rest.map(g => [g.slot, g.name, g.count]));
+    if (menuKey === key) return;
+    menuKey = key;
+    if (!rest.length) {
+      more.replaceChildren();
+      return;
+    }
+    more.title = "定位其余 " + rest.length + " 个星云";
+    more.setAttribute("aria-label", more.title);
+    more.replaceChildren(el("option", { text: "+" + rest.length, value: "", disabled: true, selected: true }),
+      ...rest.map(g => el("option", { value: g.slot, text: g.name + " · " + g.count + " 个节点" })));
+  }
+  function preview(neb) {
+    if (graph.hoveredNebula === neb) return;
+    graph.hoveredNebula = neb;
+    graph._requestRender();
+  }
+  function reset() {
+    preview(null);
+    buttons.clear();
+    menuKey = "";
+    more.hidden = true;
+    more.replaceChildren();
+    root.replaceChildren();
+    root.hidden = true;
+    state = null;
+    items = placements = [];
+    frame = "";
+  }
+  function refresh() {
+    if (state !== graph.galaxyState) reset();
+    state = graph.galaxyState;
+    items = state?.nebulae?.length ? summarizeNebulae(graph, state.nebulae) : [];
+    frame = "";
+    if (!items.some(g => g.neb === graph.hoveredNebula)) preview(null);
+  }
+  function button(neb) {
+    const btn = el("button", {
+      type: "button", className: "nebula-caption",
+      onPointerenter: () => preview(neb), onPointerleave: () => preview(null),
+      onFocus: () => preview(neb), onBlur: () => preview(null),
+      onClick: () => { preview(null); graph.flyToNebula(neb); },
+    }, el("span"), el("small"));
+    root.append(btn);
+    buttons.set(neb, btn);
+    return btn;
+  }
+
+  graph.callbacks.onNebulaFrame = (ctx, bounds, zoom, dark, quiet, blocked) => {
+    if (state !== graph.galaxyState) refresh();
+    const { cam } = graph;
+    const hidden = !graph.externalLabels || !items.length || zoom >= 1.85 || graph.xrayMode || graph.onlyIssues || !!graph.selectedId;
+    if (root.hidden !== hidden) root.hidden = hidden;
+    if (hidden) {
+      if (!more.hidden) more.hidden = true;
+      if (graph.externalLabels && graph.hoveredNebula) preview(null);
+      return;
+    }
+    const ringOuterR =
+      graph.showKnowledgeRing &&
+      !graph.atlas?.enabled &&
+      graph.galaxyState?.knowledgeRing?.outerR > 0 &&
+      graph.nodes.some(
+        (n) =>
+          (n.zone === 4 || n.kind === "knowledge_card" || n.kind === "knowledge_doc") &&
+          graph.isNodeVisible(n)
+      )
+        ? graph.galaxyState.knowledgeRing.outerR
+        : 0;
+    const activeOuterR = Math.max(graph.chartRadius || 0, ringOuterR);
+    const key = [cam.x, cam.y, cam.scale, activeOuterR, bounds.left, bounds.right, bounds.top, bounds.bottom].join("/");
+    if (key !== frame) {
+      frame = key;
+      const data = items.map(g => ({ ...g, ...graph.worldToScreen(g.wx, g.wy) }));
+      const measure = (text, size) => graph._measureTextWidth(ctx, "600 " + size + 'px -apple-system,"PingFang SC",sans-serif', text);
+      placements = placeLabels(data, bounds, cam, activeOuterR * cam.scale, measure);
+      const shown = new Set(placements.map(p => p.neb));
+      updateMenu(shown);
+      for (const [neb, btn] of buttons) {
+        if (shown.has(neb)) continue;
+        if (graph.hoveredNebula === neb) preview(null);
+        btn.remove();
+        buttons.delete(neb);
+      }
+      for (const p of placements) {
+        const btn = buttons.get(p.neb) || button(p.neb);
+        const desc = p.count.toLocaleString("zh-CN") + " 个节点";
+        btn.dataset.side = p.side;
+        btn.classList.toggle("compact", p.compact);
+        btn.style.setProperty("--topic-hue", p.neb.hue);
+        btn.style.fontSize = p.font + "px";
+        btn.style.width = p.w + "px";
+        btn.style.transform = "translate(" + Math.round(p.left) + "px," + Math.round(p.top) + "px)";
+        btn.children[0].textContent = p.title;
+        btn.children[1].textContent = desc;
+        btn.title = p.name + " · " + desc;
+        btn.setAttribute("aria-label", "放大 " + btn.title);
+      }
+    }
+    const complete = placements.length === items.length;
+    if (more.hidden !== complete) more.hidden = complete;
+    const fade = Math.min(1, (1.85 - zoom) / .45);
+    const alpha = String(fade * (quiet ? .43 : 1));
+    if (root.style.opacity !== alpha) root.style.opacity = alpha;
+    root.classList.toggle("previewing", !!graph.hoveredNebula);
+    for (const p of placements) {
+      const active = graph.hoveredNebula === p.neb;
+      const opacity = graph.hoveredNebula && !active ? .25 : Number(alpha);
+      leader(ctx, p, dark, active, opacity);
+      blocked.push({ x: p.left, y: p.top, w: p.w, h: p.h });
+    }
+  };
+  return { refresh, reset };
+}

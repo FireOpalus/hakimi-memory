@@ -22,6 +22,7 @@ import {
   statusToBadgeClass,
   truncateText,
 } from "./utils.js";
+import { renderActivity } from "./activity_window.js";
 import { renderCoverageBar, renderHealthGauge } from "./charts.js";
 
 const CANONICAL_CLIENTS = [
@@ -118,7 +119,7 @@ function publishEncryptionAudit(report) {
    Overview Tab
    ========================================================================== */
 
-export function createOverviewController({ api, onMetadataUpdate, onDataMutated = null }) {
+export function createOverviewController({ api, graph, onJumpToFact, onMetadataUpdate, onDataMutated = null }) {
   const container = document.getElementById("overview-content");
   const refreshBtn = document.getElementById("overview-refresh-btn");
   const loadReq = createLatestRequest();
@@ -176,6 +177,23 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
     }
   }
 
+  function updateActivity() {
+    const slot = container?.querySelector(".activity-slot");
+    if (!slot || !container.closest(".view-panel.active")) return;
+    if (!graph?.nodes.length || graph.dataTier === "core") {
+      slot.replaceChildren();
+      slot.hidden = true;
+      return;
+    }
+    const end = graph.asOfTs === null ? "当前星图可见范围" : "回溯至 " + formatTimestamp(graph.asOfTs);
+    slot.hidden = false;
+    slot.replaceChildren(
+      el("div", { className: "activity-caption" },
+        el("h3", { text: "最近 14 天" }),
+        el("span", { text: end + " · 私人记忆" })),
+      renderActivity(graph, onJumpToFact));
+  }
+
   function render(data) {
     clear(container);
     const owner = data.owner || {};
@@ -192,49 +210,49 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
       { className: "grid-4 mb-4" },
       kpiCard({
         zoneClass: "zone-2",
-        label: "Zone 2 · Layer 0 原话 Events",
+        label: "对话原文",
         tag: "不可变",
         value: formatInt(owner.events_total),
         meta: [
-          `Active ${formatInt(owner.events_active)}`,
-          `Summarized ${formatInt(owner.events_summarized)}`,
-          `Archived ${formatInt(owner.events_archived)}`,
+          `活跃 ${formatInt(owner.events_active)}`,
+          `摘要 ${formatInt(owner.events_summarized)}`,
+          `归档 ${formatInt(owner.events_archived)}`,
         ],
       }),
       kpiCard({
         zoneClass: "zone-2",
-        label: "Zone 2 · Layer 2 语义事实 Facts",
+        label: "语义事实",
         tag: "双时态",
         value: formatInt(owner.total_entries),
         meta: [
-          `Active ${formatInt(owner.active_entries)}`,
-          `Superseded ${formatInt(owner.superseded_entries)}`,
-          `实体 ${formatInt(owner.entities_count)} / 边 ${formatInt(owner.links_count)}`,
+          `有效 ${formatInt(owner.active_entries)}`,
+          `已替代 ${formatInt(owner.superseded_entries)}`,
+          `实体 ${formatInt(owner.entities_count)} · 关系 ${formatInt(owner.links_count)}`,
         ],
       }),
       kpiCard({
         zoneClass: "zone-2",
-        label: EPISODES ? "Zone 2 · 情景 / 小本本 / 笔记" : "Zone 2 · 小本本 / 笔记",
-        tag: EPISODES ? "L1 & L2" : "L1",
+        label: EPISODES ? "归档与笔记" : "小本本与笔记",
+        tag: "私人",
         value: formatInt(
           (EPISODES ? Number(owner.episodes_count) || 0 : 0) +
             (Number(owner.notebook_entries) || 0) +
             (Number(owner.notes_docs) || 0)
         ),
         meta: [
-          ...(EPISODES ? [`Episodes ${formatInt(owner.episodes_count)}`] : []),
-          `Notebook ${formatInt(owner.notebook_entries)}`,
-          `Notes ${formatInt(owner.notes_docs)}`,
+          ...(EPISODES ? [`归档 ${formatInt(owner.episodes_count)}`] : []),
+          `条目 ${formatInt(owner.notebook_entries)}`,
+          `文档 ${formatInt(owner.notes_docs)}`,
         ],
       }),
       kpiCard({
         zoneClass: "zone-1",
-        label: "Zone 1 · 独立会话 Sessions",
+        label: "群聊记忆",
         tag: `${formatInt(sessions.count)} 库`,
         value: formatInt(sessions.total_dual_entries),
         meta: [
-          `总字符 ${formatInt(sessions.total_dual_chars)}`,
-          `失败切片 ${formatInt(sessions.total_failed_slices)}`,
+          `${formatInt(sessions.total_dual_chars)} 字`,
+          `失败 ${formatInt(sessions.total_failed_slices)}`,
           `待确认 ${formatInt(sessions.total_unconfirmed_slices)}`,
         ],
         warnMeta:
@@ -250,16 +268,16 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
       el(
         "div",
         { className: "flex items-center gap-2 flex-wrap" },
-        badge("Zone 0 · 公共世界 World", "badge-ok"),
-        el("span", { className: "text-sm secondary", text: "严格物理零 owner_private 隔离" })
+        badge("公共世界", "badge-ok"),
+        el("span", { className: "text-sm secondary", text: "与私人区独立存储" })
       ),
       el(
         "div",
         { className: "flex items-center gap-2 flex-wrap" },
-        badge(`公共账本 Pending: ${formatInt(world.public_ledger_pending)}`, "badge-mono"),
-        badge(`公共交互: ${formatInt(world.public_interactions_count)}`, "badge-mono"),
-        badge(`群组待分享: ${formatInt(world.group_pending_shares)}`, "badge-mono"),
-        badge(`世界事件: ${formatInt(world.world_events_count)}`, "badge-mono")
+        badge(`待处理 ${formatInt(world.public_ledger_pending)}`, "badge-mono"),
+        badge(`公共交互 ${formatInt(world.public_interactions_count)}`, "badge-mono"),
+        badge(`群组待分享 ${formatInt(world.group_pending_shares)}`, "badge-mono"),
+        badge(`世界事件 ${formatInt(world.world_events_count)}`, "badge-mono")
       )
     );
 
@@ -306,7 +324,7 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
       el(
         "div",
         { className: "section-header" },
-        el("h4", { className: "section-title" }, "多端接入活跃度", el("span", { className: "section-subtitle", text: "Client Activity" })),
+        el("h4", { className: "section-title" }, "终端写入量"),
         el("span", { className: "text-xs muted mono", text: `Cursor #${owner.cursor ?? 0}` })
       ),
       el(
@@ -326,13 +344,13 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
               "div",
               { className: "client-pill-seen", title: formatTimestamp(item.latest_iso) },
               item.latest_iso
-                ? `最近写入: ${formatRelativeTime(item.latest_iso)}`
+                ? `最近写入 ${formatRelativeTime(item.latest_iso)}`
                 : "暂无写入记录"
             ),
             el(
               "div",
               { className: "text-xs muted flex items-center justify-between" },
-              el("span", { text: `Active: ${formatInt(item.active_count)}` }),
+              el("span", { text: `活跃 ${formatInt(item.active_count)}` }),
               item.latest_tag ? el("span", { className: "mono", text: `#${item.latest_tag}` }) : null
             )
           )
@@ -353,7 +371,7 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
       el(
         "div",
         { className: "section-header" },
-        el("h4", { className: "section-title" }, "检索快照 & 向量覆盖率", el("span", { className: "section-subtitle", text: "In-Memory FTS5 + 768d Vectors" })),
+        el("h4", { className: "section-title" }, "检索与向量覆盖率"),
         badge(`Cursor #${snapshot.cursor ?? 0}`, "badge-accent badge-mono")
       ),
       renderCoverageBar(semVec, legVec, missVec),
@@ -390,7 +408,7 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
       el(
         "div",
         { className: "section-header" },
-        el("h4", { className: "section-title" }, "SQLite 物理存储 & 加密状态", el("span", { className: "section-subtitle", text: "Storage & Encryption Audit" })),
+        el("h4", { className: "section-title" }, "存储与加密状态"),
         badge(`总计 ${formatBytes(storage.total_bytes)}`, "badge-mono")
       ),
       el(
@@ -448,7 +466,7 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
       el(
         "div",
         { className: "section-header" },
-        el("h4", { className: "section-title" }, "后台管道 & LLM 路由实时状态", el("span", { className: "section-subtitle", text: "Workers & model routing" })),
+        el("h4", { className: "section-title" }, "后台任务与模型路由"),
         badge(
           pipeline.background_workers_enabled ? "Background Workers 运行中" : "Workers 未启用 (Standalone)",
           pipeline.background_workers_enabled ? "badge-ok" : "badge-info"
@@ -511,6 +529,8 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
     );
 
     container.appendChild(kpiGrid);
+    container.appendChild(el("section", { className: "activity-slot mb-4", hidden: true }));
+    updateActivity();
     container.appendChild(worldStrip);
     container.appendChild(clientCard);
     container.appendChild(el("div", { className: "grid-2" }, snapshotCard, storageCard));
@@ -664,7 +684,7 @@ export function createOverviewController({ api, onMetadataUpdate, onDataMutated 
     return wrap;
   }
 
-  return { load };
+  return { load, updateActivity };
 }
 
 function backupDeliveryLabel(status) {
@@ -847,7 +867,7 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
         returnFocus: true,
       })
     : null;
-  let expandedChecks = new Set(["duplicate_facts"]);
+  const expandedChecks = new Set();
 
   if (rerunBtn) {
     rerunBtn.addEventListener("click", () => load(true));
@@ -881,7 +901,10 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
       publishEncryptionAudit(report);
       if (typeof onHealthUpdate === "function") onHealthUpdate(report);
       render(report);
-      if (manual) showToast(`健康体检完成：${report.health_score} 分 (${report.status})`, "ok", 2800);
+      if (manual) {
+        const level = report.status === "healthy" ? "ok" : report.status === "critical" ? "error" : "warn";
+        showToast(`体检完成，健康评分 ${report.health_score} 分`, level, 2400);
+      }
     } catch (err) {
       if (req.isStale() || isAbortError(err)) return;
       clear(container);
@@ -909,51 +932,39 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
     const checks = Array.isArray(report.checks) ? report.checks : [];
     const contradictions = Array.isArray(report.contradictions) ? report.contradictions : [];
 
-    // Hero Card with Circular SVG Gauge
-    const heroCard = el(
-      "div",
-      { className: "card mb-4 checkup-hero" },
+    const flags = checks.filter(c => c.status !== "ok");
+    const passed = checks.filter(c => c.status === "ok");
+    flags.sort((a, b) => Number(b.status === "critical") - Number(a.status === "critical")
+      || b.score_penalty - a.score_penalty);
+    const attention = flags.length > 0 || contradictions.length > 0;
+    const summary = flags.length
+      ? `${formatInt(flags.length)} 项检查需要关注`
+      : contradictions.length ? "有待核对的事实" : checks.length ? "全部检查通过" : "暂无体检结果";
+    const hero = el("div", { className: "card mb-4 checkup-hero" },
       renderHealthGauge(report.health_score, report.status),
-      el(
-        "div",
-        { className: "flex-col gap-2", style: { flex: "1", minWidth: "240px" } },
-        el(
-          "div",
-          { className: "flex items-center gap-2 flex-wrap" },
-          el("h3", { style: { margin: "0", fontSize: "19px" }, text: "三区记忆健康评分" }),
-          badge(String(report.status || "unknown").toUpperCase(), statusToBadgeClass(report.status)),
-          el("span", { className: "text-xs muted mono", text: `生成于 ${formatTimestamp(report.generated_at)}` })
-        ),
-        el(
-          "div",
-          { className: "flex flex-wrap gap-2 mt-2" },
-          badge(`总检查项: ${formatInt(counts.total_checks ?? checks.length)}`, "badge-mono"),
-          badge(`通过 OK: ${formatInt(counts.ok)}`, "badge-ok"),
-          badge(`告警 Warn: ${formatInt(counts.warn)}`, (counts.warn || 0) > 0 ? "badge-warn" : ""),
-          badge(`严重 Critical: ${formatInt(counts.critical)}`, (counts.critical || 0) > 0 ? "badge-error" : ""),
-          badge(`发现问题数: ${formatInt(counts.total_issues)}`, "badge-accent"),
-          contradictions.length > 0
-            ? badge(`双时态冲突: ${formatInt(contradictions.length)}`, "badge-warn")
-            : badge("双时态冲突: 0", "badge-ok")
-        ),
-        el(
-          "p",
-          { className: "text-xs secondary", style: { margin: "4px 0 0" } },
-          "体检默认全程只读；针对重复与双时态冲突语义事实提供安全的 Dry-Run 预览、方向交换与标记过时 (Supersede)，严格保证 Layer 0 原话永不删除。"
-        )
-      )
-    );
+      el("div", { className: "health-summary" },
+        el("h3", { text: summary }),
+        el("div", { className: "health-totals" },
+          counts.critical ? badge("严重 " + formatInt(counts.critical), "badge-error") : null,
+          counts.warn ? badge("告警 " + formatInt(counts.warn), "badge-warn") : null,
+          contradictions.length ? badge("冲突候选 " + formatInt(contradictions.length) + " 对", "badge-warn") : null,
+          el("span", { text: `通过 ${formatInt(passed.length)} / ${formatInt(counts.total_checks ?? checks.length)}` }),
+          el("span", { text: `问题记录 ${formatInt(counts.total_issues)} 条` })),
+        el("time", { text: "检查于 " + formatTimestamp(report.generated_at) })),
+      el("p", { className: "health-note", text: "体检只读取数据。处理重复或冲突事实前可以预览影响，原话始终保留。" }));
+    container.appendChild(hero);
 
-    const contradictionCard = renderContradictionsSection(contradictions);
-
-    const listWrap = el("div", { className: "flex-col gap-3" });
-    checks.forEach((chk, idx) => {
-      listWrap.appendChild(renderCheckCard(chk, idx));
-    });
-
-    container.appendChild(heroCard);
-    container.appendChild(contradictionCard);
-    container.appendChild(listWrap);
+    const list = el("div", { className: "flex-col gap-3 check-findings" });
+    // Keep the rest of the findings reachable even when there are many pairs.
+    flags.forEach((chk, i) => list.append(renderCheckCard(chk, i, i === 0 && !contradictions.length)));
+    if (flags.length) container.append(list);
+    if (contradictions.length) container.append(renderContradictionsSection(contradictions));
+    if (passed.length) {
+      const good = el("details", { className: "check-passed", open: !attention },
+        el("summary", { text: `已通过的检查 · ${formatInt(passed.length)}` }));
+      passed.forEach((chk, i) => good.append(renderCheckCard(chk, i + flags.length)));
+      container.append(good);
+    }
   }
 
   function renderContradictionsSection(contradictions) {
@@ -964,30 +975,10 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
       el(
         "div",
         { className: "flex items-center gap-2 flex-wrap" },
-        badge(count > 0 ? "WARN" : "OK", count > 0 ? "badge-warn" : "badge-ok"),
-        el(
-          "h4",
-          { className: "section-title" },
-          "双时态冲突裁决",
-          el("span", { className: "section-subtitle", text: "Contradiction Detector" })
-        ),
-        count > 0 ? badge("1-Click Dry-Run 裁决", "badge-accent") : null
-      ),
-      badge(`活跃冲突对: ${formatInt(count)}`, count > 0 ? "badge-warn badge-mono" : "badge-ok badge-mono")
+        el("h4", { className: "section-title", text: "双时态冲突裁决" }),
+        badge("待核对 " + formatInt(count) + " 对", "badge-warn")
+      )
     );
-
-    if (count === 0) {
-      return el(
-        "div",
-        { className: "card mb-4", dataset: { section: "contradiction-detector" } },
-        header,
-        el(
-          "div",
-          { className: "alert alert-ok text-sm" },
-          "未检测到活跃语义事实之间的极性翻转或单值属性冲突（已自动排除多级回退路由、不同子组件与历史流水记录）。"
-        )
-      );
-    }
 
     const pairCards = contradictions.map((pair) => {
       const older = pair.older_fact || pair.duplicate_fact || {};
@@ -1099,8 +1090,8 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
     );
   }
 
-  function renderCheckCard(chk, idx = 0) {
-    const isExpanded = expandedChecks.has(chk.id) || chk.status !== "ok";
+  function renderCheckCard(chk, idx, firstFlag = false) {
+    const isExpanded = expandedChecks.has(chk.id) || firstFlag;
     const safeId = String(chk.id || `check_${idx}`).replace(/[^a-zA-Z0-9_-]/g, "_");
     const bodyId = `check-card-body-${idx}-${safeId}`;
     const body = el("div", { id: bodyId, className: "check-card-body", hidden: !isExpanded });
@@ -1136,18 +1127,15 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
       el(
         "div",
         { className: "flex items-center gap-2 flex-wrap" },
-        badge(String(chk.status || "ok").toUpperCase(), statusToBadgeClass(chk.status)),
-        el("strong", { text: chk.title || chk.id }),
-        badge(chk.id, "badge-mono"),
-        chk.can_autofix ? badge("支持安全合并", "badge-accent") : null
+        badge(({ ok: "通过", warn: "告警", critical: "严重" })[chk.status] || "待核对", statusToBadgeClass(chk.status)),
+        el("strong", { text: chk.title || chk.id, title: chk.id }),
+        chk.can_autofix && chk.count ? badge("可预览合并", "badge-accent") : null
       ),
       el(
         "div",
         { className: "flex items-center gap-2" },
-        badge(`问题数: ${formatInt(chk.count)}`, (chk.count || 0) > 0 ? statusToBadgeClass(chk.severity) : ""),
-        (Number(chk.score_penalty) || 0) > 0
-          ? badge(`-${chk.score_penalty} 分`, "badge-error badge-mono")
-          : badge("0 扣分", "badge-ok badge-mono"),
+        chk.count ? el("span", { className: "text-sm secondary", text: `${formatInt(chk.count)} 条记录` }) : null,
+        chk.score_penalty > 0 ? badge(`−${chk.score_penalty} 分`, "badge-error badge-mono") : null,
         caret
       )
     );
@@ -1164,22 +1152,19 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
           typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
         mRow.appendChild(badge(`${k}: ${displayVal}`, "badge-mono"));
       }
-      body.appendChild(mRow);
+      body.appendChild(el("details", { className: "check-metrics" },
+        el("summary", { text: "检查指标 · " + chk.id }), mRow));
     }
 
     // Detail table
     const items = Array.isArray(chk.items) ? chk.items : [];
-    if (items.length === 0) {
-      body.appendChild(
-        el("div", { className: "alert alert-ok text-sm" }, "未发现异常条目，该维度状态健康。")
-      );
-    } else if (chk.id === "duplicate_facts") {
+    if (items.length && chk.id === "duplicate_facts") {
       body.appendChild(renderDuplicateFactsTable(items));
-    } else {
+    } else if (items.length) {
       body.appendChild(renderGenericCheckItemsTable(items));
     }
 
-    return el("div", { className: "check-card" }, header, body);
+    return el("div", { className: "check-card", dataset: { check: chk.id, status: chk.status } }, header, body);
   }
 
   function renderDuplicateFactsTable(items) {

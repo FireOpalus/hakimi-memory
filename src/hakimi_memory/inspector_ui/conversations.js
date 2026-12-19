@@ -181,7 +181,7 @@ export function createConversationController({ graph, select, api, detailReq, bo
         toggleMap,
       )
     );
-    reader.append(head);
+    if (turns.length > PAGE) reader.append(head);
     if (graph.truncatedEvents) {
       reader.append(el("p", { className: "et-note", text: "这里只显示已加载的原话。将星图规模设为「不限」可查看全部。" }));
     }
@@ -223,14 +223,14 @@ export function createConversationController({ graph, select, api, detailReq, bo
           text: [day !== date ? date : "", split ? reason : ""].filter(Boolean).join(" · ") }));
         day = date;
       }
-      const target = el("div", { className: "et-raw", hidden: true });
+      const target = el("div", { id: `ct-reply-${k}`, className: "et-raw", hidden: true });
       const button = el("button", {
-        type: "button", className: "et-turn", "aria-expanded": "false",
+        type: "button", className: "et-turn", "aria-expanded": "false", "aria-controls": target.id,
       },
         el("span", { className: "et-meta" },
           el("span", { text: `第 ${k+1} 轮` }),
           el("time", { text: formatTimestamp(t.created_at).slice(11, 16) }),
-          t.step != null ? el("span", { text: `步骤 ${t.step}` }) : null,
+          t.step != null ? el("span", { className: "ct-step", text: `步骤 ${t.step}` }) : null,
           t.earlier_replies.length ? el("span", { className: "ct-replies",
             text: `${t.earlier_replies.length + 1} 条回复` }) : null
         ),
@@ -243,6 +243,7 @@ export function createConversationController({ graph, select, api, detailReq, bo
         const old = timeline.querySelector('[aria-expanded="true"]');
         if (old) {
           old.setAttribute("aria-expanded", "false");
+          old.removeAttribute("aria-current");
           old.nextElementSibling.hidden = true;
           clear(old.nextElementSibling);
         }
@@ -251,6 +252,7 @@ export function createConversationController({ graph, select, api, detailReq, bo
         focus();
         if (expanded === null) return;
         button.setAttribute("aria-expanded", "true");
+        button.setAttribute("aria-current", "step");
         target.hidden = false;
         const content = el("div", { className: "ct-content" });
         const show = reply => {
@@ -263,7 +265,7 @@ export function createConversationController({ graph, select, api, detailReq, bo
           const picker = el("select", { className: "ct-picker", "aria-label": `第 ${k+1} 轮的回复` },
             ...options.map((reply, j) => el("option", {
               value: String(j), selected: reply.id === replyId,
-              text: j ? `较早回复 ${options.length - j} · 步骤 ${reply.reply_step}` :
+              text: j ? `回复 ${options.length - j} · ${formatTimestamp(reply.created_at).slice(5, 16)}${reply.reply_step == null ? "" : ` · 步骤 ${reply.reply_step}`}` :
                 (t.partial ? "当前可见回复" : "最新回复"),
             }))
           );
@@ -272,7 +274,7 @@ export function createConversationController({ graph, select, api, detailReq, bo
         }
         target.append(content);
         show(options.find(r => r.id === replyId) || t);
-        const top = Math.max(body.getBoundingClientRect().top, head.getBoundingClientRect().bottom);
+        const top = Math.max(body.getBoundingClientRect().top, head.isConnected ? head.getBoundingClientRect().bottom : 0);
         body.scrollTop += button.getBoundingClientRect().top - top - 6;
       };
       button.addEventListener("click", () => toggle());

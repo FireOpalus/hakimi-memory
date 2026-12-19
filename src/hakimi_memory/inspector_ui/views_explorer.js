@@ -23,6 +23,7 @@ import {
   temporalBadgeMeta,
   truncateText,
 } from "./utils.js";
+import { addSubtabMenu, searchFilterBar } from "./explorer_controls.js";
 import { renderEgoGraph } from "./charts.js";
 
 const EXPLORER_PREFS_KEY = "hakimi.inspector.explorer.v1";
@@ -506,7 +507,9 @@ export function createExplorerController({
     },
   };
 
+  const selectMore = addSubtabMenu(subtabBtns.filter(btn => EPISODES || btn.dataset.subtab !== "episodes"), switchSubtab);
   function syncSubtabButtons() {
+    selectMore(activeSubtab);
     for (const btn of subtabBtns) {
       if (!EPISODES && btn.dataset.subtab === "episodes") {
         btn.hidden = true;
@@ -556,6 +559,7 @@ export function createExplorerController({
     const targetId = factId ? String(factId).trim() : null;
     state.facts.status = "all";
     state.facts.selectedId = targetId;
+    state.facts.openDetail = Boolean(targetId);
     activeSubtab = "facts";
     syncSubtabButtons();
     if (typeof onSubtabChange === "function") {
@@ -573,9 +577,10 @@ export function createExplorerController({
     factGraphReq.cancel();
     sessionDetailReq.cancel();
 
+    container.querySelector(".filter-sheet[open]")?.close();
     clear(container);
     container.appendChild(
-      el("div", { className: "loading-box" }, el("span", { className: "spinner" }), "加载记忆浏览器数据...")
+      el("div", { className: "loading-box" }, el("span", { className: "spinner" }), "加载记忆浏览器数据…")
     );
     try {
       if (activeSubtab === "events") await renderEventsTab(req);
@@ -631,7 +636,7 @@ export function createExplorerController({
     const sourceSel = el(
       "select",
       { id: "exp-events-source", className: "select" },
-      el("option", { value: "", text: "全部来源 (All)" }),
+      el("option", { value: "", text: "全部来源" }),
       ...sources.map((s) => el("option", { value: s, text: s, selected: st.source === s }))
     );
     const stateSel = el(
@@ -639,18 +644,19 @@ export function createExplorerController({
       {
         id: "exp-events-state",
         className: "select",
-        onChange: () => {
+        onChange: e => {
+          if (e.target.closest(".filter-sheet")) return;
           st.archive_state = stateSel.value;
           saveExplorerPrefs(state);
         },
       },
       ...["all", "active", "summarized", "archived"].map((v) =>
-        el("option", { value: v, text: v === "all" ? "全部处理状态" : v, selected: st.archive_state === v })
+        el("option", { value: v, text: ({ all: "全部处理状态", active: "活跃", summarized: "已摘要", archived: "已归档" })[v], selected: st.archive_state === v })
       )
     );
     stateSel.value = st.archive_state;
     const tagInp = el("input", { id: "exp-events-tag", className: "input mono", value: st.tag, placeholder: "标签筛选..." });
-    const qInp = el("input", { id: "exp-events-q", className: "input", value: st.q, placeholder: "搜索原话对话关键词..." });
+    const qInp = el("input", { id: "exp-events-q", className: "input", value: st.q, placeholder: "搜索对话原文" });
 
     const orderPills = el(
       "div",
@@ -689,8 +695,7 @@ export function createExplorerController({
       loadCurrent();
     };
 
-    const filterForm = el(
-      "form",
+    const filterForm = searchFilterBar(
       {
         className: "filter-bar card card-compact",
         onSubmit: (e) => {
@@ -698,7 +703,9 @@ export function createExplorerController({
           applyFilter();
         },
       },
-      el("div", { className: "field-group" }, el("span", { id: "exp-events-order-label", className: "field-label", text: "时间排序" }), orderPills),
+      el("div", { className: "field-group result-options" },
+        el("span", { id: "exp-events-order-label", className: "field-label", text: "时间排序" }),
+        el("span", { className: "result-count", text: `共 ${formatInt(data.total)} 条` }), orderPills),
       el("div", { className: "field-group" }, el("label", { for: "exp-events-source", className: "field-label", text: "来源客户端" }), sourceSel),
       el("div", { className: "field-group" }, el("label", { for: "exp-events-state", className: "field-label", text: "处理状态" }), stateSel),
       el("div", { className: "field-group" }, el("label", { for: "exp-events-tag", className: "field-label", text: "标签" }), tagInp),
@@ -709,7 +716,7 @@ export function createExplorerController({
     container.appendChild(filterForm);
 
     if (!items.length) {
-      container.appendChild(el("div", { className: "empty-state", text: "当前筛选条件下无 Layer 0 原话记录。" }));
+      container.appendChild(el("div", { className: "empty-state", text: "未找到符合条件的原话。" }));
       return;
     }
 
@@ -760,19 +767,19 @@ export function createExplorerController({
     container.appendChild(
       el(
         "div",
-        { className: "table-wrap" },
+        { className: "table-wrap event-list" },
         el(
           "table",
-          { className: "data-table" },
+          { className: "data-table", "aria-label": "对话原文" },
           el(
             "thead",
             null,
             el(
               "tr",
               null,
-              el("th", { text: "Seq / 时间" }),
-              el("th", { text: "来源 & 状态" }),
-              el("th", { text: "原话预览 (点击行展开详情抽屉)" }),
+              el("th", { text: "序号与时间" }),
+              el("th", { text: "来源与状态" }),
+              el("th", { text: "原话预览" }),
               el("th", { className: "text-right", text: "证据 ID" })
             )
           ),
@@ -822,7 +829,8 @@ export function createExplorerController({
       {
         id: "exp-facts-category",
         className: "select",
-        onChange: () => {
+        onChange: e => {
+          if (e.target.closest(".filter-sheet")) return;
           st.category = catSel.value;
           saveExplorerPrefs(state);
         },
@@ -852,7 +860,7 @@ export function createExplorerController({
       type: "text",
       className: "input",
       value: st.q,
-      placeholder: "搜索主题、事实文本或实体...",
+      placeholder: "搜索主题、事实或实体",
     });
 
     // Status pills + filters
@@ -860,9 +868,9 @@ export function createExplorerController({
       "div",
       { className: "pill-group", role: "group", "aria-labelledby": "exp-facts-status-label" },
       ...[
-        { val: "active", label: `Active (${formatInt(counts.active)})` },
-        { val: "superseded", label: `Superseded (${formatInt(counts.superseded)})` },
-        { val: "all", label: `All (${formatInt(counts.all)})` },
+        { val: "active", label: `当前 ${formatInt(counts.active)}` },
+        { val: "superseded", label: `已替代 ${formatInt(counts.superseded)}` },
+        { val: "all", label: `全部 ${formatInt(counts.all)}` },
       ].map((opt) =>
         el("button", {
           type: "button",
@@ -884,8 +892,7 @@ export function createExplorerController({
       )
     );
 
-    const filterForm = el(
-      "form",
+    const filterForm = searchFilterBar(
       {
         className: "filter-bar card card-compact",
         onSubmit: (e) => {
@@ -900,7 +907,7 @@ export function createExplorerController({
           loadCurrent();
         },
       },
-      el("div", { className: "field-group" }, el("span", { id: "exp-facts-status-label", className: "field-label", text: "双时态状态" }), statusPills),
+      el("div", { className: "field-group result-options" }, el("span", { id: "exp-facts-status-label", className: "field-label", text: "双时态状态" }), statusPills),
       el("div", { className: "field-group" }, el("label", { for: "exp-facts-category", className: "field-label", text: "分类" }), catSel),
       el("div", { className: "field-group" }, el("label", { for: "exp-facts-tag", className: "field-label", text: "标签" }), tagInp),
       el("div", { className: "field-group" }, el("label", { for: "exp-facts-entity", className: "field-label", text: "实体" }), entityInp),
@@ -911,6 +918,22 @@ export function createExplorerController({
     container.appendChild(filterForm);
 
     const detailPanel = el("div", { className: "flex-col gap-3" });
+    const back = el("button", {
+      type: "button", className: "btn fact-return", text: "← 返回事实列表",
+      onClick: () => {
+        split.classList.remove("reading-fact");
+        onFactSelect?.(null);
+        (tbody.querySelector(".selected") || qInp).focus();
+      },
+    });
+    const split = el("div", { className: "facts-split" });
+    const showDetail = () => {
+      split.classList.add("reading-fact");
+      if (back.offsetWidth) {
+        back.focus({ preventScroll: true });
+        back.scrollIntoView({ block: "start" });
+      }
+    };
     const selectedId = st.selectedId || (items[0] ? items[0].id : null);
     st.selectedId = selectedId;
 
@@ -930,6 +953,7 @@ export function createExplorerController({
         if (typeof onFactSelect === "function") {
           onFactSelect(f.id || null);
         }
+        showDetail();
         loadFactDetailAndGraph(f.id, detailPanel);
       };
       tr.addEventListener("click", selectFact);
@@ -970,7 +994,7 @@ export function createExplorerController({
             el(
               "table",
               { className: "data-table" },
-              el("thead", null, el("tr", null, el("th", { text: "语义事实 (点击查看详情与 1-Hop 图谱)" }), el("th", { text: "更新 / 统计" }))),
+              el("thead", null, el("tr", null, el("th", { text: "语义事实与关联图谱" }), el("th", { text: "更新 / 统计" }))),
               tbody
             )
           )
@@ -986,7 +1010,10 @@ export function createExplorerController({
       })
     );
 
-    container.appendChild(el("div", { className: "facts-split" }, leftCol, detailPanel));
+    split.append(leftCol, el("div", { className: "fact-reader" }, back, detailPanel));
+    container.appendChild(split);
+    if (st.openDetail) showDetail();
+    st.openDetail = false;
 
     if (selectedId) {
       await loadFactDetailAndGraph(selectedId, detailPanel);
@@ -1144,8 +1171,7 @@ export function createExplorerController({
     const qInp = el("input", { id: "exp-episodes-q", className: "input", value: st.q, placeholder: "搜索情景摘要或要点..." });
 
     container.appendChild(
-      el(
-        "form",
+      searchFilterBar(
         {
           className: "filter-bar card card-compact",
           onSubmit: (e) => {
@@ -1295,7 +1321,8 @@ export function createExplorerController({
       {
         id: "exp-notebook-section",
         className: "select",
-        onChange: () => {
+        onChange: e => {
+          if (e.target.closest(".filter-sheet")) return;
           state.notebook.section = nbSectionSel.value;
           saveExplorerPrefs(state);
         },
@@ -1327,10 +1354,9 @@ export function createExplorerController({
       el(
         "div",
         { className: "section-header", style: { marginBottom: "0" } },
-        el("h4", { className: "section-title" }, "Layer 1 · 常青小本本 Notebook", el("span", { className: "section-subtitle", text: `${entries.length} 条 · ${formatInt(pinnedChars)} chars` }))
+        el("h4", { className: "section-title" }, "常青小本本", el("span", { className: "section-subtitle", text: `${entries.length} 条 · ${formatInt(pinnedChars)} chars` }))
       ),
-      el(
-        "form",
+      searchFilterBar(
         {
           className: "filter-bar filter-bar--compact",
           onSubmit: (e) => {
@@ -1502,7 +1528,8 @@ export function createExplorerController({
       {
         id: "exp-notes-category",
         className: "select",
-        onChange: () => {
+        onChange: e => {
+          if (e.target.closest(".filter-sheet")) return;
           state.notes.category = notesCatSel.value;
           saveExplorerPrefs(state);
         },
@@ -1536,10 +1563,9 @@ export function createExplorerController({
       el(
         "div",
         { className: "section-header", style: { marginBottom: "0" } },
-        el("h4", { className: "section-title" }, "Layer 1 · 分类笔记 Notes", el("span", { className: "section-subtitle", text: `${notes.length} 篇 Markdown 文档` }))
+        el("h4", { className: "section-title" }, "分类笔记", el("span", { className: "section-subtitle", text: `${notes.length} 篇 Markdown 文档` }))
       ),
-      el(
-        "form",
+      searchFilterBar(
         {
           className: "filter-bar filter-bar--compact",
           onSubmit: (e) => {
@@ -2042,7 +2068,7 @@ export function createExplorerController({
         el(
           "div",
           { className: "flex items-center justify-between gap-2 w-full" },
-          el("strong", { className: "text-sm", text: "全部工作区 (All Workspaces)" }),
+          el("strong", { className: "text-sm", text: "全部工作区" }),
           badge(`${formatInt(workspaces.length)} 库`, "badge-accent badge-mono")
         ),
         el(
@@ -2143,7 +2169,7 @@ export function createExplorerController({
       type: "text",
       className: "input",
       value: st.q,
-      placeholder: "搜索摘要、正文、文件路径、标签或 Commit...",
+      placeholder: "搜索卡片、路径或提交记录",
     });
 
     const supChk = el("input", {
@@ -2162,10 +2188,11 @@ export function createExplorerController({
       loadCurrent();
     };
 
-    supChk.addEventListener("change", applyFilter);
+    supChk.addEventListener("change", () => {
+      if (!supChk.closest(".filter-sheet")) applyFilter();
+    });
 
-    const filterForm = el(
-      "form",
+    const filterForm = searchFilterBar(
       {
         className: "filter-bar card card-compact",
         onSubmit: (e) => {
@@ -2173,8 +2200,8 @@ export function createExplorerController({
           applyFilter();
         },
       },
-      el("div", { className: "field-group" }, el("label", { for: "exp-ws-id", className: "field-label", text: "工作区 (Workspace)" }), wsSel),
-      el("div", { className: "field-group" }, el("label", { for: "exp-ws-kind", className: "field-label", text: "卡片类型 (Kind)" }), kindSel),
+      el("div", { className: "field-group" }, el("label", { for: "exp-ws-id", className: "field-label", text: "工作区" }), wsSel),
+      el("div", { className: "field-group" }, el("label", { for: "exp-ws-kind", className: "field-label", text: "卡片类型" }), kindSel),
       el("div", { className: "field-group" }, el("label", { for: "exp-ws-harness", className: "field-label", text: "Harness" }), harnessInp),
       el("div", { className: "field-group grow" }, el("label", { for: "exp-ws-q", className: "field-label", text: "全文筛选" }), qInp),
       el(
@@ -2195,7 +2222,7 @@ export function createExplorerController({
           "div",
           { className: "empty-state" },
           workspaces.length === 0
-            ? "当前尚未创建任何 Zone V2 加密工作区数据库（workspaces/*.sqlite3）。"
+            ? "还没有工作区记录。"
             : "当前筛选条件下无匹配的 Workspace 记忆卡片。"
         )
       );
@@ -2306,7 +2333,7 @@ export function createExplorerController({
       type: "text",
       className: "input mono",
       value: entityQuery,
-      placeholder: "输入实体名或别名，如 DX4600 / Hermes / Antigravity / AGY...",
+      placeholder: "例如 DX4600 或 Hermes",
     });
 
     const quickEntities = ["DX4600", "Hermes", "Antigravity", "hakimi-memory", "hakimi-surf"];
@@ -2344,7 +2371,7 @@ export function createExplorerController({
       el(
         "div",
         { className: "field-group grow" },
-        el("label", { for: "exp-timeline-entity", className: "field-label", text: "目标实体 (支持别名自动归一与前后版本链穿透)" }),
+        el("label", { for: "exp-timeline-entity", className: "field-label", text: "实体名称或别名" }),
         entityInp
       ),
       el("div", { className: "field-group" }, el("span", { className: "field-label", text: "常用实体" }), quickPills),
@@ -2355,7 +2382,7 @@ export function createExplorerController({
 
     if (!data) {
       container.appendChild(
-        el("div", { className: "empty-state", text: "输入任意实体名称并点击「查看时间线」，即可透视其完整的双时态事实演化链。" })
+        el("div", { className: "empty-state", text: "输入名称或选择一个常用实体，查看相关事实的变化记录。" })
       );
       return;
     }
@@ -2367,22 +2394,22 @@ export function createExplorerController({
     // Summary Strip
     const summaryCard = el(
       "div",
-      { className: "card card-compact mb-3 flex items-center justify-between flex-wrap gap-2" },
+      { className: "timeline-summary card card-compact mb-3 flex items-center justify-between flex-wrap gap-2" },
       el(
         "div",
         { className: "flex items-center gap-2 flex-wrap" },
         badge(`实体 @${data.entity || entityQuery}`, "badge-accent"),
         ...aliases
           .filter((a) => String(a).toLowerCase() !== String(data.entity || "").toLowerCase())
-          .map((a) => badge(`别名: ${a}`, "badge-mono"))
+          .map((a) => badge(`别名 ${a}`, "badge-mono"))
       ),
       el(
         "div",
         { className: "flex items-center gap-2 flex-wrap" },
-        badge(`现行 Active: ${formatInt(data.active_count ?? 0)}`, "badge-ok badge-mono"),
-        badge(`历史 Superseded: ${formatInt(data.historical_count ?? 0)}`, "badge-info badge-mono"),
-        badge(`演化链 Chains: ${formatInt(chains.length)}`, "badge-violet badge-mono"),
-        badge(`总节点: ${formatInt(data.total ?? items.length)}`, "badge-mono")
+        badge(`现行 ${formatInt(data.active_count ?? 0)}`, "badge-ok badge-mono"),
+        badge(`已替代 ${formatInt(data.historical_count ?? 0)}`, "badge-info badge-mono"),
+        badge(`演化链 ${formatInt(chains.length)}`, "badge-violet badge-mono"),
+        badge(`共 ${formatInt(data.total ?? items.length)} 条`, "badge-mono")
       )
     );
     container.appendChild(summaryCard);
@@ -2405,8 +2432,7 @@ export function createExplorerController({
           el(
             "h4",
             { className: "section-title" },
-            `演化脉络链 (${formatInt(chains.length)})`,
-            el("span", { className: "section-subtitle", text: "ConnectedSupersede Lineages" })
+            `事实演化链（${formatInt(chains.length)}）`
           )
         ),
         el(
@@ -2420,15 +2446,11 @@ export function createExplorerController({
               el(
                 "div",
                 { className: "flex items-center justify-between gap-2 flex-wrap" },
-                el(
-                  "div",
-                  { className: "flex items-center gap-1" },
-                  badge(ch.chain_id || "chain", "badge-mono"),
-                  badge(ch.is_active ? "[ACTIVE]" : "[SUPERSEDED]", ch.is_active ? "badge-ok" : "badge-error")
-                ),
+                badge(ch.is_active ? "现行" : "已替代", ch.is_active ? "badge-ok" : "badge-error"),
                 badge(`${formatInt(ch.step_count ?? fids.length)} 步演化`, "badge-violet badge-mono")
               ),
-              el("div", { className: "text-xs muted mono", text: `最新节点 Head: ${ch.head_fact_id || "--"}` }),
+              el("div", { className: "text-xs muted mono", text: `链 ID  ${ch.chain_id || "--"}` }),
+              el("div", { className: "text-xs mono", text: `最新节点  ${ch.head_fact_id || "--"}` }),
               el(
                 "div",
                 { className: "text-xs mono secondary", style: { wordBreak: "break-all" } },
@@ -2467,15 +2489,15 @@ export function createExplorerController({
             el(
               "div",
               { className: "flex items-center gap-1 flex-wrap" },
-              badge(isSup ? "[SUPERSEDED]" : "[ACTIVE]", isSup ? "badge-error" : "badge-ok"),
+              badge(isSup ? "已替代" : "现行", isSup ? "badge-error" : "badge-ok"),
               badge(item.category || "fact", "badge-info"),
-              badge(`heat:${item.heat ?? 1}`, "badge-mono"),
+              badge(`热度 ${item.heat ?? 1}`, "badge-mono"),
               preds.length > 0 ? badge(`← 承接 ${preds.join(", ")}`, "badge-mono") : null,
               item.superseded_by ? badge(`已被取代 → ${item.superseded_by}`, "badge-warn badge-mono") : null
             ),
             el("span", { className: "text-xs muted mono", text: item.id || "--" })
           ),
-          el("div", { className: "text-xs mono secondary", text: `有效时间窗 (valid_from → valid_until): ${windowStr}` }),
+          el("div", { className: "text-xs mono secondary", text: `有效期 ${windowStr}` }),
           el("div", { style: { fontWeight: "650", fontSize: "14.5px" }, text: item.topic || "(无主题)" }),
           el("div", { className: "text-sm", style: { whiteSpace: "pre-wrap" }, text: item.text || "--" }),
           tags.length || ents.length

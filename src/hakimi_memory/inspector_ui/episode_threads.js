@@ -54,8 +54,9 @@ export async function loadVerbatim(turn, target, options) {
     if (event.id !== turn.id || !event.dialogue) throw new Error();
     clear(target);
     for (const [role, label] of [["user", "你"], ["assistant", "助手"]]) {
-      target.append(el("strong", { text: label }),
-        el("div", { className: "et-verbatim", text: event.dialogue[role] || "（空）" }));
+      target.append(el("div", { className: "et-message et-" + role },
+        el("strong", { text: label }),
+        el("div", { className: "et-verbatim", text: event.dialogue[role] || "（空）" })));
     }
     target.append(el("button", { type: "button", className: "et-link", text: "定位原话节点 →",
       onClick: () => select("event:" + turn.id) }));
