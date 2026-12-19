@@ -6103,7 +6103,7 @@ def _build_demo_svg_figures() -> dict[str, str]:
     font-weight="700">
     emb001 vs emb2 三路召回消融对比曲线 (Zero-Overlap &amp; 8K Tail)</text>
   <text x="28" y="54" fill="#94a3b8" font-family="monospace" font-size="11">
-    METRIC: MRR / NDCG@5 · LIVE VERTEX GLOBAL 768d / 1536d · QUESTION ANSWERING PREFIX</text>
+    METRIC: MRR / NDCG@5 · VERTEX GLOBAL 768d/1536d · QA PREFIX</text>
   <rect x="526" y="18" width="168" height="42" rx="8" fill="#172554" stroke="#38bdf8"
     stroke-opacity="0.6"/>
   <text x="610" y="36" text-anchor="middle" fill="#38bdf8" font-family="monospace"

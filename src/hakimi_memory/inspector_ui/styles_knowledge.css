@@ -796,6 +796,7 @@
 .kv-doc-card {
   position: relative;
   width: 100%;
+  flex-shrink: 0;
   text-align: left;
   padding: 0;
   border-radius: var(--radius-sm);
