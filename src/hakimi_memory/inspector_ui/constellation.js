@@ -5135,20 +5135,20 @@ export class ConstellationGraph {
     ctx.restore();
 
     // 4. Outer astrolabe rim circle + fine astronomical degree tick marks (72 ticks = 5° steps)
-    ctx.strokeStyle = isDark ? "rgba(125, 211, 252, 0.28)" : "rgba(32, 68, 108, 0.30)";
-    ctx.lineWidth = 1.15 / scaleSqrt;
+    ctx.strokeStyle = isDark ? "rgba(125, 211, 252, 0.30)" : "rgba(32, 68, 108, 0.44)";
+    ctx.lineWidth = (isDark ? 1.15 : 1.35) / scaleSqrt;
     ctx.beginPath();
     ctx.arc(0, 0, outerR, 0, Math.PI * 2);
     ctx.stroke();
 
-    ctx.strokeStyle = isDark ? "rgba(125, 211, 252, 0.12)" : "rgba(32, 68, 108, 0.13)";
-    ctx.lineWidth = 0.65 / scaleSqrt;
+    ctx.strokeStyle = isDark ? "rgba(125, 211, 252, 0.14)" : "rgba(32, 68, 108, 0.22)";
+    ctx.lineWidth = 0.7 / scaleSqrt;
     ctx.beginPath();
     ctx.arc(0, 0, outerR + 7, 0, Math.PI * 2);
     ctx.stroke();
 
-    ctx.strokeStyle = isDark ? "rgba(186, 224, 255, 0.34)" : "rgba(44, 66, 98, 0.34)";
-    ctx.lineWidth = 0.85 / scaleSqrt;
+    ctx.strokeStyle = isDark ? "rgba(186, 224, 255, 0.36)" : "rgba(44, 66, 98, 0.48)";
+    ctx.lineWidth = (isDark ? 0.85 : 1.0) / scaleSqrt;
     ctx.beginPath();
     const tickCount = 72;
     for (let i = 0; i < tickCount; i += 1) {
@@ -5235,10 +5235,10 @@ export class ConstellationGraph {
       ctx.restore();
     };
 
-    const topColor = isDark ? "rgba(253, 230, 138, 0.80)" : "rgba(120, 74, 20, 0.80)";
-    const botColor = isDark ? "rgba(147, 197, 253, 0.56)" : "rgba(38, 68, 102, 0.60)";
-    drawArcTag(topPos, `星环图书馆 · ZONE K (${visibleCount})`, titleFont, topColor, alpha * 0.92);
-    drawArcTag(botPos, "OUTER ASTROLABE ARCHIVE · ZONE K", subFont, botColor, alpha * 0.68);
+    const topColor = isDark ? "rgba(253, 230, 138, 0.86)" : "rgba(110, 62, 12, 0.94)";
+    const botColor = isDark ? "rgba(147, 197, 253, 0.64)" : "rgba(30, 58, 94, 0.78)";
+    drawArcTag(topPos, `星环图书馆 · ZONE K (${visibleCount})`, titleFont, topColor, alpha * 0.96);
+    drawArcTag(botPos, "OUTER ASTROLABE ARCHIVE · ZONE K", subFont, botColor, alpha * 0.80);
   }
 
   _drawKnowledgeProvenanceEdge(ctx, e, kNode, innerNode, isDark, scaleSqrt, alpha, t, reduced) {
@@ -5355,17 +5355,17 @@ export class ConstellationGraph {
     if (node.kind === "knowledge_doc") {
       if (modality === "pdf" || modality === "latex") {
         return isDark
-          ? { accent: "#f59e0b", fill: "#181829", core: "#fef3c7", glow: "rgba(245, 158, 11, 0.42)" }
-          : { accent: "#b45309", fill: "#fdf6e7", core: "#b45309", glow: null };
+          ? { accent: "#f59e0b", fill: "#1e1b2e", core: "#fef3c7", glow: "rgba(245, 158, 11, 0.52)" }
+          : { accent: "#9a3412", fill: "#fef3c7", core: "#9a3412", glow: null };
       }
       if (modality === "image") {
         return isDark
-          ? { accent: "#a855f7", fill: "#1b142d", core: "#f3e8ff", glow: "rgba(168, 85, 247, 0.46)" }
-          : { accent: "#7e22ce", fill: "#f7f0fd", core: "#7e22ce", glow: null };
+          ? { accent: "#c084fc", fill: "#23173a", core: "#f3e8ff", glow: "rgba(192, 132, 252, 0.56)" }
+          : { accent: "#6b21a8", fill: "#f3e8ff", core: "#6b21a8", glow: null };
       }
       return isDark
-        ? { accent: "#06b6d4", fill: "#0e1e2e", core: "#cffafe", glow: "rgba(6, 182, 212, 0.42)" }
-        : { accent: "#0e7490", fill: "#edf9fc", core: "#0e7490", glow: null };
+        ? { accent: "#22d3ee", fill: "#0f2538", core: "#cffafe", glow: "rgba(34, 211, 238, 0.52)" }
+        : { accent: "#0e7490", fill: "#cffafe", core: "#0e7490", glow: null };
     }
 
     // knowledge_card: category accent hues
@@ -5397,7 +5397,8 @@ export class ConstellationGraph {
       tw = 0.5 + 0.5 * (0.65 * Math.sin(t * w1 + p1) + 0.35 * Math.sin(t * w1 * 1.63 + p1 * 1.8));
     }
 
-    const r = Math.max(6.2, vr * 1.38);
+    const minScreenR = isHovered || isSelected ? 7.6 : 5.4;
+    const r = Math.max(6.2, vr * 1.38, Math.min(30, minScreenR / Math.max(0.16, this.cam.scale)));
 
     ctx.save();
     ctx.translate(n.x, n.y);

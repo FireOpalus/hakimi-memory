@@ -682,7 +682,7 @@ export function createKnowledgeController({
         ],
         14
       ),
-      el("span", { text: "✨ 严格蒸馏近轮对话" })
+      el("span", { text: "严格蒸馏近轮对话" })
     );
 
     const ingestToggleBtn = el(
@@ -695,7 +695,7 @@ export function createKnowledgeController({
         onClick: () => toggleIngestDrawer(),
       },
       makeIconSvg(["M12 5v14", "M5 12h14"], 14),
-      el("span", { text: "＋ 导入文献 / 图表 / 卡片" })
+      el("span", { text: "导入文献 / 图表 / 卡片" })
     );
 
     const refreshBtn = el(
