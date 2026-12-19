@@ -17,7 +17,7 @@ import {
   synthesizeBinaryCoreTidalEdges,
 } from "./galaxy_layout.js";
 import { isKnowledgeEdge, isKnowledgeNode } from "./knowledge_ring.js";
-import { TopicAtlas } from "./topic_map.js";
+import { TopicAtlas, nameTopics } from "./topic_map.js";
 import { fitName, sideLabels } from "./nebula_labels.js";
 import { activityLift, paintFlight, searchTrace, startFlight } from "./sky_motion.js";
 
@@ -3378,26 +3378,99 @@ export class ConstellationGraph {
     );
   }
 
+  _nodeMatchesNebula(node, target) {
+    if (!node || !target) return false;
+    if (target.parentKey || target.isSubCluster) {
+      if (node.nebulaSubTopic != null) return node.nebulaSubTopic === target.key;
+      if (target.memberIds && typeof target.memberIds.has === "function") {
+        return target.memberIds.has(node.id);
+      }
+      return false;
+    }
+    return node.nebulaTopic === target.key;
+  }
+
+  _resolveNebulaBounds(target) {
+    if (!target || !Array.isArray(this.nodes) || !this.nodes.length) return null;
+    const xs = [];
+    const ys = [];
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of this.nodes) {
+      if (!this.isNodeVisible(n) || !this._nodeMatchesNebula(n, target)) continue;
+      if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
+      xs.push(n.x);
+      ys.push(n.y);
+      if (n.x < minX) minX = n.x;
+      if (n.x > maxX) maxX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.y > maxY) maxY = n.y;
+    }
+    if (!xs.length) return null;
+    xs.sort((a, b) => a - b);
+    ys.sort((a, b) => a - b);
+    return {
+      x: xs[Math.floor(xs.length / 2)],
+      y: ys[Math.floor(ys.length / 2)],
+      rx: Math.max(60, (maxX - minX) * 0.5),
+      ry: Math.max(55, (maxY - minY) * 0.5),
+    };
+  }
+
   flyToNebula(neb) {
     if (!neb) return;
+    const isSub = Boolean(neb.parentKey || neb.isSubCluster);
+    let tx = Number(neb.x);
+    let ty = Number(neb.y);
+    let rx = Number(neb.rx);
+    let ry = Number(neb.ry);
+    if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(rx) || rx <= 0 || !Number.isFinite(ry) || ry <= 0) {
+      const live = this._resolveNebulaBounds(neb);
+      if (live) {
+        if (!Number.isFinite(tx)) tx = live.x;
+        if (!Number.isFinite(ty)) ty = live.y;
+        if (!Number.isFinite(rx) || rx <= 0) rx = live.rx;
+        if (!Number.isFinite(ry) || ry <= 0) ry = live.ry;
+      }
+    }
+    if ((!Number.isFinite(tx) || !Number.isFinite(ty)) && neb.parentKey && this.galaxyState?.nebulae?.length) {
+      const parent = this.galaxyState.nebulae.find((item) => item.key === neb.parentKey);
+      if (parent) {
+        if (!Number.isFinite(tx)) tx = Number(parent.x);
+        if (!Number.isFinite(ty)) ty = Number(parent.y);
+        if (!Number.isFinite(rx) || rx <= 0) rx = (Number(parent.rx) || 180) * 0.55;
+        if (!Number.isFinite(ry) || ry <= 0) ry = (Number(parent.ry) || 160) * 0.55;
+      }
+    }
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) return;
+
     this.autoFit = false;
     this.returnView = null;
     const ins = this.viewportInsets || { top: 0, right: 0, bottom: 0, left: 0 };
     const safeW = Math.max(120, this.width - ins.left - ins.right);
     const safeH = Math.max(120, this.height - ins.top - ins.bottom);
-    const spanX = Math.max(240, (neb.rx || 180) * 2.45);
-    const spanY = Math.max(220, (neb.ry || 160) * 2.45);
-    const minZoom = Math.max(0.45, (this.fitScale || 0.4) * 1.35);
+    const spanX = isSub
+      ? Math.max(170, (Number.isFinite(rx) && rx > 0 ? rx : 115) * 2.55)
+      : Math.max(240, (Number.isFinite(rx) && rx > 0 ? rx : 180) * 2.45);
+    const spanY = isSub
+      ? Math.max(155, (Number.isFinite(ry) && ry > 0 ? ry : 105) * 2.55)
+      : Math.max(220, (Number.isFinite(ry) && ry > 0 ? ry : 160) * 2.45);
+    const minZoom = isSub
+      ? Math.max(0.55, (this.fitScale || 0.4) * 1.65)
+      : Math.max(0.45, (this.fitScale || 0.4) * 1.35);
+    const maxZoom = isSub ? 2.65 : 2.2;
     const targetScale = clamp(
       Math.min((safeW - 64) / spanX, (safeH - 64) / spanY),
       minZoom,
-      2.2
+      maxZoom
     );
     const centerX = ins.left + safeW / 2;
     const centerY = ins.top + safeH / 2;
     this._animateCamera(
-      centerX - neb.x * targetScale,
-      centerY - neb.y * targetScale,
+      centerX - tx * targetScale,
+      centerY - ty * targetScale,
       targetScale,
       540
     );
@@ -4493,7 +4566,9 @@ export class ConstellationGraph {
           continue;
         }
 
-        const isHov = this.hoveredNebula === neb;
+        const isHov =
+          this.hoveredNebula === neb ||
+          Boolean(this.hoveredNebula?.parentKey && this.hoveredNebula.parentKey === neb.key);
 
         // Single pre-baked multi-lobe volumetric mist / archival watercolor drawImage (zero per-frame gradients or ring outlines)
         ctx.save();
@@ -5643,14 +5718,132 @@ export class ConstellationGraph {
     ctx.restore();
   }
 
+  _collectVisibleSubClusters(nebulaHeaders) {
+    const parentBuckets = new Map();
+    const globalById = new Map();
+    for (const item of nebulaHeaders) {
+      const neb = item?.nebula;
+      if (!neb || !Array.isArray(neb.subClusters) || neb.subClusters.length < 2) continue;
+      const entries = [];
+      const byKey = new Map();
+      const byId = new Map();
+      for (const [idx, sub] of neb.subClusters.entries()) {
+        if (!sub) continue;
+        const entry = {
+          sub,
+          neb,
+          parentItem: item,
+          key: sub.key,
+          slot: Number.isInteger(sub.slot) ? sub.slot : idx,
+          name: sub.name || "",
+          hue: Number.isFinite(sub.hue) ? sub.hue : item.hue,
+          count: 0,
+          facts: [],
+          xs: [],
+          ys: [],
+          minX: Infinity,
+          maxX: -Infinity,
+          minY: Infinity,
+          maxY: -Infinity,
+        };
+        entries.push(entry);
+        if (sub.key != null) byKey.set(sub.key, entry);
+        if (sub.memberIds && typeof sub.memberIds[Symbol.iterator] === "function") {
+          for (const id of sub.memberIds) {
+            byId.set(id, entry);
+            globalById.set(id, entry);
+          }
+        } else if (Array.isArray(sub.members)) {
+          for (const m of sub.members) {
+            if (m?.id != null) {
+              byId.set(m.id, entry);
+              globalById.set(m.id, entry);
+            }
+          }
+        }
+      }
+      if (entries.length >= 2) {
+        parentBuckets.set(neb.key, { neb, item, entries, byKey, byId });
+      }
+    }
+    if (!parentBuckets.size) return new Map();
+
+    for (const n of this.nodes || []) {
+      if (!this.isNodeVisible(n)) continue;
+      const bucket = parentBuckets.get(n.nebulaTopic);
+      let entry = null;
+      if (bucket) {
+        entry = (n.nebulaSubTopic != null ? bucket.byKey.get(n.nebulaSubTopic) : null) || bucket.byId.get(n.id);
+      } else {
+        entry = globalById.get(n.id) || null;
+      }
+      if (!entry) continue;
+      entry.count += 1;
+      if (n.kind === "fact") entry.facts.push(n);
+      if (Number.isFinite(n.x) && Number.isFinite(n.y)) {
+        entry.xs.push(n.x);
+        entry.ys.push(n.y);
+        if (n.x < entry.minX) entry.minX = n.x;
+        if (n.x > entry.maxX) entry.maxX = n.x;
+        if (n.y < entry.minY) entry.minY = n.y;
+        if (n.y > entry.maxY) entry.maxY = n.y;
+      }
+    }
+
+    const medianOf = (arr) => {
+      if (!arr.length) return undefined;
+      const sorted = arr.slice().sort((a, b) => a - b);
+      return sorted[Math.floor(sorted.length / 2)];
+    };
+
+    const result = new Map();
+    for (const { neb, item, entries } of parentBuckets.values()) {
+      const visibleSubs = entries.filter((e) => e.count > 0);
+      if (visibleSubs.length < 2) continue;
+      if (this.asOfTs !== null) {
+        nameTopics(visibleSubs, (n) => this.getNodeTemporalState(n).activeAtTime);
+      }
+      for (const entry of visibleSubs) {
+        const sub = entry.sub;
+        const wx = medianOf(entry.xs) ?? (Number.isFinite(sub.x) ? sub.x : item.wx);
+        const wy = medianOf(entry.ys) ?? (Number.isFinite(sub.y) ? sub.y : item.wy);
+        const baseRx = Number.isFinite(sub.rx) && sub.rx > 0 ? sub.rx : Math.max(65, item.effRx * 0.48);
+        const baseRy = Number.isFinite(sub.ry) && sub.ry > 0 ? sub.ry : Math.max(55, item.effRy * 0.48);
+        const effRx = entry.xs.length
+          ? clamp(Math.max((entry.maxX - entry.minX) * 0.5, baseRx * 0.72), 38, Math.max(baseRx * 1.35, 180))
+          : baseRx;
+        const effRy = entry.ys.length
+          ? clamp(Math.max((entry.maxY - entry.minY) * 0.5, baseRy * 0.72), 32, Math.max(baseRy * 1.35, 160))
+          : baseRy;
+        const maxSpanY = Math.max(baseRy, 60) * 1.4;
+        const topSpan = entry.ys.length ? Math.min(Math.max(18, wy - entry.minY), maxSpanY) : effRy;
+        const botSpan = entry.ys.length ? Math.min(Math.max(18, entry.maxY - wy), maxSpanY) : effRy;
+        entry.wx = wx;
+        entry.wy = wy;
+        entry.effRx = effRx;
+        entry.effRy = effRy;
+        entry.topWy = wy - topSpan - 12;
+        entry.bottomWy = wy + botSpan + 12;
+      }
+      result.set(neb, visibleSubs);
+    }
+    return result;
+  }
+
   _drawNebulaHeaders(ctx, pal, isDark, nebulaHeaders, sessionCaption, zoomRatio, focusId, hasSearch, bounds, placedLabelRects) {
     this.nebulaHitTargets = [];
     const nebFade = 1 - smoothstep(1.75, 2.65, zoomRatio);
     const headerAlpha = nebFade * (focusId || hasSearch ? 0.34 : 0.94);
+    const subReveal = smoothstep(1.18, 1.40, zoomRatio);
+    const subFade = 1 - smoothstep(1.98, 2.50, zoomRatio);
+    const subHeaderAlpha = subReveal * subFade * (focusId || hasSearch ? 0.36 : 0.92);
+    const wantsSubHeaders = subReveal > 0.04 && zoomRatio < 2.50 && subHeaderAlpha > 0.03;
 
-    if (nebulaHeaders?.length && headerAlpha > 0.03) {
+    if (nebulaHeaders?.length && (headerAlpha > 0.03 || wantsSubHeaders)) {
       const titleFont = isDark ? `600 12.5px ${FONT_SANS}` : `600 13px ${FONT_SERIF}`;
       const subFont = `400 10.5px ${FONT_SANS}`;
+      const subTitleFont = isDark ? `600 11.5px ${FONT_SANS}` : `600 12px ${FONT_SERIF}`;
+      const subBreadFont = `400 10px ${FONT_SANS}`;
       const placedHeaders = [];
       const blockedRects = placedLabelRects ? placedLabelRects.slice() : [];
       const overlapsRects = (bx, by, bw, bh) => {
@@ -5666,8 +5859,45 @@ export class ConstellationGraph {
         }
         return false;
       };
+      const placeHeaderBox = (topSc, botSc, sideDir, latOutSc, boxW, boxH) => {
+        const latOutCx = sideDir > 0 ? latOutSc.x + boxW * 0.5 + 4 : latOutSc.x - boxW * 0.5 - 4;
+        const shiftX = boxW * 0.55 + 16;
+        // Candidate slots strictly outside the nebula/sub-cluster rim (top-rim first, then clean fallbacks)
+        const candidates = [
+          { cx: topSc.x, by: topSc.y - boxH - 4, kind: "top" },
+          { cx: topSc.x, by: topSc.y - boxH - 18, kind: "top" },
+          { cx: botSc.x, by: botSc.y + 4, kind: "bottom" },
+          { cx: topSc.x + sideDir * shiftX, by: topSc.y - boxH - 4, kind: "top" },
+          { cx: topSc.x - sideDir * shiftX, by: topSc.y - boxH - 4, kind: "top" },
+          { cx: botSc.x, by: botSc.y + 18, kind: "bottom" },
+          { cx: botSc.x + sideDir * shiftX, by: botSc.y + 4, kind: "bottom" },
+          { cx: botSc.x - sideDir * shiftX, by: botSc.y + 4, kind: "bottom" },
+          { cx: latOutCx, by: latOutSc.y - boxH * 0.5, kind: "side" },
+          { cx: latOutCx, by: latOutSc.y - boxH - 14, kind: "side" },
+          { cx: latOutCx, by: latOutSc.y + 14, kind: "side" },
+        ];
+        for (let pass = 0; pass < 2; pass += 1) {
+          for (const cand of candidates) {
+            if (pass === 0) {
+              if (cand.kind === "top" && cand.by < bounds.top + 2) continue;
+              if (cand.kind === "bottom" && cand.by + boxH > bounds.bottom - 2) continue;
+            }
+            const cx = clamp(cand.cx, bounds.left + boxW * 0.5 + 6, bounds.right - boxW * 0.5 - 6);
+            const bx = cx - boxW * 0.5;
+            const by = clamp(cand.by, bounds.top + 4, bounds.bottom - boxH - 4);
+            if (!overlapsRects(bx, by, boxW, boxH)) {
+              return { cx, bx, by, cy: by + boxH * 0.5 };
+            }
+          }
+        }
+        return null;
+      };
 
-      for (const item of nebulaHeaders) {
+      const visibleSubMap = subReveal > 0.04 ? this._collectVisibleSubClusters(nebulaHeaders) : new Map();
+
+      const drawParentHeader = (item, alpha) => {
+        if (alpha < 0.04 && visibleSubMap.has(item.nebula)) return;
+        if (alpha <= 0.03) return;
         const neb = item.nebula;
         const midSc = this.worldToScreen(item.wx, item.wy);
         const topSc = this.worldToScreen(item.wx, item.topWy);
@@ -5678,7 +5908,7 @@ export class ConstellationGraph {
           (topSc.y > bounds.bottom + 80 && botSc.y > bounds.bottom + 80) ||
           (topSc.y < bounds.top - 80 && botSc.y < bounds.top - 80)
         ) {
-          continue;
+          return;
         }
         const titleTxt = fitName(this.asOfTs === null ? neb.name : neb.historicalTitle || "星云",
           Math.min(155, bounds.right - bounds.left - 28), text => this._measureTextWidth(ctx, titleFont, text));
@@ -5695,46 +5925,12 @@ export class ConstellationGraph {
 
         const sideDir = item.wx >= 0 ? 1 : -1;
         const latOutSc = this.worldToScreen(item.wx + sideDir * (item.effRx * 1.06 + 12), item.wy);
-        const latOutCx = sideDir > 0 ? latOutSc.x + boxW * 0.5 + 4 : latOutSc.x - boxW * 0.5 - 4;
-        const shiftX = boxW * 0.55 + 16;
-
-        // Candidate slots strictly outside the nebula ellipse rim (top-rim first, then clean fallbacks)
-        const candidates = [
-          { cx: topSc.x, by: topSc.y - boxH - 4, kind: "top" },
-          { cx: topSc.x, by: topSc.y - boxH - 18, kind: "top" },
-          { cx: botSc.x, by: botSc.y + 4, kind: "bottom" },
-          { cx: topSc.x + sideDir * shiftX, by: topSc.y - boxH - 4, kind: "top" },
-          { cx: topSc.x - sideDir * shiftX, by: topSc.y - boxH - 4, kind: "top" },
-          { cx: botSc.x, by: botSc.y + 18, kind: "bottom" },
-          { cx: botSc.x + sideDir * shiftX, by: botSc.y + 4, kind: "bottom" },
-          { cx: botSc.x - sideDir * shiftX, by: botSc.y + 4, kind: "bottom" },
-          { cx: latOutCx, by: latOutSc.y - boxH * 0.5, kind: "side" },
-          { cx: latOutCx, by: latOutSc.y - boxH - 14, kind: "side" },
-          { cx: latOutCx, by: latOutSc.y + 14, kind: "side" },
-        ];
-
-        let chosen = null;
-        for (let pass = 0; pass < 2 && !chosen; pass += 1) {
-          for (const cand of candidates) {
-            if (pass === 0) {
-              if (cand.kind === "top" && cand.by < bounds.top + 2) continue;
-              if (cand.kind === "bottom" && cand.by + boxH > bounds.bottom - 2) continue;
-            }
-            const cx = clamp(cand.cx, bounds.left + boxW * 0.5 + 6, bounds.right - boxW * 0.5 - 6);
-            const bx = cx - boxW * 0.5;
-            const by = clamp(cand.by, bounds.top + 4, bounds.bottom - boxH - 4);
-            if (!overlapsRects(bx, by, boxW, boxH)) {
-              chosen = { cx, bx, by, cy: by + boxH * 0.5 };
-              break;
-            }
-          }
-        }
-        if (!chosen) continue;
+        const chosen = placeHeaderBox(topSc, botSc, sideDir, latOutSc, boxW, boxH);
+        if (!chosen) return;
         const { cx, bx, by, cy } = chosen;
         placedHeaders.push({ x: bx, y: by, w: boxW, h: boxH });
 
         const hue = item.hue;
-        const alpha = headerAlpha;
         ctx.save();
         ctx.globalAlpha = alpha;
 
@@ -5768,6 +5964,137 @@ export class ConstellationGraph {
 
         if (alpha > 0.35 && placedLabelRects) {
           placedLabelRects.push({ x: bx, y: by, w: boxW, h: boxH });
+        }
+      };
+
+      const drawSubHeader = (entry) => {
+        const midSc = this.worldToScreen(entry.wx, entry.wy);
+        const topSc = this.worldToScreen(entry.wx, entry.topWy);
+        const botSc = this.worldToScreen(entry.wx, entry.bottomWy);
+        if (
+          midSc.x < bounds.left - 120 ||
+          midSc.x > bounds.right + 120 ||
+          (topSc.y > bounds.bottom + 70 && botSc.y > bounds.bottom + 70) ||
+          (topSc.y < bounds.top - 70 && botSc.y < bounds.top - 70)
+        ) {
+          return;
+        }
+        const titleTxt = fitName(
+          entry.name || "子星团",
+          Math.min(138, bounds.right - bounds.left - 28),
+          (text) => this._measureTextWidth(ctx, subTitleFont, text)
+        );
+        const parentTitle = this.asOfTs === null ? entry.neb.name : entry.neb.historicalTitle || "星云";
+        const subNameLower = String(entry.name || "").toLowerCase();
+        const parentLower = String(parentTitle || "").toLowerCase();
+        let extraTerm = "";
+        if (this.asOfTs === null && zoomRatio < 2.25 && Array.isArray(entry.sub.terms)) {
+          extraTerm =
+            entry.sub.terms.find((term) => {
+              const clean = String(term || "").trim();
+              if (!clean) return false;
+              const low = clean.toLowerCase();
+              return low !== subNameLower && low !== parentLower;
+            }) || "";
+        }
+        let rawBread = parentTitle || "";
+        if (rawBread && extraTerm && rawBread.length <= 14) {
+          rawBread = `${rawBread} · ${extraTerm}`;
+        } else if (!rawBread && extraTerm) {
+          rawBread = extraTerm;
+        }
+        const breadTxt = rawBread ? shortLabel(rawBread, 22) : "";
+
+        const titleW = this._measureTextWidth(ctx, subTitleFont, titleTxt);
+        const breadW = breadTxt ? this._measureTextWidth(ctx, subBreadFont, breadTxt) : 0;
+        const boxW = Math.max(titleW + 22, breadW + 14);
+        const boxH = breadTxt ? 31 : 20;
+
+        const sideDir = entry.wx >= entry.parentItem.wx ? 1 : -1;
+        const latOutSc = this.worldToScreen(entry.wx + sideDir * (entry.effRx * 1.05 + 10), entry.wy);
+        const chosen = placeHeaderBox(topSc, botSc, sideDir, latOutSc, boxW, boxH);
+        if (!chosen) return;
+        const { cx, bx, by, cy } = chosen;
+        placedHeaders.push({ x: bx, y: by, w: boxW, h: boxH });
+
+        const subHue = entry.hue;
+        ctx.save();
+        ctx.globalAlpha = subHeaderAlpha;
+
+        const titleY = breadTxt ? by + 10 : cy;
+        const markX = cx - titleW * 0.5 - 6;
+        const markR = 3.1;
+        ctx.beginPath();
+        ctx.moveTo(markX, titleY - markR);
+        ctx.lineTo(markX + markR, titleY);
+        ctx.lineTo(markX, titleY + markR);
+        ctx.lineTo(markX - markR, titleY);
+        ctx.closePath();
+        ctx.fillStyle = isDark ? "rgba(7, 14, 30, 0.88)" : "rgba(244, 239, 225, 0.94)";
+        ctx.fill();
+        ctx.lineWidth = 1.35;
+        ctx.strokeStyle = isDark ? `hsl(${subHue}, 84%, 76%)` : `hsl(${subHue}, 58%, 36%)`;
+        ctx.stroke();
+
+        ctx.font = subTitleFont;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.lineJoin = "round";
+        ctx.miterLimit = 2;
+        ctx.lineWidth = 2.8;
+        ctx.strokeStyle = pal.labelHalo;
+        ctx.strokeText(titleTxt, cx + 4, titleY);
+        ctx.fillStyle = isDark ? `hsla(${subHue}, 72%, 86%, 0.92)` : `hsla(${subHue}, 48%, 28%, 0.90)`;
+        ctx.fillText(titleTxt, cx + 4, titleY);
+
+        if (breadTxt) {
+          ctx.font = subBreadFont;
+          ctx.lineWidth = 2.4;
+          ctx.strokeStyle = pal.labelHalo;
+          ctx.strokeText(breadTxt, cx, by + 24);
+          ctx.fillStyle = isDark ? `hsla(${subHue}, 44%, 76%, 0.68)` : `hsla(${subHue}, 32%, 38%, 0.70)`;
+          ctx.fillText(breadTxt, cx, by + 24);
+        }
+        ctx.restore();
+
+        if (subHeaderAlpha > 0.35 && placedLabelRects) {
+          placedLabelRects.push({ x: bx, y: by, w: boxW, h: boxH });
+        }
+      };
+
+      const standaloneParents = [];
+      const compositeParents = [];
+      const allVisibleSubs = [];
+      for (const item of nebulaHeaders) {
+        const subs = visibleSubMap.get(item.nebula);
+        if (subs) {
+          compositeParents.push(item);
+          if (wantsSubHeaders) allVisibleSubs.push(...subs);
+        } else {
+          standaloneParents.push(item);
+        }
+      }
+      allVisibleSubs.sort((a, b) => b.count - a.count || a.slot - b.slot);
+
+      // Standalone nebulae always keep single-level priority
+      for (const item of standaloneParents) {
+        drawParentHeader(item, headerAlpha);
+      }
+
+      // Cross-fade composite parents <-> sub-clusters without slot jumps or overlaps
+      if (subReveal < 0.5) {
+        for (const item of compositeParents) {
+          drawParentHeader(item, headerAlpha * (1 - subReveal));
+        }
+        for (const entry of allVisibleSubs) {
+          drawSubHeader(entry);
+        }
+      } else {
+        for (const entry of allVisibleSubs) {
+          drawSubHeader(entry);
+        }
+        for (const item of compositeParents) {
+          drawParentHeader(item, headerAlpha * (1 - subReveal));
         }
       }
     }
@@ -6125,8 +6452,13 @@ export class ConstellationGraph {
       alpha *= edgeBloom;
       if (light && !this.searchPathEdges.has(e.id)) alpha *= .73;
       if (this.flight) alpha *= .32 + .68 * smoothstep(300, 640, now - this.flight.start);
-      if (overview && this.hoveredNebula && (src.nebulaTopic !== this.hoveredNebula.key ||
-          dst.nebulaTopic !== this.hoveredNebula.key)) alpha *= .18;
+      if (
+        overview &&
+        this.hoveredNebula &&
+        (!this._nodeMatchesNebula(src, this.hoveredNebula) || !this._nodeMatchesNebula(dst, this.hoveredNebula))
+      ) {
+        alpha *= 0.18;
+      }
 
       if (isGalaxy && e.kind === "evidence" && !isFocusEdge && !isSearchPath) {
         const evRamp = smoothstep(1.85, 2.7, zoom);
@@ -6472,7 +6804,7 @@ export class ConstellationGraph {
       } else if (this.xrayMode) {
         targetAlpha = hasIssues ? 1.0 : 0.30;
       } else if (isGalaxy && this.hoveredNebula && !isCoreNode) {
-        targetAlpha = n.nebulaTopic === this.hoveredNebula.key ? 1 : .18;
+        targetAlpha = this._nodeMatchesNebula(n, this.hoveredNebula) ? 1 : 0.18;
       } else if (isDark && isGalaxy && !isCoreNode && n.kind !== "entity") {
         targetAlpha = .84 + .16 * n.activity;
       }
@@ -6823,8 +7155,10 @@ export class ConstellationGraph {
         (this.xrayMode && hasIssues);
       const priority = isHovered || isSelected || Boolean(searchHit);
       const isGalaxySun = isGalaxy && (n.galaxyRole === "sun" || n.kind === "entity");
-      const isGalaxyMoon = isGalaxy && (n.galaxyRole === "moon" || n.kind === "event" || n.kind === "conversation");
-      const isGalaxyPlanet = isGalaxy && !isGalaxySun && !isGalaxyMoon && !isKnowledge;
+      const isGalaxyConversation = isGalaxy && n.kind === "conversation";
+      const isGalaxyMoon = isGalaxy && !isGalaxyConversation && (n.galaxyRole === "moon" || n.kind === "event");
+      const isGalaxyPlanet = isGalaxy && !isGalaxySun && !isGalaxyMoon && !isGalaxyConversation && !isKnowledge;
+      const convTurns = isGalaxyConversation ? Number(n.meta?.turn_count || 1) : 0;
       const nodeDeg = Number(n.degree || 0);
       const isSunLandmark =
         isGalaxySun &&
@@ -6842,6 +7176,13 @@ export class ConstellationGraph {
         isGalaxy &&
         isKnowledge &&
         (Boolean(n.pinned || n.meta?.pinned) || zoom >= 1.15);
+      const conversationWantsOverviewLabel =
+        isGalaxyConversation &&
+        (convTurns >= 4
+          ? zoom >= (this.externalLabels ? 2.05 : 1.85)
+          : convTurns >= 2
+            ? zoom >= (this.externalLabels ? 2.30 : 2.10)
+            : zoom >= (this.externalLabels ? 2.75 : 2.45));
       const moonWantsOverviewLabel = isGalaxyMoon && zoom >= (this.externalLabels ? 2.75 : 2.45);
       const wantsLabel = isGalaxy
         ? alpha > 0.16 && (
@@ -6852,6 +7193,7 @@ export class ConstellationGraph {
               sunWantsOverviewLabel ||
               planetWantsOverviewLabel ||
               knowledgeWantsOverviewLabel ||
+              conversationWantsOverviewLabel ||
               moonWantsOverviewLabel
             ))
           )
@@ -6915,6 +7257,7 @@ export class ConstellationGraph {
         (isGalaxySun ? 140 : 0) +
         (isSunLandmark ? 60 : 0) +
         (isGalaxy && n.galaxyRole === "corona" && n.pinned ? 28 : 0) +
+        (isGalaxyConversation ? (convTurns >= 3 ? 12 : -10) : 0) +
         (isGalaxyMoon ? -30 : 0) +
         (n.isHub ? 35 : 0) +
         (n.pinned ? 20 : 0) +
@@ -6958,7 +7301,11 @@ export class ConstellationGraph {
     if (isGalaxy) {
       // 5b. Binary Core Dignified Starplates (always crisp, never culled by budget)
       this._drawCoreStarplates(ctx, pal, isDark, coreStarplates, placedLabelRects, starBounds);
-      if (!this.externalLabels || zoom > 1.7) {
+      const hasCompositeSubClusters = Boolean(
+        this.galaxyState?.nebulae?.some((neb) => neb.shownCount !== 0 && neb.subClusters?.length >= 2)
+      );
+      const externalHandoffZoom = hasCompositeSubClusters ? 2.05 : 1.7;
+      if (!this.externalLabels || zoom > externalHandoffZoom) {
         this._drawNebulaHeaders(
           ctx,
           pal,

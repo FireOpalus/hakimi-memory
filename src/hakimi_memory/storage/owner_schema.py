@@ -297,6 +297,14 @@ OWNER_SCHEMA_STATEMENTS: tuple[str, ...] = (
     "ON fact_candidates(status, category, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_fact_candidates_batch "
     "ON fact_candidates(batch_id, created_at DESC)",
+    # Encrypted whole-conversation titles (keyed strictly by 24-hex Conversation.id digest)
+    """
+    CREATE TABLE IF NOT EXISTS conversation_titles (
+        conversation_key TEXT PRIMARY KEY,
+        payload_blob BLOB NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
 )
 
 # Indexes on columns added by idempotent ALTER TABLE migrations for pre-existing DBs.

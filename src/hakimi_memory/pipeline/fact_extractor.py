@@ -57,7 +57,9 @@ existing_active_facts（若提供）是不可信的既有事实参考，仅供�
 仅当用户在 events 中明确更新、替换或推翻某条既有事实的状态、偏好或决定时，
 才将 supersedes_topic 设为该既有事实原本的 topic（即使新 topic 措辞不同）；
 若只是补充并行信息、未改变原状态或无法确定，supersedes_topic 必须为 null。
-只输出 JSON 对象 {"facts":[{"topic":"具体主题","text":"事实",
+可选同时给出 "conversation_title"：
+用 6 到 18 字精炼概括本批原话核心议题，不含日期与客套话，纯寒暄可为 null。
+只输出 JSON 对象 {"conversation_title":null,"facts":[{"topic":"具体主题","text":"事实",
 "category":"fact|preference|milestone|decision|event",
 "tags":[],"entities":[],"supersedes_topic":null,"evidence_event_ids":["T2"]}]}。"""
 
@@ -218,6 +220,7 @@ FACT_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": ["facts"],
     "properties": {
+        "conversation_title": {"type": ["string", "null"]},
         "facts": {
             "type": "array",
             "items": {
@@ -233,7 +236,7 @@ FACT_JSON_SCHEMA: dict[str, Any] = {
                     "evidence_event_ids": {"type": "array", "items": {"type": "string"}},
                 },
             },
-        }
+        },
     },
 }
 
@@ -250,6 +253,11 @@ class FactExtractor:
         self.owner = owner_store
         self.llm = llm_router
         self.embedder = embedder
+        self._batch_conversation_titles: dict[str, str] = {}
+
+    def pop_batch_conversation_title(self, batch_id: str) -> str | None:
+        """Consume an optional LLM-generated conversation title captured for a raw batch."""
+        return self._batch_conversation_titles.pop(str(batch_id or ""), None)
 
     def _alias_maps(self) -> tuple[dict[str, str], dict[str, list[str]]]:
         resolver = getattr(self.owner, "entity_resolver", None)
@@ -408,6 +416,7 @@ class FactExtractor:
         active_facts = self._load_active_non_log_facts()
         proposals = []
         seen: set[tuple[str, str]] = set()
+        captured_title: str | None = None
         for i, part in enumerate(dialogue_parts(events, secrets, previous=previous)):
             payload: dict[str, Any] = {
                 "events": part.events,
@@ -426,6 +435,16 @@ class FactExtractor:
                 max_tokens=4096,
                 temperature=0.1,
             )
+            if captured_title is None:
+                raw_ct = parsed.get("conversation_title") if isinstance(parsed, dict) else None
+                if isinstance(raw_ct, str):
+                    raw_clean_ct = clean_text(raw_ct)
+                    if (
+                        len(raw_clean_ct) >= 4
+                        and masked(raw_clean_ct, secrets) == raw_clean_ct
+                        and not contains_secret(raw_clean_ct, secrets)
+                    ):
+                        captured_title = raw_clean_ct[:36].strip()
             items = parsed.get("facts")
             if not isinstance(items, list) or len(items) > 12:
                 raise ValueError("invalid_raw_facts")
@@ -445,6 +464,10 @@ class FactExtractor:
                     proposals.append({**item, "evidence_event_ids": ids})
                     seen.add(key)
 
+        if captured_title:
+            self._batch_conversation_titles[batch_id] = captured_title
+        else:
+            self._batch_conversation_titles.pop(batch_id, None)
         evidence = self.owner.entity_evidence([e["id"] for e in (*previous, *events)])
         return [
             p

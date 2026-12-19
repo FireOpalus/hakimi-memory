@@ -204,7 +204,12 @@ def plan_archive(
 
 
 def commit_raw_batch(
-    owner: OwnerStore, plan: ArchivePlan, batch_id: str, proposals: list[dict]
+    owner: OwnerStore,
+    plan: ArchivePlan,
+    batch_id: str,
+    proposals: list[dict],
+    *,
+    conversation_title: str | None = None,
 ) -> list[str] | None:
     """Publish raw facts, entity edges and the queue transition in one commit.
 
@@ -231,6 +236,7 @@ def commit_raw_batch(
         anchor = Turn.from_row(
             owner, db.execute(TURN_QUERY + "WHERE e.id=?", (consumed[0],)).fetchone()
         )
+        convo: Conversation | None = None
         if plan.grouping == "unassigned":
             if anchor.key or len(consumed) != 1:
                 return None
@@ -275,6 +281,13 @@ def commit_raw_batch(
             "UPDATE events SET archive_state='archived', batch_id=? WHERE id=?",
             ((batch_id if eid in ids else "reply_" + batch_id[4:], eid) for eid in consumed),
         )
+        if convo is not None and conversation_title:
+            owner.set_conversation_title(
+                convo.id,
+                conversation_title,
+                source="llm",
+                _transaction=db,
+            )
         _bump_cursor(db)
     owner._on_mutation("events", batch_id)
     return result

@@ -18,7 +18,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from .auth import ApiError
+from .auth import ApiError, clean_text
 from .config import (
     LEGACY_FROZEN_DRIVE_FOLDER_ID,
     LEGACY_FROZEN_DRIVE_FOLDER_NAME,
@@ -42,6 +42,201 @@ from .vault import (
 _PUNCT_SPACE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
 _SEMVER_RE = re.compile(r"\bv?(\d+\.\d+(?:\.\d+)+)\b", re.IGNORECASE)
 _ISSUE_PR_RE = re.compile(r"(?:(?:\bpr|\bissue)\s*#?|#)(\d{2,})\b", re.IGNORECASE)
+_CONVO_DATE_PREFIX_RE = re.compile(
+    r"^(?:20\d{2}\s*[年/-]\s*\d{1,2}\s*[月/-]\s*\d{1,2}\s*日?|\d{1,2}月\d{1,2}日)[，,：:\s]*"
+)
+_CONVO_BOILERPLATE_PREFIX_RE = re.compile(
+    r"^(?:(?:经|应|由|针对)?用户(?:明确|主动|确认|要求|决定|提出|同意|表示|反映|核查)?[，,：:\s]*|已完成\s*|已确认\s*)"
+)
+_CONVO_SLASH_CMD_RE = re.compile(
+    r"^(?:(?:/(?:swarm|notes|plan|browser|compact|goal|grill-me|boost|teamwork|learn|schedule)\b|@Notes\b)\s*)+",
+    re.IGNORECASE,
+)
+_CONVO_OPENING_FILLER_RE = re.compile(
+    r"^(?:\d+\s*[.)、]\s*)?(?:(?:可以[啊呀吧]?|好的|行|嗯)[，,\s]+)?(?:请问|麻烦|帮我看看|帮我查一下|帮我查下|帮我|帮忙|你觉得|那你觉得|你说我们|你说|那我们现在有哪些|顺便把|顺便|可以把|可以帮我|如何评价|为什么会有|为什么|我才看到有|我刚看到|那就给|那就)\s*"
+)
+_CONVO_TRAILING_MODAL_RE = re.compile(
+    r"(?:会不会效果更好|有必要存到记忆系统里吗|要不要也存到记忆里|有没有必要|怎么样|行不行|好不好|可以吗|吗喵|呀喵|吧喵|喵|呗|呢|吗|吧|呀|啦|啊)[？?！!）)\s~～]*$"
+)
+_CONVO_LOW_SIGNAL_RE = re.compile(
+    r"^(?:继续|继续吧|好|好的|可以|行|收到|明白|推送|推送一下|推送上线|可以[，,]?推送上线|上线到正式版本|先试试|先试试看|先测一下|先代理看一眼|前者|后者|1\s*2\s*都是|早呀|早安|晚安|在吗|干嘛呢|怎么了|没事|谢谢|辛苦了|ok|yes|no|continue)$",
+    re.IGNORECASE,
+)
+_CONVO_TECH_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{2,}")
+_CONVO_CLAUSE_BREAK_RE = re.compile(r"[，,；;。：:]|(?:\s*(?:且|并|以及)\s*)")
+_CONVO_CORE_ENTITIES = frozenset({"boiser", "哈基米", "hakimi", "geminy", "owner", "主人", "助手"})
+_CONVO_GENERIC_TAGS = frozenset({"", "dialogue", "日常交流", "general", "chat", "default"})
+
+
+def _trim_unmatched_parens(s: str) -> str:
+    # Strip trailing unmatched closing parens (e.g. "xxx）") while keeping balanced "(High)".
+    while s.endswith((")", "）")):
+        if s.endswith(")") and s.count("(") < s.count(")"):
+            s = s[:-1].rstrip()
+        elif s.endswith("）") and s.count("（") < s.count("）"):
+            s = s[:-1].rstrip()
+        else:
+            break
+    # Drop an incomplete trailing "(..." fragment created by truncation.
+    for opener, closer in (("(", ")"), ("（", "）")):
+        if s.count(opener) > s.count(closer):
+            idx = s.rfind(opener)
+            if idx >= 6:
+                s = s[:idx].rstrip("。；，,;：:、 ")
+    return s
+
+
+def _condense_session_title(raw: str, *, max_len: int = 22) -> str:
+    s = clean_text(str(raw or ""))
+    if not s:
+        return ""
+    s = _CONVO_DATE_PREFIX_RE.sub("", s).strip()
+    s = _CONVO_BOILERPLATE_PREFIX_RE.sub("", s).strip()
+    s = s.rstrip("。；，,;：:？?！!~～ ")
+    s = _trim_unmatched_parens(s)
+    if not s or len(s) <= max_len:
+        return s
+    # Prefer cutting cleanly at a natural clause boundary inside [8, max_len].
+    best_cut = -1
+    for m in _CONVO_CLAUSE_BREAK_RE.finditer(s):
+        pos = m.start()
+        if 8 <= pos <= max_len:
+            best_cut = pos
+        elif pos > max_len:
+            break
+    if best_cut >= 8:
+        return _trim_unmatched_parens(s[:best_cut].rstrip("。；，,;：:、 "))
+    cut = max_len - 1
+    # Avoid slicing mid-ASCII token only when a nearby space exists.
+    if cut < len(s) and s[cut - 1].isascii() and s[cut - 1].isalnum() and s[cut].isalnum():
+        sp = s.rfind(" ", max(8, cut - 7), cut)
+        if sp >= max(8, cut - 7):
+            cut = sp
+    trimmed = _trim_unmatched_parens(s[:cut].rstrip("。；，,;：:、 "))
+    return (trimmed or s[:cut]) + "…"
+
+
+def _extract_turn_user_text(ev_node: dict[str, Any]) -> str:
+    text = str(ev_node.get("text") or "").strip()
+    if text:
+        return text
+    preview = str(ev_node.get("preview") or "").strip()
+    if preview:
+        first_line = preview.splitlines()[0].strip()
+        for prefix in ("BOISER:", "BOISER：", "用户:", "用户："):
+            if first_line.startswith(prefix):
+                return first_line[len(prefix) :].strip()
+        return first_line
+    return str(ev_node.get("label") or "").strip()
+
+
+def _clean_turn_headline(raw: str) -> tuple[str, float]:
+    lines = [ln.strip() for ln in str(raw or "").splitlines() if ln.strip()]
+    if not lines:
+        return ("", 0.0)
+    head = lines[0]
+    if len(lines) > 1 and _CONVO_SLASH_CMD_RE.fullmatch(head + " "):
+        head = f"{head} {lines[1]}"
+    s = clean_text(head)
+    s = _CONVO_SLASH_CMD_RE.sub("", s).strip()
+    s = _CONVO_OPENING_FILLER_RE.sub("", s).strip()
+    s = _CONVO_TRAILING_MODAL_RE.sub("", s).strip()
+    s = s.strip("？?！!。，,；;：:[]~～ ")
+    s = _trim_unmatched_parens(s)
+    if not s:
+        return ("", 0.0)
+    if _CONVO_LOW_SIGNAL_RE.match(s) or len(s) <= 2:
+        return (_condense_session_title(s, max_len=22), 0.2)
+    score = float(min(24, len(s)))
+    if _CONVO_TECH_TOKEN_RE.search(s):
+        score += 8.0
+    if 8 <= len(s) <= 28:
+        score += 4.0
+    return (_condense_session_title(s, max_len=22), score)
+
+
+def synthesize_conversation_title(
+    members: Sequence[dict[str, Any]],
+    nodes_map: dict[str, dict[str, Any]],
+    event_to_facts: dict[str, list[dict[str, Any]]],
+    *,
+    fallback_label: str = "",
+) -> str:
+    """Derive a concise whole-conversation title from visible cited facts or multi-turn prompts."""
+    # Strategy A: Condense highest-signal visible fact cited from this conversation.
+    seen_fids: set[str] = set()
+    cited_facts: list[dict[str, Any]] = []
+    for m in members:
+        for t in (m, *(m.get("earlier_replies") or ())):
+            eid = str(t.get("id") or "")
+            for fact_node in event_to_facts.get(eid) or ():
+                fid = str(fact_node.get("id") or "")
+                if fid and fid not in seen_fids:
+                    seen_fids.add(fid)
+                    cited_facts.append(fact_node)
+    non_recap = [f for f in cited_facts if str(f.get("category") or "") != "turn_recap"]
+    fact_pool = non_recap or cited_facts
+    if fact_pool:
+        cat_rank = {"milestone": 4, "decision": 3, "preference": 2, "fact": 2, "event": 1}
+        fact_pool.sort(
+            key=lambda f: (
+                bool(f.get("is_active", True) and not f.get("superseded_by")),
+                cat_rank.get(str(f.get("category") or "fact"), 1),
+                int(f.get("heat") or 1),
+                -float(f.get("created_at") or 0.0),
+            ),
+            reverse=True,
+        )
+        primary = _condense_session_title(str(fact_pool[0].get("label") or ""), max_len=22)
+        if primary:
+            if len(primary) <= 11:
+                ent_counts: Counter[str] = Counter()
+                for f in fact_pool:
+                    for raw_ent in f.get("entities") or ():
+                        ent = str(raw_ent or "").strip().lstrip("@")
+                        if ent and ent.casefold() not in _CONVO_CORE_ENTITIES and len(ent) <= 16:
+                            ent_counts[ent] += 1
+                if ent_counts:
+                    top_ent = ent_counts.most_common(1)[0][0]
+                    if top_ent.casefold() not in primary.casefold():
+                        combined = f"{top_ent}：{primary}"
+                        if len(combined) <= 22:
+                            return combined
+            return primary
+
+    # Strategy B: Cross-turn substantive user prompt extraction (skips /swarm & bare confirmations).
+    best_phrase = ""
+    best_score = -1.0
+    domain_tags: Counter[str] = Counter()
+    for idx, m in enumerate(members):
+        ev_node = nodes_map.get(f"event:{m['id']}")
+        if not ev_node:
+            continue
+        for tg in ev_node.get("tags") or ():
+            clean_tg = str(tg or "").strip().lstrip("#")
+            if clean_tg and clean_tg.casefold() not in _CONVO_GENERIC_TAGS and len(clean_tg) <= 18:
+                domain_tags[clean_tg] += 1
+        phrase, sc = _clean_turn_headline(_extract_turn_user_text(ev_node))
+        # Slight tie-break favoring earlier substantive turns over late wrap-up messages.
+        ranked_sc = sc - idx * 0.05
+        if phrase and ranked_sc > best_score:
+            best_score = ranked_sc
+            best_phrase = phrase
+
+    if best_phrase and best_score >= 4.0:
+        if len(best_phrase) <= 10 and domain_tags:
+            top_tag = domain_tags.most_common(1)[0][0]
+            if top_tag.casefold() not in best_phrase.casefold():
+                combined = f"{top_tag}：{best_phrase}"
+                if len(combined) <= 22:
+                    return combined
+        return best_phrase
+
+    if best_phrase:
+        return best_phrase
+    return _condense_session_title(fallback_label, max_len=22) or str(fallback_label or "")
+
+
 _LOW_VALUE_TEXTS = frozenset(
     {
         "ok",
@@ -2225,7 +2420,7 @@ class MemoryDiagnostics:
         # 2. Fernet ciphertext verification (gAAAAA prefix) on Owner & World DBs
         blobs_verified = 0
         unencrypted_blobs = 0
-        owner_blob_tables = (
+        owner_blob_tables = [
             ("events", "payload_blob"),
             ("semantic_facts", "payload_blob"),
             ("episodes", "payload_blob"),
@@ -2234,7 +2429,14 @@ class MemoryDiagnostics:
             ("owner_ledger", "body_blob"),
             ("agy_origins", "position_blob"),
             ("embedding_cache", "vector_blob"),
-        )
+        ]
+        if (
+            owner_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_titles'"
+            ).fetchone()
+            is not None
+        ):
+            owner_blob_tables.append(("conversation_titles", "payload_blob"))
         for tbl, col in owner_blob_tables:
             for r in owner_conn.execute(
                 f"SELECT {col} FROM {tbl} WHERE {col} IS NOT NULL LIMIT 200"
@@ -4076,6 +4278,13 @@ class MemoryDiagnostics:
                 # Each private conversation anchors its contiguous runs. The remaining
                 # links go from one original turn to the next, never through a summary.
                 conversations = paths.conversations(nodes_map)
+                stored_convo_titles = self.owner.list_conversation_titles() if now is None else {}
+                event_to_facts: dict[str, list[dict[str, Any]]] = {}
+                for node in nodes_map.values():
+                    if node.get("kind") != "fact":
+                        continue
+                    for eid in node.get("evidence_event_ids") or ():
+                        event_to_facts.setdefault(str(eid), []).append(node)
                 for convo in conversations:
                     members = convo["turns"]
                     hub = f"conversation:{convo['id']}"
@@ -4086,13 +4295,21 @@ class MemoryDiagnostics:
                         key=lambda t: t["created_at"],
                     )
                     root = nodes_map[f"event:{first['id']}"]
+                    stored_title = stored_convo_titles.get(convo["id"], "")
+                    convo_title = stored_title or synthesize_conversation_title(
+                        members,
+                        nodes_map,
+                        event_to_facts,
+                        fallback_label=str(root.get("label") or ""),
+                    )
+                    convo["title"] = convo_title
                     nodes_map[hub] = {
                         "id": hub,
                         "raw_id": convo["id"],
                         "kind": "conversation",
                         "zone": 2,
-                        "label": root["label"],
-                        "subtitle": f"{convo['source_badge']} · 原话会话",
+                        "label": convo_title,
+                        "subtitle": f"{convo['source_badge']} · {len(members)} 轮会话",
                         "preview": root["preview"],
                         "text": root["text"],
                         "category": "conversation",
@@ -4111,7 +4328,11 @@ class MemoryDiagnostics:
                         "is_active": True,
                         "evidence_event_ids": [],
                         "issues": [],
-                        "meta": {"order": convo["order"], "turn_count": len(members)},
+                        "meta": {
+                            "order": convo["order"],
+                            "turn_count": len(members),
+                            "title_origin": "llm" if stored_title else "synthesized",
+                        },
                     }
                     for i, member in enumerate(members):
                         target = f"event:{member['id']}"

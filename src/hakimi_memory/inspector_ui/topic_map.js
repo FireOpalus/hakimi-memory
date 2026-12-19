@@ -60,7 +60,77 @@ export function nameTopics(groups, eligible) {
     if (!same.has(key)) same.set(key, []);
     same.get(key).push(g);
   }
-  for (const siblings of same.values()) {
+  for (const [baseKey, siblings] of same.entries()) {
+    if (siblings.length < 2) continue;
+    const candLists = siblings.map((g) => {
+      const seen = new Set([baseKey]);
+      const cands = [];
+      for (const raw of (g.terms || []).slice(1)) {
+        const name = String(raw || "").trim();
+        const key = name.toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        cands.push({ key, name });
+      }
+      return cands;
+    });
+    const candFreq = new Map();
+    for (const cands of candLists) {
+      for (const c of cands) candFreq.set(c.key, (candFreq.get(c.key) || 0) + 1);
+    }
+    const chosen = new Array(siblings.length).fill(null);
+    const used = new Set();
+    // Pass 1: prefer top secondary term unique within this collision group
+    for (let i = 0; i < siblings.length; i += 1) {
+      const pick = candLists[i].find((c) => candFreq.get(c.key) === 1 && !used.has(c.key));
+      if (pick) {
+        chosen[i] = pick;
+        used.add(pick.key);
+      }
+    }
+    // Pass 2: assign remaining siblings only when the secondary term truly distinguishes them
+    const remaining = [];
+    for (let i = 0; i < siblings.length; i += 1) {
+      if (!chosen[i]) remaining.push(i);
+    }
+    for (const idx of remaining) {
+      const pick = candLists[idx].find((c) => {
+        if (used.has(c.key)) return false;
+        if (remaining.length === 1) return true;
+        return !remaining.some(
+          (other) =>
+            other !== idx &&
+            !chosen[other] &&
+            candLists[other].some((oc) => oc.key === c.key) &&
+            candLists[other].every((oc) => used.has(oc.key) || oc.key === c.key)
+        );
+      });
+      if (pick) {
+        chosen[idx] = pick;
+        used.add(pick.key);
+      }
+    }
+    const fallback = [];
+    for (let i = 0; i < siblings.length; i += 1) {
+      if (chosen[i]) {
+        siblings[i].name = `${siblings[i].name} · ${chosen[i].name}`;
+      } else {
+        fallback.push(siblings[i]);
+      }
+    }
+    if (fallback.length >= 2) {
+      fallback.forEach((g, i) => { g.name += " " + (i + 1); });
+    }
+  }
+  const finalSame = new Map();
+  for (const g of groups) {
+    if (g.key === SESSIONS || g.key === OTHER) continue;
+    const key = String(g.name || "").toLowerCase();
+    if (!key) continue;
+    if (!finalSame.has(key)) finalSame.set(key, []);
+    finalSame.get(key).push(g);
+  }
+  for (const siblings of finalSame.values()) {
     if (siblings.length < 2) continue;
     siblings.forEach((g, i) => { g.name += " " + (i + 1); });
   }

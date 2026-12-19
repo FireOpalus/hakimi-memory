@@ -7,6 +7,22 @@ import { nameTopics } from "./topic_map.js";
 
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 const order = (a, b) => b.count - a.count || a.slot - b.slot;
+const SUBCLUSTER_EXPAND_ZOOM = 1.28;
+
+function medianCoord(list, key) {
+  const values = [];
+  for (const n of list) {
+    if (Number.isFinite(n?.[key])) values.push(n[key]);
+  }
+  if (!values.length) return undefined;
+  values.sort((a, b) => a - b);
+  return values[Math.floor(values.length / 2)];
+}
+
+function targetKey(neb) {
+  if (!neb || neb.key == null) return neb;
+  return (neb.parentKey || neb.isSubCluster ? "sub:" : "neb:") + String(neb.key);
+}
 
 // Keep names such as "hakimi-sanctuary 1" and "hakimi-sanctuary 2" distinct.
 // Split by code point, not by UTF-16 unit or an assumed number of pixels.
@@ -76,8 +92,21 @@ export function placeLabels(items, bounds, center, radius, measure) {
       const major = sides ? dx : dy;
       if ((major < 0 ? -1 : 1) !== sign) continue;
       const title = fitName(item.name, maxText, size);
-      const w = Math.max(sides ? 96 : 50, Math.ceil(size(title)) + (sides ? 31 : 14));
-      group.push({ ...item, title, sign, font, w, h: 44, angle: Math.atan2(sides ? dy : dx, Math.abs(major)) });
+      const countText = item.count.toLocaleString("zh-CN") + " 个节点";
+      let subLabel = countText;
+      if (item.parentName) {
+        if (sides && !compact) {
+          const suffix = " · " + countText;
+          const avail = Math.max(0, maxText - measure(suffix, 13));
+          const clippedParent = avail > 0 ? fitName(item.parentName, avail, t => measure(t, 13)) : "";
+          subLabel = clippedParent ? clippedParent + suffix : countText;
+        } else {
+          subLabel = item.parentName + " · " + countText;
+        }
+      }
+      const subW = sides && !compact && item.parentName ? Math.ceil(measure(subLabel, 13)) : 0;
+      const w = Math.max(sides ? 96 : 50, Math.ceil(size(title)) + (sides ? 31 : 14), subW ? subW + 31 : 0);
+      group.push({ ...item, title, subLabel, sign, font, w, h: 44, angle: Math.atan2(sides ? dy : dx, Math.abs(major)) });
     }
     group.sort(order);
     if (sides) {
@@ -131,28 +160,127 @@ export function placeLabels(items, bounds, center, radius, measure) {
   return result;
 }
 
-export function summarizeNebulae(graph, nebulae) {
+export function summarizeNebulae(graph, nebulae, zoom = 1) {
   const groups = new Map(nebulae.map((neb, slot) => [neb.key, {
     neb, slot, name: neb.name, count: 0, facts: [], suns: [],
   }]));
+  const expandSubClusters = Number.isFinite(zoom) && zoom >= SUBCLUSTER_EXPAND_ZOOM;
+  const subBuckets = new Map();
+  if (expandSubClusters) {
+    for (const neb of nebulae) {
+      if (!Array.isArray(neb.subClusters) || neb.subClusters.length < 2) continue;
+      const list = [];
+      const byKey = new Map();
+      const byId = new Map();
+      for (const [idx, sub] of neb.subClusters.entries()) {
+        if (!sub) continue;
+        const sg = {
+          sub,
+          key: sub.key,
+          slot: Number.isInteger(sub.slot) ? sub.slot : idx,
+          name: sub.name,
+          count: 0,
+          facts: [],
+          suns: [],
+          members: [],
+        };
+        list.push(sg);
+        if (sub.key != null) byKey.set(sub.key, sg);
+        if (sub.memberIds && typeof sub.memberIds[Symbol.iterator] === "function") {
+          for (const id of sub.memberIds) byId.set(id, sg);
+        } else if (Array.isArray(sub.members)) {
+          for (const m of sub.members) {
+            if (m?.id != null) byId.set(m.id, sg);
+          }
+        }
+      }
+      if (list.length >= 2) subBuckets.set(neb.key, { list, byKey, byId });
+    }
+  }
   for (const n of graph.nodes) {
     const g = groups.get(n.nebulaTopic);
     if (!g || !graph.isNodeVisible(n)) continue;
     g.count++;
     if (n.kind === "fact") g.facts.push(n);
     if (n.galaxyRole === "sun") g.suns.push(n);
+    const bucket = subBuckets.get(n.nebulaTopic);
+    if (bucket) {
+      const sg = (n.nebulaSubTopic != null ? bucket.byKey.get(n.nebulaSubTopic) : null) || bucket.byId.get(n.id);
+      if (sg) {
+        sg.count++;
+        sg.members.push(n);
+        if (n.kind === "fact") sg.facts.push(n);
+        if (n.galaxyRole === "sun") sg.suns.push(n);
+      }
+    }
   }
   for (const g of groups.values()) g.neb.shownCount = g.count;
   const items = [...groups.values()].filter(g => g.count);
   // Today's distinguishing term may not have been said yet during playback.
   if (graph.asOfTs !== null) nameTopics(items, n => graph.getNodeTemporalState(n).activeAtTime);
   for (const g of items) {
-    const median = key => g.suns.map(n => n[key]).sort((a, b) => a - b)[Math.floor(g.suns.length / 2)];
     g.neb.historicalTitle = graph.asOfTs === null ? null : g.name;
-    g.wx = median("x") ?? g.neb.x;
-    g.wy = median("y") ?? g.neb.y;
+    g.wx = medianCoord(g.suns, "x") ?? g.neb.x;
+    g.wy = medianCoord(g.suns, "y") ?? g.neb.y;
   }
-  return items;
+  if (!expandSubClusters || !subBuckets.size) return items;
+
+  const result = [];
+  let expandedAny = false;
+  for (const g of items) {
+    const bucket = subBuckets.get(g.neb.key);
+    if (!bucket) {
+      result.push(g);
+      continue;
+    }
+    for (const sg of bucket.list) sg.sub.shownCount = sg.count;
+    const visibleSubs = bucket.list.filter(sg => sg.count > 0);
+    if (visibleSubs.length < 2) {
+      result.push(g);
+      continue;
+    }
+    expandedAny = true;
+    if (graph.asOfTs !== null) {
+      nameTopics(visibleSubs, n => graph.getNodeTemporalState(n).activeAtTime);
+    }
+    const parentName = g.name;
+    for (const sg of visibleSubs) {
+      const sub = sg.sub;
+      sub.historicalTitle = graph.asOfTs === null ? null : sg.name;
+      const wx = medianCoord(sg.suns, "x") ?? medianCoord(sg.members, "x") ?? sub.x ?? g.wx;
+      const wy = medianCoord(sg.suns, "y") ?? medianCoord(sg.members, "y") ?? sub.y ?? g.wy;
+      const subTarget = {
+        key: sub.key,
+        parentKey: sub.parentKey || g.neb.key,
+        parentName,
+        name: sg.name,
+        hue: Number.isFinite(sub.hue) ? sub.hue : g.neb.hue,
+        x: Number.isFinite(sub.x) ? sub.x : wx,
+        y: Number.isFinite(sub.y) ? sub.y : wy,
+        rx: Number.isFinite(sub.rx) ? sub.rx : Math.max(85, (g.neb.rx || 160) * 0.52),
+        ry: Number.isFinite(sub.ry) ? sub.ry : Math.max(75, (g.neb.ry || 140) * 0.52),
+        memberIds: sub.memberIds || null,
+        isSubCluster: true,
+      };
+      result.push({
+        neb: subTarget,
+        sub,
+        parentNeb: g.neb,
+        slot: sg.slot,
+        name: sg.name,
+        parentName,
+        count: sg.count,
+        facts: sg.facts,
+        suns: sg.suns,
+        wx,
+        wy,
+        isSubCluster: true,
+      });
+    }
+  }
+  if (!expandedAny) return items;
+  result.forEach((item, slot) => { item.slot = slot; });
+  return result;
 }
 
 function leader(ctx, p, dark, active, opacity) {
@@ -189,6 +317,7 @@ function leader(ctx, p, dark, active, opacity) {
 
 export function mountNebulaLabels(graph, root, more) {
   let state, items = [], placements = [], frame = "", menuKey = "";
+  let lastZoom = 1, expandedTier = false, hasSubClusters = false;
   const buttons = new Map();
   more.addEventListener("change", () => {
     const item = items.find(g => String(g.slot) === more.value);
@@ -198,9 +327,9 @@ export function mountNebulaLabels(graph, root, more) {
       graph.flyToNebula(item.neb);
     }
   });
-  function updateMenu(shown) {
-    const rest = items.filter(g => !shown.has(g.neb)).sort(order);
-    const key = JSON.stringify(rest.map(g => [g.slot, g.name, g.count]));
+  function updateMenu(shownKeys) {
+    const rest = items.filter(g => !shownKeys.has(targetKey(g.neb))).sort(order);
+    const key = JSON.stringify(rest.map(g => [g.slot, g.name, g.parentName || "", g.count]));
     if (menuKey === key) return;
     menuKey = key;
     if (!rest.length) {
@@ -210,7 +339,10 @@ export function mountNebulaLabels(graph, root, more) {
     more.title = "定位其余 " + rest.length + " 个星云";
     more.setAttribute("aria-label", more.title);
     more.replaceChildren(el("option", { text: "+" + rest.length, value: "", disabled: true, selected: true }),
-      ...rest.map(g => el("option", { value: g.slot, text: g.name + " · " + g.count + " 个节点" })));
+      ...rest.map(g => el("option", {
+        value: g.slot,
+        text: (g.parentName ? g.name + " · " + g.parentName : g.name) + " · " + g.count + " 个节点",
+      })));
   }
   function preview(neb) {
     if (graph.hoveredNebula === neb) return;
@@ -228,30 +360,55 @@ export function mountNebulaLabels(graph, root, more) {
     state = null;
     items = placements = [];
     frame = "";
+    lastZoom = 1;
+    expandedTier = false;
+    hasSubClusters = false;
   }
-  function refresh() {
+  function refresh(zoom = lastZoom) {
     if (state !== graph.galaxyState) reset();
     state = graph.galaxyState;
-    items = state?.nebulae?.length ? summarizeNebulae(graph, state.nebulae) : [];
+    lastZoom = Number.isFinite(zoom) ? zoom : 1;
+    expandedTier = lastZoom >= SUBCLUSTER_EXPAND_ZOOM;
+    items = state?.nebulae?.length ? summarizeNebulae(graph, state.nebulae, lastZoom) : [];
+    hasSubClusters = items.some(g => Boolean(g.isSubCluster));
     frame = "";
-    if (!items.some(g => g.neb === graph.hoveredNebula)) preview(null);
+    if (graph.hoveredNebula) {
+      const hovKey = targetKey(graph.hoveredNebula);
+      const match = items.find(g => targetKey(g.neb) === hovKey);
+      if (match) graph.hoveredNebula = match.neb;
+      else preview(null);
+    }
   }
-  function button(neb) {
+  function ensureButton(neb) {
+    const key = targetKey(neb);
+    const existing = buttons.get(key);
+    if (existing) {
+      existing.target = neb;
+      return existing.btn;
+    }
+    const entry = { btn: null, target: neb };
     const btn = el("button", {
       type: "button", className: "nebula-caption",
-      onPointerenter: () => preview(neb), onPointerleave: () => preview(null),
-      onFocus: () => preview(neb), onBlur: () => preview(null),
-      onClick: () => { preview(null); graph.flyToNebula(neb); },
+      onPointerenter: () => preview(entry.target), onPointerleave: () => preview(null),
+      onFocus: () => preview(entry.target), onBlur: () => preview(null),
+      onClick: () => { preview(null); graph.flyToNebula(entry.target); },
     }, el("span"), el("small"));
+    entry.btn = btn;
     root.append(btn);
-    buttons.set(neb, btn);
+    buttons.set(key, entry);
     return btn;
   }
 
   graph.callbacks.onNebulaFrame = (ctx, bounds, zoom, dark, quiet, blocked) => {
-    if (state !== graph.galaxyState) refresh();
+    const nextTier = zoom >= SUBCLUSTER_EXPAND_ZOOM;
+    if (state !== graph.galaxyState || nextTier !== expandedTier) {
+      refresh(zoom);
+    } else {
+      lastZoom = zoom;
+    }
     const { cam } = graph;
-    const hidden = !graph.externalLabels || !items.length || zoom >= 1.85 || graph.xrayMode || graph.onlyIssues || !!graph.selectedId;
+    const fadeCeiling = hasSubClusters ? 2.15 : 1.85;
+    const hidden = !graph.externalLabels || !items.length || zoom >= fadeCeiling || graph.xrayMode || graph.onlyIssues || !!graph.selectedId;
     if (root.hidden !== hidden) root.hidden = hidden;
     if (hidden) {
       if (!more.hidden) more.hidden = true;
@@ -276,18 +433,21 @@ export function mountNebulaLabels(graph, root, more) {
       const data = items.map(g => ({ ...g, ...graph.worldToScreen(g.wx, g.wy) }));
       const measure = (text, size) => graph._measureTextWidth(ctx, "600 " + size + 'px -apple-system,"PingFang SC",sans-serif', text);
       placements = placeLabels(data, bounds, cam, activeOuterR * cam.scale, measure);
-      const shown = new Set(placements.map(p => p.neb));
-      updateMenu(shown);
-      for (const [neb, btn] of buttons) {
-        if (shown.has(neb)) continue;
-        if (graph.hoveredNebula === neb) preview(null);
-        btn.remove();
-        buttons.delete(neb);
+      const shownKeys = new Set(placements.map(p => targetKey(p.neb)));
+      updateMenu(shownKeys);
+      for (const [k, entry] of buttons) {
+        if (shownKeys.has(k)) continue;
+        if (graph.hoveredNebula && targetKey(graph.hoveredNebula) === k) preview(null);
+        entry.btn.remove();
+        buttons.delete(k);
       }
       for (const p of placements) {
-        const btn = buttons.get(p.neb) || button(p.neb);
-        const desc = p.count.toLocaleString("zh-CN") + " 个节点";
+        const btn = ensureButton(p.neb);
+        const countDesc = p.count.toLocaleString("zh-CN") + " 个节点";
+        const fullDesc = p.parentName ? p.parentName + " · " + countDesc : countDesc;
+        const desc = p.subLabel || fullDesc;
         btn.dataset.side = p.side;
+        btn.dataset.lod = p.isSubCluster ? "sub" : "neb";
         btn.classList.toggle("compact", p.compact);
         btn.style.setProperty("--topic-hue", p.neb.hue);
         btn.style.fontSize = p.font + "px";
@@ -295,18 +455,19 @@ export function mountNebulaLabels(graph, root, more) {
         btn.style.transform = "translate(" + Math.round(p.left) + "px," + Math.round(p.top) + "px)";
         btn.children[0].textContent = p.title;
         btn.children[1].textContent = desc;
-        btn.title = p.name + " · " + desc;
+        btn.title = p.name + " · " + fullDesc;
         btn.setAttribute("aria-label", "放大 " + btn.title);
       }
     }
     const complete = placements.length === items.length;
     if (more.hidden !== complete) more.hidden = complete;
-    const fade = Math.min(1, (1.85 - zoom) / .45);
+    const fade = Math.min(1, (fadeCeiling - zoom) / .45);
     const alpha = String(fade * (quiet ? .43 : 1));
     if (root.style.opacity !== alpha) root.style.opacity = alpha;
     root.classList.toggle("previewing", !!graph.hoveredNebula);
+    const hoveredKey = graph.hoveredNebula ? targetKey(graph.hoveredNebula) : null;
     for (const p of placements) {
-      const active = graph.hoveredNebula === p.neb;
+      const active = hoveredKey !== null && hoveredKey === targetKey(p.neb);
       const opacity = graph.hoveredNebula && !active ? .25 : Number(alpha);
       leader(ctx, p, dark, active, opacity);
       blocked.push({ x: p.left, y: p.top, w: p.w, h: p.h });

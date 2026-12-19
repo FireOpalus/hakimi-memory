@@ -7,6 +7,244 @@ const eventNode = id => "event:" + id;
 const hub = id => "conversation:" + id;
 const PAGE = 16;
 
+const CONVO_DATE_PREFIX_RE = /^(?:20\d{2}\s*[年/-]\s*\d{1,2}\s*[月/-]\s*\d{1,2}\s*日?|\d{1,2}月\d{1,2}日)[，,：:\s]*/;
+const CONVO_BOILERPLATE_PREFIX_RE = /^(?:(?:经|应|由|针对)?用户(?:明确|主动|确认|要求|决定|提出|同意|表示|反映|核查)?[，,：:\s]*|已完成\s*|已确认\s*)/;
+const CONVO_SLASH_CMD_RE = /^(?:(?:\/(?:swarm|notes|plan|browser|compact|goal|grill-me|boost|teamwork|learn|schedule)\b|@Notes\b)\s*)+/i;
+const CONVO_OPENING_FILLER_RE = /^(?:\d+\s*[.)、]\s*)?(?:(?:可以[啊呀吧]?|好的|行|嗯)[，,\s]+)?(?:请问|麻烦|帮我看看|帮我查一下|帮我查下|帮我|帮忙|你觉得|那你觉得|你说我们|你说|那我们现在有哪些|顺便把|顺便|可以把|可以帮我|如何评价|为什么会有|为什么|我才看到有|我刚看到|那就给|那就)\s*/;
+const CONVO_TRAILING_MODAL_RE = /(?:会不会效果更好|有必要存到记忆系统里吗|要不要也存到记忆里|有没有必要|怎么样|行不行|好不好|可以吗|吗喵|呀喵|吧喵|喵|呗|呢|吗|吧|呀|啦|啊)[？?！!）)\s~～]*$/;
+const CONVO_LOW_SIGNAL_RE = /^(?:继续|继续吧|好|好的|可以|行|收到|明白|推送|推送一下|推送上线|可以[，,]?推送上线|上线到正式版本|先试试|先试试看|先测一下|先代理看一眼|前者|后者|1\s*2\s*都是|早呀|早安|晚安|在吗|干嘛呢|怎么了|没事|谢谢|辛苦了|ok|yes|no|continue)$/i;
+const CONVO_TECH_TOKEN_RE = /[A-Za-z][A-Za-z0-9._-]{2,}/;
+const CONVO_CLAUSE_BREAK_RE = /[，,；;。：:]|(?:\s*(?:且|并|以及)\s*)/g;
+const CONVO_CORE_ENTITIES = new Set(["boiser", "哈基米", "hakimi", "geminy", "owner", "主人", "助手"]);
+const CONVO_GENERIC_TAGS = new Set(["", "dialogue", "日常交流", "general", "chat", "default"]);
+
+function trimUnmatchedParens(str) {
+  let s = str;
+  const countCh = (txt, ch) => {
+    let n = 0;
+    for (let i = 0; i < txt.length; i++) if (txt[i] === ch) n++;
+    return n;
+  };
+  while (s.endsWith(")") || s.endsWith("）")) {
+    if (s.endsWith(")") && countCh(s, "(") < countCh(s, ")")) {
+      s = s.slice(0, -1).trimEnd();
+    } else if (s.endsWith("）") && countCh(s, "（") < countCh(s, "）")) {
+      s = s.slice(0, -1).trimEnd();
+    } else {
+      break;
+    }
+  }
+  for (const [opener, closer] of [["(", ")"], ["（", "）"]]) {
+    if (countCh(s, opener) > countCh(s, closer)) {
+      const idx = s.lastIndexOf(opener);
+      if (idx >= 6) s = s.slice(0, idx).replace(/[。；，,;：:、\s]+$/, "");
+    }
+  }
+  return s;
+}
+
+function condenseSessionTitle(raw, maxLen = 22) {
+  let s = String(raw ?? "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  s = s.replace(CONVO_DATE_PREFIX_RE, "").trim();
+  s = s.replace(CONVO_BOILERPLATE_PREFIX_RE, "").trim();
+  s = s.replace(/[。；，,;：:？?！!~～\s]+$/, "");
+  s = trimUnmatchedParens(s);
+  if (!s || s.length <= maxLen) return s;
+  let bestCut = -1;
+  CONVO_CLAUSE_BREAK_RE.lastIndex = 0;
+  let m;
+  while ((m = CONVO_CLAUSE_BREAK_RE.exec(s)) !== null) {
+    if (m.index >= 8 && m.index <= maxLen) bestCut = m.index;
+    else if (m.index > maxLen) break;
+  }
+  if (bestCut >= 8) {
+    return trimUnmatchedParens(s.slice(0, bestCut).replace(/[。；，,;：:、\s]+$/, ""));
+  }
+  let cut = maxLen - 1;
+  if (cut < s.length && /[A-Za-z0-9]/.test(s[cut - 1]) && /[A-Za-z0-9]/.test(s[cut])) {
+    const minSp = Math.max(8, cut - 7);
+    const sp = s.lastIndexOf(" ", cut);
+    if (sp >= minSp) cut = sp;
+  }
+  const trimmed = trimUnmatchedParens(s.slice(0, cut).replace(/[。；，,;：:、\s]+$/, ""));
+  return (trimmed || s.slice(0, cut)) + "…";
+}
+
+function extractTurnUserText(evNode) {
+  if (!evNode) return "";
+  const text = String(evNode.text || "").trim();
+  if (text) return text;
+  const preview = String(evNode.preview || "").trim();
+  if (preview) {
+    const firstLine = preview.split(/\r?\n/)[0].trim();
+    for (const prefix of ["BOISER:", "BOISER：", "用户:", "用户："]) {
+      if (firstLine.startsWith(prefix)) return firstLine.slice(prefix.length).trim();
+    }
+    return firstLine;
+  }
+  return String(evNode.label || "").trim();
+}
+
+function cleanTurnHeadline(raw) {
+  const lines = String(raw || "").split(/\r?\n/).map(ln => ln.trim()).filter(Boolean);
+  if (!lines.length) return { phrase: "", score: 0 };
+  let head = lines[0];
+  if (lines.length > 1 && CONVO_SLASH_CMD_RE.test(head + " ") && !head.replace(CONVO_SLASH_CMD_RE, "").trim()) {
+    head = head + " " + lines[1];
+  }
+  let s = head.replace(/\s+/g, " ").trim();
+  s = s.replace(CONVO_SLASH_CMD_RE, "").trim();
+  s = s.replace(CONVO_OPENING_FILLER_RE, "").trim();
+  s = s.replace(CONVO_TRAILING_MODAL_RE, "").trim();
+  s = s.replace(/^[？?！!。，,；;：:[\]~～\s]+|[？?！!。，,；;：:[\]~～\s]+$/g, "");
+  s = trimUnmatchedParens(s);
+  if (!s) return { phrase: "", score: 0 };
+  if (CONVO_LOW_SIGNAL_RE.test(s) || s.length <= 2) {
+    return { phrase: condenseSessionTitle(s, 22), score: 0.2 };
+  }
+  let score = Math.min(24, s.length);
+  if (CONVO_TECH_TOKEN_RE.test(s)) score += 8;
+  if (s.length >= 8 && s.length <= 28) score += 4;
+  return { phrase: condenseSessionTitle(s, 22), score };
+}
+
+function buildEventToFactsMap(graph, cutoff = null) {
+  const map = new Map();
+  if (!graph?.nodeById) return map;
+  const push = (evId, factNode) => {
+    if (!evId || !factNode || factNode.kind !== "fact") return;
+    if (cutoff !== null) {
+      const born = Number(factNode.valid_from ?? factNode.created_at ?? 0);
+      if (born > cutoff) return;
+    }
+    let arr = map.get(evId);
+    if (!arr) { arr = []; map.set(evId, arr); }
+    if (!arr.includes(factNode)) arr.push(factNode);
+  };
+  for (const e of graph.edges || []) {
+    if (e.kind !== "evidence") continue;
+    const srcId = typeof e.source === "string" ? e.source : e.srcNode?.id || e.source?.id;
+    const dstId = typeof e.target === "string" ? e.target : e.dstNode?.id || e.target?.id;
+    const src = e.srcNode || graph.nodeById.get(srcId);
+    const dst = e.dstNode || graph.nodeById.get(dstId);
+    if (src?.kind === "fact" && dst?.kind === "event") {
+      push(dst.raw_id || String(dst.id || "").replace(/^event:/, ""), src);
+    } else if (dst?.kind === "fact" && src?.kind === "event") {
+      push(src.raw_id || String(src.id || "").replace(/^event:/, ""), dst);
+    }
+  }
+  for (const node of graph.nodeById.values()) {
+    if (node?.kind !== "fact" || !Array.isArray(node.evidence_event_ids)) continue;
+    for (const eid of node.evidence_event_ids) push(String(eid || ""), node);
+  }
+  return map;
+}
+
+export function synthesizeConversationTitle(path, graph, cutoff = null, _eventToFacts = null) {
+  const turns = Array.isArray(path?.turns)
+    ? (cutoff === null ? path.turns : path.turns.filter(t => Number(t.created_at ?? 0) <= cutoff))
+    : [];
+  const firstNode = turns.length ? graph?.nodeById?.get(eventNode(turns[0].id)) : null;
+  const rawFirst = String(firstNode?.label || extractTurnUserText(firstNode) || "").trim();
+
+  if (cutoff === null && typeof path?.title === "string") {
+    const provided = path.title.trim();
+    if (provided && provided !== rawFirst) return provided;
+  }
+  if (!turns.length) {
+    return (typeof path?.title === "string" && path.title.trim()) || path?.source_badge || "原话会话";
+  }
+
+  // Strategy A: Condense highest-signal visible fact cited from this conversation.
+  const evToFacts = _eventToFacts || buildEventToFactsMap(graph, cutoff);
+  const seenFids = new Set();
+  const citedFacts = [];
+  for (const m of turns) {
+    for (const t of [m, ...(m.earlier_replies || [])]) {
+      for (const factNode of evToFacts.get(String(t.id || "")) || []) {
+        if (factNode?.id && !seenFids.has(factNode.id)) {
+          seenFids.add(factNode.id);
+          citedFacts.push(factNode);
+        }
+      }
+    }
+  }
+  const nonRecap = citedFacts.filter(f => String(f.category || "") !== "turn_recap");
+  const factPool = nonRecap.length ? nonRecap : citedFacts;
+  if (factPool.length) {
+    const catRank = { milestone: 4, decision: 3, preference: 2, fact: 2, event: 1 };
+    const isActiveFact = f => {
+      if (cutoff !== null) {
+        const until = f.valid_until != null ? Number(f.valid_until) : null;
+        return until === null || until > cutoff;
+      }
+      return f.is_active !== false && !f.superseded_by;
+    };
+    factPool.sort((a, b) =>
+      (Number(isActiveFact(b)) - Number(isActiveFact(a))) ||
+      ((catRank[a.category] || 1) < (catRank[b.category] || 1) ? 1 : (catRank[a.category] || 1) > (catRank[b.category] || 1) ? -1 : 0) ||
+      (Number(b.heat || 1) - Number(a.heat || 1)) ||
+      (Number(a.created_at || 0) - Number(b.created_at || 0))
+    );
+    const primary = condenseSessionTitle(factPool[0].label || "", 22);
+    if (primary) {
+      if (primary.length <= 11) {
+        const entCounts = new Map();
+        for (const f of factPool) {
+          for (const rawEnt of f.entities || []) {
+            const ent = String(rawEnt || "").trim().replace(/^@+/, "");
+            const low = ent.toLowerCase();
+            if (ent && !CONVO_CORE_ENTITIES.has(low) && ent.length <= 16) {
+              entCounts.set(ent, (entCounts.get(ent) || 0) + 1);
+            }
+          }
+        }
+        const topEnt = [...entCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+        if (topEnt && !primary.toLowerCase().includes(topEnt.toLowerCase())) {
+          const combined = `${topEnt}：${primary}`;
+          if (combined.length <= 22) return combined;
+        }
+      }
+      return primary;
+    }
+  }
+
+  // Strategy B: Multi-turn substantive prompt condensation (skips /swarm & bare confirmations).
+  let bestPhrase = "";
+  let bestScore = -1;
+  const domainTags = new Map();
+  for (let i = 0; i < turns.length; i++) {
+    const evNode = graph?.nodeById?.get(eventNode(turns[i].id));
+    if (!evNode) continue;
+    for (const tg of evNode.tags || []) {
+      const cleanTg = String(tg || "").trim().replace(/^#+/, "");
+      const low = cleanTg.toLowerCase();
+      if (cleanTg && !CONVO_GENERIC_TAGS.has(low) && cleanTg.length <= 18) {
+        domainTags.set(cleanTg, (domainTags.get(cleanTg) || 0) + 1);
+      }
+    }
+    const { phrase, score } = cleanTurnHeadline(extractTurnUserText(evNode));
+    const ranked = score - i * 0.05;
+    if (phrase && ranked > bestScore) {
+      bestScore = ranked;
+      bestPhrase = phrase;
+    }
+  }
+  if (bestPhrase && bestScore >= 4) {
+    if (bestPhrase.length <= 10 && domainTags.size) {
+      const topTag = [...domainTags.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+      if (topTag && !bestPhrase.toLowerCase().includes(topTag.toLowerCase())) {
+        const combined = `${topTag}：${bestPhrase}`;
+        if (combined.length <= 22) return combined;
+      }
+    }
+    return bestPhrase;
+  }
+  if (bestPhrase) return bestPhrase;
+  return condenseSessionTitle(rawFirst, 22) || rawFirst || (path.source_badge + " · " + stamp(turns[0].created_at));
+}
+
 export function conversationIndex(paths, cutoff = null) {
   const all = new Map(), byTurn = new Map();
   let turnCount = 0;
@@ -41,9 +279,10 @@ export function conversationIndex(paths, cutoff = null) {
 
 export function createConversationController({ graph, select, api, detailReq, body, title, badges }) {
   let index = conversationIndex([]);
+  let currentCutoff = null;
   let anchor = null, expanded = null, whole = false;
   const snippet = t => graph.nodeById.get(eventNode(t.id))?.text?.trim() || "";
-  const heading = path => snippet(path.turns[0]) || path.source_badge + " · " + stamp(path.turns[0].created_at);
+  const heading = path => path.synthesizedTitle || synthesizeConversationTitle(path, graph, currentCutoff) || snippet(path.turns[0]) || path.source_badge + " · " + stamp(path.turns[0].created_at);
 
   function reset() {
     if (expanded && graph.episodeFocus?.raw) detailReq.cancel();
@@ -53,7 +292,25 @@ export function createConversationController({ graph, select, api, detailReq, bo
   }
 
   function update(paths, cutoff) {
+    currentCutoff = cutoff ?? null;
     index = conversationIndex(paths, cutoff);
+    const evToFacts = buildEventToFactsMap(graph, currentCutoff);
+    let labelsChanged = false;
+    for (const item of index.sorted) {
+      const nextTitle = synthesizeConversationTitle(item, graph, currentCutoff, evToFacts);
+      item.synthesizedTitle = nextTitle;
+      const hubNode = graph?.nodeById?.get(hub(item.id));
+      if (hubNode) {
+        if (hubNode._rawRootLabel === undefined) hubNode._rawRootLabel = hubNode.label;
+        if (nextTitle && hubNode.label !== nextTitle) {
+          hubNode.label = nextTitle;
+          labelsChanged = true;
+        }
+        const nextSub = `${item.source_badge} · ${item.turns.length} 轮会话`;
+        if (hubNode.subtitle !== nextSub) hubNode.subtitle = nextSub;
+      }
+    }
+    if (labelsChanged) graph?._requestRender?.();
     if (expanded && index.byTurn.has(expanded)) {
       const { path, i } = index.byTurn.get(expanded);
       anchor = path.turns[i].id;
@@ -78,11 +335,12 @@ export function createConversationController({ graph, select, api, detailReq, bo
     const rows = document.createDocumentFragment();
     let n = 0;
     for (const path of index.sorted) {
-      const found = needle ? path.turns.findIndex(t =>
+      const label = heading(path);
+      let found = needle ? path.turns.findIndex(t =>
         [graph.nodeById.get(eventNode(t.id))?.preview, stamp(t.created_at), path.source_badge]
           .some(v => v?.toLocaleLowerCase().includes(needle))) : 0;
+      if (found < 0 && needle && label.toLocaleLowerCase().includes(needle)) found = 0;
       if (found < 0) continue;
-      const label = heading(path);
       const match = path.turns[found];
       const preview = snippet(match);
       const detail = preview.toLocaleLowerCase().includes(needle)
