@@ -2,6 +2,22 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-19 17:17 DX4600 上线 Zone K 独立多模态知识舱、Observatory 星图合流与纯净双生黑洞体验（`zonek-observatory-20261219`）
+
+**发布范围**　在 `emb2-cutover-20261219`（`26d59ecb98ee`）基线上快进合入 `codex/memory-observatory`（`ddb7d87`）与 `feat/zone-k-knowledge-vault`（`570590a..dc20d70`）至 `main`（并已清理临时 worktree `/Users/boiser/Projects/hakimi-memory-zone-k-wt`、合并后本地分支及 `:18151`/`:18152`/`:18155` 本地预览进程），同步 `src/`、`clients/`、`scripts/`、`tests/`、`docs/`、`pyproject.toml`、`README.md` 与 `.env.example` 至 DX4600 `/volume2/docker/hakimi/memory/app/`，同步更新本机 `~/.gemini/config/plugins/memory-keeper/scripts/hakimi_thin/client.py`（保持 `~/.hakimi-memory/config.json` 与 `0600` 权限不变）。仅平滑重建 `hakimi-memory` 容器，未触碰 `.env`、`compose.yaml`、`compose.tailscale.yaml`、`/run/secrets`、在线 SQLite 数据库及所有关联容器。
+
+**核心变更**
+- **Zone K 独立多模态知识舱与常驻星环（`storage/knowledge_store.py`、`pipeline/{knowledge_distiller,knowledge_ingestor}.py`、`api/routes_knowledge.py`、`api/mcp_server.py`、`inspector_ui/{knowledge_ring,views_knowledge}.js`、`styles_knowledge.css`、`docs/API_CONTRACT.md`）**：新增物理隔离加密库 `data/knowledge.sqlite3`（绝不注入 `SessionStart` 预召回、对 `world`/`session`/`workspace` Token 严格 `403`，纳入加密备份/恢复校验），支持 Markdown/PDF/LaTeX/代码/图片多模态入库、严格自动知识蒸馏与 CJK FTS5 + 768d 语义混合 RRF 检索；MCP 新增 `memory_search_knowledge` 与 `memory_save_knowledge`（总计 **13 项**工具）；Inspector 新增「知识舱」视图与常驻外环光学星芒知识星环（`zone=4` 投影，零影响内环 `topic_map` 聚类）。
+- **Observatory 可切换标注与活跃度视图（`nebula_labels.js`、`activity_window.js`、`explorer_controls.js`、`sky_motion.js`、`studio.css`）**：合入可切换外引/内嵌星云标注、14 日活跃度窗口与响应式探索视图，同时将内嵌星云标题改为纯非交互星图标注（移除悬停按钮框与误触命中区）。
+- **纯净双生黑洞星海体验（`constellation.js`、`galaxy_layout.js`、`graph_hud.js`）**：
+  - 展示层双黑洞潮汐桥接（`synthesizeBinaryCoreTidalEdges`，零改 SQLite、零污染 1-Hop 检索）：为偏好/决策/人设羁绊/助手协同事实及 15 则常青小本本补充主次分层潮汐引力弧线，并在右侧属性栏与关联列表按优先级透明展示；
+  - 帧限幅单调入流时钟（`_inflowClockMs`，单帧上限 `34ms`）+ 跨 Stage-1→Stage-2 保留在飞节点 + Stage-3 后台体检延后至 `950ms`，根治后加载星尘半空截停；
+  - 星系视图改为默认隐藏节点间白线（与双黑洞/外环知识星一致，仅悬停/选中/检索/X-Ray 时显现，话题图谱模式保持不变），并将第二颗黑洞核心统一命名为 **`Hakimi`** / **`@Hakimi`**（保留底层 `meta.entity_name="哈基米"` 与 `geminy` 别名解析）。
+
+**验证**　本地 `ruff check` 与 `ruff format --check`（171 files）、`git diff --check`、`node --check` 及定向微测全绿（合流前全量 Python 643 项 + 前端 62 项单测均已通过）。DX4600 上线镜像 `hakimi-memory:zonek-observatory-20261219`（`sha256:7a3adc485e3f0a2fbe3518309f91908bbcc59de80247ae75659b36b4a5da59e5`），断网只读 UID `10001` 容器冒烟通过（`mcp_tools=13`，Zone K 写入/混合检索与星图 `knowledge_card` 投影正常），容器状态 `healthy`。`src/hakimi_memory/` 全部 **82 个**运行文件在本地、NAS `/app/src`、容器 `/app/src` 与 `site-packages/hakimi_memory` 四端 SHA-256 100% 一致（聚合指纹 `880b2d204936`）。`127.0.0.1:12150/v1/healthz`、`127.0.0.1:12151/api/healthz`、`100.64.0.1:12150/v1/healthz`、`100.64.0.1:12151/api/healthz` 及新版静态资源（`constellation.js`、`views_knowledge.js`、`styles_knowledge.css`，含严格 CSP）均 `200 OK`，未认证 `/api/graph/constellation?tier=core` 严格返回 `401`；`docker exec hermes-agent hermes mcp test hakimi-memory` 发现全部 **13 工具**；Mac 经 Tier-2 Mesh 实测 `session_start_context` 返回 `608.5 ms`（`tier=mesh (2)`、`offline=false`、`recall_mode=hybrid_semantic`、`cursor=6197`）。
+
+**回退**　DX4600 回退目录 `/volume2/docker/hakimi/memory/rollbacks/zonek-observatory-20261219/`（`0700`，含 `old.id` `26d59ecb98ee`、`new.id` `7a3adc485e3f`、`src-at-cutover/`、`clients-at-cutover/`、`scripts-at-cutover/`、`pyproject.toml.before`、`README.md.before`、`API_CONTRACT.md.before`、`HANDOFF.md.before`、`source-before.sha256`、`release.sha256` 及仅回退代码和镜像、绝不覆盖在线数据库的 `rollback.sh`，旧镜像标为 `hakimi-memory:before-zonek-observatory-20261219`）。
+
 ## 2026-12-19 11:18 DX4600 全栈锁定切换 `gemini-embedding-2`（`global` / `768d` / 内联前缀 / 全库无损重嵌，`emb2-cutover-20261219`）
 
 **发布范围**　在 `galaxy-20261219`（`548e3daa135a`）基线上跨仓同步升级 `hakimi-memory`（`2ae4a1d`）与 `hakimi-surf`（`f4e65e6`），仅更新 `hakimi-memory`（同步 `src/`、`clients/`、`scripts/`、`pyproject.toml`、`README.md`、`docs/`、`.env.example` 与 `.env` 三项嵌入配置）与 `hakimi-surf-hakimi-bot-1`（KR 构建并经 `smoke_container.py` 验机后导入 DX4600），实现零漂移锁步切换；未触碰 `hermes-agent`、`dx4600-tailscale`、隧道容器、Mac `memory-keeper` 插件及 `/run/secrets`。
