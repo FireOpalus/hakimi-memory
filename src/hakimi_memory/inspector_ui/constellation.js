@@ -12,6 +12,7 @@
 
 import {
   applyGalaxyForces,
+  resolveBinaryCore,
   seedSemanticGalaxy,
   stepBinaryCoreOrbit,
   synthesizeBinaryCoreTidalEdges,
@@ -159,7 +160,7 @@ const HALO_DRAW_RATIO = HALO_HALF / HALO_BODY_R; // 4.0
 
 const NEBULA_SPRITE_MAX_SIDE = 360;
 const NEBULA_HOVER_BOOST = 1.34;
-const CHECKUP_CHECK_IDS = new Set([
+export const CHECKUP_CHECK_IDS = new Set([
   "duplicate_facts",
   "fragmented_facts",
   "orphan_evidence",
@@ -168,16 +169,159 @@ const CHECKUP_CHECK_IDS = new Set([
   "embedding_coverage",
 ]);
 
+const EMBEDDING_LAYER_PREFIX = {
+  facts: "fact",
+  episodes: "episode",
+  events: "event",
+  notebook: "notebook",
+  notes: "note",
+  knowledge: "knowledge",
+};
+
+/**
+ * Single source of truth for parsing a `/api/checkup` report into node-level
+ * issue badges and X-Ray duplicate edge specifications with consistent edge IDs.
+ */
+export function extractCheckupOverlay(checkupReport) {
+  const issuesByNode = new Map();
+  const duplicatePairs = [];
+  const duplicateEdgeSpecs = [];
+  if (!checkupReport || !Array.isArray(checkupReport.checks)) {
+    return { issuesByNode, duplicatePairs, duplicateEdgeSpecs };
+  }
+
+  const pushIssue = (nodeId, issue) => {
+    let bucket = issuesByNode.get(nodeId);
+    if (!bucket) {
+      bucket = [];
+      issuesByNode.set(nodeId, bucket);
+    }
+    if (bucket.length < 8) bucket.push(issue);
+  };
+
+  for (const chk of checkupReport.checks) {
+    const cid = String(chk?.id || "");
+    const sev = String(chk?.severity || "warn");
+    const items = Array.isArray(chk?.items) ? chk.items : [];
+    if (cid === "duplicate_facts") {
+      for (const it of items) {
+        const dupId = String(it?.duplicate_fact_id || "");
+        const canonId = String(it?.canonical_fact_id || "");
+        const sim = Number(it?.similarity || 0);
+        const mtype = String(it?.match_type || "semantic");
+        if (dupId && canonId) {
+          duplicatePairs.push({ ...it });
+          pushIssue(`fact:${dupId}`, {
+            check: cid,
+            severity: "warn",
+            label: `重复事实 (${Math.round(sim * 100)}%)`,
+            detail: `与主事实 ${canonId} 高度重复 (${mtype})`,
+            partner_id: `fact:${canonId}`,
+            duplicate_fact_id: dupId,
+            canonical_fact_id: canonId,
+            similarity: sim,
+            match_type: mtype,
+          });
+        }
+      }
+    } else if (cid === "fragmented_facts") {
+      for (const it of items) {
+        const fid = String(it?.fact_id || "");
+        if (fid) {
+          const reasons = Array.isArray(it?.reasons) ? it.reasons : [];
+          pushIssue(`fact:${fid}`, {
+            check: cid,
+            severity: sev,
+            label: "碎片/低信息量",
+            detail: reasons.join(", "),
+          });
+        }
+      }
+    } else if (cid === "orphan_evidence") {
+      for (const it of items) {
+        const fid = String(it?.fact_id || "");
+        const epId = String(it?.episode_id || "");
+        if (fid) {
+          pushIssue(`fact:${fid}`, {
+            check: cid,
+            severity: sev,
+            label: "断链/缺失证据",
+            detail: String(it?.detail || ""),
+          });
+        } else if (epId) {
+          pushIssue(`episode:${epId}`, {
+            check: cid,
+            severity: sev,
+            label: "情景证据断链",
+            detail: String(it?.detail || ""),
+          });
+        }
+      }
+    } else if (cid === "graph_hygiene" || cid === "bitemporal_hygiene") {
+      for (const it of items) {
+        const fid = String(it?.fact_id || it?.src_id || "");
+        if (fid) {
+          pushIssue(`fact:${fid}`, {
+            check: cid,
+            severity: sev,
+            label: cid === "graph_hygiene" ? "图谱异常" : "双时态异常",
+            detail: String(it?.detail || ""),
+          });
+        }
+      }
+    } else if (cid === "embedding_coverage") {
+      for (const it of items) {
+        const layer = String(it?.layer || "");
+        const iid = String(it?.item_id || "");
+        const prefix = EMBEDDING_LAYER_PREFIX[layer];
+        const nodeKey = String(it?.node_id || "").trim() || (prefix && iid ? `${prefix}:${iid}` : "");
+        if (nodeKey) {
+          pushIssue(nodeKey, {
+            check: cid,
+            severity: "warn",
+            label: "待补齐语义向量",
+            detail: String(it?.detail || ""),
+          });
+        }
+      }
+    }
+  }
+
+  const seenDup = new Set();
+  for (const dp of duplicatePairs) {
+    const dupId = String(dp.duplicate_fact_id || "");
+    const canonId = String(dp.canonical_fact_id || "");
+    if (!dupId || !canonId || dupId === canonId) continue;
+    const src = `fact:${dupId}`;
+    const dst = `fact:${canonId}`;
+    const edgeKey = `${src}|${dst}`;
+    if (seenDup.has(edgeKey)) continue;
+    seenDup.add(edgeKey);
+    const sim = Number(dp.similarity || 0);
+    duplicateEdgeSpecs.push({
+      id: `e:dup:${dupId}:${canonId}`,
+      source: src,
+      target: dst,
+      kind: "duplicate",
+      relation: `重复 ${Math.round(sim * 100)}%`,
+      weight: Math.round(sim * 1000) / 1000,
+      directed: true,
+      xray_only: true,
+      meta: dp,
+    });
+  }
+
+  return { issuesByNode, duplicatePairs, duplicateEdgeSpecs };
+}
+
 const PARALLAX_LAYERS = [
   { factor: 0.014, share: 0.56, rMin: 0.45, rMax: 0.85, darkAlphaMin: 0.20, darkAlphaMax: 0.48, lightAlphaMin: 0.16, lightAlphaMax: 0.34 },
   { factor: 0.034, share: 0.31, rMin: 0.65, rMax: 1.25, darkAlphaMin: 0.36, darkAlphaMax: 0.72, lightAlphaMin: 0.24, lightAlphaMax: 0.48 },
   { factor: 0.065, share: 0.13, rMin: 1.00, rMax: 1.80, darkAlphaMin: 0.56, darkAlphaMax: 0.92, lightAlphaMin: 0.36, lightAlphaMax: 0.68 },
 ];
 
-const BLOOM_STAGGER_MS = 280;
-const BLOOM_NODE_MS = 420;
-const BLOOM_TOTAL_MS = BLOOM_STAGGER_MS + BLOOM_NODE_MS;
 const AMBIENT_DELAY_MS = 42; // ~24fps ambient pacing
+const MAX_SECONDARY_CORE_RAYS = 64;
 
 let _cachedPaperTile = null;
 
@@ -1687,8 +1831,12 @@ export class AmbientStarfield {
 
   _scheduleNextFrame() {
     if (!this.running || this._docHidden || this.reducedMotion) return;
-    if (this.rafId !== null) return;
-    this.rafId = window.requestAnimationFrame(this._boundTick);
+    if (this.rafId !== null || this._ambientTimer !== null) return;
+    this._ambientTimer = window.setTimeout(() => {
+      this._ambientTimer = null;
+      if (!this.running || this._docHidden || this.rafId !== null) return;
+      this.rafId = window.requestAnimationFrame(this._boundTick);
+    }, AMBIENT_DELAY_MS);
   }
 
   resize() {
@@ -1937,6 +2085,10 @@ export class ConstellationGraph {
     this.nodeById = new Map();
     this.edges = [];
     this.adjacency = new Map();
+    this.coreAffinityAdjacency = new Map();
+    this.coreIds = new Set();
+    this.dataTier = null;
+    this.dataTruncated = null;
     this.timeRange = { min_ts: 0, max_ts: 0, now_ts: 0 };
 
     // View state
@@ -1996,16 +2148,16 @@ export class ConstellationGraph {
     this._themeObserver = null;
 
     // Entrance outside-inward inflow & per-frame activity flags
-    this.bloomActive = false;
-    this.bloomStartMs = 0;
     this.inflowActive = false;
     this._inflowClockMs = 0;
-    this._bloomNodeMs = BLOOM_NODE_MS;
-    this._bloomTotalMs = BLOOM_TOTAL_MS;
     this._expectedNodeCount = 0;
     this._lerpsActive = false;
     this._hasActiveXrayVisuals = false;
     this._hasActiveFlowOrbs = false;
+    this._frameVisibleSessions = null;
+    this._frameHasVisibleSession = undefined;
+    this._frameVisibleKnowledgeCount = undefined;
+    this._frameHasVisibleKnowledge = undefined;
 
     // Offscreen render caches
     this._cachedTheme = null;
@@ -2121,7 +2273,6 @@ export class ConstellationGraph {
       (!this.physicsPaused && this.alpha > 0.0025) ||
         this.camAnim ||
         this.pointer.down ||
-        this.bloomActive ||
         this.inflowActive ||
         this.flight ||
         this._lerpsActive ||
@@ -2155,10 +2306,14 @@ export class ConstellationGraph {
       return;
     }
 
-    // Dark observatory runs VSync-locked RAF (zero setTimeout beat-frequency judder);
+    // Dark observatory throttles idle ambient scintillation to ~24fps;
     // Light printed star atlas stays completely quiescent at 0 FPS when idle.
     if (!this.physicsPaused && getDocumentTheme() === "dark") {
-      this.rafId = window.requestAnimationFrame(this._boundTick);
+      this._ambientTimer = window.setTimeout(() => {
+        this._ambientTimer = null;
+        if (!this._isLoopActive() || this.rafId !== null) return;
+        this.rafId = window.requestAnimationFrame(this._boundTick);
+      }, AMBIENT_DELAY_MS);
     }
   }
 
@@ -2179,7 +2334,6 @@ export class ConstellationGraph {
         this.cam = { ...this.camAnim.to };
         this.camAnim = null;
       }
-      this.bloomActive = false;
       this.inflowActive = false;
       for (const n of this.nodes) {
         n._inflow = null;
@@ -2420,16 +2574,16 @@ export class ConstellationGraph {
       if (elapsed <= 0) {
         n.x = inf.fromX;
         n.y = inf.fromY;
-        n.bloomAlpha = 0;
-        n._bloomScale = 0.58;
+        n.bloomAlpha = inf.keepVisible ? 1 : 0;
+        n._bloomScale = inf.keepVisible ? 1 : 0.58;
         n._inflowU = 0;
       } else {
         const u = elapsed / inf.durationMs;
         const ease = 1 - (1 - u) ** 2.35;
         n.x = inf.fromX + (origX - inf.fromX) * ease;
         n.y = inf.fromY + (origY - inf.fromY) * ease;
-        n.bloomAlpha = smoothstep(0, 0.38, u);
-        n._bloomScale = 0.62 + 0.38 * ease;
+        n.bloomAlpha = inf.keepVisible ? 1 : smoothstep(0, 0.38, u);
+        n._bloomScale = inf.keepVisible ? 1 : 0.62 + 0.38 * ease;
         n._inflowU = u;
       }
     }
@@ -2509,7 +2663,6 @@ export class ConstellationGraph {
     this.nebulaHitTargets = [];
     this._seedLayout(previous);
     this.alpha = previous.size ? 0.03 : 0.35;
-    this.bloomActive = false;
     this.inflowActive = false;
     for (const n of this.nodes) {
       n._inflow = null;
@@ -2526,7 +2679,10 @@ export class ConstellationGraph {
 
     this.dataTier = payload.tier;
     this.timeRange = payload.time_range || { min_ts: 0, max_ts: 0, now_ts: Date.now() / 1000 };
-    if (payload.truncated) this.truncatedEvents = Boolean(payload.truncated.events);
+    if (payload.truncated) {
+      this.dataTruncated = { ...payload.truncated };
+      this.truncatedEvents = Boolean(payload.truncated.events);
+    }
     const rawNodes = Array.isArray(payload.nodes) ? payload.nodes : [];
     const rawEdges = Array.isArray(payload.edges) ? payload.edges : [];
     const knowledgeCount = rawNodes.reduce((acc, rn) => acc + (isKnowledgeNode(rn) ? 1 : 0), 0);
@@ -2574,10 +2730,8 @@ export class ConstellationGraph {
         twinklePhase: seed * Math.PI * 2,
         twinkleSpeed: 1.1 + twSeed * 1.0,
         activity: activityLift(rn, this.asOfTs ?? this.timeRange.now_ts),
-        bloomDelay: 0,
         bloomAlpha: 1,
         _bloomScale: 1,
-        _secondaryBloom: false,
         _inflow: null,
         _inflowU: null,
       };
@@ -2585,8 +2739,12 @@ export class ConstellationGraph {
       this.nodeById.set(node.id, node);
     }
 
+    this.coreIds = rawNodes.length ? resolveBinaryCore(this.nodes).coreIds : new Set();
+
     this.edges = [];
     this.adjacency.clear();
+    if (!this.coreAffinityAdjacency) this.coreAffinityAdjacency = new Map();
+    else this.coreAffinityAdjacency.clear();
     this.duplicateNodes = new Set();
     const synthCoreEdges = synthesizeBinaryCoreTidalEdges(this.nodes, rawEdges);
     const allRawEdges = synthCoreEdges.length ? [...rawEdges, ...synthCoreEdges] : rawEdges;
@@ -2608,11 +2766,14 @@ export class ConstellationGraph {
         this.duplicateNodes.add(edge.target);
       }
       // Session links are a projection, not additional springs or retrieval neighbors.
+      // Synthetic `core_affinity` edges stay OUT of `this.adjacency` so TopicAtlas and
+      // onlyIssues mode never inherit synthetic tidal links.
       if (!edge.xray_only && edge.kind !== "episode_thread") {
-        if (!this.adjacency.has(src.id)) this.adjacency.set(src.id, new Set());
-        if (!this.adjacency.has(dst.id)) this.adjacency.set(dst.id, new Set());
-        this.adjacency.get(src.id).add(dst.id);
-        this.adjacency.get(dst.id).add(src.id);
+        const targetAdj = edge.kind === "core_affinity" ? this.coreAffinityAdjacency : this.adjacency;
+        if (!targetAdj.has(src.id)) targetAdj.set(src.id, new Set());
+        if (!targetAdj.has(dst.id)) targetAdj.set(dst.id, new Set());
+        targetAdj.get(src.id).add(dst.id);
+        targetAdj.get(dst.id).add(src.id);
       }
     }
 
@@ -2641,9 +2802,11 @@ export class ConstellationGraph {
       !isProgressiveMoons && (!preservePositions || prevPos.size === 0) && rawNodes.length > 0 && !this.reducedMotion;
 
     if (isProgressiveMoons) {
-      // Lock already-settled Stage-1 stars at their exact positions while settling only newly arrived moons
+      // Lock already-settled Stage-1 stars at their exact positions while settling only newly arrived moons.
+      // Exclude unpinned Zone K knowledge nodes so they keep their newly aligned Stage-2 ring coordinates.
       const tempPinned = [];
       for (const n of this.nodes) {
+        if (isKnowledgeNode(n) && !n.pinnedPos) continue;
         const old = prevPos.get(n.id);
         if (old && Number.isFinite(old.x) && Number.isFinite(old.y)) {
           n.x = old.x;
@@ -2682,8 +2845,6 @@ export class ConstellationGraph {
     }
 
     // Outside-inward gravitational star inflow (never spawn inside & push outward!)
-    this.bloomActive = false;
-    this.bloomStartMs = null;
     this.inflowActive = false;
 
     let maxDist = 1;
@@ -2706,6 +2867,24 @@ export class ConstellationGraph {
             n._inflow = { ...prev._inflow };
             n.bloomAlpha = prev.bloomAlpha ?? 0;
             n._bloomScale = prev._bloomScale ?? 0.62;
+            this.inflowActive = true;
+          } else if (
+            isKnowledgeNode(n) &&
+            !n.pinnedPos &&
+            Number.isFinite(prev?.x) &&
+            Number.isFinite(prev?.y) &&
+            Math.hypot(n.x - prev.x, n.y - prev.y) > 2
+          ) {
+            n._inflow = {
+              startMs: null,
+              delayMs: 0,
+              durationMs: 420,
+              fromX: prev.x,
+              fromY: prev.y,
+              keepVisible: true,
+            };
+            n.bloomAlpha = 1;
+            n._bloomScale = 1;
             this.inflowActive = true;
           } else {
             n._inflow = null;
@@ -2745,8 +2924,46 @@ export class ConstellationGraph {
       }
     }
 
-    if (isProgressiveMoons) {
-      if (this.autoFit && !this.pointer.down && !this.selectedId) {
+    // Re-bind active pointer / hover references to the new node and edge instances by ID
+    if (this.pointer || this.hoveredEdge || this.hoveredId) {
+      const edgeById = new Map();
+      for (const e of this.edges) {
+        if (e?.id) edgeById.set(e.id, e);
+      }
+      if (this.pointer) {
+        if (this.pointer.dragNode) {
+          const rebound = this.nodeById.get(this.pointer.dragNode.id) || null;
+          if (rebound) {
+            if (this.pointer.mode === "drag" && this.pointer.down) {
+              rebound.fx = this.pointer.dragNode.fx ?? rebound.x;
+              rebound.fy = this.pointer.dragNode.fy ?? rebound.y;
+            }
+            this.pointer.dragNode = rebound;
+          } else {
+            this.pointer.dragNode = null;
+            if (this.pointer.mode === "drag" || this.pointer.mode === "label") {
+              this.pointer.mode = null;
+            }
+          }
+        }
+        if (this.pointer.clickedEdge) {
+          this.pointer.clickedEdge = this.pointer.clickedEdge.id
+            ? edgeById.get(this.pointer.clickedEdge.id) || null
+            : null;
+        }
+      }
+      if (this.hoveredEdge) {
+        this.hoveredEdge = this.hoveredEdge.id ? edgeById.get(this.hoveredEdge.id) || null : null;
+      }
+      if (this.hoveredId && !this.nodeById.has(this.hoveredId)) {
+        this.hoveredId = null;
+      }
+    }
+
+    if (this.atlas.key !== oldLayout) {
+      this.fitToView(false);
+    } else if (isProgressiveMoons) {
+      if (this.autoFit && !this.pointer?.down && !this.selectedId) {
         this.fitToView(false);
       }
     } else if (!preservePositions || prevPos.size === 0 || this.autoFit) {
@@ -2785,8 +3002,8 @@ export class ConstellationGraph {
 
   /* ---------- Visibility & Bi-Temporal State ---------- */
 
-  getNodeTemporalState(node) {
-    if (this.asOfTs === null) {
+  getNodeTemporalState(node, ts = this.asOfTs) {
+    if (ts === null || ts === undefined) {
       const isSup = node.kind === "fact" && Boolean(node.superseded_by);
       return {
         visible: true,
@@ -2795,7 +3012,7 @@ export class ConstellationGraph {
         supersededGhost: isSup,
       };
     }
-    const t = this.asOfTs;
+    const t = ts;
     const birth = Number(node.valid_from || node.created_at || 0);
     // Evidence and the dialogue directory must share the same exact cutoff.
     if (birth > (node.kind === "event" || node.kind === "episode" || node.kind === "conversation" ? t : t + 1)) {
@@ -2830,7 +3047,7 @@ export class ConstellationGraph {
     if (!this.visibleKinds.has(node.kind)) return false;
     if (this.onlyIssues) {
       if (node.issues && node.issues.length > 0) return true;
-      const coreIds = this.galaxyState?.core?.coreIds;
+      const coreIds = this.galaxyState?.core?.coreIds || this.coreIds;
       if (coreIds?.has(node.id)) return false;
       // Keep direct partner/canonical facts of duplicate issues visible too
       const adj = this.adjacency.get(node.id);
@@ -2848,9 +3065,11 @@ export class ConstellationGraph {
 
   isEdgeVisible(edge) {
     if (edge.xray_only && !this.xrayMode && !this.onlyIssues) return false;
-    if (edge.kind === "core_affinity" && this.atlas?.enabled) return false;
+    if (edge.kind === "core_affinity" && (this.atlas?.enabled || this.onlyIssues)) return false;
     if (isKnowledgeEdge(edge) && (!this.showKnowledgeRing || this.atlas?.enabled)) return false;
-    if (!this.isNodeVisible(edge.srcNode) || !this.isNodeVisible(edge.dstNode)) return false;
+    const src = edge.srcNode || this.nodeById?.get(edge.source);
+    const dst = edge.dstNode || this.nodeById?.get(edge.target);
+    if (!src || !dst || !this.isNodeVisible(src) || !this.isNodeVisible(dst)) return false;
     if (edge.meta?.conversation_key && !this.visibleKinds.has("conversation")) return false;
     if (edge.kind === "episode_thread" && !this.visibleThreadIds(edge).length) return false;
     return true;
@@ -2926,15 +3145,18 @@ export class ConstellationGraph {
       const newlyBorn = [];
       let maxDist = 1;
       for (const n of this.nodes) {
-        const birth = Number(n.valid_from || n.created_at || 0);
         n.activity = activityLift(n, this.asOfTs ?? this.timeRange.now_ts);
         if (!this.getNodeTemporalState(n).visible) {
-          n.appeared = null;
           n._inflow = null;
           n._inflowU = null;
           n.bloomAlpha = 1;
           n._bloomScale = 1;
-        } else if (before !== null && birth > before && !this.reducedMotion && !this.physicsPaused) {
+        } else if (
+          before !== null &&
+          !this.getNodeTemporalState(n, before).visible &&
+          !this.reducedMotion &&
+          !this.physicsPaused
+        ) {
           newlyBorn.push(n);
           const d = Math.hypot(n.x, n.y);
           if (d > maxDist) maxDist = d;
@@ -2992,7 +3214,9 @@ export class ConstellationGraph {
     this.setData(
       {
         nodes: this.nodes,
-        edges: this.edges,
+        edges: this.edges.filter((e) => e.kind !== "core_affinity"),
+        tier: this.dataTier,
+        truncated: this.dataTruncated,
         time_range: this.timeRange,
         topic_map: this.atlas.data,
         expected_node_count: this._expectedNodeCount,
@@ -3073,11 +3297,14 @@ export class ConstellationGraph {
           hitPairs.add(`${seedId}|${nid}`);
           hitPairs.add(`${nid}|${seedId}`);
         }
-        // Highlight entity bridge edges too
+        // Highlight entity bridge edges too (matching both display label and canonical entity_name)
         if (p.via_entity) {
-          const entNeedle = `@${String(p.via_entity).toLowerCase()}`;
+          const entNeedle = String(p.via_entity).replace(/^@/, "").trim().toLowerCase();
           for (const node of this.nodes) {
-            if (node.kind === "entity" && node.label.toLowerCase() === entNeedle) {
+            if (node.kind !== "entity") continue;
+            const labelNorm = String(node.label || "").replace(/^@/, "").trim().toLowerCase();
+            const entityNameNorm = String(node.meta?.entity_name || "").replace(/^@/, "").trim().toLowerCase();
+            if (entNeedle && (labelNorm === entNeedle || entityNameNorm === entNeedle)) {
               hitPairs.add(`${seedId}|${node.id}`);
               hitPairs.add(`${node.id}|${seedId}`);
               hitPairs.add(`${node.id}|${nid}`);
@@ -3125,111 +3352,19 @@ export class ConstellationGraph {
       return { issueNodes: 0, duplicateEdges: 0, duplicatePairs: [] };
     }
 
+    const { issuesByNode, duplicatePairs, duplicateEdgeSpecs } = extractCheckupOverlay(checkupReport);
+
     // Preserve non-checkup issues (e.g. session archive_backlog) and clear stale checkup issues
     for (const n of this.nodes) {
-      if (Array.isArray(n.issues) && n.issues.length > 0) {
-        n.issues = n.issues.filter((iss) => !CHECKUP_CHECK_IDS.has(iss?.check));
+      const kept = Array.isArray(n.issues) && n.issues.length > 0
+        ? n.issues.filter((iss) => !CHECKUP_CHECK_IDS.has(iss?.check))
+        : [];
+      const incoming = issuesByNode.get(n.id);
+      if (incoming?.length) {
+        const room = Math.max(0, 8 - kept.length);
+        n.issues = room > 0 ? kept.concat(incoming.slice(0, room)) : kept;
       } else {
-        n.issues = [];
-      }
-    }
-
-    const duplicatePairs = [];
-    const pushIssue = (nodeId, issue) => {
-      const node = this.nodeById.get(nodeId);
-      if (!node) return;
-      if (!Array.isArray(node.issues)) node.issues = [];
-      if (node.issues.length < 8) {
-        node.issues.push(issue);
-      }
-    };
-
-    const layerPrefix = { facts: "fact", episodes: "episode", events: "event" };
-
-    for (const chk of checkupReport.checks) {
-      const cid = String(chk?.id || "");
-      const sev = String(chk?.severity || "warn");
-      const items = Array.isArray(chk?.items) ? chk.items : [];
-      if (cid === "duplicate_facts") {
-        for (const it of items) {
-          const dupId = String(it?.duplicate_fact_id || "");
-          const canonId = String(it?.canonical_fact_id || "");
-          const sim = Number(it?.similarity || 0);
-          const mtype = String(it?.match_type || "semantic");
-          if (dupId && canonId) {
-            duplicatePairs.push({ ...it });
-            pushIssue(`fact:${dupId}`, {
-              check: cid,
-              severity: "warn",
-              label: `重复事实 (${Math.round(sim * 100)}%)`,
-              detail: `与主事实 ${canonId} 高度重复 (${mtype})`,
-              partner_id: `fact:${canonId}`,
-              duplicate_fact_id: dupId,
-              canonical_fact_id: canonId,
-              similarity: sim,
-              match_type: mtype,
-            });
-          }
-        }
-      } else if (cid === "fragmented_facts") {
-        for (const it of items) {
-          const fid = String(it?.fact_id || "");
-          if (fid) {
-            const reasons = Array.isArray(it?.reasons) ? it.reasons : [];
-            pushIssue(`fact:${fid}`, {
-              check: cid,
-              severity: sev,
-              label: "碎片/低信息量",
-              detail: reasons.join(", "),
-            });
-          }
-        }
-      } else if (cid === "orphan_evidence") {
-        for (const it of items) {
-          const fid = String(it?.fact_id || "");
-          const epId = String(it?.episode_id || "");
-          if (fid) {
-            pushIssue(`fact:${fid}`, {
-              check: cid,
-              severity: sev,
-              label: "断链/缺失证据",
-              detail: String(it?.detail || ""),
-            });
-          } else if (epId) {
-            pushIssue(`episode:${epId}`, {
-              check: cid,
-              severity: sev,
-              label: "情景证据断链",
-              detail: String(it?.detail || ""),
-            });
-          }
-        }
-      } else if (cid === "graph_hygiene" || cid === "bitemporal_hygiene") {
-        for (const it of items) {
-          const fid = String(it?.fact_id || it?.src_id || "");
-          if (fid) {
-            pushIssue(`fact:${fid}`, {
-              check: cid,
-              severity: sev,
-              label: cid === "graph_hygiene" ? "图谱异常" : "双时态异常",
-              detail: String(it?.detail || ""),
-            });
-          }
-        }
-      } else if (cid === "embedding_coverage") {
-        for (const it of items) {
-          const layer = String(it?.layer || "");
-          const iid = String(it?.item_id || "");
-          const prefix = layerPrefix[layer];
-          if (prefix && iid) {
-            pushIssue(`${prefix}:${iid}`, {
-              check: cid,
-              severity: "warn",
-              label: "待补齐语义向量",
-              detail: String(it?.detail || ""),
-            });
-          }
-        }
+        n.issues = kept;
       }
     }
 
@@ -3237,43 +3372,27 @@ export class ConstellationGraph {
     if (this.hoveredEdge?.kind === "duplicate") {
       this.hoveredEdge = null;
     }
+    if (this.pointer?.clickedEdge?.kind === "duplicate") {
+      this.pointer.clickedEdge = null;
+    }
     this.edges = this.edges.filter((e) => e.kind !== "duplicate");
     this.duplicateNodes = new Set();
 
-    const seenDup = new Set();
     let duplicateEdges = 0;
-    for (const dp of duplicatePairs) {
-      const dNid = `fact:${dp.duplicate_fact_id}`;
-      const cNid = `fact:${dp.canonical_fact_id}`;
-      if (dNid === cNid) continue;
-      const src = this.nodeById.get(dNid);
-      const dst = this.nodeById.get(cNid);
+    for (const spec of duplicateEdgeSpecs) {
+      const src = this.nodeById.get(spec.source);
+      const dst = this.nodeById.get(spec.target);
       if (!src || !dst) continue;
-      const sim = Number(dp.similarity || 0);
-      const pct = Math.round(sim * 100);
-      const relation = `重复 ${pct}%`;
-      const dedupKey = `${dNid}|${cNid}|${relation}`;
-      if (seenDup.has(dedupKey)) continue;
-      seenDup.add(dedupKey);
-      const edgeId = `e:dup:${dNid}:${cNid}`;
-      const edgeSeed = hashString(edgeId);
+      const edgeSeed = hashString(spec.id);
       this.edges.push({
-        id: edgeId,
-        source: dNid,
-        target: cNid,
-        kind: "duplicate",
-        relation,
-        weight: Math.round(sim * 1000) / 1000,
-        directed: true,
-        xray_only: true,
-        meta: dp,
+        ...spec,
         srcNode: src,
         dstNode: dst,
         idSeed: edgeSeed,
         curveSign: edgeSeed > 0.5 ? 1 : -1,
       });
-      this.duplicateNodes.add(dNid);
-      this.duplicateNodes.add(cNid);
+      this.duplicateNodes.add(spec.source);
+      this.duplicateNodes.add(spec.target);
       duplicateEdges += 1;
     }
 
@@ -3282,29 +3401,30 @@ export class ConstellationGraph {
       if (n.issues && n.issues.length > 0) issueNodes += 1;
     }
 
-    this._requestRender();
+    if (this.onlyIssues && this.autoFit && issueNodes > 0) {
+      this.fitToView(false);
+    } else {
+      this._requestRender();
+    }
     return { issueNodes, duplicateEdges, duplicatePairs };
   }
 
   getVisibleCounts() {
-    const ids = new Set();
+    let nodes = 0;
     let edges = 0;
     let active = 0;
     let historical = 0;
     for (const n of this.nodes) {
       if (!this.isNodeVisible(n)) continue;
-      ids.add(n.id);
+      nodes += 1;
       const st = this.getNodeTemporalState(n);
       if (st.activeAtTime) active += 1;
       if (st.historicalActive) historical += 1;
     }
     for (const e of this.edges) {
-      if (e.xray_only && !this.xrayMode && !this.onlyIssues) continue;
-      if (e.meta?.conversation_key && !this.visibleKinds.has("conversation")) continue;
-      if (e.kind === "episode_thread" && !this.visibleThreadIds(e).length) continue;
-      if (ids.has(e.source) && ids.has(e.target)) edges++;
+      if (this.isEdgeVisible(e)) edges += 1;
     }
-    return { nodes: ids.size, edges, active, historical };
+    return { nodes, edges, active, historical };
   }
 
   /* ---------- Camera Animations ---------- */
@@ -3951,7 +4071,9 @@ export class ConstellationGraph {
     if (nextNodeId !== this.hoveredId || nextEdgeId !== prevEdgeId) {
       this.hoveredId = nextNodeId;
       this.hoveredEdge = edge || null;
-      this.canvas.style.cursor = node || edge ? "pointer" : this.pointer.down ? "grabbing" : "grab";
+      if (this.canvas?.style) {
+        this.canvas.style.cursor = node || edge ? "pointer" : this.pointer?.down ? "grabbing" : "grab";
+      }
       this._requestRender();
     }
     if (typeof this.callbacks.onHover === "function") {
@@ -4028,7 +4150,7 @@ export class ConstellationGraph {
         (ev.target && typeof ev.target.closest === "function" && ev.target.closest(".hud-island")) ||
         (topEl && typeof topEl.closest === "function" && topEl.closest(".hud-island"));
       if (topEl !== this.canvas || overHudIsland) {
-        if (!this.externalLabels && this.hoveredNebula) {
+        if ((!this.externalLabels || this.nebulaHitTargets?.length > 0) && this.hoveredNebula) {
           this.hoveredNebula = null;
           this._requestRender();
         }
@@ -4049,7 +4171,16 @@ export class ConstellationGraph {
       const hit = label ? null : this._hitTestNode(sx, sy);
       const nebHit = !label && !hit ? this._hitTestNebula(sx, sy) : null;
       const thread = !label && !hit && !nebHit ? this._hitTestThread(sx, sy) : null;
-      if (nebHit !== this.hoveredNebula) {
+      const sameNeb =
+        nebHit === this.hoveredNebula ||
+        Boolean(
+          nebHit &&
+            this.hoveredNebula &&
+            nebHit.key === this.hoveredNebula.key &&
+            Boolean(nebHit.isSubCluster) === Boolean(this.hoveredNebula.isSubCluster) &&
+            (nebHit.parentKey || null) === (this.hoveredNebula.parentKey || null)
+        );
+      if (!sameNeb) {
         this.hoveredNebula = nebHit || null;
         this._requestRender();
       }
@@ -4467,12 +4598,29 @@ export class ConstellationGraph {
 
       // Declination degree labels (+75°, +60°, +45°, +30°, +15°, 0°, -15°...)
       const decCandidateAngles = [-0.56, -0.95, 0.46, -2.32];
+      const starScreenCoords = [];
+      const camScale = this.cam.scale;
+      const camX = this.cam.x;
+      const camY = this.cam.y;
+      const starPadMinX = mLeft - 42;
+      const starPadMaxX = mRight + 42;
+      const starPadMinY = mTop - 42;
+      const starPadMaxY = mBottom + 42;
+      for (let ni = 0; ni < this.nodes.length; ni += 1) {
+        const nd = this.nodes[ni];
+        if (!this.isNodeVisible(nd)) continue;
+        const sx = nd.x * camScale + camX;
+        const sy = nd.y * camScale + camY;
+        if (sx >= starPadMinX && sx <= starPadMaxX && sy >= starPadMinY && sy <= starPadMaxY) {
+          starScreenCoords.push(sx, sy);
+        }
+      }
+      const clearDistSq = 38 * 38;
       const isClearOfStars = (px, py) => {
-        for (let ni = 0; ni < this.nodes.length; ni += 1) {
-          const nd = this.nodes[ni];
-          if (!this.isNodeVisible(nd)) continue;
-          const spt = this.worldToScreen(nd.x, nd.y);
-          if (Math.hypot(px - spt.x, py - spt.y) < 38) return false;
+        for (let si = 0; si < starScreenCoords.length; si += 2) {
+          const ddx = px - starScreenCoords[si];
+          const ddy = py - starScreenCoords[si + 1];
+          if (ddx * ddx + ddy * ddy < clearDistSq) return false;
         }
         return true;
       };
@@ -4547,6 +4695,11 @@ export class ConstellationGraph {
       const theme = isDark ? "dark" : "light";
       const quietFactor = focusId || hasSearch ? 0.52 : 1.0;
       const viewPad = 240;
+      const hasCompositeSubClusters = nebulae.some(
+        (neb) => neb.shownCount !== 0 && neb.subClusters?.length >= 2
+      );
+      const externalHandoffZoom = hasCompositeSubClusters ? 2.05 : 1.7;
+      const wantInlineHeaders = !this.externalLabels || zoomRatio > externalHandoffZoom;
 
       for (const neb of nebulae) {
         if (neb.shownCount === 0) continue;
@@ -4626,7 +4779,7 @@ export class ConstellationGraph {
           ctx.restore();
         }
 
-        if (!this.externalLabels && neb.name) {
+        if (wantInlineHeaders && neb.name) {
           nebulaHeaders.push({
             nebula: neb,
             wx: neb.x,
@@ -4686,18 +4839,19 @@ export class ConstellationGraph {
     }
 
     // Subtle "群聊卫星星团" faint arc around visible Zone 1 sessions
-    if (!this.atlas?.enabled && this.galaxyState) {
-      let sumX = 0;
-      let sumY = 0;
-      const visibleSessions = [];
-      for (const n of this.nodes) {
-        if ((n.kind === "session" || n.galaxyRole === "satellite_session") && this.isNodeVisible(n)) {
-          visibleSessions.push(n);
-          sumX += n.x;
-          sumY += n.y;
-        }
-      }
+    if (!this.atlas?.enabled && this.galaxyState && this._frameHasVisibleSession !== false) {
+      const visibleSessions = Array.isArray(this._frameVisibleSessions)
+        ? this._frameVisibleSessions
+        : this.nodes.filter(
+            (n) => (n.kind === "session" || n.galaxyRole === "satellite_session") && this.isNodeVisible(n)
+          );
       if (visibleSessions.length > 0) {
+        let sumX = 0;
+        let sumY = 0;
+        for (const s of visibleSessions) {
+          sumX += s.x;
+          sumY += s.y;
+        }
         const cx = sumX / visibleSessions.length;
         const cy = sumY / visibleSessions.length;
         let spread = 42;
@@ -4743,11 +4897,15 @@ export class ConstellationGraph {
       hakimi && (this.hoveredId === hakimi.id || this.selectedId === hakimi.id || this.searchHits?.has(hakimi.id))
     );
     const anyCoreActive = boiserActive || hakimiActive;
-    const anyCoreNeighbor = Boolean(
-      focusId &&
-        ((boiser && this.adjacency.get(focusId)?.has(boiser.id)) ||
-          (hakimi && this.adjacency.get(focusId)?.has(hakimi.id)))
-    );
+    const useCoreAffinity = !this.atlas?.enabled && !this.onlyIssues;
+    const isFocusCoreNeighbor = (coreNode) =>
+      Boolean(
+        focusId &&
+          coreNode &&
+          (this.adjacency.get(focusId)?.has(coreNode.id) ||
+            (useCoreAffinity && this.coreAffinityAdjacency?.get(focusId)?.has(coreNode.id)))
+      );
+    const anyCoreNeighbor = isFocusCoreNeighbor(boiser) || isFocusCoreNeighbor(hakimi);
     const masterAlpha =
       (focusId && !anyCoreActive && !anyCoreNeighbor ? 0.34 : hasSearch && !anyCoreActive ? 0.48 : 1.0) * coreBloom;
 
@@ -4767,6 +4925,25 @@ export class ConstellationGraph {
       : 0;
     const safeMaxRH = hasBoth && halfSep > 0 ? Math.max(23 * coreScale, halfSep * 0.78) : Infinity;
     const baseHorizonR = Math.min(safeMaxRH, Math.max(23 * coreScale, 13 / Math.max(0.05, this.cam.scale)));
+
+    // Viewport-cull the entire Binary Black Hole centerpiece when completely off-screen
+    const maxCoreVisualR = Math.max(
+      exclR * 1.15,
+      158 * coreScale,
+      halfSep + Math.max(halfSep * 1.72, 117 * coreScale),
+      halfSep + baseHorizonR * 3.1
+    );
+    const scCore = this.worldToScreen(mx, my);
+    const screenCoreR = maxCoreVisualR * this.cam.scale;
+    const coreCullMargin = 96;
+    if (
+      scCore.x + screenCoreR < -coreCullMargin ||
+      scCore.x - screenCoreR > this.width + coreCullMargin ||
+      scCore.y + screenCoreR < -coreCullMargin ||
+      scCore.y - screenCoreR > this.height + coreCullMargin
+    ) {
+      return [];
+    }
 
     // 0. Event Horizon Gravitational Vignette Collar (Dark mode) for high-contrast central depth
     if (isDark) {
@@ -5082,7 +5259,7 @@ export class ConstellationGraph {
       const rH = baseHorizonR * scaleMul;
       const rScale = rH / 23;
       const nodeAlpha =
-        (focusId && !isHovered && !isSelected && !anyCoreActive && !this.adjacency.get(focusId)?.has(n.id)
+        (focusId && !isHovered && !isSelected && !anyCoreActive && !isFocusCoreNeighbor(n)
           ? 0.36
           : hasSearch && !anyCoreActive && !searchHit
             ? 0.45
@@ -5342,7 +5519,7 @@ export class ConstellationGraph {
     return starplates;
   }
 
-  _drawTidalCoreEdge(ctx, e, coreEnd, starEnd, isBoiserCore, isDark, scaleSqrt, alpha, t, reduced) {
+  _drawTidalCoreEdge(ctx, e, coreEnd, starEnd, isBoiserCore, isDark, scaleSqrt, alpha, t, reduced, viewBounds = null) {
     const dx = starEnd.x - coreEnd.x;
     const dy = starEnd.y - coreEnd.y;
     const dist = Math.hypot(dx, dy) || 1;
@@ -5350,7 +5527,7 @@ export class ConstellationGraph {
     const rH = Math.max(23 * coreScale, 13 / Math.max(0.05, this.cam.scale));
     const startGap = rH * 1.14;
     const endGap = (starEnd.visualRadius || 4.5) * 1.35 + 5.5;
-    if (dist <= startGap + endGap + 6) return;
+    if (dist <= startGap + endGap + 6) return false;
 
     const swirlSign = isBoiserCore ? 1 : -1;
     const bend = clamp(dist * 0.17, 24, 118) * (0.72 + 0.48 * (e.idSeed || 0.5)) * swirlSign;
@@ -5359,9 +5536,24 @@ export class ConstellationGraph {
     const cx = mx + (-dy / dist) * bend;
     const cy = my + (dx / dist) * bend;
 
+    if (viewBounds) {
+      const minX = Math.min(coreEnd.x, cx, starEnd.x);
+      const maxX = Math.max(coreEnd.x, cx, starEnd.x);
+      const minY = Math.min(coreEnd.y, cy, starEnd.y);
+      const maxY = Math.max(coreEnd.y, cy, starEnd.y);
+      if (
+        maxX < viewBounds.minX ||
+        minX > viewBounds.maxX ||
+        maxY < viewBounds.minY ||
+        minY > viewBounds.maxY
+      ) {
+        return false;
+      }
+    }
+
     const t0 = clamp(startGap / dist, 0, 0.35);
     const t1 = clamp(1 - endGap / dist, 0.65, 1);
-    if (t1 <= t0 + 0.04) return;
+    if (t1 <= t0 + 0.04) return false;
     const seg = subdivideQuad(coreEnd.x, coreEnd.y, cx, cy, starEnd.x, starEnd.y, t0, t1);
 
     const grad = ctx.createLinearGradient(seg.x0, seg.y0, seg.x1, seg.y1);
@@ -5436,16 +5628,22 @@ export class ConstellationGraph {
       ctx.fill();
     }
     ctx.restore();
+    return true;
   }
 
   _drawKnowledgeAstrolabeRing(ctx, pal, isDark, zoomRatio, focusId, hasSearch, scaleSqrt) {
     if (!this.showKnowledgeRing || this.atlas?.enabled) return null;
     const ring = this.galaxyState?.knowledgeRing;
     if (!ring || !Number.isFinite(ring.innerR) || !Number.isFinite(ring.outerR)) return null;
+    if (this._frameHasVisibleKnowledge === false) return null;
 
     let visibleCount = 0;
-    for (const n of this.nodes) {
-      if (isKnowledgeNode(n) && this.isNodeVisible(n)) visibleCount += 1;
+    if (typeof this._frameVisibleKnowledgeCount === "number") {
+      visibleCount = this._frameVisibleKnowledgeCount;
+    } else {
+      for (const n of this.nodes) {
+        if (isKnowledgeNode(n) && this.isNodeVisible(n)) visibleCount += 1;
+      }
     }
     if (visibleCount === 0) return null;
 
@@ -5962,6 +6160,9 @@ export class ConstellationGraph {
         }
         ctx.restore();
 
+        if (alpha > 0.2) {
+          this.nebulaHitTargets.push({ x: bx - 4, y: by - 3, w: boxW + 8, h: boxH + 6, nebula: neb });
+        }
         if (alpha > 0.35 && placedLabelRects) {
           placedLabelRects.push({ x: bx, y: by, w: boxW, h: boxH });
         }
@@ -6057,6 +6258,15 @@ export class ConstellationGraph {
         }
         ctx.restore();
 
+        if (subHeaderAlpha > 0.2) {
+          this.nebulaHitTargets.push({
+            x: bx - 4,
+            y: by - 3,
+            w: boxW + 8,
+            h: boxH + 6,
+            nebula: { ...entry.sub, parentKey: entry.neb.key, isSubCluster: true },
+          });
+        }
         if (subHeaderAlpha > 0.35 && placedLabelRects) {
           placedLabelRects.push({ x: bx, y: by, w: boxW, h: boxH });
         }
@@ -6237,6 +6447,10 @@ export class ConstellationGraph {
     const focusId = paths ? this.selectedId : this.hoveredId || this.selectedId;
     const focusNode = focusId ? this.nodeById.get(focusId) : null;
     const focusNeighbors = paths?.nodes || (focusId ? this.adjacency.get(focusId) : null);
+    const focusCoreNeighbors =
+      !paths && focusId && isGalaxy && !this.onlyIssues
+        ? this.coreAffinityAdjacency?.get(focusId) || null
+        : null;
     const trace = this.selectedId === focusId ? this.atlas.trace : null;
     const evidence = paths?.raw && paths.current ? this.adjacency.get(paths.current) : null;
     const hasSearch = this.searchHits.size > 0;
@@ -6270,7 +6484,6 @@ export class ConstellationGraph {
       );
     const moonLod = smoothstep(1.2, 2.4, zoom);
     const moonDustBlend = smoothstep(1.65, 2.25, zoom);
-    const evidenceOverviewAlpha = 0.44 * smoothstep(1.85, 2.7, zoom);
     const focusLabels = this.atlas.focus && overview && this.autoFit;
     let labelBudget;
     if (isGalaxy) {
@@ -6291,6 +6504,28 @@ export class ConstellationGraph {
     // Keep even the smallest evidence dots legible in a phone-sized overview.
     const opticalScale = Math.max(Math.sqrt(clamp(0.51 / this.cam.scale, 1, 3)), 0.165 / this.cam.scale);
 
+    // Cache visible session / Zone K knowledge visibility ONCE per frame (avoids 3× full-node scans)
+    const frameVisibleSessions = [];
+    let frameVisibleKnowledgeCount = 0;
+    if (isGalaxy) {
+      const wantSessions = this.visibleKinds.has("session");
+      const wantKnowledge = this.showKnowledgeRing && Boolean(this.galaxyState?.knowledgeRing);
+      if (wantSessions || wantKnowledge) {
+        for (let i = 0; i < this.nodes.length; i += 1) {
+          const n = this.nodes[i];
+          if (wantSessions && (n.kind === "session" || n.galaxyRole === "satellite_session")) {
+            if (this.isNodeVisible(n)) frameVisibleSessions.push(n);
+          } else if (wantKnowledge && isKnowledgeNode(n)) {
+            if (this.isNodeVisible(n)) frameVisibleKnowledgeCount += 1;
+          }
+        }
+      }
+    }
+    this._frameVisibleSessions = frameVisibleSessions;
+    this._frameHasVisibleSession = frameVisibleSessions.length > 0;
+    this._frameVisibleKnowledgeCount = frameVisibleKnowledgeCount;
+    this._frameHasVisibleKnowledge = frameVisibleKnowledgeCount > 0;
+
     // 4. Draw Semantic Nebulae, Constellation Lines & Binary Core in world space
     ctx.save();
     ctx.translate(this.cam.x, this.cam.y);
@@ -6305,7 +6540,18 @@ export class ConstellationGraph {
       : null;
 
     const edgeLabelsToDraw = [];
+    const skipAllEdges =
+      isGalaxy && !paths && !focusId && !this.hoveredEdge && !hasSearch && !this.xrayMode && !this.onlyIssues;
+    const edgeCullPad = 140 / Math.max(0.08, this.cam.scale);
+    const edgeViewBounds = {
+      minX: -this.cam.x / this.cam.scale - edgeCullPad,
+      maxX: (w - this.cam.x) / this.cam.scale + edgeCullPad,
+      minY: -this.cam.y / this.cam.scale - edgeCullPad,
+      maxY: (h - this.cam.y) / this.cam.scale + edgeCullPad,
+    };
+    let secondaryCoreRaysDrawn = 0;
 
+    if (!skipAllEdges) {
     for (const e of this.edges) {
       if (!this.isEdgeVisible(e)) continue;
       const src = e.srcNode;
@@ -6329,10 +6575,37 @@ export class ConstellationGraph {
         if (!coreEdgeActive) continue;
         const coreEnd = coreIds.has(e.source) ? src : dst;
         const starEnd = coreEnd === src ? dst : src;
+        const isStarFocused =
+          starEnd.id === this.hoveredId ||
+          starEnd.id === this.selectedId ||
+          Boolean(this.searchHits.has(starEnd.id));
+        const isSecondaryCoreAffinity =
+          e.kind === "core_affinity" &&
+          !isStarFocused &&
+          starEnd.kind !== "notebook" &&
+          e.meta?.salience !== "primary";
+        if (isSecondaryCoreAffinity && secondaryCoreRaysDrawn >= MAX_SECONDARY_CORE_RAYS) {
+          continue;
+        }
         const isBoiserCore = coreEnd.id === this.galaxyState?.core?.boiserNode?.id;
         const edgeBloom = Math.min(src.bloomAlpha ?? 1, dst.bloomAlpha ?? 1) * lightRamp;
         if (edgeBloom > 0.01) {
-          this._drawTidalCoreEdge(ctx, e, coreEnd, starEnd, isBoiserCore, isDark, scaleSqrt, edgeBloom, t, reduced);
+          const drew = this._drawTidalCoreEdge(
+            ctx,
+            e,
+            coreEnd,
+            starEnd,
+            isBoiserCore,
+            isDark,
+            scaleSqrt,
+            edgeBloom,
+            t,
+            reduced,
+            edgeViewBounds
+          );
+          if (drew && isSecondaryCoreAffinity) {
+            secondaryCoreRaysDrawn += 1;
+          }
         }
         continue;
       }
@@ -6400,19 +6673,6 @@ export class ConstellationGraph {
         if (!isFocusEdge && !isHoveredEdge && !activeSearchEdge && !activeXrayDup) {
           continue;
         }
-      }
-
-      // LOD: hide unfocused dense edges & macro conversation cobweb when zoomed out
-      if (isGalaxy) {
-        if (zoom < 1.35 && !isFocusEdge && !isSearchPath && e.kind === "tag_affinity") {
-          continue;
-        }
-        if (e.kind === "evidence" && !isFocusEdge && !isSearchPath && zoom < 1.85) {
-          continue;
-        }
-        if (isConvOrThread && !isConvFocused && zoom < 2.75) {
-          continue;
-        }
       } else if (
         this.cam.scale < 0.5 &&
         !isFocusEdge &&
@@ -6428,13 +6688,6 @@ export class ConstellationGraph {
       const dx = dst.x - src.x;
       const dy = dst.y - src.y;
       const dist = Math.hypot(dx, dy) || 1;
-
-      // Even at deep zoom (>= 2.75), never draw unfocused cross-nebula or long conversation/thread lines
-      if (isGalaxy && isConvOrThread && !isConvFocused) {
-        if (!src.nebulaTopic || src.nebulaTopic !== dst.nebulaTopic || dist >= 135) {
-          continue;
-        }
-      }
 
       if (isDup && (this.xrayMode || this.onlyIssues)) {
         this._hasActiveXrayVisuals = true;
@@ -6460,24 +6713,10 @@ export class ConstellationGraph {
         alpha *= 0.18;
       }
 
-      if (isGalaxy && e.kind === "evidence" && !isFocusEdge && !isSearchPath) {
-        const evRamp = smoothstep(1.85, 2.7, zoom);
-        if (evRamp <= 0.005) continue;
-        alpha *= overview
-          ? evidenceOverviewAlpha * (1 - smoothstep(95, 280, dist) * 0.78)
-          : evRamp;
-      } else if (overview && !isSupersede && !isDup && !isThread) {
-        if (isGalaxy) {
-          if (!(isConvOrThread && !isConvFocused)) {
-            const fade = smoothstep(140, 480, dist);
-            const degree = Math.max(10, src.degree || 0, dst.degree || 0);
-            alpha *= (0.94 + 0.06 * detail) * (1 - fade * (0.92 - 0.32 * detail)) * Math.sqrt(12 / degree);
-          }
-        } else {
-          const fade = smoothstep(125, 425, dist);
-          const degree = Math.max(12, src.degree || 0, dst.degree || 0);
-          alpha *= (0.92 + 0.08 * detail) * (1 - fade * (0.97 - 0.35 * detail)) * Math.sqrt(12 / degree);
-        }
+      if (!isGalaxy && overview && !isSupersede && !isDup && !isThread) {
+        const fade = smoothstep(125, 425, dist);
+        const degree = Math.max(12, src.degree || 0, dst.degree || 0);
+        alpha *= (0.92 + 0.08 * detail) * (1 - fade * (0.97 - 0.35 * detail)) * Math.sqrt(12 / degree);
       }
       const isWarpArc = isGalaxy && isConvOrThread && isConvFocused;
       if (isFocusEdge && this.selectedId === focusId && this.camAnim && !reduced && !isDup && !isSearchPath && !isWarpArc) {
@@ -6538,14 +6777,7 @@ export class ConstellationGraph {
       let lw = 0.95;
       let dash = null;
 
-      if (isGalaxy && isConvOrThread && !isConvFocused) {
-        stroke = arrowColor = isDark ? "#5e8591" : "#4b6b73";
-        alpha *= 0.18 * smoothstep(2.75, 3.6, zoom);
-        lw = 0.72 * scaleSqrt / this.cam.scale;
-        if (!e.directed) dash = [(isVersion ? 1.5 : 3) / this.cam.scale, 3 / this.cam.scale];
-        else if (isFollowup && e.meta?.archived) dash = [5 / this.cam.scale, 4 / this.cam.scale];
-        if (alpha > 0.02) this.threadLines.push({ edge: e, seg });
-      } else if (isWarpArc) {
+      if (isWarpArc) {
         if (isSearchPath) {
           stroke = arrowColor = pal.edgeSearchPath;
         } else if (isVersion) {
@@ -6749,6 +6981,7 @@ export class ConstellationGraph {
         });
       }
     }
+    }
 
     // 4b. Draw Binary Supermassive Black Hole Centerpiece in world space
     const coreStarplates = isGalaxy
@@ -6781,6 +7014,7 @@ export class ConstellationGraph {
       const isSelected = this.selectedId === n.id || paths?.current === n.id;
       const isNeighbor = Boolean(
         focusNeighbors?.has(n.id) ||
+          focusCoreNeighbors?.has(n.id) ||
           trace?.has(n.id) ||
           isInFocusConv(n) ||
           ((this.atlas.enabled || isGalaxy) && n.kind === "fact" && evidence?.has(n.id))
@@ -7305,12 +7539,13 @@ export class ConstellationGraph {
         this.galaxyState?.nebulae?.some((neb) => neb.shownCount !== 0 && neb.subClusters?.length >= 2)
       );
       const externalHandoffZoom = hasCompositeSubClusters ? 2.05 : 1.7;
-      if (!this.externalLabels || zoom > externalHandoffZoom) {
+      const showInlineNebulaHeaders = !this.externalLabels || zoom > externalHandoffZoom;
+      if (showInlineNebulaHeaders || sessionCaption) {
         this._drawNebulaHeaders(
           ctx,
           pal,
           isDark,
-          nebulaHeaders,
+          showInlineNebulaHeaders ? nebulaHeaders : [],
           sessionCaption,
           zoom,
           focusId,
@@ -7324,6 +7559,10 @@ export class ConstellationGraph {
       }
     }
     this.callbacks.onNebulaFrame?.(ctx, bounds, zoom, isDark, !overview, placedLabelRects);
+    this._frameVisibleSessions = null;
+    this._frameHasVisibleSession = undefined;
+    this._frameVisibleKnowledgeCount = undefined;
+    this._frameHasVisibleKnowledge = undefined;
 
     // 6. Screen-space Edge Relation Labels (tiny italic text directly along the line; NO pill boxes)
     const dupEdgeLabels = [];

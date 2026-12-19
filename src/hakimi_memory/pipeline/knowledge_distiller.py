@@ -11,6 +11,7 @@ dialogue turns into physically isolated `knowledge.sqlite3`:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -471,7 +472,7 @@ class KnowledgeDistiller:
 
             # Title duplicate check
             tkey = title.casefold()
-            if tkey in batch_titles or self.store.has_similar_title(title):
+            if tkey in batch_titles or await asyncio.to_thread(self.store.has_similar_title, title):
                 rejected_count += 1
                 rejected_reasons.append("duplicate_title")
                 continue
@@ -495,7 +496,9 @@ class KnowledgeDistiller:
                     log.debug("event=knowledge_distill_embed_failed exc=%s", type(exc).__name__)
 
             if is_semantic_blob(vec_blob) and vec_blob is not None:
-                existing_sim, _ = self.store.max_semantic_similarity(vec_blob)
+                existing_sim, _ = await asyncio.to_thread(
+                    self.store.max_semantic_similarity, vec_blob
+                )
                 if existing_sim >= SEMANTIC_DEDUP_THRESHOLD:
                     rejected_count += 1
                     rejected_reasons.append(f"semantic_duplicate:{existing_sim:.3f}")
@@ -534,7 +537,8 @@ class KnowledgeDistiller:
                         f"{category}:{title.casefold()}:{','.join(sorted(eids))}".encode()
                     ).hexdigest()[:24]
                 )
-                saved = self.store.upsert_document_with_chunks(
+                saved = await asyncio.to_thread(
+                    self.store.upsert_document_with_chunks,
                     title=title,
                     chunks=[
                         {

@@ -928,19 +928,31 @@ class OwnerKnowledgeMixin:
             "vector_kind": vkind,
         }
 
+    @staticmethod
+    def _preload_fact_evidence(conn: sqlite3.Connection) -> dict[str, list[str]]:
+        ev_map: dict[str, list[str]] = {}
+        for r in conn.execute("SELECT fact_id, event_id FROM fact_evidence").fetchall():
+            ev_map.setdefault(str(r["fact_id"]), []).append(str(r["event_id"]))
+        return ev_map
+
     def _decode_fact_row(
         self,
         conn: sqlite3.Connection,
         row: sqlite3.Row,
         *,
         ts: float,
+        preloaded_evidence: dict[str, list[str]] | None = None,
     ) -> tuple[dict[str, Any], bytes | None]:
         fid = str(row["id"])
         data = self.vault.open(f"owner-memory:e:{fid}", row["payload_blob"])
         raw_vec = try_open_vector_blob(self.vault, f"owner-memory:v:{fid}", row["vector_blob"])
-        ev_rows = conn.execute(
-            "SELECT event_id FROM fact_evidence WHERE fact_id=?", (fid,)
-        ).fetchall()
+        if preloaded_evidence is not None:
+            ev_ids = list(preloaded_evidence.get(fid, ()))
+        else:
+            ev_rows = conn.execute(
+                "SELECT event_id FROM fact_evidence WHERE fact_id=?", (fid,)
+            ).fetchall()
+            ev_ids = [str(r["event_id"]) for r in ev_rows]
         v_from = float(row["valid_from"])
         v_until = float(row["valid_until"]) if row["valid_until"] is not None else None
         sup = str(row["superseded_by"]) if row["superseded_by"] is not None else None
@@ -962,7 +974,7 @@ class OwnerKnowledgeMixin:
             "valid_until": v_until,
             "superseded_by": sup,
             "is_active": is_active,
-            "evidence_event_ids": [str(r["event_id"]) for r in ev_rows],
+            "evidence_event_ids": ev_ids,
         }
         return item, raw_vec
 
@@ -1007,9 +1019,10 @@ class OwnerKnowledgeMixin:
         conn = self._connect(readonly=True)
         try:
             rows = conn.execute("SELECT * FROM semantic_facts ORDER BY updated_at DESC").fetchall()
+            preloaded_ev = self._preload_fact_evidence(conn)
             items: list[dict[str, Any]] = []
             for r in rows:
-                fact, _ = self._decode_fact_row(conn, r, ts=ts)
+                fact, _ = self._decode_fact_row(conn, r, ts=ts, preloaded_evidence=preloaded_ev)
                 if not include_superseded and not fact["is_active"]:
                     continue
                 if category and fact["category"] != category:
@@ -1040,6 +1053,7 @@ class OwnerKnowledgeMixin:
             lrows = conn.execute(
                 "SELECT src_id, dst_id, relation, weight FROM fact_links"
             ).fetchall()
+            preloaded_ev = self._preload_fact_evidence(conn)
 
             fact_ents: dict[str, set[str]] = {}
             norm_to_facts: dict[str, set[str]] = {}
@@ -1062,7 +1076,7 @@ class OwnerKnowledgeMixin:
 
             facts: dict[str, tuple[dict[str, Any], bytes | None, frozenset[str]]] = {}
             for fr in frows:
-                item, vec = self._decode_fact_row(conn, fr, ts=now)
+                item, vec = self._decode_fact_row(conn, fr, ts=now, preloaded_evidence=preloaded_ev)
                 facts[item["id"]] = (item, vec, frozenset(fact_ents.get(item["id"], ())))
             return (
                 facts,
@@ -1229,9 +1243,12 @@ class OwnerKnowledgeMixin:
                         lineage_ids.add(nxt)
                         queue.append(nxt)
 
+            preloaded_ev = self._preload_fact_evidence(conn)
             all_items: list[dict[str, Any]] = []
             for fid in lineage_ids:
-                fact_item, _ = self._decode_fact_row(conn, row_by_id[fid], ts=ts)
+                fact_item, _ = self._decode_fact_row(
+                    conn, row_by_id[fid], ts=ts, preloaded_evidence=preloaded_ev
+                )
                 all_items.append(fact_item)
 
             all_items.sort(

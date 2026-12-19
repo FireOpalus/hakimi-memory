@@ -684,7 +684,17 @@ export function createOverviewController({ api, graph, onJumpToFact, onMetadataU
     return wrap;
   }
 
-  return { load, updateActivity };
+  function reset() {
+    loadReq.cancel();
+    pendingConfirmAction = null;
+    lastData = null;
+    auditSummarySlot = null;
+    latestEncryptionAudit = null;
+    if (refreshBtn) refreshBtn.disabled = false;
+    clear(container);
+  }
+
+  return { load, updateActivity, reset };
 }
 
 function backupDeliveryLabel(status) {
@@ -850,7 +860,13 @@ function storageRow(name, info) {
    Checkup Tab + Safe Supersede Duplicate Fact Modal (Dry-Run -> Confirm)
    ========================================================================== */
 
-export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, onDataMutated = null }) {
+export function createCheckupController({
+  api,
+  onOpenEvidence,
+  onHealthUpdate,
+  onDataMutated = null,
+  onModalOpenChange = null,
+}) {
   const container = document.getElementById("checkup-content");
   const rerunBtn = document.getElementById("checkup-rerun-btn");
   const modal = document.getElementById("supersede-modal");
@@ -882,9 +898,15 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
   }
 
   function closeSupersedeModal() {
+    const wasOpen = Boolean(modal && !modal.hidden);
     dryRunReq.cancel();
     if (modal) modal.hidden = true;
     if (modalTrap) modalTrap.deactivate();
+    clear(modalBody);
+    clear(modalFooter);
+    if (wasOpen && typeof onModalOpenChange === "function") {
+      onModalOpenChange(false);
+    }
   }
 
   async function load(manual = false) {
@@ -1287,6 +1309,9 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
     const wasOpen = !modal.hidden;
     const req = dryRunReq.begin();
     modal.hidden = false;
+    if (!wasOpen && typeof onModalOpenChange === "function") {
+      onModalOpenChange(true);
+    }
     if (modalTrap) modalTrap.activate();
     clear(modalBody);
     clear(modalFooter);
@@ -1444,5 +1469,15 @@ export function createCheckupController({ api, onOpenEvidence, onHealthUpdate, o
     modalFooter.appendChild(confirmBtn);
   }
 
-  return { load, closeSupersedeModal, openSupersedeDryRun };
+  function reset() {
+    loadReq.cancel();
+    dryRunReq.cancel();
+    expandedChecks.clear();
+    latestEncryptionAudit = null;
+    closeSupersedeModal();
+    if (rerunBtn) rerunBtn.disabled = false;
+    clear(container);
+  }
+
+  return { load, closeSupersedeModal, openSupersedeDryRun, reset };
 }

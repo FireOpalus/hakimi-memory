@@ -6,6 +6,7 @@
  */
 
 import { renderScoreBreakdownBar } from "./charts.js";
+import { CHECKUP_CHECK_IDS, extractCheckupOverlay } from "./constellation.js";
 import { createConversationController } from "./conversations.js";
 import { createDialogueController } from "./dialogues.js";
 import { createEpisodeController } from "./episode_threads.js";
@@ -176,17 +177,28 @@ export function createGraphHudController({
   let useTopics = false;
   let loadingTopics = false;
   let orbitLoading = false;
+  let loadInFlight = false;
+  let stage2InFlight = false;
   const topicHud = createTopicHud(graph, chooseTopics);
   const nebulaLabels = mountNebulaLabels(graph,
     document.getElementById("nebula-labels"), document.getElementById("nebula-more"));
   let scaleReloadTimer = null;
+  let lensFitTimer = null;
   const constellationReq = createLatestRequest();
   let lastSearchQuery = "";
   let lastSearchResponse = null;
   let searchSeq = 0;
+  let focusNodeSeq = 0;
   let currentNode = null;
   let asOfTs = null;
   let hudTopBottom = 64;
+
+  function cancelLensFitTimer() {
+    if (lensFitTimer !== null) {
+      window.clearTimeout(lensFitTimer);
+      lensFitTimer = null;
+    }
+  }
   const eventReq = createLatestRequest();
   const detailReq = createLatestRequest();
   const readerOptions = {
@@ -554,6 +566,7 @@ export function createGraphHudController({
   };
 
   graph.callbacks.onNodeSelect = (node) => {
+    cancelLensFitTimer();
     showSearchTray(false);
     eventReq.cancel();
     if (graph.atlas.focus) updateGraphStats();
@@ -621,102 +634,7 @@ export function createGraphHudController({
 
   function patchConstellationWithCheckup(data, checkup) {
     if (!data || !checkup || typeof checkup !== "object") return;
-    const issuesByNode = new Map();
-    const duplicatePairs = [];
-    const pushIssue = (nodeId, issue) => {
-      let bucket = issuesByNode.get(nodeId);
-      if (!bucket) {
-        bucket = [];
-        issuesByNode.set(nodeId, bucket);
-      }
-      if (bucket.length < 8) bucket.push(issue);
-    };
-
-    for (const chk of checkup.checks || []) {
-      const cid = String(chk?.id || "");
-      const sev = String(chk?.severity || "warn");
-      const items = Array.isArray(chk?.items) ? chk.items : [];
-      if (cid === "duplicate_facts") {
-        for (const it of items) {
-          const dupId = String(it?.duplicate_fact_id || "");
-          const canonId = String(it?.canonical_fact_id || "");
-          const sim = Number(it?.similarity || 0);
-          const mtype = String(it?.match_type || "semantic");
-          if (dupId && canonId) {
-            duplicatePairs.push({ ...it });
-            pushIssue(`fact:${dupId}`, {
-              check: cid,
-              severity: "warn",
-              label: `重复事实 (${Math.round(sim * 100)}%)`,
-              detail: `与主事实 ${canonId} 高度重复 (${mtype})`,
-              partner_id: `fact:${canonId}`,
-              duplicate_fact_id: dupId,
-              canonical_fact_id: canonId,
-              similarity: sim,
-              match_type: mtype,
-            });
-          }
-        }
-      } else if (cid === "fragmented_facts") {
-        for (const it of items) {
-          const fid = String(it?.fact_id || "");
-          if (fid) {
-            pushIssue(`fact:${fid}`, {
-              check: cid,
-              severity: sev,
-              label: "碎片/低信息量",
-              detail: Array.isArray(it?.reasons) ? it.reasons.join(", ") : "",
-            });
-          }
-        }
-      } else if (cid === "orphan_evidence") {
-        for (const it of items) {
-          const fid = String(it?.fact_id || "");
-          const epId = String(it?.episode_id || "");
-          if (fid) {
-            pushIssue(`fact:${fid}`, {
-              check: cid,
-              severity: sev,
-              label: "断链/缺失证据",
-              detail: String(it?.detail || ""),
-            });
-          } else if (epId) {
-            pushIssue(`episode:${epId}`, {
-              check: cid,
-              severity: sev,
-              label: "情景证据断链",
-              detail: String(it?.detail || ""),
-            });
-          }
-        }
-      } else if (cid === "graph_hygiene" || cid === "bitemporal_hygiene") {
-        for (const it of items) {
-          const fid = String(it?.fact_id || it?.src_id || "");
-          if (fid) {
-            pushIssue(`fact:${fid}`, {
-              check: cid,
-              severity: sev,
-              label: cid === "graph_hygiene" ? "图谱异常" : "双时态异常",
-              detail: String(it?.detail || ""),
-            });
-          }
-        }
-      } else if (cid === "embedding_coverage") {
-        const layerMap = { facts: "fact", episodes: "episode", events: "event" };
-        for (const it of items) {
-          const prefix = layerMap[String(it?.layer || "")];
-          const iid = String(it?.item_id || "");
-          if (prefix && iid) {
-            pushIssue(`${prefix}:${iid}`, {
-              check: cid,
-              severity: "warn",
-              label: "待补齐语义向量",
-              detail: String(it?.detail || ""),
-            });
-          }
-        }
-      }
-    }
+    const { issuesByNode, duplicatePairs, duplicateEdgeSpecs } = extractCheckupOverlay(checkup);
 
     data.checkup_pending = false;
     data.checkup_failed = false;
@@ -730,10 +648,17 @@ export function createGraphHudController({
     for (const node of data.nodes || []) {
       if (!node || !node.id) continue;
       nodeIds.add(node.id);
-      if (node.kind !== "session") {
-        node.issues = issuesByNode.get(node.id) || [];
+      const kept = Array.isArray(node.issues) && node.issues.length > 0
+        ? node.issues.filter((iss) => !CHECKUP_CHECK_IDS.has(iss?.check))
+        : [];
+      const incoming = issuesByNode.get(node.id);
+      if (incoming?.length) {
+        const room = Math.max(0, 8 - kept.length);
+        node.issues = room > 0 ? kept.concat(incoming.slice(0, room)) : kept;
+      } else {
+        node.issues = kept;
       }
-      if (Array.isArray(node.issues) && node.issues.length > 0) {
+      if (node.issues.length > 0) {
         issueNodes += 1;
       }
     }
@@ -741,25 +666,9 @@ export function createGraphHudController({
     const baseEdges = Array.isArray(data.edges)
       ? data.edges.filter((e) => !(e && e.kind === "duplicate" && e.xray_only))
       : [];
-    const seenDup = new Set();
-    for (const dp of duplicatePairs) {
-      const src = `fact:${dp.duplicate_fact_id}`;
-      const dst = `fact:${dp.canonical_fact_id}`;
-      const edgeKey = `${src}|${dst}`;
-      if (!nodeIds.has(src) || !nodeIds.has(dst) || seenDup.has(edgeKey)) continue;
-      seenDup.add(edgeKey);
-      const sim = Number(dp.similarity || 0);
-      baseEdges.push({
-        id: `e:dup:${dp.duplicate_fact_id}:${dp.canonical_fact_id}`,
-        source: src,
-        target: dst,
-        kind: "duplicate",
-        relation: `重复 ${Math.round(sim * 100)}%`,
-        weight: Math.round(sim * 1000) / 1000,
-        directed: true,
-        xray_only: true,
-        meta: dp,
-      });
+    for (const spec of duplicateEdgeSpecs) {
+      if (!nodeIds.has(spec.source) || !nodeIds.has(spec.target)) continue;
+      baseEdges.push({ ...spec });
     }
     data.edges = baseEdges;
     if (!data.counts || typeof data.counts !== "object") data.counts = {};
@@ -822,21 +731,31 @@ export function createGraphHudController({
 
   function chooseTopics(enabled, key = null) {
     if (enabled && loadingTopics) return;
+    cancelLensFitTimer();
     if (loadingTopics) {
-      constellationReq.cancel();
+      // NEVER cancel an in-flight Stage-2 `full` upgrade (or Stage-1 fetch that already
+      // requests topic_map) just to toggle layout — switch target layout cleanly instead.
       loadingTopics = false;
       topicHud.busy(false);
-      setTierLoading(false);
-      if (!constellationData) {
+      if (!constellationData && !loadInFlight) {
         useTopics = false;
         load({ preservePositions: false });
         return;
       }
-      showScaleStatus(constellationData);
+      if (constellationData && !stage2InFlight && !loadInFlight) {
+        setTierLoading(false);
+        showScaleStatus(constellationData);
+      }
     }
     useTopics = enabled;
-    if (enabled && (!constellationData?.topic_map || orbitLoading)) {
-      load({ preservePositions: true, silent: true });
+    if (enabled && !constellationData?.topic_map && !graph.atlas.index) {
+      if (!loadInFlight) {
+        load({ preservePositions: true, silent: true });
+      }
+      return;
+    }
+    if (!constellationData && loadInFlight) {
+      // Stage-1 fetch is still in flight; it reads live `useTopics` upon arrival.
       return;
     }
     if (enabled && !graph.atlas.index) {
@@ -844,7 +763,14 @@ export function createGraphHudController({
       showToast("当前窗口没有可用于分组的有效事实向量", "info");
       return;
     }
-    if (graph.atlas.enabled === enabled && (graph.atlas.focus?.key || null) === key) return;
+    const layoutChanged = graph.atlas.enabled !== enabled;
+    const focusChanged = (graph.atlas.focus?.key || null) !== key;
+    if (!layoutChanged && !focusChanged) {
+      if (constellationData?.tier === "core" && !loadInFlight) {
+        void load({ preservePositions: true, silent: true, startAtFull: true });
+      }
+      return;
+    }
     graph.clearSelection();
     closeNodeInspector();
     hideTooltip();
@@ -855,13 +781,24 @@ export function createGraphHudController({
     syncViewportInsets();
     graph.fitToView(false);
     rememberLayout();
+    if (constellationData?.tier === "core" && !loadInFlight) {
+      void load({ preservePositions: true, silent: true, startAtFull: true });
+    }
   }
 
-  async function load({ preservePositions = true, silent = false, forceRefresh = false } = {}) {
+  async function load({
+    preservePositions = true,
+    silent = false,
+    forceRefresh = false,
+    startAtFull = false,
+  } = {}) {
     stopPlayback();
     const req = constellationReq.begin();
+    loadInFlight = true;
+    stage2InFlight = false;
     // A complete map is a better placeholder than throwing the conversation
     // layer away on every refresh. Keep its positions until the new full frame.
+    const isResumeFull = Boolean(startAtFull && constellationData?.tier === "core");
     const refreshing = preservePositions && constellationData?.tier === "full";
     const scaleParams = sanitizeGraphScale(graphScale);
     const baseQuery = {
@@ -870,8 +807,8 @@ export function createGraphHudController({
       include_topics: "true",
       include_knowledge: "true",
     };
-    loadingTopics = useTopics && !graph.atlas.enabled;
-    orbitLoading = !useTopics;
+    loadingTopics = !isResumeFull && useTopics && !graph.atlas.enabled && !graph.atlas.index;
+    orbitLoading = !isResumeFull && !useTopics && !constellationData?.topic_map;
     topicHud.busy(loadingTopics);
     if (scaleParams.mode === "custom") {
       for (const key of SCALE_KEYS) {
@@ -879,42 +816,69 @@ export function createGraphHudController({
       }
     }
     setTierLoading(true);
-    if (scaleStatus) scaleStatus.textContent = refreshing ? "同步星图中…" : "正在点亮核心星系…";
+    if (scaleStatus) {
+      scaleStatus.textContent = isResumeFull
+        ? "第 2/3 层 · 核心星系已就绪，正在渐进载入原话星尘…"
+        : refreshing
+          ? "同步星图中…"
+          : "正在点亮核心星系…";
+    }
 
-    let stage1Rendered = false;
+    let stage1Rendered = isResumeFull;
+    let coreData = constellationData;
+    let coreNodeCount = Array.isArray(coreData?.nodes) ? coreData.nodes.length : 0;
     try {
       // Stage 1: Core Galaxy (facts, entities, notebook, notes; no checkup)
-      const coreQuery = {
-        ...baseQuery,
-        tier: refreshing ? "full" : "core",
-        include_checkup: "false",
-        ...(forceRefresh ? { refresh: "1" } : {}),
-      };
-      const coreData = await api.get("/api/graph/constellation", coreQuery, {
-        signal: req.signal,
-        timeoutMs: refreshing ? 120000 : 60000,
-      });
-      if (req.isStale()) return null;
+      if (!isResumeFull) {
+        const coreQuery = {
+          ...baseQuery,
+          tier: refreshing ? "full" : "core",
+          include_checkup: "false",
+          ...(forceRefresh ? { refresh: "1" } : {}),
+        };
+        coreData = await api.get("/api/graph/constellation", coreQuery, {
+          signal: req.signal,
+          timeoutMs: refreshing ? 120000 : 60000,
+        });
+        if (req.isStale()) return null;
 
-      const coreNodeCount = Array.isArray(coreData?.nodes) ? coreData.nodes.length : 0;
-      constellationData = coreData;
-      syncViewportInsets();
-      graph.setData(coreData, { preservePositions, topics: useTopics, progressiveStage: refreshing ? "refresh" : null });
-      stage1Rendered = true;
-      if (coreNodeCount > 0) {
-        hideGraphStateCard();
-      }
-      renderLayerFilters();
-      updateGraphStats();
-      updateXrayBanner();
-      if (!silent && !preservePositions && coreNodeCount > 0) {
+        coreNodeCount = Array.isArray(coreData?.nodes) ? coreData.nodes.length : 0;
+        const prevAtlasEnabled = graph.atlas.enabled;
+        constellationData = coreData;
         syncViewportInsets();
-        graph.fitToView(false);
+        graph.setData(coreData, {
+          preservePositions,
+          topics: useTopics,
+          progressiveStage: refreshing ? "refresh" : null,
+        });
+        stage1Rendered = true;
+        // Clear Topic busy indicator immediately once Stage 1 populates graph.atlas.index
+        if (graph.atlas.index) {
+          loadingTopics = false;
+          topicHud.busy(false);
+        }
+        if (coreData?.topic_map || graph.atlas.index) {
+          orbitLoading = false;
+        }
+        if (coreNodeCount > 0) {
+          hideGraphStateCard();
+        }
+        renderLayerFilters();
+        updateGraphStats();
+        updateXrayBanner();
+        if (
+          coreNodeCount > 0 &&
+          (graph.atlas.enabled !== prevAtlasEnabled || (!silent && !preservePositions))
+        ) {
+          syncViewportInsets();
+          graph.fitToView(false);
+        }
       }
 
       // Stage 2: Full Constellation (events, conversations, episodes, sessions; skip checkup)
       let fullData = coreData;
-      if (coreData?.tier === "core") {
+      if (isResumeFull || coreData?.tier === "core") {
+        stage2InFlight = true;
         if (scaleStatus) {
           scaleStatus.textContent = "第 2/3 层 · 核心星系已就绪，正在渐进载入原话星尘…";
         }
@@ -922,6 +886,7 @@ export function createGraphHudController({
           ...baseQuery,
           tier: "full",
           include_checkup: "false",
+          ...(forceRefresh ? { refresh: "1" } : {}),
         };
         fullData = await api.get("/api/graph/constellation", fullQuery, {
           signal: req.signal,
@@ -929,6 +894,8 @@ export function createGraphHudController({
         });
         if (req.isStale()) return null;
 
+        stage2InFlight = false;
+        const prevAtlasEnabled2 = graph.atlas.enabled;
         constellationData = fullData;
         syncViewportInsets();
         graph.setData(fullData, {
@@ -936,12 +903,18 @@ export function createGraphHudController({
           topics: useTopics,
           progressiveStage: "moons",
         });
+        if (graph.atlas.enabled !== prevAtlasEnabled2) {
+          syncViewportInsets();
+          graph.fitToView(false);
+        }
       }
 
       if (useTopics && !graph.atlas.enabled) {
         useTopics = false;
         showToast("当前窗口没有可用于分组的有效事实向量，已显示星系", "info");
       }
+      loadInFlight = false;
+      stage2InFlight = false;
       loadingTopics = false;
       orbitLoading = false;
       topicHud.busy(false);
@@ -1001,6 +974,8 @@ export function createGraphHudController({
       return fullData;
     } catch (err) {
       if (req.isStale() || isAbortError(err)) return null;
+      loadInFlight = false;
+      stage2InFlight = false;
       loadingTopics = false;
       orbitLoading = false;
       useTopics = graph.atlas.enabled;
@@ -1052,8 +1027,8 @@ export function createGraphHudController({
 
   function isBinaryCoreNode(node) {
     if (!node || node.kind !== "entity") return false;
-    const coreIds = graph.galaxyState?.core?.coreIds;
-    if (coreIds) return coreIds.has(node.id);
+    const coreIds = graph.galaxyState?.core?.coreIds || graph.coreIds;
+    if (coreIds?.size) return coreIds.has(node.id);
     return resolveBinaryCore(graph.nodes || []).coreIds.has(node.id);
   }
 
@@ -1318,7 +1293,9 @@ export function createGraphHudController({
     saveHudPrefs();
     renderLayerFilters();
     updateGraphStats();
-    window.setTimeout(() => {
+    cancelLensFitTimer();
+    lensFitTimer = window.setTimeout(() => {
+      lensFitTimer = null;
       syncViewportInsets();
       graph.fitToView(true);
     }, 120);
@@ -1669,7 +1646,7 @@ export function createGraphHudController({
 
   function renderTimelineDensity() {
     if (!timelineBars) return;
-    const tr = constellationData.time_range;
+    const tr = constellationData?.time_range;
     const start = Number(tr?.min_ts);
     const duration = Number(tr?.now_ts || tr?.max_ts) - start;
     const bins = new Array(64).fill(0);
@@ -1701,7 +1678,11 @@ export function createGraphHudController({
       }
       timelineSlider.setAttribute("aria-valuetext", "实时");
     } else if (!timelinePlay.disabled) {
-      timelineSlider.value = String(Math.round(1000 * (asOfTs - range.min_ts) / (end - range.min_ts)));
+      const clampedVal = Math.min(
+        999,
+        Math.max(0, Math.round(1000 * (asOfTs - range.min_ts) / (end - range.min_ts)))
+      );
+      timelineSlider.value = String(clampedVal);
       if (timelineReadout) timelineReadout.classList.remove("is-live");
     }
     syncProgress();
@@ -1712,7 +1693,7 @@ export function createGraphHudController({
     timelineElapsed.style.clipPath = "inset(0 " + (100 - Number(timelineSlider.value) / 10) + "% 0 0)";
   }
 
-  function applySliderValue(val, { skipNebulaRefresh = false } = {}) {
+  function applySliderValue(val, { skipNebulaRefresh = false, skipInspectorRefresh = false } = {}) {
     const tr = constellationData?.time_range;
     if (!tr) return;
     const v = Number(val);
@@ -1756,7 +1737,7 @@ export function createGraphHudController({
     }
     respectSelectionFilters();
     updateGraphStats({ skipNebulaRefresh });
-    if (currentNode) {
+    if (currentNode && !skipInspectorRefresh) {
       openNodeInspector(currentNode);
     }
   }
@@ -2501,14 +2482,13 @@ export function createGraphHudController({
     const seen = new Set();
     const isCoreFocus = isBinaryCoreNode(graph.nodeById.get(nodeId));
     for (const e of graph.edges) {
-      if (e.xray_only && !xrayActive) continue;
       let peerId = null;
       if (e.source === nodeId) peerId = e.target;
       else if (e.target === nodeId) peerId = e.source;
       if (!peerId || seen.has(peerId)) continue;
-      if ((e.kind === "episode_thread" || e.kind === "core_affinity") && !graph.isEdgeVisible(e)) continue;
+      if (!graph.isEdgeVisible(e)) continue;
       const peer = graph.nodeById.get(peerId);
-      if (!peer || !graph.isNodeVisible(peer)) continue;
+      if (!peer) continue;
       seen.add(peerId);
       let relation = e.relation || e.kind;
       if (e.kind === "next_turn") {
@@ -2586,6 +2566,7 @@ export function createGraphHudController({
   }
 
   function jumpToNode(nodeId) {
+    cancelLensFitTimer();
     eventReq.cancel();
     const node = graph.nodeById.get(nodeId);
     if ((nodeId.startsWith("event:") || nodeId.startsWith("episode:") || nodeId.startsWith("conversation:")) && graph.onlyIssues) {
@@ -2616,9 +2597,17 @@ export function createGraphHudController({
         syncLensButtons();
       }
     }
-    if (asOfTs !== null && ["event","conversation"].includes(node.kind) && node.created_at > asOfTs) {
-      showToast("该轮对话晚于当前回溯时间", "info");
-      return;
+    if (asOfTs !== null && !graph.getNodeTemporalState(node).visible) {
+      stopPlayback();
+      if (timelineSlider) timelineSlider.value = "1000";
+      if (constellationData?.time_range) {
+        applySliderValue(1000, { skipInspectorRefresh: true });
+      } else {
+        asOfTs = null;
+        graph.setAsOfTimestamp(null);
+        syncTimelineBounds();
+      }
+      showToast("目标节点晚于当前回溯时间，已切回实时最新视图", "info", 2400);
     }
     if (!visibleKinds.has(node.kind) || (node.kind === "conversation" && !visibleKinds.has("event"))) {
       visibleKinds.add(node.kind);
@@ -2634,17 +2623,20 @@ export function createGraphHudController({
   async function focusNodeById(nodeId) {
     const id = String(nodeId || "").trim();
     if (!id) return false;
+    const mySeq = ++focusNodeSeq;
     if (id.startsWith("knowledge:")) {
       if (useTopics) chooseTopics(false);
       graph.setShowKnowledgeRing?.(true);
       if (!graph.nodeById.has(id)) {
         await load({ preservePositions: true, silent: true });
+        if (mySeq !== focusNodeSeq) return false;
       }
     }
     if (!graph.nodeById.has(id) && !id.startsWith("event:")) {
       showToast("未在当前星图中找到该节点", "info", 2000);
       return false;
     }
+    if (mySeq !== focusNodeSeq) return false;
     jumpToNode(id);
     return true;
   }
@@ -2706,12 +2698,16 @@ export function createGraphHudController({
     restorePreferences,
     reset() {
       stopPlayback();
+      cancelLensFitTimer();
+      focusNodeSeq += 1;
       timelinePlay.disabled = true;
       if (scaleReloadTimer !== null) {
         window.clearTimeout(scaleReloadTimer);
         scaleReloadTimer = null;
       }
       constellationReq.cancel();
+      loadInFlight = false;
+      stage2InFlight = false;
       setTierLoading(false);
       conversations.update([], null);
       episodes.update([], null);

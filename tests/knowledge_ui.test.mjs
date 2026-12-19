@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { ApiClient } from "../src/hakimi_memory/inspector_ui/utils.js";
 import {
   MAX_PREVIEW_DATA_URL_LENGTH,
   createKnowledgeController,
@@ -84,11 +85,29 @@ test("sanitizePreviewDataUrl enforces length <= 90000 and blocks active SVG payl
     '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg"><image href="javascript:alert(1)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><a xlink:href="vbscript:msgbox(1)"></a></svg>',
     '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body>hi</body></foreignObject></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="href" to="x"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="x" from="0" to="10"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><animateMotion path="M0,0 L10,10"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><animateTransform type="rotate"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:text/html;base64,PHNjcmlwdD48L3NjcmlwdD4="/></svg>',
   ];
   for (const rawSvg of evilSvgs) {
     const encoded = `data:image/svg+xml;base64,${Buffer.from(rawSvg, "utf8").toString("base64")}`;
     assert.equal(sanitizePreviewDataUrl(encoded), null, `Expected SVG rejection for: ${rawSvg}`);
+  }
+});
+
+test("sanitizePreviewDataUrl accepts legitimate SVG text containing 'one = 1' or 'only = ...' and UTF-8", () => {
+  const safeSvgs = [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 60"><text x="10" y="30">one = 1</text></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 60"><text x="10" y="30">公式：only = true, one = 1</text></svg>',
+  ];
+  for (const rawSvg of safeSvgs) {
+    const encoded = `data:image/svg+xml;base64,${Buffer.from(rawSvg, "utf8").toString("base64")}`;
+    assert.equal(sanitizePreviewDataUrl(encoded), encoded, `Expected SVG acceptance for: ${rawSvg}`);
   }
 });
 
@@ -210,6 +229,58 @@ test("extractFormulaAndCodeBlocks handles multi-line $$, \\[...\\], empty, and u
   assert.equal(blocks[2].content, "const x = 1;");
 });
 
+test("extractFormulaAndCodeBlocks handles annotated fences, tilde/4-backtick fences, and labeled LaTeX envs", () => {
+  const sample = [
+    "```python title=\"rrf.py\" linenums=\"1\"",
+    "score = 1.0 / (60 + rank)",
+    "```",
+    "",
+    "````markdown",
+    "Nested example:",
+    "```js",
+    "console.log(1);",
+    "```",
+    "````",
+    "",
+    "~~~bash hl_lines=\"1\"",
+    "echo \"hello\"",
+    "~~~",
+    "",
+    "\\begin{equation}\\label{eq:rrf}",
+    "\\text{RRF}(d) = \\sum_{i} \\frac{1}{k + r_i(d)}",
+    "\\end{equation}",
+    "",
+    "\\begin{align*} % multi-line derivation",
+    "a &= b + c \\\\",
+    "  &= d",
+    "\\end{align*}",
+  ].join("\n");
+
+  const blocks = extractFormulaAndCodeBlocks(sample);
+  assert.equal(blocks.length, 5);
+
+  assert.equal(blocks[0].type, "code");
+  assert.equal(blocks[0].language, "python");
+  assert.equal(blocks[0].content, "score = 1.0 / (60 + rank)");
+
+  assert.equal(blocks[1].type, "code");
+  assert.equal(blocks[1].language, "markdown");
+  assert.match(blocks[1].content, /```js/);
+  assert.match(blocks[1].content, /console\.log\(1\);/);
+
+  assert.equal(blocks[2].type, "code");
+  assert.equal(blocks[2].language, "bash");
+  assert.equal(blocks[2].content, 'echo "hello"');
+
+  assert.equal(blocks[3].type, "formula");
+  assert.equal(blocks[3].env, "equation");
+  assert.match(blocks[3].content, /\\label\{eq:rrf\}/);
+
+  assert.equal(blocks[4].type, "formula");
+  assert.equal(blocks[4].env, "align*");
+  assert.match(blocks[4].content, /% multi-line derivation/);
+});
+
 /* ---------- 4. Controller Export Surface Check ---------- */
 
 test("createKnowledgeController exposes the expected public methods without DOM side-effects", () => {
@@ -218,6 +289,7 @@ test("createKnowledgeController exposes the expected public methods without DOM 
   assert.equal(typeof ctrl.selectDoc, "function");
   assert.equal(typeof ctrl.openIngestDrawer, "function");
   assert.equal(typeof ctrl.refresh, "function");
+  assert.equal(typeof ctrl.reset, "function");
 });
 
 /* ---------- 5. Static CSP / Zero-XSS Security Audit ---------- */
@@ -256,6 +328,9 @@ test("styles_knowledge.css defines dual-theme tokens, Knowledge Vault, and Outer
   const requiredSelectors = [
     '[data-theme="dark"]',
     '[data-theme="light"]',
+    "--kind-knowledge-card",
+    "--kind-knowledge-doc",
+    ".layer-section-label",
     "#view-knowledge",
     '.hud-pill-btn[data-overlay="knowledge"]',
     ".ni-knowledge-preview",
@@ -264,6 +339,8 @@ test("styles_knowledge.css defines dual-theme tokens, Knowledge Vault, and Outer
     ".kv-badge-mod-pdf",
     ".kv-workspace",
     ".kv-formula-card",
+    ".kv-code-pre",
+    "@media (min-width: 921px)",
     "@media",
   ];
 
@@ -279,4 +356,37 @@ test("styles_knowledge.css defines dual-theme tokens, Knowledge Vault, and Outer
     assert.ok(depth >= 0, "Unexpected closing brace in styles_knowledge.css");
   }
   assert.equal(depth, 0, "Unclosed CSS block in styles_knowledge.css");
+});
+
+/* ---------- 7. Contract B: ApiClient X-Hakimi-Inspector CSRF Header ---------- */
+
+test("ApiClient attaches X-Hakimi-Inspector: 1 on non-GET/HEAD requests only", async () => {
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url, method: opts.method, headers: { ...opts.headers } });
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ ok: true }),
+    };
+  };
+  try {
+    const client = new ApiClient();
+    await client.get("/api/overview");
+    await client.request("/api/overview", { method: "HEAD" });
+    await client.post("/api/knowledge/search", { query: "rrf" });
+    await client.request("/api/knowledge/docs/doc_1", { method: "PATCH", body: { pinned: true } });
+    await client.request("/api/knowledge/docs/doc_1", { method: "DELETE" });
+
+    assert.equal(calls.length, 5);
+    assert.equal(calls[0].headers["X-Hakimi-Inspector"], undefined);
+    assert.equal(calls[1].headers["X-Hakimi-Inspector"], undefined);
+    assert.equal(calls[2].headers["X-Hakimi-Inspector"], "1");
+    assert.equal(calls[3].headers["X-Hakimi-Inspector"], "1");
+    assert.equal(calls[4].headers["X-Hakimi-Inspector"], "1");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

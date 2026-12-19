@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 from google import genai
+from google.auth import exceptions as google_auth_exceptions
+from google.genai import errors as genai_errors
 from google.genai import types
 from google.oauth2 import service_account
 
@@ -24,6 +26,43 @@ if TYPE_CHECKING:
     from ..storage.owner_store import OwnerStore
 
 log = logging.getLogger("hakimi_memory.embedder")
+
+_TRANSIENT_HTTP_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_TRANSIENT_GENAI_STATUSES: frozenset[str] = frozenset(
+    {"UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED", "INTERNAL"}
+)
+
+
+def _is_transient_embed_error(exc: BaseException) -> bool:
+    """Return True ONLY for transient transport/service errors that warrant a cooldown.
+
+    NEVER returns True for 400 INVALID_ARGUMENT or other non-transient 4xx client errors.
+    """
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            ConnectionError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+            google_auth_exceptions.TransportError,
+            genai_errors.ServerError,
+        ),
+    ):
+        return True
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool) and val in _TRANSIENT_HTTP_STATUSES:
+            return True
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        rc = getattr(resp, "status_code", None)
+        if isinstance(rc, int) and not isinstance(rc, bool) and rc in _TRANSIENT_HTTP_STATUSES:
+            return True
+    status = getattr(exc, "status", None)
+    if isinstance(status, str) and status.strip().upper() in _TRANSIENT_GENAI_STATUSES:
+        return True
+    return False
 
 
 def is_gemini_embedding_2(model: str) -> bool:
@@ -420,8 +459,11 @@ class EmbeddingService:
             else:
                 chash = self._hash_key(wire_text, task_type)
                 if use_owner_cache and self.owner is not None:
-                    cached = self.owner.get_cached_embedding(
-                        chash, model=self.s.embedding_model, dim=self.s.embedding_dim
+                    cached = await asyncio.to_thread(
+                        self.owner.get_cached_embedding,
+                        chash,
+                        model=self.s.embedding_model,
+                        dim=self.s.embedding_dim,
                     )
                     if is_semantic_blob(cached):
                         results[idx] = cached
@@ -445,14 +487,26 @@ class EmbeddingService:
                 try:
                     blobs = await self._call_client(self._vertex_client, missing_texts, task_type)
                 except Exception as exc:
-                    log.warning("event=vertex_embed_failed exc=%s", type(exc).__name__)
-                    self._vertex_cooldown_until = self._now_monotonic() + 30.0
+                    transient = _is_transient_embed_error(exc)
+                    log.warning(
+                        "event=vertex_embed_failed exc=%s transient=%s",
+                        type(exc).__name__,
+                        transient,
+                    )
+                    if transient:
+                        self._vertex_cooldown_until = self._now_monotonic() + 30.0
             if blobs is None and self._dev_client is not None and now >= self._dev_cooldown_until:
                 try:
                     blobs = await self._call_client(self._dev_client, missing_texts, task_type)
                 except Exception as exc:
-                    log.warning("event=dev_embed_failed exc=%s", type(exc).__name__)
-                    self._dev_cooldown_until = self._now_monotonic() + 30.0
+                    transient = _is_transient_embed_error(exc)
+                    log.warning(
+                        "event=dev_embed_failed exc=%s transient=%s",
+                        type(exc).__name__,
+                        transient,
+                    )
+                    if transient:
+                        self._dev_cooldown_until = self._now_monotonic() + 30.0
 
         if blobs:
             for idx, chash, blob in zip(missing_indices, missing_hashes, blobs, strict=False):
@@ -462,7 +516,8 @@ class EmbeddingService:
                         if is_query:
                             self._query_cache_put(chash, blob)
                         elif use_owner_cache and self.owner is not None:
-                            self.owner.put_cached_embedding(
+                            await asyncio.to_thread(
+                                self.owner.put_cached_embedding,
                                 chash,
                                 model=self.s.embedding_model,
                                 dim=self.s.embedding_dim,
@@ -560,8 +615,14 @@ class EmbeddingService:
                         caption=clean_caption or None,
                     )
                 except Exception as exc:
-                    log.warning("event=vertex_media_embed_failed exc=%s", type(exc).__name__)
-                    self._vertex_cooldown_until = self._now_monotonic() + 30.0
+                    transient = _is_transient_embed_error(exc)
+                    log.warning(
+                        "event=vertex_media_embed_failed exc=%s transient=%s",
+                        type(exc).__name__,
+                        transient,
+                    )
+                    if transient:
+                        self._vertex_cooldown_until = self._now_monotonic() + 30.0
             if blob is None and self._dev_client is not None and now >= self._dev_cooldown_until:
                 try:
                     blob = await self._call_media_client(
@@ -571,8 +632,14 @@ class EmbeddingService:
                         caption=clean_caption or None,
                     )
                 except Exception as exc:
-                    log.warning("event=dev_media_embed_failed exc=%s", type(exc).__name__)
-                    self._dev_cooldown_until = self._now_monotonic() + 30.0
+                    transient = _is_transient_embed_error(exc)
+                    log.warning(
+                        "event=dev_media_embed_failed exc=%s transient=%s",
+                        type(exc).__name__,
+                        transient,
+                    )
+                    if transient:
+                        self._dev_cooldown_until = self._now_monotonic() + 30.0
 
         if is_semantic_blob(blob) and blob is not None:
             self._mem_cache_put(mhash, blob)

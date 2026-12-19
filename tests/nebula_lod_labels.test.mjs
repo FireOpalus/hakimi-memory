@@ -425,6 +425,60 @@ test("inline _drawNebulaHeaders cross-fades composite nebulae into sub-clusters 
   const replayTexts = renderAt(1.6).map((d) => d.text);
   assert.ok(!replayTexts.some((t) => t.includes("FutureSecret")));
   assert.ok(replayTexts.includes("stronghold-solver"));
+
+  // Inline hit targets are populated for both parent (zoom=0.9) and sub-cluster (zoom=1.6) headers
+  graph.asOfTs = null;
+  renderAt(0.9);
+  assert.ok(graph.nebulaHitTargets.some((t) => t.nebula === composite));
+  assert.ok(graph.nebulaHitTargets.some((t) => t.nebula === standalone));
+  const compTarget = graph.nebulaHitTargets.find((t) => t.nebula === composite);
+  assert.equal(graph._hitTestNebula(compTarget.x + compTarget.w / 2, compTarget.y + compTarget.h / 2), composite);
+
+  renderAt(1.6);
+  const subTarget = graph.nebulaHitTargets.find(
+    (t) => t.nebula?.isSubCluster === true && t.nebula?.key === "hakimi-memory::inspector"
+  );
+  assert.ok(subTarget, "expected inline hit target for expanded sub-cluster");
+  assert.equal(subTarget.nebula.parentKey, "hakimi-memory");
+});
+
+test("_drawSemanticNebulae hands off inline nebulaHeaders past externalHandoffZoom and keeps sessionCaption visible", () => {
+  const { nodes, nebulae } = makeFixture();
+  const sess = star("session:qq1", 5, {
+    galaxyRole: "satellite_session",
+    zone: 1,
+    x: 320,
+    y: -180,
+  });
+  const allNodes = [...nodes, sess];
+  const fakeSprite = { canvas: {}, offsetX: -100, offsetY: -80, worldW: 200, worldH: 160, effRx: 100, effRy: 80, envMinY: -80, envMaxY: 80 };
+  const graph = makeGraph(allNodes, null, {
+    externalLabels: true,
+    galaxyState: { nebulae },
+    _getNebulaSprite: () => fakeSprite,
+  });
+  const noopCtx = {
+    globalAlpha: 1,
+    strokeStyle: "",
+    lineWidth: 1,
+    save() {},
+    restore() {},
+    drawImage() {},
+    setLineDash() {},
+    beginPath() {},
+    arc() {},
+    stroke() {},
+  };
+
+  // Below composite externalHandoffZoom (2.05): nebulaHeaders stays empty, sessionCaption still renders!
+  const below = graph._drawSemanticNebulae(noopCtx, {}, true, 1.5, null, false, 1);
+  assert.equal(below.nebulaHeaders.length, 0);
+  assert.ok(below.sessionCaption, "expected sessionCaption visible even when externalLabels is enabled");
+
+  // Above composite externalHandoffZoom (2.05): nebulaHeaders populates for smooth inline handoff!
+  const above = graph._drawSemanticNebulae(noopCtx, {}, true, 2.15, null, false, 1);
+  assert.equal(above.nebulaHeaders.length, 2);
+  assert.ok(above.sessionCaption);
 });
 
 test("mountNebulaLabels refreshes across zoom=1.28 tier and extends fade ceiling to 2.15 only when expanded", () => {

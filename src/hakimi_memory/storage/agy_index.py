@@ -124,7 +124,7 @@ def import_origins(owner: OwnerStore, manifest: Iterable[dict]) -> dict[str, int
             }
             inserts.append((ev["id"], owner.vault.seal(_position_ctx(owner, ev), data)))
     if inserts:
-        with closing(owner._connect()) as db, db:
+        with owner._lock, closing(owner._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.executemany("INSERT INTO agy_origins(event_id,position_blob) VALUES (?,?)", inserts)
     return {
@@ -305,7 +305,7 @@ class AgyIndex:
                 rows.append((key, self.model, self.dim, sealed, time.time()))
             if not rows:
                 return 0
-            with closing(self.owner._connect()) as db, db:
+            with self.owner._lock, closing(self.owner._connect()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 db.executemany(
                     "INSERT OR REPLACE INTO embedding_cache "

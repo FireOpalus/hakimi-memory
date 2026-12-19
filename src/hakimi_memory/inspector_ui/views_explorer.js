@@ -208,6 +208,8 @@ export function createEvidenceDrawer({ api, onJumpToFact, onOpenChange } = {}) {
     drawerReq.cancel();
     if (backdrop) backdrop.hidden = true;
     if (drawerTrap) drawerTrap.deactivate();
+    clear(body);
+    if (idLabel) idLabel.textContent = "";
     if (wasOpen && typeof onOpenChange === "function") {
       onOpenChange(null);
     }
@@ -936,6 +938,9 @@ export function createExplorerController({
     };
     const selectedId = st.selectedId || (items[0] ? items[0].id : null);
     st.selectedId = selectedId;
+    if (typeof onFactSelect === "function") {
+      onFactSelect(selectedId || null);
+    }
 
     const tbody = el("tbody");
     for (const f of items) {
@@ -2960,7 +2965,58 @@ export function createExplorerController({
     );
   }
 
-  return { loadCurrent, switchSubtab, jumpToFact, jumpToEntityTimeline, getActiveSubtab };
+  function reset() {
+    tabReq.cancel();
+    factGraphReq.cancel();
+    sessionDetailReq.cancel();
+    activeSubtab = "events";
+    const prefs = loadExplorerPrefs();
+    state.events = {
+      source: "",
+      archive_state: prefs.events.archive_state,
+      tag: "",
+      q: "",
+      order: prefs.events.order,
+      limit: prefs.events.limit,
+      offset: 0,
+    };
+    state.facts = {
+      status: prefs.facts.status,
+      category: prefs.facts.category,
+      tag: "",
+      entity: "",
+      q: "",
+      limit: prefs.facts.limit,
+      offset: 0,
+      selectedId: null,
+      openDetail: false,
+    };
+    state.episodes = { month: "", tag: "", q: "", limit: prefs.episodes.limit, offset: 0 };
+    state.notebook = { section: prefs.notebook.section, tag: "", q: "" };
+    state.notes = { category: prefs.notes.category, tag: "", q: "", selectedSlug: null };
+    state.workspaces = {
+      workspace_id: "",
+      kind: "",
+      harness: "",
+      q: "",
+      include_superseded: false,
+      limit: 30,
+      offset: 0,
+    };
+    state.timeline = { entity: "DX4600", limit: 100 };
+    state.triage = { status: "pending", category: "", q: "", limit: 25, offset: 0 };
+    state.sessions = { q: "", selectedScope: null, detailQ: "" };
+    state.world = {
+      section: prefs.world.section,
+      include_settled: prefs.world.include_settled,
+      limit: prefs.world.limit,
+    };
+    syncSubtabButtons();
+    container?.querySelector(".filter-sheet[open]")?.close();
+    clear(container);
+  }
+
+  return { loadCurrent, switchSubtab, jumpToFact, jumpToEntityTimeline, getActiveSubtab, reset };
 }
 
 function parseOptionalActivityMs(value) {

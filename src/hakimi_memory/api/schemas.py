@@ -454,6 +454,7 @@ class KnowledgeUploadRequest(BaseModel):
     entities: list[str] = Field(default_factory=list, max_length=24)
     caption: str = Field(default="", max_length=2000)
     source_uri: str = Field(default="", max_length=500)
+    preview_data_url: str = Field(default="", max_length=96000)
     pinned: bool = False
 
 

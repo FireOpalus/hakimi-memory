@@ -6,8 +6,13 @@ Security & isolation guarantees:
   If neither is configured, all protected endpoints and login return HTTP 503.
 - Supports Authorization: Bearer <token> OR HMAC-SHA256 signed HttpOnly, SameSite=Strict cookie
   (never stores the raw token in cookies; constant-time digest checks everywhere).
-- Strict security headers (CSP without external CDNs, nosniff, X-Frame-Options: DENY, no-referrer).
-- Strictly read-only on Layer 0 events; the only hygiene write is bi-temporal supersede-fact.
+- Cross-origin / cross-port localhost CSRF protection on cookie-authenticated mutations
+  (including /api/auth/logout): validates Origin against Host and Sec-Fetch-Site when present.
+- Strict security headers (CSP without external CDNs, sandboxed CSP on Zone K binary assets,
+  nosniff, X-Frame-Options: DENY, no-referrer).
+- Strictly read-only on Layer 0 events (immutable ledger; controlled writes are limited to
+  bi-temporal supersede-fact, fact triage decisions, Zone K knowledge vault CRUD/distill,
+  and admin backfill/export/backup/index-invalidation actions).
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ import inspect
 import mimetypes
 import secrets
 import time
+import urllib.parse
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -33,6 +39,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
 from .api.routes_knowledge import (
+    _ASSET_CSP,
+    _INLINE_ASSET_MIMES,
+    _safe_ascii_disposition_filename,
     decode_upload_b64,
     run_knowledge_distill,
     run_knowledge_search,
@@ -133,6 +142,7 @@ class BenchmarkRunRequest(BaseModel):
 
 
 class InspectorBackfillRequest(BaseModel):
+    zone: Literal["owner", "sessions", "workspaces", "knowledge", "all"] = "all"
     limit: int = Field(default=32, ge=1, le=200)
 
 
@@ -264,9 +274,39 @@ def _inspect_request_auth(
     return False, None, mode, "unauthorized"
 
 
+_SAFE_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _enforce_cookie_csrf(request: Request) -> None:
+    """Reject cross-origin/cross-port cookie mutations when browser Origin/Sec-Fetch-Site fail."""
+    if request.method.upper() in _SAFE_HTTP_METHODS:
+        return
+    origin = request.headers.get("origin")
+    if origin is not None:
+        origin_clean = origin.strip()
+        host = (request.headers.get("host") or "").strip().lower()
+        parsed_netloc = urllib.parse.urlsplit(origin_clean).netloc.lower()
+        if origin_clean.lower() == "null" or not parsed_netloc or parsed_netloc != host:
+            raise ApiError(
+                403,
+                "csrf_rejected",
+                "Cross-origin state-changing request rejected by CSRF guard.",
+            )
+    sec_fetch_site = request.headers.get("sec-fetch-site")
+    if sec_fetch_site is not None:
+        if sec_fetch_site.strip().lower() not in {"same-origin", "none"}:
+            raise ApiError(
+                403,
+                "csrf_rejected",
+                "Cross-site state-changing request rejected by CSRF guard.",
+            )
+
+
 def require_inspector_auth(request: Request) -> str:
     ok, method, _mode, err = _inspect_request_auth(request)
     if ok and method is not None:
+        if method == "cookie":
+            _enforce_cookie_csrf(request)
         return method
     if err == "inspector_unconfigured":
         raise ApiError(
@@ -284,10 +324,10 @@ def _apply_security_headers(response: Response, *, is_api: bool, req_id: str) ->
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Content-Security-Policy"] = CSP_HEADER
+    response.headers.setdefault("Content-Security-Policy", CSP_HEADER)
     response.headers["X-Request-Id"] = req_id
     if is_api:
-        response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("Cache-Control", "no-store")
     else:
         response.headers.setdefault("Cache-Control", "no-cache")
     return response
@@ -344,7 +384,9 @@ def create_inspector_app(
     @asynccontextmanager
     async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.started_at = time.time()
-        svc.initialize()
+        await asyncio.to_thread(svc.initialize)
+        if standalone and svc.agy is not None:
+            await asyncio.to_thread(svc.agy.refresh)
         try:
             yield
         finally:
@@ -547,7 +589,9 @@ def create_inspector_app(
         return resp
 
     @app.post("/api/auth/logout")
-    async def api_auth_logout() -> JSONResponse:
+    async def api_auth_logout(request: Request) -> JSONResponse:
+        if not request.headers.get("authorization") and request.cookies.get(SESSION_COOKIE_NAME):
+            _enforce_cookie_csrf(request)
         resp = JSONResponse(status_code=200, content={"authenticated": False})
         resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/", httponly=True, samesite="strict")
         return resp
@@ -561,51 +605,56 @@ def create_inspector_app(
         request: Request,
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
-        now = time.time()
-        started = float(getattr(request.app.state, "started_at", now))
-        sessions = svc.sessions.list_sessions()
-        wstat = svc.workers.status(iso_dates=True)
-        llm_stat = svc.llm_router.status()
-        return {
-            "service": "hakimi-memory",
-            "version": __version__,
-            "server_time_utc": _iso_utc(now),
-            "uptime_seconds": round(max(0.0, now - started), 2),
-            "timezone": cfg.memory_timezone,
-            "ports": {
-                "memory_host": cfg.memory_host,
-                "memory_port": cfg.memory_port,
-                "inspector_host": cfg.inspector_host,
-                "inspector_port": cfg.inspector_port,
-                "standalone": bool(request.app.state.standalone),
-            },
-            "owner": svc.owner.stats(now=now),
-            "client_activity": diag.client_activity_detailed(),
-            "sessions": {
-                "count": len(sessions),
-                "total_dual_entries": sum(int(s["dual_entries_count"]) for s in sessions),
-                "total_dual_chars": sum(int(s["dual_chars"]) for s in sessions),
-                "total_failed_slices": sum(int(s["archive_failed_slices"]) for s in sessions),
-                "total_unconfirmed_slices": sum(
-                    int(s["archive_unconfirmed_slices"]) for s in sessions
+        started = float(getattr(request.app.state, "started_at", time.time()))
+        is_standalone = bool(request.app.state.standalone)
+
+        def _build_overview() -> dict[str, Any]:
+            now = time.time()
+            sessions = svc.sessions.list_sessions()
+            wstat = svc.workers.status(iso_dates=True)
+            llm_stat = svc.llm_router.status()
+            return {
+                "service": "hakimi-memory",
+                "version": __version__,
+                "server_time_utc": _iso_utc(now),
+                "uptime_seconds": round(max(0.0, now - started), 2),
+                "timezone": cfg.memory_timezone,
+                "ports": {
+                    "memory_host": cfg.memory_host,
+                    "memory_port": cfg.memory_port,
+                    "inspector_host": cfg.inspector_host,
+                    "inspector_port": cfg.inspector_port,
+                    "standalone": is_standalone,
+                },
+                "owner": svc.owner.stats(now=now),
+                "client_activity": diag.client_activity_detailed(),
+                "sessions": {
+                    "count": len(sessions),
+                    "total_dual_entries": sum(int(s["dual_entries_count"]) for s in sessions),
+                    "total_dual_chars": sum(int(s["dual_chars"]) for s in sessions),
+                    "total_failed_slices": sum(int(s["archive_failed_slices"]) for s in sessions),
+                    "total_unconfirmed_slices": sum(
+                        int(s["archive_unconfirmed_slices"]) for s in sessions
+                    ),
+                },
+                "world": svc.world.stats(now=now),
+                "knowledge": (
+                    svc.knowledge.stats()
+                    if (cfg.knowledge_enabled and getattr(svc, "knowledge", None) is not None)
+                    else {}
                 ),
-            },
-            "world": svc.world.stats(now=now),
-            "knowledge": (
-                svc.knowledge.stats()
-                if (cfg.knowledge_enabled and getattr(svc, "knowledge", None) is not None)
-                else {}
-            ),
-            "snapshot": svc.retriever.snapshot_stats(now=now),
-            "storage": diag.storage_summary(),
-            "pipeline": {
-                "background_workers_enabled": cfg.background_workers_enabled,
-                **wstat,
-                "llm_router": llm_stat,
-                "embedding_model": cfg.embedding_model,
-                "embedding_dim": cfg.embedding_dim,
-            },
-        }
+                "snapshot": svc.retriever.snapshot_stats(now=now),
+                "storage": diag.storage_summary(),
+                "pipeline": {
+                    "background_workers_enabled": cfg.background_workers_enabled,
+                    **wstat,
+                    "llm_router": llm_stat,
+                    "embedding_model": cfg.embedding_model,
+                    "embedding_dim": cfg.embedding_dim,
+                },
+            }
+
+        return await asyncio.to_thread(_build_overview)
 
     @app.get("/api/checkup")
     async def api_checkup(
@@ -629,6 +678,7 @@ def create_inspector_app(
         include_knowledge: bool = Query(default=True),
         tier: Literal["core", "full"] = Query(default="full"),
         include_checkup: bool = Query(default=True),
+        refresh: bool = Query(default=False),
     ) -> Response:
         graph = await asyncio.to_thread(
             diag.build_constellation_graph,
@@ -644,6 +694,7 @@ def create_inspector_app(
             include_knowledge=include_knowledge,
             tier=tier,
             include_checkup=include_checkup,
+            refresh=refresh,
         )
         return await asyncio.to_thread(
             _graph_response, graph, request.headers.get("accept-encoding", "")
@@ -654,7 +705,8 @@ def create_inspector_app(
         body: SupersedeFactRequest,
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
-        return diag.supersede_fact(
+        return await asyncio.to_thread(
+            diag.supersede_fact,
             duplicate_fact_id=body.duplicate_fact_id,
             canonical_fact_id=body.canonical_fact_id,
             dry_run=body.dry_run,
@@ -699,7 +751,8 @@ def create_inspector_app(
         offset: int = Query(default=0, ge=0),
         order: str = Query(default="desc"),
     ) -> dict[str, Any]:
-        return diag.explore_events(
+        return await asyncio.to_thread(
+            diag.explore_events,
             source=source,
             archive_state=archive_state,
             tag=tag,
@@ -714,7 +767,7 @@ def create_inspector_app(
         event_id: str,
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
-        ev = diag.get_event_with_reverse_links(event_id)
+        ev = await asyncio.to_thread(diag.get_event_with_reverse_links, event_id)
         if ev is None:
             raise ApiError(404, "event_not_found", f"Event '{event_id}' not found.")
         return ev
@@ -743,7 +796,8 @@ def create_inspector_app(
         limit: int = Query(default=30, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        return diag.explore_facts(
+        return await asyncio.to_thread(
+            diag.explore_facts,
             status=status,
             category=category,
             tag=tag,
@@ -758,7 +812,7 @@ def create_inspector_app(
         fact_id: str,
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
-        graph = diag.get_fact_ego_graph(fact_id)
+        graph = await asyncio.to_thread(diag.get_fact_ego_graph, fact_id)
         if graph is None:
             raise ApiError(404, "fact_not_found", f"Fact '{fact_id}' not found.")
         return graph
@@ -772,7 +826,8 @@ def create_inspector_app(
         limit: int = Query(default=30, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        return diag.explore_episodes(
+        return await asyncio.to_thread(
+            diag.explore_episodes,
             month=month,
             tag=tag,
             q=q,
@@ -788,7 +843,8 @@ def create_inspector_app(
         q: str | None = Query(default=None),
         include_revisions: bool = Query(default=True),
     ) -> dict[str, Any]:
-        return diag.explore_notebook(
+        return await asyncio.to_thread(
+            diag.explore_notebook,
             section=section,
             tag=tag,
             q=q,
@@ -802,14 +858,14 @@ def create_inspector_app(
         tag: str | None = Query(default=None),
         q: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        return diag.explore_notes(category=category, tag=tag, q=q)
+        return await asyncio.to_thread(diag.explore_notes, category=category, tag=tag, q=q)
 
     @app.get("/api/explore/sessions")
     async def api_explore_sessions(
         _auth: str = Depends(require_inspector_auth),
         q: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        return diag.explore_sessions(q=q)
+        return await asyncio.to_thread(diag.explore_sessions, q=q)
 
     @app.get("/api/explore/sessions/detail")
     async def api_explore_session_detail(
@@ -817,7 +873,7 @@ def create_inspector_app(
         scope: str = Query(..., min_length=5, max_length=256),
         q: str = Query(default="", max_length=200),
     ) -> dict[str, Any]:
-        view = svc.sessions.view(scope, query=q)
+        view = await asyncio.to_thread(svc.sessions.view, scope, query=q)
         return {"scope": scope, **view}
 
     @app.get("/api/explore/world")
@@ -826,7 +882,9 @@ def create_inspector_app(
         include_settled: bool = Query(default=True),
         limit: int = Query(default=50, ge=1, le=100),
     ) -> dict[str, Any]:
-        return diag.explore_world(include_settled=include_settled, limit=limit)
+        return await asyncio.to_thread(
+            diag.explore_world, include_settled=include_settled, limit=limit
+        )
 
     @app.get("/api/explore/workspaces")
     async def api_explore_workspaces(
@@ -885,23 +943,33 @@ def create_inspector_app(
             return getter(candidate_id)
         return None
 
-    def _candidate_embed_text(cand: dict[str, Any]) -> str:
-        topic = str(cand.get("topic") or "").strip()
-        text = str(cand.get("text") or "").strip()
-        tags = [str(t).strip() for t in (cand.get("tags") or ()) if str(t).strip()]
-        raw_entities = [str(e).strip() for e in (cand.get("entities") or ()) if str(e).strip()]
-        origins = cand.get("entity_origins")
-        if isinstance(origins, dict) and origins:
-            explicit = embedding_labels(raw_entities, origins)
-        else:
-            explicit = raw_entities
-        body_text = " ".join(p for p in (text, " ".join(tags), " ".join(explicit)) if p)
-        return build_titled_doc_text(cfg.embedding_model, topic, body_text, max_chars=12000)
-
     def _candidate_has_semantic_vector(cand: dict[str, Any]) -> bool:
         if "has_semantic_vector" in cand:
             return bool(cand["has_semantic_vector"])
         return str(cand.get("vector_kind") or "") == "semantic"
+
+    def _candidate_embed_text(cand: dict[str, Any] | None) -> str | None:
+        if not cand or _candidate_has_semantic_vector(cand):
+            return None
+        if cand.get("status") == "approved" and cand.get("promoted_fact_id"):
+            return None
+        topic = str(cand.get("topic") or "").strip()
+        text = str(cand.get("text") or "").strip()
+        tags = [str(t).strip() for t in (cand.get("tags") or ()) if str(t).strip()]
+        raw_entities = [str(e).strip() for e in (cand.get("entities") or ()) if str(e).strip()]
+        resolver = getattr(svc.owner, "entity_resolver", None)
+        if resolver is not None and (topic or text):
+            entities, origins = resolver.direct(topic, text, raw_entities)
+            explicit = embedding_labels(entities, origins)
+        else:
+            origins = cand.get("entity_origins")
+            if isinstance(origins, dict) and origins:
+                explicit = embedding_labels(raw_entities, origins)
+            else:
+                explicit = raw_entities
+        body_text = " ".join(p for p in (text, " ".join(tags), " ".join(explicit)) if p)
+        doc_text = build_titled_doc_text(cfg.embedding_model, topic, body_text, max_chars=12000)
+        return doc_text or None
 
     @app.get("/api/triage/candidates")
     async def api_triage_list_candidates(
@@ -947,6 +1015,7 @@ def create_inspector_app(
         owner_store = _require_triage_owner()
         embeddings_by_id: dict[str, bytes] = {}
         if body.action == "approve" and svc.embedder is not None:
+            to_embed: list[tuple[str, str]] = []
             seen_ids: set[str] = set()
             for raw_cid in body.candidate_ids:
                 cid = str(raw_cid or "").strip()
@@ -954,16 +1023,25 @@ def create_inspector_app(
                     continue
                 seen_ids.add(cid)
                 cand = await asyncio.to_thread(_get_candidate_for_embed, owner_store, cid)
-                if (
-                    cand is not None
-                    and not _candidate_has_semantic_vector(cand)
-                    and cand.get("status") != "approved"
-                ):
-                    doc_text = _candidate_embed_text(cand)
-                    if doc_text:
-                        emb = await svc.embedder.embed_one(doc_text, task_type="RETRIEVAL_DOCUMENT")
-                        if emb:
-                            embeddings_by_id[cid] = emb
+                doc_text = _candidate_embed_text(cand)
+                if doc_text:
+                    to_embed.append((cid, doc_text))
+            if to_embed:
+                try:
+                    if hasattr(svc.embedder, "embed_texts"):
+                        vecs = await svc.embedder.embed_texts(
+                            [txt for _, txt in to_embed], task_type="RETRIEVAL_DOCUMENT"
+                        )
+                        for (cid, _), vec in zip(to_embed, vecs, strict=False):
+                            if vec is not None:
+                                embeddings_by_id[cid] = vec
+                    else:
+                        for cid, txt in to_embed:
+                            vec = await svc.embedder.embed_one(txt, task_type="RETRIEVAL_DOCUMENT")
+                            if vec is not None:
+                                embeddings_by_id[cid] = vec
+                except Exception:
+                    pass
 
         result = await asyncio.to_thread(
             owner_store.batch_decide_fact_candidates,
@@ -972,6 +1050,7 @@ def create_inspector_app(
             embeddings_by_id=embeddings_by_id or None,
         )
         svc.retriever.invalidate()
+        diag.invalidate_caches()
         return result
 
     @app.post("/api/triage/candidates/{candidate_id}/decide")
@@ -984,14 +1063,12 @@ def create_inspector_app(
         emb: bytes | None = None
         if body.action == "approve" and svc.embedder is not None:
             cand = await asyncio.to_thread(_get_candidate_for_embed, owner_store, candidate_id)
-            if (
-                cand is not None
-                and not _candidate_has_semantic_vector(cand)
-                and cand.get("status") != "approved"
-            ):
-                doc_text = _candidate_embed_text(cand)
-                if doc_text:
+            doc_text = _candidate_embed_text(cand)
+            if doc_text:
+                try:
                     emb = await svc.embedder.embed_one(doc_text, task_type="RETRIEVAL_DOCUMENT")
+                except Exception:
+                    emb = None
 
         result = await asyncio.to_thread(
             owner_store.decide_fact_candidate,
@@ -1001,6 +1078,7 @@ def create_inspector_app(
             supersede_id=body.supersede_id,
         )
         svc.retriever.invalidate()
+        diag.invalidate_caches()
         return result
 
     # ------------------------------------------------------------------
@@ -1011,6 +1089,13 @@ def create_inspector_app(
         if not cfg.knowledge_enabled or getattr(svc, "knowledge", None) is None:
             raise ApiError(503, "knowledge_disabled", "Zone K Knowledge Vault is disabled.")
         return svc.knowledge
+
+    @app.get("/api/knowledge/stats")
+    async def api_knowledge_stats(
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        store = _require_knowledge()
+        return await asyncio.to_thread(store.stats)
 
     @app.get("/api/knowledge/docs")
     async def api_knowledge_list_docs(
@@ -1049,6 +1134,33 @@ def create_inspector_app(
         chunks = doc.pop("chunks", [])
         return {"doc": doc, "chunks": chunks}
 
+    @app.get("/api/knowledge/docs/{doc_id}/asset")
+    async def api_knowledge_get_doc_asset(
+        doc_id: str,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> Response:
+        store = _require_knowledge()
+        asset = await asyncio.to_thread(store.get_document_asset, doc_id)
+        if asset is None:
+            raise ApiError(
+                404,
+                "knowledge_asset_not_found",
+                f"Knowledge asset for '{doc_id}' not found.",
+            )
+        mime = str(asset["mime_type"] or "application/octet-stream").strip().lower()
+        disp = "inline" if mime in _INLINE_ASSET_MIMES else "attachment"
+        safe_fname = _safe_ascii_disposition_filename(asset.get("filename", ""), mime, doc_id)
+        return Response(
+            content=asset["data"],
+            media_type=mime,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=3600",
+                "Content-Security-Policy": _ASSET_CSP,
+                "Content-Disposition": f'{disp}; filename="{safe_fname}"',
+            },
+        )
+
     @app.post("/api/knowledge/search")
     async def api_knowledge_search(
         body: KnowledgeSearchRequest,
@@ -1063,7 +1175,16 @@ def create_inspector_app(
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
         _require_knowledge()
-        raw_bytes = decode_upload_b64(body.content_b64, max_bytes=cfg.knowledge_max_upload_bytes)
+        if len(body.content_b64) > 256 * 1024:
+            raw_bytes = await asyncio.to_thread(
+                decode_upload_b64,
+                body.content_b64,
+                max_bytes=cfg.knowledge_max_upload_bytes,
+            )
+        else:
+            raw_bytes = decode_upload_b64(
+                body.content_b64, max_bytes=cfg.knowledge_max_upload_bytes
+            )
         return await svc.knowledge_ingestor.ingest_file(
             body.filename,
             raw_bytes,
@@ -1075,6 +1196,7 @@ def create_inspector_app(
             caption=body.caption,
             source_uri=body.source_uri,
             pinned=body.pinned,
+            preview_data_url=getattr(body, "preview_data_url", ""),
         )
 
     @app.post("/api/knowledge/ingest-text")
@@ -1168,43 +1290,59 @@ def create_inspector_app(
         body: InspectorBackfillRequest | None = None,
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
+        zone = body.zone if body is not None else "all"
         limit = body.limit if body is not None else 32
-        owner_updated = int(await svc.workers.run_backfill_pass(limit=limit))
+        owner_updated = (
+            int(await svc.workers.run_backfill_pass(limit=limit)) if zone in {"owner", "all"} else 0
+        )
         sessions_updated = 0
-        if hasattr(svc.workers, "run_session_backfill_pass"):
+        if zone in {"sessions", "all"} and hasattr(svc.workers, "run_session_backfill_pass"):
             sessions_updated = int(await svc.workers.run_session_backfill_pass(limit=limit))
         workspaces_updated = 0
-        if hasattr(svc.workers, "run_workspace_backfill_pass"):
+        if zone in {"workspaces", "all"} and hasattr(svc.workers, "run_workspace_backfill_pass"):
             workspaces_updated = int(await svc.workers.run_workspace_backfill_pass(limit=limit))
         knowledge_updated = 0
-        if hasattr(svc.workers, "run_knowledge_backfill_pass"):
+        if zone in {"knowledge", "all"} and hasattr(svc.workers, "run_knowledge_backfill_pass"):
             knowledge_updated = int(await svc.workers.run_knowledge_backfill_pass(limit=limit))
 
         if owner_updated > 0:
             svc.retriever.invalidate()
+            diag.invalidate_caches()
+        elif knowledge_updated > 0:
+            diag.invalidate_caches()
 
-        owner_remaining = len(svc.owner.select_backfill_candidates(limit=100))
-        sessions_remaining = (
-            len(svc.sessions.list_backfill_chronicles(limit=100))
-            if hasattr(svc.sessions, "list_backfill_chronicles")
-            else 0
-        )
-        workspaces_remaining = (
-            len(svc.workspaces.list_backfill_entries(limit=100))
-            if hasattr(svc.workspaces, "list_backfill_entries")
-            else 0
-        )
-        knowledge_remaining = (
-            len(svc.knowledge.list_backfill_chunks(limit=100))
-            if (cfg.knowledge_enabled and getattr(svc, "knowledge", None) is not None)
-            else 0
-        )
+        def _count_remaining() -> tuple[int, int, int, int]:
+            o_rem = len(svc.owner.select_backfill_candidates(limit=100))
+            s_rem = (
+                len(svc.sessions.list_backfill_chronicles(limit=100))
+                if hasattr(svc.sessions, "list_backfill_chronicles")
+                else 0
+            )
+            w_rem = (
+                len(svc.workspaces.list_backfill_entries(limit=100))
+                if hasattr(svc.workspaces, "list_backfill_entries")
+                else 0
+            )
+            k_rem = (
+                len(svc.knowledge.list_backfill_chunks(limit=100))
+                if (cfg.knowledge_enabled and getattr(svc, "knowledge", None) is not None)
+                else 0
+            )
+            return o_rem, s_rem, w_rem, k_rem
+
+        (
+            owner_remaining,
+            sessions_remaining,
+            workspaces_remaining,
+            knowledge_remaining,
+        ) = await asyncio.to_thread(_count_remaining)
         total_updated = owner_updated + sessions_updated + workspaces_updated + knowledge_updated
         total_remaining = (
             owner_remaining + sessions_remaining + workspaces_remaining + knowledge_remaining
         )
         return {
             "action": "backfill",
+            "zone": zone,
             "updated": total_updated,
             "by_zone": {
                 "owner": owner_updated,
@@ -1243,8 +1381,12 @@ def create_inspector_app(
     async def api_action_invalidate_index(
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
-        svc.retriever.invalidate()
-        stats = svc.retriever.snapshot_stats()
+        def _invalidate_and_stats() -> dict[str, Any]:
+            svc.retriever.invalidate()
+            diag.invalidate_caches()
+            return svc.retriever.snapshot_stats()
+
+        stats = await asyncio.to_thread(_invalidate_and_stats)
         return {"action": "invalidate-index", "snapshot_stats": stats}
 
     return app

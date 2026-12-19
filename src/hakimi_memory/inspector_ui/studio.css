@@ -86,7 +86,7 @@
   .overlay-header { padding-top: calc(12px + env(safe-area-inset-top)); gap: 10px; }
   .overlay-heading { font-size: 20px; }
   .overlay-tab-strip { gap: 2px; }
-  .overlay-tab-btn { flex: 1; font-size: 14px; padding: 7px 0; }
+  .overlay-tab-btn { flex: 1 0 auto; font-size: 14px; padding: 7px 9px; }
   #studio-overlay-close { min-height: 34px; background: none; }
   #studio-overlay-close .kbd-hint, .subtab-extra { display: none; }
   .overlay-body { padding: 7px 16px calc(26px + env(safe-area-inset-bottom)); }
@@ -313,7 +313,7 @@
 .growth footer i { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin: 0 5px 1px 10px; }
 .count-events { background: var(--accent); }
 .count-facts { background: var(--emerald-text); }
-.topic-count {
+.active-topics .topic-count {
   display: grid;
   height: 31px;
   grid-template-columns: minmax(0, 4fr) minmax(32px, 3fr) minmax(35px, auto);
@@ -321,10 +321,10 @@
   align-items: center;
   color: hsl(var(--topic-hue) 78% 80%);
 }
-[data-theme="light"] .topic-count { color: hsl(var(--topic-hue) 59% 30%); }
-.topic-count b { color: var(--text-secondary); text-align: right; font-size: 12px; font-weight: 500; }
-.topic-count div, .topic-count i { background: var(--border-subtle); height: 5px; border-radius: 5px; }
-.topic-count i { background: currentColor; display: block; opacity: .84; }
+[data-theme="light"] .active-topics .topic-count { color: hsl(var(--topic-hue) 59% 30%); }
+.active-topics .topic-count b { color: var(--text-secondary); text-align: right; font-size: 12px; font-weight: 500; }
+.active-topics .topic-count div, .active-topics .topic-count i { background: var(--border-subtle); height: 5px; border-radius: 5px; }
+.active-topics .topic-count i { background: currentColor; display: block; opacity: .84; }
 .recent-links button {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -340,7 +340,7 @@
 .recent-links button + button { border-top: 1px solid var(--border-subtle); }
 .recent-links time, .recent-links small { font: 12px var(--font-mono); color: var(--text-secondary); }
 .recent-links button:hover { color: var(--accent-hover); }
-.recent-links span, .topic-count span {
+.recent-links span, .active-topics .topic-count span {
   font-size: 14px;
   white-space: nowrap;
   overflow: hidden;

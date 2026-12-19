@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { activityWindow } from "../src/hakimi_memory/inspector_ui/activity_window.js";
 import { fitName, placeLabels, summarizeNebulae } from "../src/hakimi_memory/inspector_ui/nebula_labels.js";
 import { activityLift, paintFlight, searchTrace, startFlight } from "../src/hakimi_memory/inspector_ui/sky_motion.js";
@@ -174,4 +177,35 @@ test("14 local days count each raw turn once and deduplicate existing connection
   assert.equal(activityWindow(g).recent[0].events.size, 0);
   g.visibleKinds.delete("fact");
   assert.equal(activityWindow(g).recent.length, 0);
+});
+
+test("studio.css scopes all .topic-count rules under .active-topics so Topic View pills stay intact", () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const studioCss = fs.readFileSync(
+    path.resolve(__dirname, "../src/hakimi_memory/inspector_ui/studio.css"),
+    "utf8"
+  );
+  const stripped = studioCss.replace(/\/\*[\s\S]*?\*\//g, "");
+  const topicCountLines = stripped
+    .split("\n")
+    .filter((line) => line.includes(".topic-count"));
+
+  assert.ok(topicCountLines.length >= 5, "Expected scoped .active-topics .topic-count rules in studio.css");
+  for (const line of topicCountLines) {
+    const selectors = line.split("{")[0].split(",");
+    for (const sel of selectors) {
+      if (sel.includes(".topic-count")) {
+        assert.match(
+          sel,
+          /\.active-topics\s+\.topic-count\b/,
+          `Unscoped .topic-count selector in studio.css: ${sel.trim()}`
+        );
+      }
+    }
+  }
+  assert.match(
+    stripped,
+    /\.overlay-tab-btn\s*\{[^}]*flex:\s*1\s+0\s+auto/,
+    "Expected scrollable .overlay-tab-btn flex: 1 0 auto in studio.css"
+  );
 });

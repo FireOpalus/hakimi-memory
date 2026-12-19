@@ -254,20 +254,24 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
 
   const boiserConnected = new Set();
   const hakimiConnected = new Set();
-  const boiserExplicitFactIds = new Set(
-    Array.isArray(boiserNode?.meta?.explicit_fact_ids)
-      ? boiserNode.meta.explicit_fact_ids
-      : Array.isArray(boiserNode?.meta?.fact_ids)
-        ? boiserNode.meta.fact_ids
-        : []
-  );
-  const hakimiExplicitFactIds = new Set(
-    Array.isArray(hakimiNode?.meta?.explicit_fact_ids)
-      ? hakimiNode.meta.explicit_fact_ids
-      : Array.isArray(hakimiNode?.meta?.fact_ids)
-        ? hakimiNode.meta.fact_ids
-        : []
-  );
+  const isSupersededFactId = (fid) => {
+    const fNode = nodeById.get(`fact:${fid}`) || nodeById.get(String(fid));
+    return Boolean(fNode && fNode.kind === "fact" && fNode.superseded_by);
+  };
+  const boiserRawExplicit = Array.isArray(boiserNode?.meta?.explicit_fact_ids)
+    ? boiserNode.meta.explicit_fact_ids
+    : Array.isArray(boiserNode?.meta?.fact_ids)
+      ? boiserNode.meta.fact_ids
+      : [];
+  const hakimiRawExplicit = Array.isArray(hakimiNode?.meta?.explicit_fact_ids)
+    ? hakimiNode.meta.explicit_fact_ids
+    : Array.isArray(hakimiNode?.meta?.fact_ids)
+      ? hakimiNode.meta.fact_ids
+      : [];
+  const boiserExplicitFactIds = new Set(boiserRawExplicit.filter((fid) => !isSupersededFactId(fid)));
+  const hakimiExplicitFactIds = new Set(hakimiRawExplicit.filter((fid) => !isSupersededFactId(fid)));
+  const boiserDroppedSuperseded = boiserExplicitFactIds.size !== boiserRawExplicit.length;
+  const hakimiDroppedSuperseded = hakimiExplicitFactIds.size !== hakimiRawExplicit.length;
 
   for (const e of Array.isArray(rawEdges) ? rawEdges : []) {
     if (!e || e.xray_only || e.kind === "episode_thread") continue;
@@ -279,7 +283,7 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
       boiserConnected.add(peerId);
       if (e.kind === "has_entity") {
         const peer = nodeById.get(peerId);
-        if (peer?.kind === "fact") {
+        if (peer?.kind === "fact" && !peer.superseded_by) {
           boiserExplicitFactIds.add(String(peer.raw_id || peer.id.replace(/^fact:/, "")));
         }
       }
@@ -289,7 +293,7 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
       hakimiConnected.add(peerId);
       if (e.kind === "has_entity") {
         const peer = nodeById.get(peerId);
-        if (peer?.kind === "fact") {
+        if (peer?.kind === "fact" && !peer.superseded_by) {
           hakimiExplicitFactIds.add(String(peer.raw_id || peer.id.replace(/^fact:/, "")));
         }
       }
@@ -297,6 +301,7 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
   }
 
   const isAllQqGroupEvidence = (fact) => {
+    if (String(fact?.source || "").trim().toLowerCase() === "qq_group") return true;
     const evIds = Array.isArray(fact?.evidence_event_ids) ? fact.evidence_event_ids : [];
     if (evIds.length === 0) return false;
     let found = 0;
@@ -312,6 +317,8 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
   const synthEdges = [];
   const boiserAddedFacts = [];
   const hakimiAddedFacts = [];
+  let boiserSynthFactEdges = 0;
+  let hakimiSynthFactEdges = 0;
   let boiserAddedNotebooks = 0;
   let hakimiAddedNotebooks = 0;
 
@@ -347,7 +354,7 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
 
       if (boiserNode && !boiserConnected.has(n.id)) {
         let match = null;
-        if (cat === "preference") {
+        if (!allQqGroup && cat === "preference") {
           match = { relation: "偏好归属", salience: "primary", weight: 0.72 };
         } else if (BOISER_MENTION_RE.test(doc)) {
           match = { relation: "核心主语", salience: "primary", weight: 0.76 };
@@ -358,7 +365,8 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
         }
         if (match) {
           boiserConnected.add(n.id);
-          boiserAddedFacts.push(factRawId);
+          boiserSynthFactEdges += 1;
+          if (!n.superseded_by) boiserAddedFacts.push(factRawId);
           pushCoreEdge(n.id, boiserNode, match.relation, match.salience, match.weight);
         }
       }
@@ -369,12 +377,13 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
           match = { relation: "化身归属", salience: "primary", weight: 0.78 };
         } else if (HAKIMI_PERSONA_RE.test(doc) || HAKIMI_NAME_RE.test(doc)) {
           match = { relation: "人设与羁绊", salience: "primary", weight: 0.74 };
-        } else if (lbl.startsWith("助手") || ASST_COLLAB_RE.test(doc)) {
+        } else if (!allQqGroup && (lbl.startsWith("助手") || ASST_COLLAB_RE.test(doc))) {
           match = { relation: "助手协同", salience: "secondary", weight: 0.48 };
         }
         if (match) {
           hakimiConnected.add(n.id);
-          hakimiAddedFacts.push(factRawId);
+          hakimiSynthFactEdges += 1;
+          if (!n.superseded_by) hakimiAddedFacts.push(factRawId);
           pushCoreEdge(n.id, hakimiNode, match.relation, match.salience, match.weight);
         }
       }
@@ -393,8 +402,24 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
     }
   }
 
-  const updateCoreSummary = (coreNode, explicitFactSet, addedFactIds, addedNbCount, connectedSet) => {
-    if (!coreNode || (addedFactIds.length === 0 && addedNbCount === 0)) return;
+  const updateCoreSummary = (
+    coreNode,
+    explicitFactSet,
+    addedFactIds,
+    synthFactEdgeCount,
+    addedNbCount,
+    connectedSet,
+    droppedSuperseded
+  ) => {
+    if (
+      !coreNode ||
+      (addedFactIds.length === 0 &&
+        synthFactEdgeCount === 0 &&
+        addedNbCount === 0 &&
+        !droppedSuperseded)
+    ) {
+      return;
+    }
     const explicitIds = [...explicitFactSet];
     const mergedSet = new Set(explicitIds);
     for (const fid of addedFactIds) mergedSet.add(fid);
@@ -424,15 +449,19 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
     boiserNode,
     boiserExplicitFactIds,
     boiserAddedFacts,
+    boiserSynthFactEdges,
     boiserAddedNotebooks,
-    boiserConnected
+    boiserConnected,
+    boiserDroppedSuperseded
   );
   updateCoreSummary(
     hakimiNode,
     hakimiExplicitFactIds,
     hakimiAddedFacts,
+    hakimiSynthFactEdges,
     hakimiAddedNotebooks,
-    hakimiConnected
+    hakimiConnected,
+    hakimiDroppedSuperseded
   );
 
   return synthEdges;
@@ -3410,14 +3439,12 @@ function applyKnowledgeRingNodes(result, knowledgeNodes, knowledgeEdges, innerNo
     if (!Number.isFinite(kn.vx)) kn.vx = 0;
     if (!Number.isFinite(kn.vy)) kn.vy = 0;
     const prev = prevMap.get(kn.id);
-    if (prev) {
+    if (prev?.pinnedPos === true) {
       if (Number.isFinite(prev.x)) kn.x = prev.x;
       if (Number.isFinite(prev.y)) kn.y = prev.y;
-      if (prev.pinnedPos) {
-        kn.pinnedPos = true;
-        kn.fx = Number.isFinite(prev.fx) ? prev.fx : kn.x;
-        kn.fy = Number.isFinite(prev.fy) ? prev.fy : kn.y;
-      }
+      kn.pinnedPos = true;
+      kn.fx = Number.isFinite(prev.fx) ? prev.fx : kn.x;
+      kn.fy = Number.isFinite(prev.fy) ? prev.fy : kn.y;
     }
   }
   result.knowledgeRing = ringMeta;

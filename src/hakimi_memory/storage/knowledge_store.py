@@ -6,6 +6,7 @@ Physical isolation invariants:
     * `knowledge:doc:{doc_id}`
     * `knowledge:chunk:{chunk_id}`
     * `knowledge:vec:{chunk_id}`
+    * `knowledge:asset:{doc_id}` (prefix-bound binary blob)
 - NEVER opened by Zone 0 (world) or Zone 1 (session) endpoints/tokens.
 - NEVER enters `SessionStart` `/v1/session-context` or `topic_layout.py` Spherical K-means fitting.
 - In-memory `:memory:` CJK FTS5 (`unicode61`) + `float32` NumPy hybrid RRF search rebuilt lazily on
@@ -17,6 +18,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import hmac
 import html
 import math
 import re
@@ -36,6 +38,7 @@ from ..config import Settings
 from ..pipeline.embedder import build_titled_doc_text
 from ..vault import (
     Vault,
+    VaultError,
     is_semantic_blob,
     seal_vector_blob,
     semantic_blob_to_numpy,
@@ -69,10 +72,12 @@ _SVG_DANGEROUS_RE = re.compile(
     r"|javascript\s*:"
     r"|vbscript\s*:"
     r"|data\s*:\s*text/html"
+    r"|data\s*:\s*image/svg\+xml"
     r"|<\s*foreignobject\b"
     r"|<\s*iframe\b"
     r"|<\s*object\b"
     r"|<\s*embed\b"
+    r"|<\s*(?:set|animate|animatemotion|animatetransform)\b"
     r")",
     re.IGNORECASE,
 )
@@ -120,6 +125,16 @@ KNOWLEDGE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         vector_kind TEXT NOT NULL DEFAULT 'none'
             CHECK(vector_kind IN ('none','semantic','legacy_hash')),
         created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS knowledge_assets (
+        doc_id TEXT PRIMARY KEY REFERENCES knowledge_docs(id) ON DELETE CASCADE,
+        mime_type TEXT NOT NULL,
+        filename TEXT NOT NULL DEFAULT '',
+        byte_size INTEGER NOT NULL,
+        asset_blob BLOB NOT NULL,
         updated_at REAL NOT NULL
     )
     """,
@@ -350,12 +365,29 @@ class KnowledgeStore:
         row = conn.execute("SELECT cursor FROM knowledge_meta WHERE singleton=1").fetchone()
         return int(row[0]) if row else 1
 
+    def _seal_asset_bytes(self, doc_id: str, raw_bytes: bytes) -> bytes:
+        prefix = f"knowledge:asset:{doc_id}\0".encode()
+        return self.vault.encrypt_bytes(prefix + raw_bytes)
+
+    def _open_asset_bytes(self, doc_id: str, token: bytes | memoryview) -> bytes | None:
+        prefix = f"knowledge:asset:{doc_id}\0".encode()
+        try:
+            plain = self.vault.decrypt_bytes(bytes(token))
+        except (VaultError, TypeError, ValueError):
+            return None
+        if len(plain) < len(prefix) or not hmac.compare_digest(plain[: len(prefix)], prefix):
+            return None
+        return plain[len(prefix) :]
+
     def _decode_doc_row(self, row: sqlite3.Row) -> dict[str, Any]:
         doc_id = str(row["id"])
         opened = self.vault.open(f"knowledge:doc:{doc_id}", row["payload_blob"])
         if not isinstance(opened, dict):
             opened = {}
         preview_url = sanitize_preview_data_url(opened.get("preview_data_url"))
+        meta = dict(opened.get("meta") or {}) if isinstance(opened.get("meta"), dict) else {}
+        has_asset = bool(meta.get("has_asset", False))
+        meta["has_asset"] = has_asset
         return {
             "id": doc_id,
             "node_id": f"knowledge:{doc_id}",
@@ -372,6 +404,7 @@ class KnowledgeStore:
             "entities": list(opened.get("entities") or []),
             "evidence_event_ids": list(opened.get("evidence_event_ids") or []),
             "preview_data_url": preview_url,
+            "has_asset": has_asset,
             "formula_latex": str(opened.get("formula_latex") or ""),
             "chunk_count": int(row["chunk_count"] or 0),
             "heat": int(row["heat"] or 1),
@@ -379,7 +412,7 @@ class KnowledgeStore:
             "archived": bool(row["archived"]),
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),
-            "meta": dict(opened.get("meta") or {}) if isinstance(opened.get("meta"), dict) else {},
+            "meta": meta,
         }
 
     def _decode_chunk_row(
@@ -525,6 +558,9 @@ class KnowledgeStore:
         pinned: bool = False,
         heat: int = 1,
         meta: dict[str, Any] | None = None,
+        asset_bytes: bytes | None = None,
+        asset_mime: str = "",
+        asset_filename: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         self.initialize()
@@ -644,6 +680,23 @@ class KnowledgeStore:
                     eff_heat = max(1, int(heat))
                     eff_pinned = bool(pinned)
 
+                has_asset_param = asset_bytes is not None
+                raw_asset = bytes(asset_bytes) if has_asset_param else b""
+                if has_asset_param:
+                    has_asset = len(raw_asset) > 0
+                elif deduplicated:
+                    has_asset = (
+                        conn.execute(
+                            "SELECT 1 FROM knowledge_assets WHERE doc_id=?",
+                            (eff_doc_id,),
+                        ).fetchone()
+                        is not None
+                    )
+                else:
+                    has_asset = False
+
+                doc_meta = dict(meta or {})
+                doc_meta["has_asset"] = has_asset
                 doc_payload = {
                     "title": clean_title,
                     "summary": clean_summary,
@@ -655,7 +708,7 @@ class KnowledgeStore:
                     "evidence_event_ids": clean_eids,
                     "preview_data_url": safe_preview,
                     "formula_latex": clean_formula,
-                    "meta": dict(meta or {}),
+                    "meta": doc_meta,
                 }
                 doc_blob = self.vault.seal(f"knowledge:doc:{eff_doc_id}", doc_payload)
 
@@ -698,6 +751,35 @@ class KnowledgeStore:
                             ts,
                         ),
                     )
+
+                if has_asset_param:
+                    if raw_asset:
+                        eff_asset_mime = (
+                            clean_text(asset_mime or clean_mime)[:128] or "application/octet-stream"
+                        )
+                        eff_asset_filename = clean_text(
+                            redact_secrets(asset_filename or clean_filename, secrets)
+                        )[:255]
+                        asset_blob = self._seal_asset_bytes(eff_doc_id, raw_asset)
+                        conn.execute(
+                            "INSERT INTO knowledge_assets("
+                            "doc_id, mime_type, filename, byte_size, asset_blob, updated_at"
+                            ") VALUES(?,?,?,?,?,?) "
+                            "ON CONFLICT(doc_id) DO UPDATE SET "
+                            "mime_type=excluded.mime_type, filename=excluded.filename, "
+                            "byte_size=excluded.byte_size, asset_blob=excluded.asset_blob, "
+                            "updated_at=excluded.updated_at",
+                            (
+                                eff_doc_id,
+                                eff_asset_mime,
+                                eff_asset_filename,
+                                len(raw_asset),
+                                asset_blob,
+                                ts,
+                            ),
+                        )
+                    else:
+                        conn.execute("DELETE FROM knowledge_assets WHERE doc_id=?", (eff_doc_id,))
 
                 for ch in prepared_chunks:
                     chunk_id = (
@@ -835,6 +917,36 @@ class KnowledgeStore:
                         self._decode_chunk_row(cr, include_vector=False)[0] for cr in ch_rows
                     ]
                 return doc
+            finally:
+                conn.close()
+
+    def get_document_asset(self, doc_id: str) -> dict[str, Any] | None:
+        if not self._has_db():
+            return None
+        self.initialize()
+        clean_id = str(doc_id or "").strip()
+        if not clean_id:
+            return None
+        with self._lock:
+            conn = self._connect(readonly=True)
+            try:
+                row = conn.execute(
+                    "SELECT doc_id, mime_type, filename, byte_size, asset_blob "
+                    "FROM knowledge_assets WHERE doc_id=?",
+                    (clean_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                raw = self._open_asset_bytes(clean_id, row["asset_blob"])
+                if raw is None:
+                    return None
+                return {
+                    "doc_id": clean_id,
+                    "mime_type": str(row["mime_type"] or "application/octet-stream"),
+                    "filename": str(row["filename"] or ""),
+                    "byte_size": len(raw),
+                    "data": raw,
+                }
             finally:
                 conn.close()
 
@@ -1468,6 +1580,7 @@ class KnowledgeStore:
             "entities": list(doc["entities"]),
             "evidence_event_ids": list(doc["evidence_event_ids"]),
             "preview_data_url": doc["preview_data_url"],
+            "has_asset": bool(doc.get("has_asset", False)),
             "rrf_score": round(float(rrf_score), 6),
             "vector_cos": round(float(vector_cos), 4),
             "lexical_score": round(float(lexical_score), 4),

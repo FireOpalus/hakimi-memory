@@ -697,26 +697,36 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
         self._ensure_initialized()
         ts = float(self._now() if now is None else now)
         with self._lock:
-            cur = self.get_owner_engagement(target_scope)
-            last_shared = cur["last_shared_at"]
-            last_engaged = cur["last_engaged_at"]
-            streak = cur["streak"]
-            ignore_streak = cur["ignore_streak"]
-            boost = cur["boost"]
-            if action == "shared":
-                last_shared = ts
-            elif action == "engaged":
-                last_engaged = ts
-                streak += 1
-                ignore_streak = 0
-                boost = min(0.15, boost + (0.05 if boost_step is None else float(boost_step)))
-            elif action == "ignored":
-                streak = 0
-                ignore_streak += 1
-                boost = max(-0.20, boost - (0.06 if boost_step is None else float(boost_step)))
             conn = self._connect(readonly=False)
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM owner_share_engagement WHERE target_scope=?",
+                    (target_scope,),
+                ).fetchone()
+                if row is None:
+                    last_shared = 0.0
+                    last_engaged = 0.0
+                    streak = 0
+                    ignore_streak = 0
+                    boost = 0.0
+                else:
+                    last_shared = float(row["last_shared_at"])
+                    last_engaged = float(row["last_engaged_at"])
+                    streak = int(row["streak"])
+                    ignore_streak = int(row["ignore_streak"])
+                    boost = float(row["boost"])
+                if action == "shared":
+                    last_shared = ts
+                elif action == "engaged":
+                    last_engaged = ts
+                    streak += 1
+                    ignore_streak = 0
+                    boost = min(0.15, boost + (0.05 if boost_step is None else float(boost_step)))
+                elif action == "ignored":
+                    streak = 0
+                    ignore_streak += 1
+                    boost = max(-0.20, boost - (0.06 if boost_step is None else float(boost_step)))
                 conn.execute(
                     "INSERT INTO owner_share_engagement("
                     "target_scope, last_shared_at, last_engaged_at, streak, "
@@ -735,7 +745,16 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                 raise
             finally:
                 conn.close()
-        return self.get_owner_engagement(target_scope)
+        return {
+            "target_scope": target_scope,
+            "is_owner": True,
+            "last_shared_at": last_shared,
+            "last_engaged_at": last_engaged,
+            "streak": streak,
+            "ignore_streak": ignore_streak,
+            "boost": boost,
+            "updated_at": ts,
+        }
 
     def import_owner_engagement_row(
         self,

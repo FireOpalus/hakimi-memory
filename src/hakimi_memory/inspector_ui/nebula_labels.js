@@ -409,21 +409,28 @@ export function mountNebulaLabels(graph, root, more) {
     const { cam } = graph;
     const fadeCeiling = hasSubClusters ? 2.15 : 1.85;
     const hidden = !graph.externalLabels || !items.length || zoom >= fadeCeiling || graph.xrayMode || graph.onlyIssues || !!graph.selectedId;
+    const wasHidden = root.hidden;
     if (root.hidden !== hidden) root.hidden = hidden;
     if (hidden) {
       if (!more.hidden) more.hidden = true;
-      if (graph.externalLabels && graph.hoveredNebula) preview(null);
+      if (!wasHidden && graph.externalLabels && graph.hoveredNebula && !graph.nebulaHitTargets?.length) {
+        preview(null);
+      }
       return;
     }
+    const hasVisibleKnowledge =
+      typeof graph._frameHasVisibleKnowledge === "boolean"
+        ? graph._frameHasVisibleKnowledge
+        : graph.nodes.some(
+            (n) =>
+              (n.zone === 4 || n.kind === "knowledge_card" || n.kind === "knowledge_doc") &&
+              graph.isNodeVisible(n)
+          );
     const ringOuterR =
       graph.showKnowledgeRing &&
       !graph.atlas?.enabled &&
       graph.galaxyState?.knowledgeRing?.outerR > 0 &&
-      graph.nodes.some(
-        (n) =>
-          (n.zone === 4 || n.kind === "knowledge_card" || n.kind === "knowledge_doc") &&
-          graph.isNodeVisible(n)
-      )
+      hasVisibleKnowledge
         ? graph.galaxyState.knowledgeRing.outerR
         : 0;
     const activeOuterR = Math.max(graph.chartRadius || 0, ringOuterR);

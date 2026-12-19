@@ -295,10 +295,21 @@ class HybridRetriever:
         self._total_event_payload_decrypts = 0
         self._total_event_vector_decrypts = 0
         self._bg_embed_tasks: set[asyncio.Task[Any]] = set()
+        self._bg_embed_by_key: dict[str, asyncio.Task[Any]] = {}
 
     def invalidate(self) -> None:
         with self._lock:
             self._snap = None
+
+    async def aclose(self) -> None:
+        tasks = list(self._bg_embed_tasks)
+        self._bg_embed_tasks.clear()
+        self._bg_embed_by_key.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _resolve_db_key(self) -> tuple[str, int, int]:
         raw_path = getattr(self.owner, "db_path", None)
@@ -808,9 +819,7 @@ class HybridRetriever:
             return self._snap
 
     async def _query_snapshot(self, now: float) -> _IndexSnapshot:
-        if self.agy is not None:
-            return await asyncio.to_thread(self._get_snapshot, now)
-        return self._get_snapshot(now)
+        return await asyncio.to_thread(self._get_snapshot, now)
 
     def _snapshot_stats_from_snap(self, snap: _IndexSnapshot) -> dict[str, Any]:
         by_layer = {layer: 0 for layer in ALL_LAYERS}
@@ -2463,18 +2472,35 @@ class HybridRetriever:
             if self.embedder is not None:
                 timeout_s = max(0.05, float(query_embed_timeout_ms) / 1000.0)
                 try:
-                    embed_task = asyncio.create_task(
-                        self.embedder.embed_one(q_clean, task_type="RETRIEVAL_QUERY")
-                    )
-                    self._bg_embed_tasks.add(embed_task)
+                    embed_task = self._bg_embed_by_key.get(q_clean)
+                    if embed_task is not None and embed_task.done():
+                        self._bg_embed_by_key.pop(q_clean, None)
+                        embed_task = None
+                    if embed_task is None:
+                        if len(self._bg_embed_by_key) < 8:
+                            embed_task = asyncio.create_task(
+                                self.embedder.embed_one(q_clean, task_type="RETRIEVAL_QUERY")
+                            )
+                            self._bg_embed_tasks.add(embed_task)
+                            self._bg_embed_by_key[q_clean] = embed_task
 
-                    def _on_bg_embed_done(t: asyncio.Task[Any]) -> None:
-                        self._bg_embed_tasks.discard(t)
-                        if not t.cancelled():
-                            t.exception()
+                            def _on_bg_embed_done(
+                                t: asyncio.Task[Any], *, _key: str = q_clean
+                            ) -> None:
+                                self._bg_embed_tasks.discard(t)
+                                if self._bg_embed_by_key.get(_key) is t:
+                                    self._bg_embed_by_key.pop(_key, None)
+                                if not t.cancelled():
+                                    t.exception()
 
-                    embed_task.add_done_callback(_on_bg_embed_done)
-                    qvec = await asyncio.wait_for(asyncio.shield(embed_task), timeout=timeout_s)
+                            embed_task.add_done_callback(_on_bg_embed_done)
+                        else:
+                            qvec = await asyncio.wait_for(
+                                self.embedder.embed_one(q_clean, task_type="RETRIEVAL_QUERY"),
+                                timeout=timeout_s,
+                            )
+                    if embed_task is not None:
+                        qvec = await asyncio.wait_for(asyncio.shield(embed_task), timeout=timeout_s)
                 except Exception:
                     qvec = None
             if is_semantic_blob(qvec):

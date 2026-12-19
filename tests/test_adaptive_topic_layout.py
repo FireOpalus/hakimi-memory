@@ -7,8 +7,14 @@ import math
 from typing import Any
 
 import numpy as np
+import pytest
 
-from hakimi_memory.topic_layout import SECOND_RATIO, build_topic_map
+from hakimi_memory.topic_layout import (
+    SECOND_RATIO,
+    build_topic_map,
+    fit,
+    fit_topic_model,
+)
 from hakimi_memory.vault import pack_semantic_vector
 
 
@@ -280,3 +286,115 @@ def test_small_n_and_exact_duplicate_directions():
     assert len(set(ids)) == 3
     for c_idx in range(3):
         assert len({res_dup["by_node"][f"fact:d{c_idx}_{j}"][0] for j in range(3)}) == 1
+
+
+def test_single_cluster_assigns_old_events_and_docs_to_group_zero():
+    vec = pack_semantic_vector([1.0, 0.0, 0.0, 0.0])
+    ortho_vec = pack_semantic_vector([0.0, 1.0, 0.0, 0.0])
+    nodes = {
+        "fact:active_1": _make_node("fact:active_1", is_active=True),
+        "fact:old_1": _make_node("fact:old_1", is_active=False),
+        "fact:old_ortho": _make_node("fact:old_ortho", is_active=False),
+        "event:ev_1": _make_node("event:ev_1", meta={"conversation_key": "c1"}),
+        "event:ev_ortho": _make_node("event:ev_ortho"),
+        "notebook:nb_1": _make_node("notebook:nb_1"),
+        "note:slug_1": _make_node("note:slug_1"),
+        "note:slug_ortho": _make_node("note:slug_ortho"),
+        "conversation:c1": _make_node("conversation:c1"),
+    }
+    vectors = {
+        "fact:active_1": vec,
+        "fact:old_1": vec,
+        "fact:old_ortho": ortho_vec,
+        "event:ev_1": vec,
+        "event:ev_ortho": ortho_vec,
+        "notebook:nb_1": vec,
+        "note:slug_1": vec,
+        "note:slug_ortho": ortho_vec,
+    }
+    res = build_topic_map(nodes, [], vectors)
+    assert res["group_count"] == 1
+    assert res["by_node"]["fact:active_1"] == [0]
+    assert res["by_node"]["fact:old_1"] == [0]
+    assert res["by_node"]["event:ev_1"] == [0]
+    assert res["by_node"]["notebook:nb_1"] == [0]
+    assert res["by_node"]["note:slug_1"] == [0]
+    assert res["by_node"]["conversation:c1"] == [0]
+    assert "fact:old_ortho" not in res["by_node"]
+    assert "event:ev_ortho" not in res["by_node"]
+    assert "note:slug_ortho" not in res["by_node"]
+    assert res["topic_coords"] == [[0.0, 0.0]]
+    assert set(res["node_coords"]) == set(vectors)
+
+
+def test_fit_masks_zero_norm_rows_and_guards_few_nonzero_rows():
+    # Include multiple zero-norm rows alongside 2 valid orthogonal clusters.
+    x = np.array(
+        [
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.99, 0.14, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.14, 0.99, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    for seed in range(12):
+        score, labels, centers = fit(x, 2, seed)
+        assert math.isfinite(float(score))
+        assert centers.shape == (2, 4)
+        # Neither fitted centroid may collapse to a zero vector.
+        assert np.all(np.linalg.norm(centers, axis=1) > 0.9)
+        assert labels[1] == labels[2]
+        assert labels[4] == labels[5]
+        assert labels[1] != labels[4]
+
+    # Fewer than k non-zero rows must cleanly raise too_few_distinct_vectors.
+    mostly_zero = np.array(
+        [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    with pytest.raises(ValueError, match="too_few_distinct_vectors"):
+        fit(mostly_zero, 2, 0)
+
+
+def test_core_vs_full_fact_node_coords_invariance_and_fitted_model_reuse():
+    rng = np.random.default_rng(4242)
+    dim = 32
+    dirs = _orthonormal_basis(rng, 4, dim)
+
+    core_nodes: dict[str, dict[str, Any]] = {}
+    core_vectors: dict[str, bytes] = {}
+    for c_idx in range(3):
+        for j in range(6):
+            fid = f"fact:inv_{c_idx}_{j}"
+            core_nodes[fid] = _make_node(fid)
+            core_vectors[fid] = _packed_unit(dirs[c_idx] + 0.08 * rng.normal(size=dim))
+    core_nodes["notebook:nb_inv"] = _make_node("notebook:nb_inv")
+    core_vectors["notebook:nb_inv"] = _packed_unit(dirs[0] + 0.05 * rng.normal(size=dim))
+
+    core_map = build_topic_map(core_nodes, [], core_vectors)
+    fitted = fit_topic_model(core_nodes, core_vectors)
+
+    # Full graph adds dozens of high-variance events along an orthogonal direction.
+    full_nodes = dict(core_nodes)
+    full_vectors = dict(core_vectors)
+    for k in range(40):
+        eid = f"event:extra_{k:02d}"
+        full_nodes[eid] = _make_node(eid)
+        full_vectors[eid] = _packed_unit(dirs[3] * 1.5 + 0.35 * rng.normal(size=dim))
+
+    full_map = build_topic_map(full_nodes, [], full_vectors)
+    full_map_reused = build_topic_map(full_nodes, [], full_vectors, fitted=fitted)
+
+    assert full_map == full_map_reused
+    assert full_map["group_count"] == core_map["group_count"]
+    assert full_map["topic_coords"] == core_map["topic_coords"]
+    assert full_map["topic_affinity"] == core_map["topic_affinity"]
+    for key in core_vectors:
+        assert full_map["node_coords"][key] == core_map["node_coords"][key]
