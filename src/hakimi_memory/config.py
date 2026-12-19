@@ -124,7 +124,7 @@ class Settings(BaseSettings):
     vertex_enabled: bool = Field(default=True)
     vertex_project: str = Field(default="")
     vertex_location: str = Field(default="global")
-    vertex_embedding_location: str = Field(default="us-central1")
+    vertex_embedding_location: str = Field(default="global")
     vertex_service_account_file: str = Field(default="")
     vertex_api_key: SecretStr = Field(default=SecretStr(""))
     gemini_api_key: SecretStr = Field(default=SecretStr(""))
@@ -141,8 +141,9 @@ class Settings(BaseSettings):
             return v.strip().upper() or "LOW"
         return v
 
-    embedding_model: str = Field(default="gemini-embedding-001")
+    embedding_model: str = Field(default="gemini-embedding-2")
     embedding_dim: int = Field(default=768, ge=64, le=3072)
+    embedding_query_task: str = Field(default="question answering")
     session_context_embed_timeout_ms: int = Field(default=850, ge=50, le=5000)
     agy_index_enabled: bool = Field(default=False)
     # Reserve matching conversation turns in mixed results. Zero keeps ordinary MMR.

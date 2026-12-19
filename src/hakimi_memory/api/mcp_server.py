@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse, Response
 from .. import __version__
 from ..auth import Principal, require_owner_zone
 from ..entities import embedding_labels
+from ..pipeline.embedder import build_titled_doc_text
 from ..storage.conversations import read_turn_window
 
 router = APIRouter(tags=["mcp"])
@@ -375,10 +376,17 @@ async def _dispatch_tool(
         emb = None
         if svc.embedder is not None:
             explicit = embedding_labels(entities, origins)
-            emb = await svc.embedder.embed_one(
-                f"{topic} {summary} {' '.join(tags)} {' '.join(explicit)}",
-                task_type="RETRIEVAL_DOCUMENT",
+            body_text = " ".join(
+                p for p in (summary, " ".join(str(t) for t in tags), " ".join(explicit)) if p
             )
+            doc_text = build_titled_doc_text(
+                svc.s.embedding_model, topic, body_text, max_chars=12000
+            )
+            if doc_text:
+                emb = await svc.embedder.embed_one(
+                    doc_text,
+                    task_type="RETRIEVAL_DOCUMENT",
+                )
         return svc.owner.record_fact(
             source=source,
             topic=topic,

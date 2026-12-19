@@ -16,6 +16,7 @@ from typing import Any
 from ..auth import sanitize_text
 from ..config import Settings
 from ..entities import EntityEvidence, EntityResolver, embedding_labels
+from ..pipeline.embedder import build_titled_doc_text
 from ..vault import Vault, is_semantic_blob, seal_vector_blob, try_open_vector_blob
 from .owner_events import OwnerEventsMixin, _bump_cursor
 from .owner_knowledge import OwnerKnowledgeMixin
@@ -181,6 +182,37 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
             return int(row["value"]) if row else 0
         finally:
             conn.close()
+
+    def get_embedding_spec(self) -> str | None:
+        """Read the persisted ``model:dim:query_task`` embedding spec from ``meta_state``."""
+        self._ensure_initialized()
+        conn = self._connect(readonly=True)
+        try:
+            row = conn.execute("SELECT value FROM meta_state WHERE key='embedding_spec'").fetchone()
+            return str(row["value"]) if row is not None else None
+        finally:
+            conn.close()
+
+    def set_embedding_spec(self, spec: str) -> None:
+        """Persist the active ``model:dim:query_task`` embedding spec in ``meta_state``."""
+        clean = str(spec or "").strip()
+        if not clean:
+            raise ValueError("embedding_spec must be non-empty")
+        self._ensure_initialized()
+        with self._lock:
+            conn = self._connect(readonly=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta_state(key, value) VALUES ('embedding_spec', ?)",
+                    (clean,),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
     # ------------------------------------------------------------------
     # Embedding Content-Hash Cache (Zero duplicate Vertex billing)
@@ -839,6 +871,90 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
             else 0,
         }
 
+    def format_notebook_embed_text(self, data: dict[str, Any]) -> str:
+        body = " ".join(
+            p
+            for p in (
+                " ".join(str(t) for t in (data.get("tags") or ())).strip(),
+                str(data.get("content") or "").strip(),
+            )
+            if p
+        )
+        return build_titled_doc_text(
+            self.s.embedding_model,
+            str(data.get("title") or "").strip(),
+            body,
+            max_chars=12000,
+        )
+
+    def format_note_embed_text(self, slug: str, category: str, data: dict[str, Any]) -> str:
+        body = " ".join(
+            p
+            for p in (
+                str(category or "").strip(),
+                " ".join(str(t) for t in (data.get("tags") or ())).strip(),
+                str(data.get("content") or "").strip(),
+            )
+            if p
+        )
+        return build_titled_doc_text(
+            self.s.embedding_model,
+            str(data.get("title") or slug or "").strip(),
+            body,
+            max_chars=12000,
+        )
+
+    def format_fact_embed_text(self, data: dict[str, Any]) -> str:
+        explicit = embedding_labels(data.get("entities") or [], data.get("entity_origins") or {})
+        body = " ".join(
+            p
+            for p in (
+                str(data.get("text") or "").strip(),
+                " ".join(str(t) for t in (data.get("tags") or ())).strip(),
+                " ".join(explicit).strip(),
+            )
+            if p
+        )
+        return build_titled_doc_text(
+            self.s.embedding_model,
+            str(data.get("topic") or "").strip(),
+            body,
+            max_chars=12000,
+        )
+
+    def format_episode_embed_text(self, period: str, data: dict[str, Any]) -> str:
+        body = " ".join(
+            p
+            for p in (
+                " ".join(str(t) for t in (data.get("tags") or ())).strip(),
+                str(data.get("overview") or "").strip(),
+                " ".join(str(b) for b in (data.get("bullets") or ())).strip(),
+            )
+            if p
+        )
+        return build_titled_doc_text(
+            self.s.embedding_model,
+            str(period or "").strip(),
+            body,
+            max_chars=12000,
+        )
+
+    def format_event_embed_text(self, data: dict[str, Any]) -> str:
+        dlg = data.get("dialogue") or {}
+        u_part = sample_head_tail_text(
+            str(dlg.get("user", "")), max_chars=6000, head_chars=3600, tail_chars=2400
+        )
+        a_part = sample_head_tail_text(
+            str(dlg.get("assistant", "")), max_chars=6000, head_chars=3600, tail_chars=2400
+        )
+        body = f"{u_part} {a_part}".strip()
+        return build_titled_doc_text(
+            self.s.embedding_model,
+            str(data.get("tag") or "").strip(),
+            body,
+            max_chars=12400,
+        )
+
     def select_backfill_candidates(self, *, limit: int = 32) -> list[tuple[str, str, str]]:
         """Return the compact projection used by status and diagnostic callers."""
         return [(j.layer, j.item_id, j.text) for j in self.select_backfill_jobs(limit=limit)]
@@ -857,15 +973,7 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                 (limit,),
             ).fetchall():
                 data = self.vault.open(f"owner:notebook:{r['id']}", r["payload_blob"])
-                txt = " ".join(
-                    p
-                    for p in (
-                        str(data.get("title") or "").strip(),
-                        " ".join(str(t) for t in (data.get("tags") or ())).strip(),
-                        str(data.get("content") or "").strip(),
-                    )
-                    if p
-                )[:6000]
+                txt = self.format_notebook_embed_text(data)
                 if txt:
                     out.append(BackfillJob("notebook", str(r["id"]), txt, r["payload_blob"]))
                 if len(out) >= limit:
@@ -878,16 +986,9 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                 (rem,),
             ).fetchall():
                 data = self.vault.open(f"owner:note:{r['id']}", r["payload_blob"])
-                txt = " ".join(
-                    p
-                    for p in (
-                        str(data.get("title") or r["slug"] or "").strip(),
-                        str(r["category"] or "").strip(),
-                        " ".join(str(t) for t in (data.get("tags") or ())).strip(),
-                        str(data.get("content") or "").strip(),
-                    )
-                    if p
-                )[:6000]
+                txt = self.format_note_embed_text(
+                    str(r["slug"] or ""), str(r["category"] or ""), data
+                )
                 if txt:
                     out.append(BackfillJob("notes", str(r["id"]), txt, r["payload_blob"]))
                 if len(out) >= limit:
@@ -901,20 +1002,7 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                 (rem,),
             ).fetchall():
                 data = self.vault.open(f"owner-memory:e:{r['id']}", r["payload_blob"])
-                txt = " ".join(
-                    p
-                    for p in (
-                        str(data.get("topic") or ""),
-                        str(data.get("text") or ""),
-                        " ".join(data.get("tags") or []),
-                        " ".join(
-                            embedding_labels(
-                                data.get("entities") or [], data.get("entity_origins") or {}
-                            )
-                        ),
-                    )
-                    if p
-                ).strip()
+                txt = self.format_fact_embed_text(data)
                 if txt:
                     out.append(BackfillJob("facts", str(r["id"]), txt, r["payload_blob"]))
                 if len(out) >= limit:
@@ -927,16 +1015,9 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                 (rem if self.s.episodes_enabled else 0,),
             ).fetchall():
                 data = self.vault.open(f"owner:episode:{r['id']}", r["payload_blob"])
-                txt = " ".join(
-                    [
-                        str(r["period"]),
-                        " ".join(data.get("tags") or []),
-                        str(data.get("overview") or ""),
-                        " ".join(data.get("bullets") or []),
-                    ]
-                ).strip()
+                txt = self.format_episode_embed_text(str(r["period"] or ""), data)
                 if txt:
-                    out.append(BackfillJob("episodes", str(r["id"]), txt[:6000], r["payload_blob"]))
+                    out.append(BackfillJob("episodes", str(r["id"]), txt, r["payload_blob"]))
                 if len(out) >= limit:
                     return out
 
@@ -947,10 +1028,7 @@ class OwnerStore(OwnerEventsMixin, OwnerKnowledgeMixin):
                 (rem,),
             ).fetchall():
                 data = self.vault.open(f"owner:event:{r['id']}", r["payload_blob"])
-                dlg = data.get("dialogue") or {}
-                u_part = sample_head_tail_text(str(dlg.get("user", "")))
-                a_part = sample_head_tail_text(str(dlg.get("assistant", "")))
-                txt = f"{data.get('tag', '')} {u_part} {a_part}".strip()
+                txt = self.format_event_embed_text(data)
                 if txt:
                     out.append(BackfillJob("events", str(r["id"]), txt, r["payload_blob"]))
                 if len(out) >= limit:

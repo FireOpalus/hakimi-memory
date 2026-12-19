@@ -308,7 +308,7 @@ async def test_embedder_content_hash_cache(settings: Settings) -> None:
 
     class _FakeModels:
         async def embed_content(
-            self, *, model: str, contents: list[str], config: object
+            self, *, model: str, contents: list[object], config: object
         ) -> _FakeResp:
             nonlocal call_count
             call_count += 1

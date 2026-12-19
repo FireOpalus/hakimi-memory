@@ -439,7 +439,7 @@ def test_import_triage_candidates_cli_json_jsonl_and_plan_enc(
     vec_blob = seal_vector_blob(vault, f"owner-memory:v:{fid}", sem_vec)
     plan_payload = {
         "guard": "0" * 64,
-        "embedding": ["gemini-embedding-001", 32],
+        "embedding": [owner.s.embedding_model, 32],
         "batches": [
             {
                 "semantic_facts": [

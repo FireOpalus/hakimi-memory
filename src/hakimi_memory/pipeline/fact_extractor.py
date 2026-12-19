@@ -21,7 +21,7 @@ from ..vault import (
     cosine_similarity_blobs,
     is_semantic_blob,
 )
-from .embedder import EmbeddingService
+from .embedder import EmbeddingService, build_titled_doc_text, doc_doc_cos_threshold
 from .llm_router import LLMProviderError, LLMRouter
 from .raw_dialogue import DialoguePart, dialogue_parts
 
@@ -628,7 +628,8 @@ class FactExtractor:
                 sem_cos: float | None = None
                 if is_semantic_blob(emb) and is_semantic_blob(af_vec):
                     sem_cos = cosine_similarity_blobs(emb, af_vec)
-                if (sem_cos is not None and sem_cos >= 0.80) or topic_jaccard >= 0.65:
+                sup_cos_thresh = doc_doc_cos_threshold(0.80, self.owner.s.embedding_model)
+                if (sem_cos is not None and sem_cos >= sup_cos_thresh) or topic_jaccard >= 0.65:
                     matched_ids.append(af_id)
 
             unique_ids = list(dict.fromkeys(matched_ids))
@@ -733,7 +734,10 @@ class FactExtractor:
             if self.embedder is not None:
                 # Never send locally inferred identities or private alias expansions to embeddings.
                 explicit = embedding_labels(entities, origins)
-                doc_text = f"{topic} {text} {' '.join(tags)} {' '.join(explicit)}".strip()
+                body_text = " ".join(p for p in (text, " ".join(tags), " ".join(explicit)) if p)
+                doc_text = build_titled_doc_text(
+                    self.owner.s.embedding_model, topic, body_text, max_chars=12000
+                )
                 emb = await self.embedder.embed_one(doc_text, task_type="RETRIEVAL_DOCUMENT")
 
             sup_id: str | None = None

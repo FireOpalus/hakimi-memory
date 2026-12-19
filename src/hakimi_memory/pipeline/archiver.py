@@ -16,7 +16,7 @@ from ..config import Settings
 from ..storage.archive_plan import ArchivePlan, commit_raw_batch, plan_archive, plan_long_summary
 from ..storage.conversations import read_conversation
 from ..storage.owner_store import OwnerStore
-from .embedder import EmbeddingService
+from .embedder import EmbeddingService, build_titled_doc_text
 from .fact_extractor import FactExtractor
 from .llm_router import LLMProviderError, LLMResponse, LLMRouter
 from .review import ARCHIVE_JSON_SCHEMA, summarize, validate_archive_payload
@@ -356,8 +356,13 @@ class EpisodeArchiver:
         if self.embedder is not None:
             tags_s = " ".join(validated["tags"])
             bullets_s = " ".join(validated["bullets"])
-            doc_text = f"{period} {tags_s} {validated['overview']} {bullets_s}"
-            emb = await self.embedder.embed_one(doc_text[:6000], task_type="RETRIEVAL_DOCUMENT")
+            body_text = " ".join(
+                p for p in (tags_s, str(validated["overview"] or ""), bullets_s) if p
+            )
+            doc_text = build_titled_doc_text(
+                self.s.embedding_model, period, body_text, max_chars=12000
+            )
+            emb = await self.embedder.embed_one(doc_text, task_type="RETRIEVAL_DOCUMENT")
 
         saved = self.owner.save_episode(
             episode_id=episode_id,

@@ -17,7 +17,7 @@ from typing import Any
 from ..agy_context import masked
 from ..auth import contains_secret, redact_secrets
 from ..storage.session_store import SessionStoreManager
-from .embedder import EmbeddingService
+from .embedder import EmbeddingService, build_titled_doc_text
 from .llm_router import LLMProviderError, LLMRouter
 
 log = logging.getLogger("hakimi_memory.session_compressor")
@@ -332,7 +332,12 @@ class SessionCompressor:
             chron_embeddings: list[bytes | None] = []
             if chronicles and self.embedder is not None:
                 doc_texts = [
-                    f"{c.get('text', '')} {' '.join(c.get('tags') or [])}".strip()
+                    build_titled_doc_text(
+                        self.sessions.s.embedding_model,
+                        str(c.get("topic") or ""),
+                        f"{c.get('text', '')} {' '.join(c.get('tags') or [])}".strip(),
+                        max_chars=12000,
+                    )
                     for c in chronicles
                 ]
                 chron_embeddings = await self.embedder.embed_texts(

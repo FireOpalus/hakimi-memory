@@ -27,6 +27,7 @@ import numpy as np
 
 from ..auth import ApiError, contains_secret, redact_secrets, scope_hash, validate_session_scope
 from ..config import Settings
+from ..pipeline.embedder import build_titled_doc_text, doc_doc_cos_threshold
 from ..vault import (
     _CJK_GLUE_BIGRAMS,
     Vault,
@@ -949,9 +950,11 @@ class SessionStoreManager:
                         if old_vec is not None:
                             if is_semantic_blob(old_vec):
                                 sim = cosine_similarity_blobs(old_vec, sem_vec) if sem_vec else None
+                                tomb_thresh = doc_doc_cos_threshold(0.78, self.s.embedding_model)
                             else:
                                 sim = cosine_similarity_blobs(old_vec, text_vec)
-                            if sim is not None and sim >= 0.78:
+                                tomb_thresh = 0.78
+                            if sim is not None and sim >= tomb_thresh:
                                 conn.execute("COMMIT")
                                 return {"recorded": False, "id": None}
                 if len(existing) >= MAX_ENTRIES and ident not in existing_ids:
@@ -1364,12 +1367,19 @@ class SessionStoreManager:
                                 self.vault, self._ctx(shash, f"v:{row['id']}"), row["vector"]
                             )
                             if old_vec is not None:
-                                sim = (
-                                    cosine_similarity_blobs(old_vec, sem_vec)
-                                    if is_semantic_blob(old_vec) and sem_vec
-                                    else cosine_similarity_blobs(old_vec, text_vec)
-                                )
-                                if sim is not None and sim >= 0.78:
+                                if is_semantic_blob(old_vec):
+                                    sim = (
+                                        cosine_similarity_blobs(old_vec, sem_vec)
+                                        if sem_vec
+                                        else None
+                                    )
+                                    tomb_thresh = doc_doc_cos_threshold(
+                                        0.78, self.s.embedding_model
+                                    )
+                                else:
+                                    sim = cosine_similarity_blobs(old_vec, text_vec)
+                                    tomb_thresh = 0.78
+                                if sim is not None and sim >= tomb_thresh:
                                     blocked = True
                                     break
                     if blocked or (len(existing) >= MAX_ENTRIES and ident not in existing_ids):
@@ -2070,9 +2080,15 @@ class SessionStoreManager:
                         if is_semantic_blob(vec):
                             continue
                         data = self.vault.open(self._ctx(shash, f"e:{cid}"), cr["payload"])
+                        topic = str(data.get("topic") or "").strip()
                         text = str(data.get("text") or "").strip()
                         tags = [str(t).strip() for t in (data.get("tags") or []) if str(t).strip()]
-                        doc_text = f"{text} {' '.join(tags)}".strip()
+                        body_text = f"{text} {' '.join(tags)}".strip()
+                        if not body_text:
+                            continue
+                        doc_text = build_titled_doc_text(
+                            self.s.embedding_model, topic, body_text, max_chars=12000
+                        )
                         if not doc_text:
                             continue
                         jobs.append({"scope": scope, "cid": cid, "text": doc_text})

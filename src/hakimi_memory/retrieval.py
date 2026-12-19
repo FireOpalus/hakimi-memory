@@ -23,6 +23,7 @@ from .agy_context import LEGACY_CONVERSATIONS, TurnContext, _sample, masked
 from .auth import ApiError, escape_host_tags
 from .config import Settings, source_badge_for
 from .passages import AGY_SOURCES, PassageIndex, Span, event_body, match_span
+from .pipeline.embedder import doc_doc_cos_threshold
 from .storage.agy_index import AgyIndex
 from .storage.conversations import Conversation, Turn
 from .storage.owner_store import OwnerStore, sample_head_tail_text
@@ -908,11 +909,12 @@ class HybridRetriever:
         snap: _IndexSnapshot,
         *,
         limit: int,
+        sim_threshold: float = MMR_SIM_THRESHOLD,
     ) -> list[tuple[str, float, int, float]]:
         """Fast (<0.5ms) greedy MMR pass over top candidates using in-memory vectors.
 
         Keeps rank #1 untouched and smoothly penalizes subsequent near-duplicates whose
-        cosine similarity with any already-selected item exceeds ``MMR_SIM_THRESHOLD``
+        cosine similarity with any already-selected item exceeds ``sim_threshold``
         (stronger penalty when both items belong to the same layer).
         """
         if len(pool) <= 1 or limit <= 1:
@@ -939,7 +941,7 @@ class HybridRetriever:
                 pi = sem_positions[i]
                 for j in range(i + 1, m):
                     val = float(gram[i, j])
-                    if val > MMR_SIM_THRESHOLD:
+                    if val > sim_threshold:
                         pj = sem_positions[j]
                         clamped = min(1.0, val)
                         sim_lookup[(pi, pj)] = clamped
@@ -970,7 +972,7 @@ class HybridRetriever:
             (pool[0][0], pool[0][1], pool[0][2], 0.0)
         ]
         remaining = list(range(1, pool_len))
-        denom = max(1e-6, 1.0 - MMR_SIM_THRESHOLD)
+        denom = max(1e-6, 1.0 - sim_threshold)
 
         while remaining and len(selected_out) < limit:
             best_idx = -1
@@ -984,8 +986,8 @@ class HybridRetriever:
                 max_pen = 0.0
                 for spos in selected_pos:
                     sim = sim_lookup.get((pos, spos))
-                    if sim is not None and sim > MMR_SIM_THRESHOLD:
-                        excess = min(1.0, (sim - MMR_SIM_THRESHOLD) / denom)
+                    if sim is not None and sim > sim_threshold:
+                        excess = min(1.0, (sim - sim_threshold) / denom)
                         weight = (
                             MMR_SAME_LAYER_PENALTY
                             if cand_layer == layers[spos]
@@ -1488,7 +1490,10 @@ class HybridRetriever:
             reverse=True,
         )
         mmr_pool_size = max(20, bounded * 4)
-        ranked_mmr = self._mmr_rerank(cal_pool[:mmr_pool_size], snap, limit=bounded)
+        mmr_sim_threshold = doc_doc_cos_threshold(MMR_SIM_THRESHOLD, self.s.embedding_model)
+        ranked_mmr = self._mmr_rerank(
+            cal_pool[:mmr_pool_size], snap, limit=bounded, sim_threshold=mmr_sim_threshold
+        )
         fusion_ms = round((fusion_dur + (time.perf_counter() - t_mmr0)) * 1000.0, 2)
 
         final_entries: list[_Entry] = []
@@ -1551,7 +1556,9 @@ class HybridRetriever:
             raw_scored_cache = (raw_scores, raw_breakdowns)
             raw_pool = [(k, calibrate_score(v), 0) for k, v in raw_scores.items()]
             raw_pool.sort(key=lambda r: (r[1], snap.docs[r[0]]["updated_at"]), reverse=True)
-            raw_ranked = self._mmr_rerank(raw_pool[:mmr_pool_size], snap, limit=slots)
+            raw_ranked = self._mmr_rerank(
+                raw_pool[:mmr_pool_size], snap, limit=slots, sim_threshold=mmr_sim_threshold
+            )
             event_entries = [
                 (k, sc, hop, {**raw_breakdowns[k], "mmr_penalty": round(pen, 4)})
                 for k, sc, hop, pen in raw_ranked
@@ -1598,7 +1605,12 @@ class HybridRetriever:
                     )
                     if present_cited:
                         fb_slots = min(fb_slots, max(1, 2 - present_cited))
-                    fb_ranked = self._mmr_rerank(uncited_pool[:mmr_pool_size], snap, limit=fb_slots)
+                    fb_ranked = self._mmr_rerank(
+                        uncited_pool[:mmr_pool_size],
+                        snap,
+                        limit=fb_slots,
+                        sim_threshold=mmr_sim_threshold,
+                    )
                     fb_entries = [
                         (
                             k,

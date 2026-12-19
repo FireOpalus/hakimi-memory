@@ -569,7 +569,7 @@ def test_zero_owner_db_owner_cache_or_owner_llm_access(
     seen_embed_inputs: list[tuple[str, bool]] = []
 
     class _FakeModels:
-        async def embed_content(self, *, model: str, contents: list[str], config: object):
+        async def embed_content(self, *, model: str, contents: list[object], config: object):
             return _FakeResp(len(contents))
 
     fake_vertex = type("C", (), {"aio": type("A", (), {"models": _FakeModels()})()})()

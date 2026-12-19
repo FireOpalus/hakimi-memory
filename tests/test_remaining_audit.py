@@ -217,14 +217,15 @@ async def test_screen_only_rechecks_new_verified_rows_on_a_readonly_copy(
         return [], {}, dict(counts, held={"check_number": 1}, eligible=0)
 
     monkeypatch.setattr(audit, "screen_approved", inspect)
-    result = await audit.assess(tmp_path, tmp_path, current, service.s)
+    trial_settings = service.s.model_copy(update={"embedding_model": audit.MODEL})
+    result = await audit.assess(tmp_path, tmp_path, current, trial_settings)
     assert result["reviewed"] == 3 and result["held"] == {"check_number": 1}
     assert result["supported"] == 2 and result["conflicting"] == 1
     assert "good" not in json.dumps(result)
     assert hashlib.sha256(current.read_bytes()).digest() == before
     prior["supplement"] += 1
     with pytest.raises(ValueError, match="review_scope_changed"):
-        await audit.assess(tmp_path, tmp_path, current, service.s)
+        await audit.assess(tmp_path, tmp_path, current, trial_settings)
 
 
 async def test_parallel_cli_uses_one_queue_and_bounds_concurrent_receipts(monkeypatch):

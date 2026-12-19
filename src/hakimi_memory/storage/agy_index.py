@@ -24,6 +24,7 @@ from ..agy_context import (
     masked,
 )
 from ..passages import AGY_SOURCES, Span, event_body, split_passages
+from ..pipeline.embedder import is_gemini_embedding_2
 from ..vault import seal_vector_blob, semantic_blob_to_numpy, try_open_vector_blob
 from .owner_store import OwnerStore
 
@@ -207,9 +208,11 @@ class AgyIndex:
         self.failures = 0
 
     def _key(self, text: str) -> str:
-        return CACHE_PREFIX + self.owner.vault.digest(
-            CACHE_PREFIX, self.model, self.dim, "RETRIEVAL_DOCUMENT", text
-        )
+        parts: list[Any] = [CACHE_PREFIX, self.model, self.dim, "RETRIEVAL_DOCUMENT"]
+        if is_gemini_embedding_2(self.model):
+            parts.append("emb2-titled-v1")
+        parts.append(text)
+        return CACHE_PREFIX + self.owner.vault.digest(*parts)
 
     def graph_turns(self, until: float) -> list[dict[str, Any]]:
         """Read one consistent, bounded-excerpt view without invoking the embedder."""
@@ -316,18 +319,32 @@ class AgyIndex:
             )
             return len(rows)
 
-    async def backfill(self, embedder: Any, *, limit: int = 12) -> int:
+    async def backfill(self, embedder: Any, *, limit: int = 32) -> int:
         """Never use developer fallback, truncated input, a hash vector or a stale cache entry."""
         async with self._backfill_lock:
             await asyncio.to_thread(self.refresh)
             with self._lock:
                 jobs = list(self._pending.items())[: max(0, limit)]
+            if not jobs:
+                return 0
 
-            async def encode(key: str, text: str) -> tuple[str, bytes | None]:
+            results: list[tuple[str, bytes | None]] | None = None
+            batch_fn = getattr(embedder, "embed_strict_batch", None)
+            if callable(batch_fn) and len(jobs) > 1:
                 try:
-                    return key, await embedder.embed_strict(text)
+                    vecs = await batch_fn([t for _, t in jobs])
+                    if len(vecs) == len(jobs):
+                        results = [(k, v) for (k, _), v in zip(jobs, vecs, strict=True)]
                 except Exception:
-                    return key, None
+                    results = None
 
-            results = await asyncio.gather(*(encode(k, t) for k, t in jobs))
+            if results is None:
+
+                async def encode(key: str, text: str) -> tuple[str, bytes | None]:
+                    try:
+                        return key, await embedder.embed_strict(text)
+                    except Exception:
+                        return key, None
+
+                results = await asyncio.gather(*(encode(k, t) for k, t in jobs))
             return await asyncio.to_thread(self._commit, results)

@@ -1,4 +1,4 @@
-"""Vertex AI (us-central1) embedding service with SHA-256 content-hash cache & proxy."""
+"""Vertex AI (global / regional) embedding service with SHA-256 content-hash cache & proxy."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from google import genai
@@ -18,14 +18,85 @@ from google.genai import types
 from google.oauth2 import service_account
 
 from ..config import Settings
-from ..storage.owner_store import OwnerStore
 from ..vault import is_semantic_blob, pack_semantic_vector
+
+if TYPE_CHECKING:
+    from ..storage.owner_store import OwnerStore
 
 log = logging.getLogger("hakimi_memory.embedder")
 
 
+def is_gemini_embedding_2(model: str) -> bool:
+    """Return True when ``model`` targets any Gemini Embedding 2 variant."""
+    return str(model or "").strip().lower().split("/")[-1].startswith("gemini-embedding-2")
+
+
+def is_global_only_embedding_model(model: str) -> bool:
+    """Return True for GA Gemini Embedding 2 models served exclusively on Vertex ``global``."""
+    norm = str(model or "").strip().lower().split("/")[-1]
+    return norm.startswith("gemini-embedding-2") and not norm.endswith("-preview")
+
+
+def doc_doc_cos_threshold(base_001: float, model: str, *, delta: float = -0.03) -> float:
+    """Adjust doc-to-doc cosine gates for Gemini Embedding 2's slightly wider angular spread."""
+    if is_gemini_embedding_2(model):
+        return round(float(base_001) + float(delta), 4)
+    return float(base_001)
+
+
+def build_titled_doc_text(
+    model: str,
+    title: str | None,
+    body: str,
+    *,
+    max_chars: int = 12000,
+) -> str:
+    """Build a document embedding string using inline ``title: ... | text: ...`` on Emb2.
+
+    NEVER persist the returned string into SQLite Vault payloads or FTS5 indexes; pass it
+    strictly to the embedding layer.
+    """
+    body_clean = str(body or "").strip()
+    title_raw = " ".join(str(title or "").replace("|", " ").split()).strip()
+    if not title_raw and not body_clean:
+        return ""
+    if is_gemini_embedding_2(model):
+        ct = title_raw or "none"
+        cb = body_clean or ct
+        return f"title: {ct} | text: {cb}"[:max_chars]
+    return " ".join(p for p in (title_raw, body_clean) if p)[:max_chars]
+
+
+def format_embedding_wire_text(
+    text: str,
+    *,
+    model: str,
+    task_type: str,
+    title: str | None = None,
+    query_task: str = "question answering",
+) -> str:
+    """Apply Gemini Embedding 2 inline task/document prefixes idempotently at wire time."""
+    raw = str(text or "").strip()
+    if not raw or not is_gemini_embedding_2(model):
+        return raw
+    tt = str(task_type or "").strip().upper()
+    if tt == "RETRIEVAL_QUERY":
+        if raw.startswith("task: ") and " | query: " in raw[:96]:
+            return raw
+        qt = (query_task or "question answering").strip() or "question answering"
+        return f"task: {qt} | query: {raw}"
+    if tt == "SEMANTIC_SIMILARITY":
+        if raw.startswith("task: ") and " | query: " in raw[:96]:
+            return raw
+        return f"task: sentence similarity | query: {raw}"
+    if raw.startswith("title: ") and " | text: " in raw[:240]:
+        return raw
+    ct = " ".join(str(title or "").replace("|", " ").split()).strip() or "none"
+    return f"title: {ct} | text: {raw}"
+
+
 class EmbeddingService:
-    """Async gemini-embedding-001 (768-dim float16) client with hash cache and SOCKS5 proxy."""
+    """Async gemini-embedding-2 (768-dim float16) client with hash cache and SOCKS5 proxy."""
 
     def __init__(
         self,
@@ -86,10 +157,37 @@ class EmbeddingService:
         else:
             self._dev_client = self._build_developer_client()
 
+    def effective_vertex_embedding_location(self) -> str:
+        """Resolve a safe Vertex embedding location for the configured model."""
+        raw_loc = self.s.vertex_embedding_location.strip()
+        model_norm = str(self.s.embedding_model or "").strip().lower().split("/")[-1]
+        if is_global_only_embedding_model(self.s.embedding_model):
+            location = raw_loc or "global"
+            if location == "us-central1":
+                log.info(
+                    "event=vertex_embed_location_override model=%s from=%s to=global",
+                    self.s.embedding_model,
+                    location,
+                )
+                return "global"
+            return location
+        location = raw_loc or "us-central1"
+        if (
+            model_norm == "gemini-embedding-001"
+            or (model_norm.startswith("gemini-embedding-2") and model_norm.endswith("-preview"))
+        ) and location == "global":
+            log.info(
+                "event=vertex_embed_location_override model=%s from=%s to=us-central1",
+                self.s.embedding_model,
+                location,
+            )
+            return "us-central1"
+        return location
+
     def _build_vertex_client(self) -> Any:
         sa_path = self.s.vertex_service_account_file.strip()
         vkey = self.s.vertex_api_key.get_secret_value().strip()
-        location = self.s.vertex_embedding_location.strip() or "us-central1"
+        location = self.effective_vertex_embedding_location()
         if sa_path and Path(sa_path).is_file():
             try:
                 sa_info = json.loads(Path(sa_path).read_text(encoding="utf-8"))
@@ -155,13 +253,27 @@ class EmbeddingService:
                 pass
         self._transports.clear()
 
-    @staticmethod
-    def _hash_key(text: str, task_type: str) -> str:
-        return hashlib.sha256(f"{task_type}:{text}".encode()).hexdigest()
+    def _hash_key(self, wire_text: str, task_type: str) -> str:
+        raw = f"{self.s.embedding_model}:{self.s.embedding_dim}:{task_type}:{wire_text}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     async def _call_client(
         self, client: Any, texts: list[str], task_type: str, *, strict: bool = False
     ) -> list[bytes | None]:
+        wire_texts = [
+            format_embedding_wire_text(
+                t,
+                model=self.s.embedding_model,
+                task_type=task_type,
+                query_task=self.s.embedding_query_task,
+            )
+            for t in texts
+        ]
+        wire_contents: Any = (
+            [types.Content(parts=[types.Part(text=t)]) for t in wire_texts]
+            if (is_gemini_embedding_2(self.s.embedding_model) and len(wire_texts) > 1)
+            else wire_texts
+        )
         cfg = types.EmbedContentConfig(
             task_type=task_type,
             output_dimensionality=self.s.embedding_dim,
@@ -169,28 +281,29 @@ class EmbeddingService:
         )
         resp = await client.aio.models.embed_content(
             model=self.s.embedding_model,
-            contents=texts,
+            contents=wire_contents,
             config=cfg,
         )
         embs = getattr(resp, "embeddings", None) or []
-        if strict and len(embs) != len(texts):
-            raise ValueError("unexpected embedding count")
+        if len(embs) != len(wire_texts):
+            raise ValueError(
+                f"unexpected embedding count: got {len(embs)}, expected {len(wire_texts)}"
+            )
         out: list[bytes | None] = []
-        for idx in range(len(texts)):
-            if idx < len(embs):
-                vals = getattr(embs[idx], "values", None)
-                stats = getattr(embs[idx], "statistics", None)
-                if strict and (
-                    getattr(stats, "truncated", False)
-                    or not vals
-                    or len(vals) != self.s.embedding_dim
-                    or not any(vals)
-                ):
-                    raise ValueError("truncated or invalid embedding")
-                if vals:
-                    out.append(pack_semantic_vector(list(vals)))
-                    continue
-            out.append(None)
+        for idx in range(len(wire_texts)):
+            vals = getattr(embs[idx], "values", None)
+            stats = getattr(embs[idx], "statistics", None)
+            if strict and (
+                bool(getattr(stats, "truncated", False))
+                or not vals
+                or len(vals) != self.s.embedding_dim
+                or not any(vals)
+            ):
+                raise ValueError("truncated or invalid embedding")
+            if vals:
+                out.append(pack_semantic_vector(list(vals)))
+            else:
+                out.append(None)
         return out
 
     async def embed_strict(self, text: str, *, task_type: str = "RETRIEVAL_DOCUMENT") -> bytes:
@@ -200,9 +313,25 @@ class EmbeddingService:
             raise RuntimeError("strict embeddings require Vertex")
         async with self._sem:
             (vector,) = await self._call_client(self._vertex_client, [text], task_type, strict=True)
-        if vector is None:
+        if not is_semantic_blob(vector) or vector is None:
             raise ValueError("missing embedding")
         return vector
+
+    async def embed_strict_batch(
+        self, texts: Sequence[str], *, task_type: str = "RETRIEVAL_DOCUMENT"
+    ) -> list[bytes]:
+        """Strict Vertex batch embeddings without trimming, cache, or developer fallback."""
+        raw_texts = list(texts)
+        if not raw_texts:
+            return []
+        self._ensure_clients()
+        if self._vertex_client is None:
+            raise RuntimeError("strict embeddings require Vertex")
+        async with self._sem:
+            blobs = await self._call_client(self._vertex_client, raw_texts, task_type, strict=True)
+        if len(blobs) != len(raw_texts) or any(not is_semantic_blob(b) or b is None for b in blobs):
+            raise ValueError("missing or invalid embedding in strict batch")
+        return [bytes(b) for b in blobs if b is not None]
 
     def _now_monotonic(self) -> float:
         return (
@@ -263,7 +392,7 @@ class EmbeddingService:
         task_type: str = "RETRIEVAL_DOCUMENT",
         use_owner_cache: bool = True,
     ) -> list[bytes | None]:
-        items = [str(t or "").strip()[:8000] for t in texts]
+        items = [str(t or "").strip()[:14000] for t in texts]
         if not items:
             return []
         self._ensure_clients()
@@ -276,14 +405,20 @@ class EmbeddingService:
         for idx, text in enumerate(items):
             if not text:
                 continue
+            wire_text = format_embedding_wire_text(
+                text,
+                model=self.s.embedding_model,
+                task_type=task_type,
+                query_task=self.s.embedding_query_task,
+            )
             if is_query:
-                chash = self._query_cache_key(text, task_type)
+                chash = self._query_cache_key(wire_text, task_type)
                 cached_q = self._query_cache_get(chash)
                 if is_semantic_blob(cached_q):
                     results[idx] = cached_q
                     continue
             else:
-                chash = self._hash_key(text, task_type)
+                chash = self._hash_key(wire_text, task_type)
                 if use_owner_cache and self.owner is not None:
                     cached = self.owner.get_cached_embedding(
                         chash, model=self.s.embedding_model, dim=self.s.embedding_dim
@@ -297,7 +432,7 @@ class EmbeddingService:
                         results[idx] = cached_mem
                         continue
             missing_indices.append(idx)
-            missing_texts.append(text)
+            missing_texts.append(wire_text)
             missing_hashes.append(chash)
 
         if not missing_texts:

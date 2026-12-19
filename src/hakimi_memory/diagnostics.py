@@ -22,6 +22,7 @@ from .config import (
     source_badge_for,
 )
 from .entities import EntityResolver, _mentioned
+from .pipeline.embedder import doc_doc_cos_threshold
 from .storage.archive_plan import _active_turn_ids
 from .storage.episode_threads import EpisodeThreads
 from .storage.owner_events import _bump_cursor
@@ -1023,6 +1024,8 @@ class MemoryDiagnostics:
             dim = int(sem_entries[0][1].shape[0])
             aligned = [(f, a) for f, a in sem_entries if a.shape[0] == dim]
             if len(aligned) >= 2:
+                dup_same_topic_cos = doc_doc_cos_threshold(0.86, self.s.embedding_model)
+                dup_any_topic_cos = doc_doc_cos_threshold(0.90, self.s.embedding_model)
                 mat = np.vstack([a for _, a in aligned]).astype(np.float32, copy=False)
                 sim_mat = mat @ mat.T
                 m = len(aligned)
@@ -1031,11 +1034,11 @@ class MemoryDiagnostics:
                     ti = fi["topic"].strip().casefold()
                     for j in range(i + 1, m):
                         sim = float(sim_mat[i, j])
-                        if sim < 0.86:
+                        if sim < dup_same_topic_cos:
                             continue
                         fj = aligned[j][0]
                         same_topic = bool(ti and ti == fj["topic"].strip().casefold())
-                        if sim >= 0.90 or (same_topic and sim >= 0.86):
+                        if sim >= dup_any_topic_cos or (same_topic and sim >= dup_same_topic_cos):
                             if self._has_distinct_facet_conflict(fi, fj, sim):
                                 continue
                             if _is_contradicting_pair(fi, fj):

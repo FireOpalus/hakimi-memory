@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 
 from ..auth import require_session_access
+from ..pipeline.embedder import build_titled_doc_text
 from ..vault import decode_b64_vector
 from .schemas import (
     ResonanceProbeRequest,
@@ -90,10 +91,16 @@ async def session_record_chronicle(
     svc = _svc(request)
     emb = decode_b64_vector(body.embedding_b64)
     if emb is None and svc.embedder is not None:
-        doc_text = f"{body.text} {' '.join(body.tags)}".strip()
-        emb = await svc.embedder.embed_one(
-            doc_text, task_type="RETRIEVAL_DOCUMENT", use_owner_cache=False
+        doc_text = build_titled_doc_text(
+            svc.s.embedding_model,
+            body.topic,
+            f"{body.text} {' '.join(body.tags)}".strip(),
+            max_chars=12000,
         )
+        if doc_text:
+            emb = await svc.embedder.embed_one(
+                doc_text, task_type="RETRIEVAL_DOCUMENT", use_owner_cache=False
+            )
     return svc.sessions.record_chronicle(
         clean_scope,
         topic=body.topic,
@@ -178,16 +185,24 @@ async def session_edit_entries(
     ]
     if chron_edits and svc.embedder is not None:
         existing_view = svc.sessions.view(clean_scope)
-        tags_by_id = {
-            str(entry["id"]): list(entry.get("tags") or [])
+        entry_by_id = {
+            str(entry["id"]): entry
             for entry in existing_view.get("entries") or []
             if entry.get("kind") == "chronicle"
         }
-        doc_texts = [
-            f"{str(e.get('text') or '').strip()} "
-            f"{' '.join(str(t) for t in tags_by_id.get(str(e['id']), []))}".strip()
-            for e in chron_edits
-        ]
+        doc_texts: list[str] = []
+        for e in chron_edits:
+            existing_entry = entry_by_id.get(str(e["id"])) or {}
+            tags_str = " ".join(str(t) for t in (existing_entry.get("tags") or []))
+            body_text = f"{str(e.get('text') or '').strip()} {tags_str}".strip()
+            doc_texts.append(
+                build_titled_doc_text(
+                    svc.s.embedding_model,
+                    str(existing_entry.get("topic") or ""),
+                    body_text,
+                    max_chars=12000,
+                )
+            )
         vecs = await svc.embedder.embed_texts(
             doc_texts, task_type="RETRIEVAL_DOCUMENT", use_owner_cache=False
         )
