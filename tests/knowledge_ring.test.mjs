@@ -531,6 +531,113 @@ test("sanitizePreviewDataUrl and static CSP security audit enforce ZERO unsafe H
 
   const indexHtml = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
   assert.equal(/\bon[a-z]+\s*=/i.test(indexHtml), false, "Inline on*= event attribute found in index.html");
+  assert.equal(
+    indexHtml.includes('id="toggle-knowledge-ring"'),
+    false,
+    "Permanent Knowledge Star Ring must not render a #toggle-knowledge-ring button"
+  );
+});
+
+test("Galaxy setData pre-settles equilibrium (alpha=0) and projects stars strictly outside-inward without mutating coords", () => {
+  const { nodes, edges, topicMap } = makeInnerFixture();
+  const { knowledgeNodes, knowledgeEdges } = makeKnowledgeFixture();
+
+  const graph = Object.assign(Object.create(ConstellationGraph.prototype), {
+    atlas: new TopicAtlas(),
+    nodes: [],
+    nodeById: new Map(),
+    edges: [],
+    adjacency: new Map(),
+    visibleKinds: new Set([
+      "entity",
+      "fact",
+      "conversation",
+      "episode",
+      "notebook",
+      "note",
+      "event",
+      "session",
+      "knowledge_card",
+      "knowledge_doc",
+    ]),
+    showKnowledgeRing: true,
+    onlyIssues: false,
+    xrayMode: false,
+    asOfTs: null,
+    selectedId: null,
+    hoveredId: null,
+    hoveredEdge: null,
+    searchHits: new Map(),
+    searchPathEdges: new Set(),
+    width: 1440,
+    height: 900,
+    autoFit: true,
+    physicsPaused: false,
+    reducedMotion: false,
+    cam: { x: 0, y: 0, scale: 1 },
+    callbacks: {},
+    viewportInsets: { top: 70, right: 16, bottom: 80, left: 16 },
+    _requestRender() {},
+  });
+
+  graph.setData(
+    { nodes: [...nodes, ...knowledgeNodes], edges: [...edges, ...knowledgeEdges], topic_map: topicMap },
+    { preservePositions: false }
+  );
+
+  // Settled before first paint -> zero post-load Coulomb outward explosion
+  assert.equal(graph.alpha, 0);
+  assert.equal(graph.inflowActive, true);
+  assert.equal(graph.showKnowledgeRing, true);
+
+  const coreIds = graph.galaxyState.core.coreIds;
+  const settledCoords = new Map();
+  let checkedNonCore = 0;
+  for (const n of graph.nodes) {
+    settledCoords.set(n.id, { x: n.x, y: n.y });
+    if (coreIds.has(n.id)) {
+      assert.equal(n._inflow, null);
+      continue;
+    }
+    assert(n._inflow, `expected outside-inward inflow on ${n.id}`);
+    const rDest = Math.hypot(n.x, n.y);
+    const rStart = Math.hypot(n._inflow.fromX, n._inflow.fromY);
+    assert(
+      rStart > rDest,
+      `expected ${n.id} to spawn outside its orbit (${rStart.toFixed(1)} > ${rDest.toFixed(1)})`
+    );
+    checkedNonCore += 1;
+  }
+  assert(checkedNonCore >= 10);
+
+  // Mid-flight paint projects inward while restoring exact settled coordinates after paint
+  let observedMidFlight = false;
+  graph._paintWithInflow(1000, () => {});
+  graph._paintWithInflow(1320, () => {
+    for (const n of graph.nodes) {
+      if (coreIds.has(n.id)) continue;
+      const dest = settledCoords.get(n.id);
+      if (Math.hypot(n.x, n.y) > Math.hypot(dest.x, dest.y)) {
+        observedMidFlight = true;
+        break;
+      }
+    }
+  });
+  assert.equal(observedMidFlight, true, "expected mid-flight stars to converge from outside inward");
+  for (const n of graph.nodes) {
+    const dest = settledCoords.get(n.id);
+    assert.equal(n.x, dest.x);
+    assert.equal(n.y, dest.y);
+  }
+
+  // Once finished, inflowActive clears cleanly and bloomAlpha restores to 1
+  graph._paintWithInflow(3000, () => {});
+  assert.equal(graph.inflowActive, false);
+  for (const n of graph.nodes) {
+    assert.equal(n._inflow, null);
+    assert.equal(n.bloomAlpha, 1);
+    assert.equal(n._bloomScale, 1);
+  }
 });
 
 test("merged Observatory outer nebula labels clear the Zone K astrolabe ring on desktop viewports", () => {

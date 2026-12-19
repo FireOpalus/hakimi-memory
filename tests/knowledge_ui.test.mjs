@@ -257,7 +257,7 @@ test("styles_knowledge.css defines dual-theme tokens, Knowledge Vault, and Outer
     '[data-theme="dark"]',
     '[data-theme="light"]',
     "#view-knowledge",
-    "#toggle-knowledge-ring",
+    '.hud-pill-btn[data-overlay="knowledge"]',
     ".ni-knowledge-preview",
     ".kv-badge-origin-distilled",
     ".kv-badge-cat-thesis",
