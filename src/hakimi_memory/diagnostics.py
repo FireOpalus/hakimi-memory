@@ -3000,6 +3000,8 @@ class MemoryDiagnostics:
                         durable=self.s.sqlite_durable,
                         root=self.s.memory_data_dir,
                     )
+                    # Keep the row IDs and their incremental BLOB reads in one snapshot.
+                    k_conn_sec.execute("BEGIN")
                     k_tables = {
                         str(r[0])
                         for r in k_conn_sec.execute(
@@ -3014,11 +3016,14 @@ class MemoryDiagnostics:
                     ):
                         if tbl not in k_tables:
                             continue
-                        for r in k_conn_sec.execute(
-                            f"SELECT {col} FROM {tbl} WHERE {col} IS NOT NULL LIMIT 200"
-                        ).fetchall():
+                        # Read only the Fernet prefix, even for multi-megabyte attachments.
+                        for (rowid,) in k_conn_sec.execute(
+                            f"SELECT rowid FROM {tbl} WHERE {col} IS NOT NULL LIMIT 200"
+                        ):
+                            with k_conn_sec.blobopen(tbl, col, rowid, readonly=True) as blob:
+                                prefix = blob.read(len(_FERNET_PREFIX))
                             blobs_verified += 1
-                            if not bytes(r[0]).startswith(_FERNET_PREFIX):
+                            if prefix != _FERNET_PREFIX:
                                 unencrypted_blobs += 1
                                 items.append(
                                     {

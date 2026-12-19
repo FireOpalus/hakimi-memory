@@ -8,7 +8,9 @@ import base64
 import hashlib
 import json
 import os
+import sqlite3
 import stat
+import sys
 import zlib
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from hakimi_memory import diagnostics
 from hakimi_memory.app import MemoryService
 from hakimi_memory.config import Settings
 from hakimi_memory.diagnostics import MemoryDiagnostics
@@ -1199,6 +1202,76 @@ async def test_embedder_400_does_not_trip_cooldown_while_transient_does(
     assert emb._vertex_cooldown_until == pytest.approx(now_clock + 30.0)
 
 
+def _multistream_pdf(page_count: int, *, packed: bool) -> bytes:
+    kids = " ".join(f"{i + 3} 0 R" for i in range(page_count))
+    refs = " ".join(f"{i} 0 R" for i in range(10, 17))
+    parts = [b"%PDF-1.5\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"]
+    objects = {2: f"<< /Type /Pages /Kids [{kids}] /Count {page_count} >>".encode()}
+    for i in reversed(range(page_count)):
+        # Blank pages still count towards the six-page limit.
+        contents = ""
+        if i == 0:
+            contents = f"/Contents [{refs}]" if page_count == 1 else "/Contents 18 0 R"
+        elif i == page_count - 1:
+            contents = "/Contents 17 0 R"
+        objects[i + 3] = f"<< /Type /Page /Parent 2 0 R {contents} >>".encode()
+    if page_count > 1:
+        objects[18] = f"[{refs}]".encode()
+    # An orphaned tree left by an earlier revision is outside the catalog.
+    objects[20] = b"<< /Type /Pages /Kids [21 0 R] /Count 1 >>"
+    objects[21] = b"<< /Type /Page /Parent 20 0 R /Contents 10 0 R >>"
+    if packed:
+        index = body = b""
+        for number, value in objects.items():
+            index += f"{number} {len(body)} ".encode()
+            body += value + b"\n"
+        payload = zlib.compress(index + body)
+        parts.append(
+            f"19 0 obj << /Type /ObjStm /N {len(objects)} /First {len(index)} "
+            f"/Length {len(payload)} /Filter /FlateDecode >>\nstream\n".encode()
+            + payload
+            + b"\nendstream\nendobj\n"
+        )
+    else:
+        for number, value in objects.items():
+            parts.append(f"{number} 0 obj ".encode() + value + b" endobj\n")
+    # Physical object order is independent of the /Contents order.
+    for i in reversed(range(10, 17 if page_count == 1 else 18)):
+        data = f"BT (Block {i}) Tj ET".encode()
+        parts.append(
+            f"{i} 0 obj << /Length {len(data)} >>\nstream\n".encode()
+            + data
+            + b"\nendstream\nendobj\n"
+        )
+    return b"".join(parts) + b"%%EOF\n"
+
+
+@pytest.mark.parametrize(("page_count", "packed"), [(1, False), (6, False), (1, True), (7, True)])
+async def test_pdf_multiple_streams_per_page_keep_page_numbers_and_media(
+    settings: Settings,
+    vault_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    page_count: int,
+    packed: bool,
+) -> None:
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    store = KnowledgeStore(settings, Vault(vault_key))
+    emb = FakeMultimodalEmbedder()
+    ingestor = KnowledgeIngestor(settings, store, emb)
+    result = await ingestor.ingest_file("blocks.pdf", _multistream_pdf(page_count, packed=packed))
+    doc = result["doc"]
+    assert doc["meta"]["page_count"] == page_count
+    assert doc["meta"]["pdf_page_count_raw"] == page_count
+    assert doc["meta"]["multimodal_embedded"] == (page_count <= 6)
+    assert len(emb.media_calls) == int(page_count <= 6)
+    chunks = store.get_document(doc["id"])["chunks"]
+    expected_pages = [1] if page_count == 1 else [1, page_count]
+    assert [ch["page_number"] for ch in chunks] == expected_pages
+    assert chunks[0]["text"].split() == " ".join(f"Block {i}" for i in range(10, 17)).split()
+    if page_count > 1:
+        assert chunks[-1]["text"] == "Block 17"
+
+
 @pytest.mark.asyncio
 async def test_pdf_over_six_pages_skips_multimodal_and_embeds_text_chunks(
     settings: Settings, vault_key: str
@@ -1258,6 +1331,47 @@ async def test_pdf_over_six_pages_skips_multimodal_and_embeds_text_chunks(
     assert asset is not None
     assert asset["mime_type"] == "application/pdf"
     assert asset["data"] == pdf_7p
+
+
+def test_checkup_samples_large_asset_prefixes_without_loading_whole_blobs(
+    service: MemoryService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = service.knowledge.upsert_document_with_chunks(
+        title="Large attachment",
+        modality="image",
+        chunks=[{"modality": "image", "text": "Caption"}],
+        asset_bytes=TINY_PNG_BYTES + bytes(256 * 1024),
+        asset_mime="image/png",
+    )["doc"]
+    open_sqlite = diagnostics.open_sqlite
+
+    def limited_connection(path: Path, **kwargs: Any) -> sqlite3.Connection:
+        conn = open_sqlite(path, **kwargs)
+        if path == service.knowledge.db_path:
+            # Materializing a full asset as a SQL value fails under this limit.
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 * 1024)
+        return conn
+
+    monkeypatch.setattr(diagnostics, "open_sqlite", limited_connection)
+    diag = MemoryDiagnostics(service)
+
+    def storage_check() -> dict[str, Any]:
+        return next(c for c in diag.run_checkup()["checks"] if c["id"] == "storage_security")
+
+    healthy = storage_check()
+    assert healthy["status"] == "ok", healthy["items"]
+    conn = service.knowledge._connect(readonly=False)
+    try:
+        conn.execute(
+            "UPDATE knowledge_assets SET asset_blob=zeroblob(262144) WHERE doc_id=?",
+            (doc["id"],),
+        )
+    finally:
+        conn.close()
+    bad = storage_check()
+    assert bad["metrics"]["fernet_blobs_verified"] == healthy["metrics"]["fernet_blobs_verified"]
+    assert bad["metrics"]["non_fernet_blobs"] == 1
+    assert bad["items"][0]["target"] == "knowledge.knowledge_assets.asset_blob"
 
 
 def test_large_png_upload_encrypted_asset_preview_headers_and_cascade_delete(
