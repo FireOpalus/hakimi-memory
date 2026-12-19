@@ -8,7 +8,7 @@ import io
 import logging
 import re
 import zlib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -53,8 +53,14 @@ _BIB_FIELD_RE = re.compile(
 _SVG_TEXT_RE = re.compile(r"<(?:title|desc|text)\b[^>]*>([\s\S]*?)</(?:title|desc|text)>", re.I)
 _XML_TAG_RE = re.compile(r"<[^>]+>")
 _PDF_STREAM_RE = re.compile(rb"stream\r?\n([\s\S]*?)\r?\n?endstream")
-_PDF_OBJ_RE = re.compile(rb"(\d+)\s+\d+\s+obj\b([\s\S]*?)\bendobj\b")
-_PDF_PAGE_TYPE_RE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
+_PDF_OBJ_RE = re.compile(rb"(\d+)\s+(\d+)\s+obj\b([\s\S]*?)\bendobj\b")
+_PDF_REF_RE = re.compile(rb"(\d+)\s+(\d+)\s+R\b")
+_PDF_OBJSTM_ENTRY_RE = re.compile(rb"\b(\d{1,10})\s+(\d{1,9})\b")
+_PDF_PAGE_TYPE_RE = re.compile(rb"/Type\s*/(Catalog|Pages|Page)\b")
+_PDF_PAGE_ROOT_RE = re.compile(rb"/Pages\s+(\d+)\s+(\d+)\s+R\b")
+_PDF_CONTENTS_RE = re.compile(rb"/Contents\s*(\[[^]]*\]|\d+\s+\d+\s+R\b)")
+_PDF_KIDS_RE = re.compile(rb"/Kids\s*(\[[^]]*\]|\d+\s+\d+\s+R\b)")
+_PdfRef = tuple[bytes, bytes]
 
 _TEXT_EXTS = frozenset({".md", ".markdown", ".txt"})
 _LATEX_EXTS = frozenset({".tex", ".bib"})
@@ -658,11 +664,6 @@ def _extract_text_from_pdf_stream(stream_data: bytes) -> str:
     return clean_text(text)
 
 
-def _count_pdf_pages(raw_bytes: bytes) -> int:
-    """Count PDF page objects without matching /Type /Pages."""
-    return len(_PDF_PAGE_TYPE_RE.findall(raw_bytes))
-
-
 def _bounded_zlib_decompress(
     raw_stream: bytes, *, max_bytes: int = MAX_PDF_DECOMPRESSED_STREAM_BYTES
 ) -> bytes | None:
@@ -680,8 +681,48 @@ def _bounded_zlib_decompress(
     return None
 
 
-def extract_pdf_pages(raw_bytes: bytes) -> list[str]:
-    """Extract per-page text via pypdf (when installed) or pure-Python FlateDecode/text parser."""
+def _pdf_objects(raw_bytes: bytes) -> Iterator[tuple[_PdfRef, bytes, bytes | None]]:
+    """Yield object references, dictionaries/arrays and optional decoded stream data."""
+    for obj_m in _PDF_OBJ_RE.finditer(raw_bytes):
+        ref = (obj_m[1], obj_m[2])
+        obj_body = obj_m[3]
+        sm = _PDF_STREAM_RE.search(obj_body)
+        if sm is None:
+            yield ref, obj_body, None
+            continue
+        header_part = obj_body[: sm.start()]
+        if re.search(rb"/Subtype\s*/Image\b|/Type\s*/XRef\b", header_part):
+            continue
+        data = sm[1]
+        if b"/FlateDecode" in header_part:
+            data = _bounded_zlib_decompress(data)
+            if data is None:
+                continue
+        if not re.search(rb"/Type\s*/ObjStm\b", header_part):
+            yield ref, header_part, data
+            continue
+
+        # PDF 1.5 can pack page dictionaries into an object stream. Its header
+        # lists (object number, offset relative to /First) in storage order.
+        first = re.search(rb"/First\s+(\d{1,9})\b", header_part)
+        if not first or (base := int(first[1])) > len(data):
+            continue
+        previous = None
+        start = base
+        for entry in _PDF_OBJSTM_ENTRY_RE.finditer(data, 0, base):
+            end = base + int(entry[2])
+            if not start <= end <= len(data):
+                break
+            if previous is not None:
+                yield (previous, b"0"), data[start:end], None
+            previous, start = entry[1], end
+        else:
+            if previous is not None:
+                yield (previous, b"0"), data[start:], None
+
+
+def _read_pdf_pages(raw_bytes: bytes) -> tuple[int, list[str]]:
+    """Return the physical page count and text in page order, including blank pages."""
     if b"%PDF-" not in raw_bytes[:1024]:
         raise ApiError(
             422, "invalid_pdf", "Uploaded file is not a valid PDF (%PDF- header missing)."
@@ -692,37 +733,79 @@ def extract_pdf_pages(raw_bytes: bytes) -> list[str]:
 
         reader = pypdf.PdfReader(io.BytesIO(raw_bytes))
         pages = [clean_text(page.extract_text() or "") for page in reader.pages]
-        non_empty = [p for p in pages if p]
-        if non_empty:
-            return pages
+        if pages:
+            return len(pages), pages
     except ImportError:
         pass
     except Exception as exc:
         log.debug("event=pypdf_extract_fallback exc=%s", type(exc).__name__)
 
-    pages_out: list[str] = []
-    for obj_m in _PDF_OBJ_RE.finditer(raw_bytes):
-        obj_body = obj_m.group(2)
-        sm = _PDF_STREAM_RE.search(obj_body)
-        if sm is None:
+    # A page's /Contents can be one stream, an array, or a reference to an array.
+    # Resolve references after scanning so physical object order does not matter.
+    root: _PdfRef | None = None
+    pages_by_ref: dict[_PdfRef, bytes] = {}
+    page_trees: dict[_PdfRef, bytes] = {}
+    arrays: dict[_PdfRef, bytes] = {}
+    streams: dict[_PdfRef, str] = {}
+    for ref, body, data in _pdf_objects(raw_bytes):
+        if data is not None:
+            if any(op in data for op in (b"Tj", b"TJ", b"'", b'"')):
+                extracted = _extract_text_from_pdf_stream(data)
+                if extracted:
+                    streams[ref] = extracted
             continue
-        header_part = obj_body[: sm.start()]
-        # Skip embedded images / font programs
-        if b"/Subtype /Image" in header_part or b"/Subtype/Image" in header_part:
+        if body.lstrip().startswith(b"["):
+            arrays[ref] = body
             continue
-        raw_stream = sm.group(1)
-        data = raw_stream
-        if b"/FlateDecode" in header_part:
-            decompressed = _bounded_zlib_decompress(raw_stream)
-            if decompressed is None:
-                continue
-            data = decompressed
-        if b"Tj" not in data and b"TJ" not in data and b"'" not in data:
+        kind = _PDF_PAGE_TYPE_RE.search(body)
+        if not kind:
             continue
-        extracted = _extract_text_from_pdf_stream(data)
-        if extracted and len(extracted) >= 3:
-            pages_out.append(extracted)
-    return pages_out
+        if kind[1] == b"Page":
+            contents = _PDF_CONTENTS_RE.search(body)
+            pages_by_ref[ref] = contents[1] if contents else b""
+        elif kind[1] == b"Pages":
+            kids = _PDF_KIDS_RE.search(body)
+            page_trees[ref] = kids[1] if kids else b""
+        elif root_match := _PDF_PAGE_ROOT_RE.search(body):
+            root = root_match.groups()
+
+    def references(value: bytes) -> list[_PdfRef]:
+        indirect = _PDF_REF_RE.fullmatch(value)
+        if indirect:
+            value = arrays.get(indirect.groups(), value)
+        return _PDF_REF_RE.findall(value)
+
+    # Follow the catalog's tree in /Kids order. Earlier revisions can leave
+    # unreferenced pages in the file. Guard against cycles in malformed trees.
+    pending = [root] if root is not None else list(reversed(page_trees))
+    seen: set[_PdfRef] = set()
+    ordered: list[_PdfRef] = []
+    while pending:
+        ref = pending.pop()
+        if ref in seen:
+            continue
+        seen.add(ref)
+        if ref in pages_by_ref:
+            ordered.append(ref)
+        elif ref in page_trees:
+            pending.extend(reversed(references(page_trees[ref])))
+    if not ordered:
+        ordered = list(pages_by_ref)
+    if not ordered:
+        # Salvage text from an unreadable page tree without treating streams as pages.
+        return 0, ["\n".join(streams.values())] if streams else []
+
+    pages = [
+        "\n".join(streams[r] for r in references(pages_by_ref[ref]) if r in streams)
+        for ref in ordered
+    ]
+    return len(ordered), pages
+
+
+def extract_pdf_pages(raw_bytes: bytes) -> list[str]:
+    """Return extracted text for the nonempty pages of a PDF."""
+    _, pages = _read_pdf_pages(raw_bytes)
+    return [page for page in pages if page]
 
 
 def _validate_image_bytes(ext: str, raw_bytes: bytes) -> tuple[str, str]:
@@ -1016,10 +1099,8 @@ class KnowledgeIngestor:
 
         # 4. PDF (magic check + text extraction + native gemini-embedding-2 multimodal PDF embed)
         if ext == ".pdf":
-            pages = await asyncio.to_thread(extract_pdf_pages, data)
-            raw_page_count = _count_pdf_pages(data)
-            eff_page_count = max(len(pages), raw_page_count)
-            skip_multimodal_page_limit = eff_page_count > MAX_MULTIMODAL_PDF_PAGES
+            raw_page_count, pages = await asyncio.to_thread(_read_pdf_pages, data)
+            skip_multimodal_page_limit = raw_page_count > MAX_MULTIMODAL_PDF_PAGES
             chunks = []
             for p_idx, page_txt in enumerate(pages, start=1):
                 if not page_txt.strip():
@@ -1089,7 +1170,7 @@ class KnowledgeIngestor:
             joined_text = "\n\n".join(c["text"] for c in chunks[:3])
             pdf_meta: dict[str, Any] = {
                 "bytes": len(data),
-                "page_count": max(1, eff_page_count),
+                "page_count": max(1, raw_page_count),
                 "pdf_page_count_raw": raw_page_count,
                 "multimodal_embedded": is_semantic_blob(media_vec),
             }

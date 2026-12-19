@@ -743,6 +743,11 @@ function getDocId(item) {
   return String(item?.id || item?.doc_id || "").trim();
 }
 
+export function resolveKnowledgeSearchHit(hits, docId = null, chunkId = null) {
+  const matches = docId ? hits.filter((hit) => getDocId(hit) === docId) : [];
+  return matches.find((hit) => hit.chunk_id === chunkId) ?? matches[0] ?? hits[0] ?? null;
+}
+
 function docHasAsset(doc) {
   return Boolean(doc?.has_asset || doc?.meta?.has_asset);
 }
@@ -2308,7 +2313,7 @@ export function createKnowledgeController({
     }
   }
 
-  async function runHybridSearch(queryText, { notifySelection = true } = {}) {
+  async function runHybridSearch(queryText, { keepSelection = false, notifySelection = true } = {}) {
     if (!ensureMounted()) return;
     const q = String(queryText || "").trim();
     if (!q) {
@@ -2362,10 +2367,17 @@ export function createKnowledgeController({
       renderSearchBanner();
       renderList();
 
-      if (hits.length > 0) {
-        const firstHit = hits[0];
-        await selectDoc(getDocId(firstHit), {
-          chunkId: firstHit.chunk_id || null,
+      const hit = resolveKnowledgeSearchHit(
+        hits,
+        keepSelection ? state.selectedDocId : null,
+        state.selectedChunkId
+      );
+      if (hit) {
+        const docId = getDocId(hit);
+        const chunkId = hit.chunk_id || null;
+        await selectDoc(docId, {
+          chunkId,
+          keepChunkView: keepSelection && docId === state.selectedDocId && chunkId === state.selectedChunkId,
           notify: notifySelection,
           skipListSync: true,
         });
@@ -2609,7 +2621,7 @@ export function createKnowledgeController({
 
   async function selectDoc(
     docId,
-    { chunkId = null, notify = true, skipListSync = false } = {}
+    { chunkId = null, notify = true, skipListSync = false, keepChunkView = false } = {}
   ) {
     if (!ensureMounted()) return;
     const cleanId = String(docId || "").trim();
@@ -2660,7 +2672,7 @@ export function createKnowledgeController({
 
     state.selectedDocId = cleanId;
     state.selectedChunkId = chunkId || null;
-    state.activeChunkView = chunkId || "auto";
+    if (!keepChunkView) state.activeChunkView = chunkId || "auto";
     state.deleteConfirmDocId = null;
     state.figureZoomed = false;
     highlightSelectedCard();
@@ -2936,7 +2948,7 @@ export function createKnowledgeController({
           if (myResetSeq !== resetSeq) return;
           showToast(isPinned ? "已取消置顶" : "已置顶该知识条目", "ok", 2200);
           notifyMutated();
-          await refresh({ keepSelection: true, notifySelection: false });
+          await refresh();
         } catch (err) {
           if (myResetSeq !== resetSeq) return;
           showToast(`更新置顶状态失败：${err?.message || err}`, "error");
@@ -3357,6 +3369,7 @@ export function createKnowledgeController({
     if (!ensureMounted()) return;
     if (state.searchMode && state.searchQuery) {
       const myResetSeq = resetSeq;
+      const query = state.searchQuery;
       // Refresh both KPI stats and active hybrid search
       try {
         const statsResp = await api.get("/api/knowledge/docs", { limit: 1 });
@@ -3368,8 +3381,8 @@ export function createKnowledgeController({
       } catch {
         // Non-blocking stats refresh
       }
-      if (myResetSeq !== resetSeq) return;
-      await runHybridSearch(state.searchQuery, { notifySelection });
+      if (myResetSeq !== resetSeq || !state.searchMode || query !== state.searchQuery) return;
+      await runHybridSearch(query, { keepSelection, notifySelection });
     } else {
       await fetchDocsList({ keepSelection, notifySelection });
     }

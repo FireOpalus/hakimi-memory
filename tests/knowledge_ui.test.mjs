@@ -13,6 +13,7 @@ import {
   formatCategoryMeta,
   formatModalityMeta,
   formatOriginMeta,
+  resolveKnowledgeSearchHit,
   sanitizePreviewDataUrl,
 } from "../src/hakimi_memory/inspector_ui/views_knowledge.js";
 
@@ -282,6 +283,19 @@ test("extractFormulaAndCodeBlocks handles annotated fences, tilde/4-backtick fen
 });
 
 /* ---------- 4. Controller Export Surface Check ---------- */
+
+test("knowledge search refresh keeps the selected hit across reordering and falls back when removed", () => {
+  const first = { doc_id: "a", chunk_id: "a-1" };
+  const selected = { doc_id: "b", chunk_id: "b-2" };
+  const other = { doc_id: "b", chunk_id: "b-1" };
+  const hits = [first, other, selected];
+  assert.equal(resolveKnowledgeSearchHit(hits, "b", "b-2"), selected);
+  assert.equal(resolveKnowledgeSearchHit([selected, first], "b", "b-2"), selected);
+  assert.equal(resolveKnowledgeSearchHit([first, other], "b", "b-2"), other);
+  assert.equal(resolveKnowledgeSearchHit([first], "b", "b-2"), first);
+  assert.equal(resolveKnowledgeSearchHit(hits), first);
+  assert.equal(resolveKnowledgeSearchHit([], "b", "b-2"), null);
+});
 
 test("createKnowledgeController exposes the expected public methods without DOM side-effects", () => {
   const ctrl = createKnowledgeController({ api: {} });
