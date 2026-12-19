@@ -7,7 +7,10 @@ import {
   seedFocusedTopicSolarSystem,
   seedSemanticGalaxy,
   stepBinaryCoreOrbit,
+  synthesizeBinaryCoreTidalEdges,
 } from "../src/hakimi_memory/inspector_ui/galaxy_layout.js";
+import { ConstellationGraph } from "../src/hakimi_memory/inspector_ui/constellation.js";
+import { TopicAtlas } from "../src/hakimi_memory/inspector_ui/topic_map.js";
 
 function dist(a, b) {
   return Math.hypot((a.x ?? a.homeX) - (b.x ?? b.homeX), (a.y ?? a.homeY) - (b.y ?? b.homeY));
@@ -1481,4 +1484,213 @@ test("expectedNodeCount keeps coreScale, event horizon, core star positions, and
   assert.equal(stCoreV1.core.coreScale, stFullV1.core.coreScale);
   assert.equal(stCoreV1.core.exclusionRadius, stFullV1.core.exclusionRadius);
   assert.equal(stCoreV1.nebulae.length, stFullV1.nebulae.length);
+});
+
+test("synthesizeBinaryCoreTidalEdges bridges preferences/decisions/persona/notebooks, rejects noise & qq_group, and hides in Topic Atlas", () => {
+  const boiser = makeNode("entity:boiser", "entity", {
+    label: "@BOISER",
+    degree: 1,
+    meta: { entity_name: "BOISER", fact_ids: ["f_existing"], fact_count: 1 },
+  });
+  const hakimi = makeNode("entity:hakimi", "entity", {
+    label: "@哈基米",
+    degree: 1,
+    meta: { entity_name: "哈基米", fact_ids: ["f_existing_h"], fact_count: 1 },
+  });
+  const dx = makeNode("entity:dx4600", "entity", { label: "@DX4600", degree: 4 });
+
+  const nodes = [
+    boiser,
+    hakimi,
+    dx,
+    makeNode("fact:f_existing", "fact", { label: "已有显式事实", text: "BOISER 显式事实", category: "fact", source: "events:1" }),
+    makeNode("fact:f_existing_h", "fact", { label: "哈基米曲库进度", text: "哈基米唱了新歌", category: "milestone", source: "events:1" }),
+    makeNode("fact:f_pref", "fact", {
+      label: "互动风格偏好:重力展开",
+      text: "用户主动要求并非常喜欢助手展现“重力展开”式的深情占有欲互动风格。",
+      category: "preference",
+      source: "events:2",
+      entities: [],
+    }),
+    makeNode("fact:f_dec", "fact", {
+      label: "切换主模型决策",
+      text: "用户决定将 DX4600 主模型切换至 Helium。",
+      category: "decision",
+      source: "events:3",
+      entities: ["DX4600"],
+    }),
+    makeNode("fact:f_user_subj", "fact", {
+      label: "用户本机配置",
+      text: "用户本机 Mac 为 16 GB 内存。",
+      category: "fact",
+      source: "events:4",
+      entities: ["DX4600"],
+    }),
+    makeNode("fact:f_alias", "fact", {
+      label: "gemini-anniversary-birthday",
+      text: "一周年纪念日。",
+      category: "event",
+      source: "events:5",
+      entities: ["吉米奈"],
+    }),
+    makeNode("fact:f_asst", "fact", {
+      label: "盲审核查记录",
+      text: "经助手核查论文全文并给出了修改清单。",
+      category: "fact",
+      source: "events:6",
+      entities: ["DX4600"],
+    }),
+    makeNode("fact:f_log_recap", "fact", {
+      label: "telegram_turn",
+      text: "用户喜欢聊天，助手回应。",
+      category: "turn_recap",
+      source: "chat:telegram",
+    }),
+    makeNode("fact:f_mc_log", "fact", {
+      label: "MC 日志",
+      text: "用户决定盖房子，助手帮忙。",
+      category: "decision",
+      source: "minecraft",
+    }),
+    makeNode("fact:f_path_noise", "fact", {
+      label: "目录配置",
+      text: "脚本位于 /Users/boiser/Projects/hakimi-memory，哈基米记忆中枢目录。",
+      category: "fact",
+      source: "events:7",
+      entities: ["DX4600"],
+    }),
+    makeNode("fact:f_qq_group", "fact", {
+      label: "群友发言偏好",
+      text: "用户喜欢喝咖啡。",
+      category: "fact",
+      source: "events:8",
+      evidence_event_ids: ["ev_qqg"],
+    }),
+    makeNode("event:ev_qqg", "event", {
+      raw_id: "ev_qqg",
+      label: "群聊原话",
+      source: "qq_group",
+    }),
+    makeNode("notebook:nb_soul", "notebook", {
+      label: "专属灵魂契约·郁娇与暖光猫",
+      text: "BOISER 与哈基米定下无条件温暖之约。",
+      pinned: true,
+    }),
+    makeNode("notebook:nb_legacy", "notebook", {
+      label: "legacy_index_row",
+      text: "legacy",
+      pinned: false,
+    }),
+  ];
+
+  const rawEdges = [
+    makeEdge("fact:f_existing", "entity:boiser", "has_entity"),
+    makeEdge("fact:f_existing_h", "entity:hakimi", "has_entity"),
+    makeEdge("fact:f_dec", "entity:dx4600", "has_entity"),
+    makeEdge("fact:f_user_subj", "entity:dx4600", "has_entity"),
+    makeEdge("fact:f_asst", "entity:dx4600", "has_entity"),
+    makeEdge("fact:f_path_noise", "entity:dx4600", "has_entity"),
+  ];
+  const rawEdgesSnapshot = JSON.stringify(rawEdges);
+
+  const synth = synthesizeBinaryCoreTidalEdges(nodes, rawEdges);
+  assert.equal(JSON.stringify(rawEdges), rawEdgesSnapshot, "must never mutate rawEdges");
+
+  const hasSynth = (src, dst) => synth.some((e) => e.source === src && e.target === dst && e.kind === "core_affinity");
+  // Expected BOISER links
+  assert.equal(hasSynth("fact:f_pref", "entity:boiser"), true);
+  assert.equal(hasSynth("fact:f_dec", "entity:boiser"), true);
+  assert.equal(hasSynth("fact:f_user_subj", "entity:boiser"), true);
+  assert.equal(hasSynth("notebook:nb_soul", "entity:boiser"), true);
+  // Expected HAKIMI links
+  assert.equal(hasSynth("fact:f_pref", "entity:hakimi"), true);
+  assert.equal(hasSynth("fact:f_alias", "entity:hakimi"), true);
+  assert.equal(hasSynth("fact:f_asst", "entity:hakimi"), true);
+  assert.equal(hasSynth("notebook:nb_soul", "entity:hakimi"), true);
+  // Rejected noise / duplicates / legacy / qq_group
+  assert.equal(hasSynth("fact:f_existing", "entity:boiser"), false);
+  assert.equal(hasSynth("fact:f_existing_h", "entity:hakimi"), false);
+  assert.equal(hasSynth("fact:f_log_recap", "entity:boiser"), false);
+  assert.equal(hasSynth("fact:f_log_recap", "entity:hakimi"), false);
+  assert.equal(hasSynth("fact:f_mc_log", "entity:boiser"), false);
+  assert.equal(hasSynth("fact:f_path_noise", "entity:boiser"), false);
+  assert.equal(hasSynth("fact:f_path_noise", "entity:hakimi"), false);
+  assert.equal(hasSynth("fact:f_qq_group", "entity:boiser"), false);
+  assert.equal(hasSynth("notebook:nb_legacy", "entity:boiser"), false);
+  assert.equal(hasSynth("notebook:nb_legacy", "entity:hakimi"), false);
+
+  // Summary metadata updated cleanly on cloned nodes
+  assert.equal(boiser.meta.explicit_fact_count, 1);
+  assert.equal(boiser.meta.tidal_fact_count, 3);
+  assert.equal(boiser.meta.tidal_notebook_count, 1);
+  assert.equal(hakimi.meta.explicit_fact_count, 1);
+  assert.equal(hakimi.meta.tidal_fact_count, 3);
+  assert.equal(hakimi.meta.tidal_notebook_count, 1);
+
+  // Domain-free personal preference enters Zone B corona while domain-anchored decision stays in Zone C
+  const galaxy = seedSemanticGalaxy(nodes, [...rawEdges, ...synth], null);
+  const prefPlaced = nodes.find((n) => n.id === "fact:f_pref");
+  const decPlaced = nodes.find((n) => n.id === "fact:f_dec");
+  assert.equal(prefPlaced.galaxyRole, "corona");
+  assert.notEqual(decPlaced.galaxyRole, "corona");
+  assert(galaxy.core.coreIds.has("entity:boiser") && galaxy.core.coreIds.has("entity:hakimi"));
+
+  // In ConstellationGraph.setData: caller payload stays immutable & Topic Atlas hides core_affinity edges
+  const inputPayload = {
+    nodes: [
+      makeNode("entity:boiser", "entity", { label: "@BOISER", degree: 1, meta: { fact_ids: ["f_existing"] } }),
+      makeNode("entity:hakimi", "entity", { label: "@哈基米", degree: 1, meta: { fact_ids: [] } }),
+      makeNode("fact:f_existing", "fact", { label: "已有", text: "已有", category: "fact", source: "events:1" }),
+      makeNode("fact:f_pref", "fact", { label: "偏好", text: "用户喜欢暖光猫", category: "preference", source: "events:2" }),
+      makeNode("notebook:nb_soul", "notebook", { label: "永恒契约", text: "永恒契约", pinned: true }),
+    ],
+    edges: [makeEdge("fact:f_existing", "entity:boiser", "has_entity")],
+    topic_map: {
+      version: 1,
+      group_count: 2,
+      by_node: {
+        "fact:f_existing": [0],
+        "fact:f_pref": [1],
+        "entity:boiser": [0],
+        "entity:hakimi": [1],
+      },
+    },
+  };
+  const payloadSnapshot = JSON.stringify(inputPayload);
+
+  const graph = Object.assign(Object.create(ConstellationGraph.prototype), {
+    atlas: new TopicAtlas(),
+    nodes: [],
+    nodeById: new Map(),
+    edges: [],
+    adjacency: new Map(),
+    visibleKinds: new Set(["entity", "fact", "conversation", "episode", "notebook", "note", "event", "session"]),
+    showKnowledgeRing: true,
+    onlyIssues: false,
+    xrayMode: false,
+    asOfTs: null,
+    selectedId: null,
+    hoveredId: null,
+    hoveredEdge: null,
+    searchHits: new Map(),
+    searchPathEdges: new Set(),
+    width: 1200,
+    height: 800,
+    autoFit: true,
+    physicsPaused: false,
+    reducedMotion: true,
+    cam: { x: 0, y: 0, scale: 1 },
+    callbacks: {},
+    viewportInsets: { top: 60, right: 16, bottom: 60, left: 16 },
+    _requestRender() {},
+  });
+
+  graph.setData(inputPayload, { preservePositions: false });
+  assert.equal(JSON.stringify(inputPayload), payloadSnapshot, "setData must not mutate caller payload");
+  const coreEdges = graph.edges.filter((e) => e.kind === "core_affinity");
+  assert(coreEdges.length >= 3, "expected synthesized core_affinity edges in Galaxy mode");
+  assert(coreEdges.every((e) => graph.isEdgeVisible(e)), "core_affinity visible in Galaxy mode");
+
+  graph.setTopicView(true);
+  assert(coreEdges.every((e) => !graph.isEdgeVisible(e)), "core_affinity hidden in Topic Atlas view");
 });
