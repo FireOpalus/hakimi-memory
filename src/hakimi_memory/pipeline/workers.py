@@ -13,6 +13,7 @@ from typing import Any
 from ..config import Settings
 from ..exporter import MemoryExporter
 from ..storage.agy_index import AgyIndex
+from ..storage.knowledge_store import KnowledgeStore
 from ..storage.owner_store import OwnerStore
 from ..storage.workspace_store import WorkspaceStoreManager
 from .archiver import EpisodeArchiver
@@ -38,6 +39,7 @@ class BackgroundSupervisor:
         agy: AgyIndex | None = None,
         session_compressor: SessionCompressor | None = None,
         workspaces: WorkspaceStoreManager | None = None,
+        knowledge: KnowledgeStore | None = None,
     ) -> None:
         self.s = settings
         self.owner = owner_store
@@ -48,6 +50,7 @@ class BackgroundSupervisor:
         self.agy = agy
         self.session_compressor = session_compressor
         self.workspaces = workspaces
+        self.knowledge = knowledge
         self._tasks: list[asyncio.Task[None]] = []
         self._stop = asyncio.Event()
         self._embed_wakeup = asyncio.Event()
@@ -135,6 +138,21 @@ class BackgroundSupervisor:
         ]
         return self.workspaces.apply_backfill_entries(updates)
 
+    async def run_knowledge_backfill_pass(self, *, limit: int = 32) -> int:
+        if self.knowledge is None or not self.s.knowledge_enabled:
+            return 0
+        jobs = self.knowledge.list_backfill_chunks(limit=limit)
+        if not jobs:
+            return 0
+        # STRICT ZONE ISOLATION: Zone K chunks MUST NEVER populate Zone 2 owner cache.
+        blobs = await self.embedder.embed_texts(
+            [job["embed_text"] for job in jobs],
+            task_type="RETRIEVAL_DOCUMENT",
+            use_owner_cache=False,
+        )
+        updates = [(job["chunk_id"], blob) for job, blob in zip(jobs, blobs, strict=True)]
+        return self.knowledge.apply_backfill_chunks(updates)
+
     async def run_session_compress_pass(self, *, max_scopes: int = 4) -> int:
         if self.session_compressor is None:
             return 0
@@ -194,6 +212,12 @@ class BackgroundSupervisor:
                 raise
             except Exception as exc:
                 log.debug("event=workspace_embed_loop_error exc=%s", type(exc).__name__)
+            try:
+                await self.run_knowledge_backfill_pass(limit=16)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("event=knowledge_embed_loop_error exc=%s", type(exc).__name__)
             if self.agy is not None:
                 try:
                     await self.agy.backfill(self.embedder, limit=12)
@@ -318,6 +342,11 @@ class BackgroundSupervisor:
             "workspace_embed_queue_depth": (
                 len(self.workspaces.list_backfill_entries(limit=100))
                 if self.workspaces is not None
+                else 0
+            ),
+            "knowledge_embed_queue_depth": (
+                len(self.knowledge.list_backfill_chunks(limit=100))
+                if (self.knowledge is not None and self.s.knowledge_enabled)
                 else 0
             ),
             **(

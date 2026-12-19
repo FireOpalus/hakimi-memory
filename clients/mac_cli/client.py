@@ -5,6 +5,7 @@ Pure Python 3.9+ standard library only.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -1358,4 +1359,145 @@ class HakimiMemoryClient:
             timeout_s=timeout_s,
             extra_headers={"Accept": "application/json, text/event-stream"},
         )
+        return resp
+
+    # ------------------------------------------------------------------
+    # Zone K Isolated Knowledge Vault
+    # ------------------------------------------------------------------
+
+    def knowledge_list(
+        self,
+        *,
+        origin: str | None = None,
+        category: str | None = None,
+        modality: str | None = None,
+        tag: str | None = None,
+        include_archived: bool = False,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        query: dict[str, Any] = {
+            "include_archived": "true" if include_archived else "false",
+            "limit": max(1, min(500, int(limit))),
+        }
+        if origin:
+            query["origin"] = origin
+        if category:
+            query["category"] = category
+        if modality:
+            query["modality"] = modality
+        if tag:
+            query["tag"] = tag
+        resp, route = self.router.request_json("GET", "/v1/knowledge/docs", query=query)
+        resp["tier"] = route.name
+        return resp
+
+    def knowledge_search(
+        self,
+        query: str,
+        *,
+        top_k: int = 10,
+        origin: str | None = None,
+        category: str | None = None,
+        modality: str | None = None,
+        tag: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "query": str(query or "").strip(),
+            "top_k": max(1, min(50, int(top_k))),
+        }
+        if origin:
+            body["origin"] = origin
+        if category:
+            body["category"] = category
+        if modality:
+            body["modality"] = modality
+        if tag:
+            body["tag"] = tag
+        resp, route = self.router.request_json("POST", "/v1/knowledge/search", body=body)
+        resp["tier"] = route.name
+        return resp
+
+    def knowledge_upload(
+        self,
+        file_path: str | Path,
+        *,
+        title: str | None = None,
+        category: str = "research",
+        tags: list[str] | None = None,
+        caption: str = "",
+        source_uri: str = "",
+        pinned: bool = False,
+    ) -> dict[str, Any]:
+        path = Path(file_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"File not found: {path}")
+        raw = path.read_bytes()
+        body: dict[str, Any] = {
+            "filename": path.name,
+            "content_b64": base64.b64encode(raw).decode("ascii"),
+            "category": category,
+            "tags": list(tags or []),
+            "caption": caption,
+            "source_uri": source_uri or str(path),
+            "pinned": bool(pinned),
+        }
+        if title:
+            body["title"] = title
+        resp, route = self.router.request_json(
+            "POST",
+            "/v1/knowledge/upload",
+            body=body,
+            timeout_s=max(self.config.request_timeout_seconds, 30.0),
+        )
+        resp["tier"] = route.name
+        return resp
+
+    def knowledge_ingest_text(
+        self,
+        title: str,
+        content: str,
+        *,
+        summary: str = "",
+        category: str = "concept",
+        modality: str = "markdown",
+        tags: list[str] | None = None,
+        entities: list[str] | None = None,
+        source_uri: str = "",
+        pinned: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "title": str(title or "").strip(),
+            "content": str(content or "").strip(),
+            "summary": summary,
+            "category": category,
+            "modality": modality,
+            "tags": list(tags or []),
+            "entities": list(entities or []),
+            "source_uri": source_uri,
+            "pinned": bool(pinned),
+        }
+        resp, route = self.router.request_json("POST", "/v1/knowledge/ingest-text", body=body)
+        resp["tier"] = route.name
+        return resp
+
+    def knowledge_distill(
+        self,
+        *,
+        event_ids: list[str] | None = None,
+        limit: int = 30,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "limit": max(1, min(100, int(limit))),
+            "dry_run": bool(dry_run),
+        }
+        if event_ids:
+            body["event_ids"] = list(event_ids)
+        resp, route = self.router.request_json(
+            "POST",
+            "/v1/knowledge/distill",
+            body=body,
+            timeout_s=max(self.config.request_timeout_seconds, 30.0),
+        )
+        resp["tier"] = route.name
         return resp

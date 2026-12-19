@@ -166,6 +166,11 @@ class Settings(BaseSettings):
     session_compress_retry_base_seconds: float = Field(default=120.0, ge=10.0, le=3600.0)
     session_compress_poll_seconds: float = Field(default=60.0, ge=5.0, le=3600.0)
 
+    # Zone K isolated multimodal knowledge vault (knowledge.sqlite3; never in Zone 0/1/SessionStart)
+    knowledge_enabled: bool = Field(default=True)
+    knowledge_auto_distill_enabled: bool = Field(default=True)
+    knowledge_max_upload_bytes: int = Field(default=15 * 1024 * 1024, ge=65536, le=50 * 1024 * 1024)
+
     # SQLite durability (production MUST stay True; tests can toggle for fast runs)
     sqlite_durable: bool = Field(default=True)
 
@@ -208,6 +213,10 @@ class Settings(BaseSettings):
     @property
     def workspaces_dir(self) -> Path:
         return self.memory_data_dir / "workspaces"
+
+    @property
+    def knowledge_db_path(self) -> Path:
+        return self.memory_data_dir / "knowledge.sqlite3"
 
     @property
     def effective_encryption_key(self) -> str:

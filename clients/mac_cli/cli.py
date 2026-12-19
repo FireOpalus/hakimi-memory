@@ -421,6 +421,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_tl.add_argument("--limit", type=int, default=50)
     p_tl.add_argument("--include-evidence", action="store_true")
 
+    p_k = sub.add_parser("knowledge", help="Manage isolated Zone K Knowledge Vault (/v1/knowledge)")
+    ksub = p_k.add_subparsers(dest="k_action", required=True)
+
+    pk_list = ksub.add_parser("list", help="List Zone K knowledge documents")
+    pk_list.add_argument("--origin", default=None)
+    pk_list.add_argument("--category", default=None)
+    pk_list.add_argument("--modality", default=None)
+    pk_list.add_argument("--tag", default=None)
+    pk_list.add_argument("--include-archived", action="store_true")
+    pk_list.add_argument("--limit", type=int, default=100)
+
+    pk_search = ksub.add_parser("search", help="Hybrid FTS5 + 768d search in Zone K")
+    pk_search.add_argument("query")
+    pk_search.add_argument("--top-k", type=int, default=10)
+    pk_search.add_argument("--origin", default=None)
+    pk_search.add_argument("--category", default=None)
+    pk_search.add_argument("--modality", default=None)
+    pk_search.add_argument("--tag", default=None)
+
+    pk_imp = ksub.add_parser("import", help="Import PDF/LaTeX/Markdown/Image/Code into Zone K")
+    pk_imp.add_argument("file")
+    pk_imp.add_argument("--title", default=None)
+    pk_imp.add_argument("--category", default="research")
+    pk_imp.add_argument("--tag", action="append", default=[])
+    pk_imp.add_argument("--caption", default="")
+    pk_imp.add_argument("--pinned", action="store_true")
+
+    pk_note = ksub.add_parser("note", help="Create a manual Markdown/LaTeX/Code knowledge card")
+    pk_note.add_argument("title")
+    pk_note.add_argument("content", nargs="?")
+    pk_note.add_argument("--file", default=None, help="UTF-8 file, or '-' for stdin")
+    pk_note.add_argument("--category", default="concept")
+    pk_note.add_argument("--modality", choices=("markdown", "latex", "code"), default="markdown")
+    pk_note.add_argument("--tag", action="append", default=[])
+    pk_note.add_argument("--pinned", action="store_true")
+
+    pk_distill = ksub.add_parser("distill", help="Trigger strict curation distillation in Zone K")
+    pk_distill.add_argument("--limit", type=int, default=30)
+    pk_distill.add_argument("--dry-run", action="store_true")
+
     return parser
 
 
@@ -553,6 +593,58 @@ def main(argv: list[str] | None = None) -> int:
                 include_evidence=bool(args.include_evidence),
                 limit=args.limit,
             )
+        elif args.command == "knowledge":
+            if args.k_action == "list":
+                out = client.knowledge_list(
+                    origin=args.origin,
+                    category=args.category,
+                    modality=args.modality,
+                    tag=args.tag,
+                    include_archived=bool(args.include_archived),
+                    limit=args.limit,
+                )
+            elif args.k_action == "search":
+                out = client.knowledge_search(
+                    args.query,
+                    top_k=args.top_k,
+                    origin=args.origin,
+                    category=args.category,
+                    modality=args.modality,
+                    tag=args.tag,
+                )
+            elif args.k_action == "import":
+                out = client.knowledge_upload(
+                    args.file,
+                    title=args.title,
+                    category=args.category,
+                    tags=args.tag,
+                    caption=args.caption,
+                    pinned=bool(args.pinned),
+                )
+            elif args.k_action == "note":
+                if args.file:
+                    body_text = (
+                        sys.stdin.read()
+                        if args.file == "-"
+                        else Path(args.file).read_text(encoding="utf-8")
+                    )
+                else:
+                    body_text = args.content or ""
+                out = client.knowledge_ingest_text(
+                    args.title,
+                    body_text,
+                    category=args.category,
+                    modality=args.modality,
+                    tags=args.tag,
+                    pinned=bool(args.pinned),
+                )
+            elif args.k_action == "distill":
+                out = client.knowledge_distill(
+                    limit=args.limit,
+                    dry_run=bool(args.dry_run),
+                )
+            else:
+                raise ValueError(f"Unknown knowledge action: {args.k_action}")
         else:
             raise ValueError(f"Unknown command: {args.command}")
 

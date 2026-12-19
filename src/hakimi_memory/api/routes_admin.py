@@ -142,6 +142,8 @@ async def admin_backfill(
         updated += await svc.workers.run_session_backfill_pass(limit=opts.limit)
     if opts.zone in {"workspaces", "all"} and hasattr(svc.workers, "run_workspace_backfill_pass"):
         updated += await svc.workers.run_workspace_backfill_pass(limit=opts.limit)
+    if opts.zone in {"knowledge", "all"} and hasattr(svc.workers, "run_knowledge_backfill_pass"):
+        updated += await svc.workers.run_knowledge_backfill_pass(limit=opts.limit)
     return {"zone": opts.zone, "updated": updated}
 
 

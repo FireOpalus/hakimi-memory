@@ -481,3 +481,100 @@ class EmbeddingService:
     ) -> bytes | None:
         batch = await self.embed_texts([text], task_type=task_type, use_owner_cache=use_owner_cache)
         return batch[0] if batch else None
+
+    async def _call_media_client(
+        self,
+        client: Any,
+        raw_bytes: bytes,
+        *,
+        mime_type: str,
+        caption: str | None = None,
+    ) -> bytes | None:
+        parts: list[Any] = [types.Part.from_bytes(data=raw_bytes, mime_type=mime_type)]
+        clean_caption = str(caption or "").strip()[:2000]
+        if clean_caption:
+            # Per Google multimodal embedding docs: NEVER prepend text task/title prefixes
+            # to multimodal Content parts.
+            parts.append(types.Part(text=clean_caption))
+        content = types.Content(parts=parts)
+        cfg = types.EmbedContentConfig(output_dimensionality=self.s.embedding_dim)
+        resp = await client.aio.models.embed_content(
+            model=self.s.embedding_model,
+            contents=content,
+            config=cfg,
+        )
+        embs = getattr(resp, "embeddings", None) or []
+        if not embs:
+            return None
+        vals = getattr(embs[0], "values", None)
+        if not vals:
+            return None
+        return pack_semantic_vector(list(vals))
+
+    async def embed_media_bytes(
+        self,
+        data: bytes,
+        *,
+        mime_type: str,
+        caption: str | None = None,
+    ) -> bytes | None:
+        """Native multimodal embedding on gemini-embedding-2 (images/PDF -> 768d E1 float16).
+
+        Strictly guards against non-emb2 models and unsupported MIME types (e.g. SVG),
+        never prepends text task prefixes, and uses only the in-memory LRU cache (never
+        writing Zone K media hashes into Zone 2 owner.sqlite3).
+        """
+        if not isinstance(data, bytes | bytearray | memoryview):
+            return None
+        raw_bytes = bytes(data)
+        if not raw_bytes:
+            return None
+        clean_mime = str(mime_type or "").strip().lower().split(";", 1)[0].strip()
+        if not clean_mime or clean_mime == "image/svg+xml":
+            return None
+        if not is_gemini_embedding_2(self.s.embedding_model):
+            return None
+
+        clean_caption = str(caption or "").strip()[:2000]
+        h = hashlib.sha256()
+        h.update(f"{self.s.embedding_model}:{self.s.embedding_dim}:media:{clean_mime}:".encode())
+        h.update(clean_caption.encode("utf-8"))
+        h.update(b"\0")
+        h.update(raw_bytes)
+        mhash = h.hexdigest()
+
+        cached = self._mem_cache_get(mhash)
+        if is_semantic_blob(cached):
+            return cached
+
+        self._ensure_clients()
+        now = self._now_monotonic()
+        blob: bytes | None = None
+        async with self._sem:
+            if self._vertex_client is not None and now >= self._vertex_cooldown_until:
+                try:
+                    blob = await self._call_media_client(
+                        self._vertex_client,
+                        raw_bytes,
+                        mime_type=clean_mime,
+                        caption=clean_caption or None,
+                    )
+                except Exception as exc:
+                    log.warning("event=vertex_media_embed_failed exc=%s", type(exc).__name__)
+                    self._vertex_cooldown_until = self._now_monotonic() + 30.0
+            if blob is None and self._dev_client is not None and now >= self._dev_cooldown_until:
+                try:
+                    blob = await self._call_media_client(
+                        self._dev_client,
+                        raw_bytes,
+                        mime_type=clean_mime,
+                        caption=clean_caption or None,
+                    )
+                except Exception as exc:
+                    log.warning("event=dev_media_embed_failed exc=%s", type(exc).__name__)
+                    self._dev_cooldown_until = self._now_monotonic() + 30.0
+
+        if is_semantic_blob(blob) and blob is not None:
+            self._mem_cache_put(mhash, blob)
+            return blob
+        return None

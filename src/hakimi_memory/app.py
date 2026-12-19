@@ -16,6 +16,7 @@ from . import __version__
 from .api import (
     mcp_server,
     routes_admin,
+    routes_knowledge,
     routes_owner,
     routes_sessions,
     routes_workspaces,
@@ -27,11 +28,14 @@ from .exporter import MemoryExporter
 from .pipeline.archiver import EpisodeArchiver
 from .pipeline.embedder import EmbeddingService
 from .pipeline.fact_extractor import FactExtractor
+from .pipeline.knowledge_distiller import KnowledgeDistiller
+from .pipeline.knowledge_ingestor import KnowledgeIngestor
 from .pipeline.llm_router import LLMRouter
 from .pipeline.session_compressor import SessionCompressor
 from .pipeline.workers import BackgroundSupervisor
 from .retrieval import HybridRetriever
 from .storage.agy_index import AgyIndex
+from .storage.knowledge_store import KnowledgeStore
 from .storage.owner_store import OwnerStore
 from .storage.session_store import SessionStoreManager
 from .storage.sqlite_util import check_not_symlink
@@ -68,6 +72,7 @@ class MemoryService:
         self.world = WorldStore(settings, self.vault)
         self.sessions = SessionStoreManager(settings, self.vault)
         self.workspaces = WorkspaceStoreManager(settings, self.vault)
+        self.knowledge = KnowledgeStore(settings, self.vault)
         self.embedder = embedder if embedder is not None else EmbeddingService(settings, self.owner)
         self.llm_router = llm_router if llm_router is not None else LLMRouter(settings)
         self.agy = AgyIndex(self.owner) if settings.agy_index_enabled else None
@@ -75,7 +80,17 @@ class MemoryService:
         self.retriever = HybridRetriever(
             settings, self.owner, self.world, embedder=self.embedder, agy=self.agy
         )
-        self.archiver = EpisodeArchiver(settings, self.owner, self.llm_router, self.embedder)
+        self.knowledge_ingestor = KnowledgeIngestor(settings, self.knowledge, self.embedder)
+        self.knowledge_distiller = KnowledgeDistiller(
+            settings, self.knowledge, self.llm_router, self.embedder
+        )
+        self.archiver = EpisodeArchiver(
+            settings,
+            self.owner,
+            self.llm_router,
+            self.embedder,
+            knowledge_distiller=self.knowledge_distiller,
+        )
         self.fact_extractor = FactExtractor(self.owner, self.llm_router, self.embedder)
         self.session_compressor = SessionCompressor(self.sessions, self.llm_router, self.embedder)
         self.exporter = MemoryExporter(settings, self.vault, self.owner, self.world)
@@ -89,11 +104,16 @@ class MemoryService:
             agy=self.agy,
             session_compressor=self.session_compressor,
             workspaces=self.workspaces,
+            knowledge=self.knowledge,
         )
 
     def initialize(self) -> None:
         self.owner.initialize()
         self.world.initialize()
+        if self.s.knowledge_enabled and (
+            self.s.knowledge_db_path.exists() or self.s.knowledge_db_path.is_symlink()
+        ):
+            self.knowledge.initialize()
         self.s.sessions_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         check_not_symlink(self.s.workspaces_dir, root=self.s.memory_data_dir)
         self.s.workspaces_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -159,18 +179,19 @@ def create_app(
     async def _body_limit_and_request_id(request: Request, call_next):
         req_id = new_request_id()
         request.state.request_id = req_id
+        max_bytes = cfg.memory_max_body_bytes
+        if request.url.path == "/v1/knowledge/upload":
+            max_bytes = max(max_bytes, int(cfg.knowledge_max_upload_bytes * 1.4) + 131072)
         content_length = request.headers.get("content-length")
         if content_length:
             try:
-                if int(content_length) > cfg.memory_max_body_bytes:
+                if int(content_length) > max_bytes:
                     return JSONResponse(
                         status_code=413,
                         content={
                             "error": {
                                 "code": "payload_too_large",
-                                "message": (
-                                    f"Request body exceeds {cfg.memory_max_body_bytes} bytes."
-                                ),
+                                "message": f"Request body exceeds {max_bytes} bytes.",
                                 "request_id": req_id,
                             }
                         },
@@ -178,13 +199,13 @@ def create_app(
             except ValueError:
                 pass
         body = await request.body()
-        if len(body) > cfg.memory_max_body_bytes:
+        if len(body) > max_bytes:
             return JSONResponse(
                 status_code=413,
                 content={
                     "error": {
                         "code": "payload_too_large",
-                        "message": f"Request body exceeds {cfg.memory_max_body_bytes} bytes.",
+                        "message": f"Request body exceeds {max_bytes} bytes.",
                         "request_id": req_id,
                     }
                 },
@@ -228,5 +249,6 @@ def create_app(
     app.include_router(routes_world.router)
     app.include_router(routes_sessions.router)
     app.include_router(routes_workspaces.router)
+    app.include_router(routes_knowledge.router)
     app.include_router(mcp_server.router)
     return app

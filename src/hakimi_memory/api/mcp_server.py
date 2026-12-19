@@ -251,6 +251,82 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "memory_search_knowledge",
+        "description": (
+            "Hybrid CJK FTS5 + 768d multimodal semantic RRF search across Zone K isolated "
+            "Knowledge Vault (auto-distilled cards, academic PDFs, LaTeX/BibTeX, figures, notes)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Natural language, formula, or keyword search query",
+                },
+                "top_k": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
+                "origin": {
+                    "type": "string",
+                    "enum": ["auto_distilled", "imported_file", "manual_note"],
+                },
+                "category": {
+                    "type": "string",
+                    "enum": [
+                        "thesis",
+                        "research",
+                        "engineering_pitfall",
+                        "architecture",
+                        "concept",
+                        "idea",
+                    ],
+                },
+                "modality": {
+                    "type": "string",
+                    "enum": ["markdown", "pdf", "latex", "image", "code"],
+                },
+                "tag": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "memory_save_knowledge",
+        "description": (
+            "Save a curated durable knowledge card (Markdown, LaTeX, or code) into the isolated "
+            "Zone K Knowledge Vault (`knowledge.sqlite3`). Never pollutes SessionStart context."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["title", "content"],
+            "properties": {
+                "title": {"type": "string", "minLength": 1},
+                "content": {"type": "string", "minLength": 1},
+                "summary": {"type": "string", "default": ""},
+                "category": {
+                    "type": "string",
+                    "enum": [
+                        "thesis",
+                        "research",
+                        "engineering_pitfall",
+                        "architecture",
+                        "concept",
+                        "idea",
+                    ],
+                    "default": "concept",
+                },
+                "modality": {
+                    "type": "string",
+                    "enum": ["markdown", "latex", "code"],
+                    "default": "markdown",
+                },
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "entities": {"type": "array", "items": {"type": "string"}},
+                "source_uri": {"type": "string", "default": ""},
+                "formula_latex": {"type": "string", "default": ""},
+                "pinned": {"type": "boolean", "default": False},
+            },
+        },
+    },
 ]
 
 
@@ -457,6 +533,69 @@ async def _dispatch_tool(
             entity,
             include_evidence=include_ev,
             limit=limit_val,
+        )
+
+    if name == "memory_search_knowledge":
+        if not svc.s.knowledge_enabled:
+            raise ValueError("Zone K Knowledge Vault is disabled")
+        query = str(args.get("query") or "").strip()
+        if not query:
+            raise ValueError("query is required")
+        started = time.monotonic()
+        top_k = max(1, min(30, int(args.get("top_k", 8))))
+        q_vec = None
+        if svc.embedder is not None:
+            try:
+                q_vec = await svc.embedder.embed_one(
+                    query,
+                    task_type="RETRIEVAL_QUERY",
+                    use_owner_cache=False,
+                )
+            except Exception:
+                q_vec = None
+        hits = await asyncio.to_thread(
+            svc.knowledge.search,
+            query,
+            query_vec=q_vec,
+            top_k=top_k,
+            origin=str(args.get("origin") or "").strip() or None,
+            category=str(args.get("category") or "").strip() or None,
+            modality=str(args.get("modality") or "").strip() or None,
+            tag=str(args.get("tag") or "").strip() or None,
+        )
+        return {
+            "query": query,
+            "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+            "hits": hits,
+        }
+
+    if name == "memory_save_knowledge":
+        if not svc.s.knowledge_enabled:
+            raise ValueError("Zone K Knowledge Vault is disabled")
+        title = str(args.get("title") or "").strip()
+        content = str(args.get("content") or "").strip()
+        if not title or not content:
+            raise ValueError("title and content are required")
+        raw_tags = args.get("tags")
+        tags = (
+            [str(t) for t in raw_tags if isinstance(t, str)] if isinstance(raw_tags, list) else []
+        )
+        raw_ents = args.get("entities")
+        entities = (
+            [str(e) for e in raw_ents if isinstance(e, str)] if isinstance(raw_ents, list) else []
+        )
+        return await svc.knowledge_ingestor.ingest_text(
+            title=title,
+            content=content,
+            summary=str(args.get("summary") or ""),
+            origin="manual_note",
+            category=str(args.get("category") or "concept"),
+            modality=str(args.get("modality") or "markdown"),
+            tags=tags,
+            entities=entities,
+            source_uri=str(args.get("source_uri") or ""),
+            formula_latex=str(args.get("formula_latex") or ""),
+            pinned=bool(args.get("pinned", False)),
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

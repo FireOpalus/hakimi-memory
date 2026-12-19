@@ -10,6 +10,7 @@ import { createConversationController } from "./conversations.js";
 import { createDialogueController } from "./dialogues.js";
 import { createEpisodeController } from "./episode_threads.js";
 import { resolveBinaryCore } from "./galaxy_layout.js";
+import { isKnowledgeNode, sanitizePreviewDataUrl } from "./knowledge_ring.js";
 import { createTopicHud } from "./topic_hud.js";
 import {
   EPISODES,
@@ -40,6 +41,31 @@ export const KIND_META = {
   notebook: { label: "小本本", color: "var(--kind-notebook)", desc: "Layer 1 常青契约" },
   note: { label: "笔记文档", color: "var(--kind-note)", desc: "Layer 1 Markdown" },
   session: { label: "群聊会话", color: "var(--kind-session)", desc: "Zone 1 物理隔离" },
+  knowledge_card: { label: "Zone K 蒸馏卡", color: "var(--kind-knowledge-card, #fbbf24)", desc: "Zone K 严格蒸馏/手动知识卡" },
+  knowledge_doc: { label: "Zone K 文献图表", color: "var(--kind-knowledge-doc, #38bdf8)", desc: "Zone K 导入多模态文献与图表" },
+};
+
+const KNOWLEDGE_ORIGIN_META = {
+  auto_distilled: { label: "⚡ 严格自动蒸馏", cls: "kv-badge-origin-distilled" },
+  imported_file: { label: "📄 导入文献", cls: "kv-badge-origin-imported" },
+  manual_note: { label: "✍️ 手动卡片", cls: "kv-badge-origin-manual" },
+};
+
+const KNOWLEDGE_CATEGORY_META = {
+  thesis: { label: "🎓 Thesis", cls: "kv-badge-cat-thesis" },
+  research: { label: "🔬 Research", cls: "kv-badge-cat-research" },
+  engineering_pitfall: { label: "🛡️ 工程避坑", cls: "kv-badge-cat-pitfall" },
+  architecture: { label: "🏗️ 架构原理", cls: "kv-badge-cat-architecture" },
+  concept: { label: "💡 核心概念", cls: "kv-badge-cat-concept" },
+  idea: { label: "✨ 灵感构想", cls: "kv-badge-cat-idea" },
+};
+
+const KNOWLEDGE_MODALITY_META = {
+  pdf: { label: "PDF", cls: "badge-mono kv-badge-mod-pdf" },
+  latex: { label: "LaTeX", cls: "badge-mono kv-badge-mod-latex" },
+  image: { label: "Image 图表", cls: "badge-mono kv-badge-mod-image" },
+  markdown: { label: "Markdown", cls: "badge-mono kv-badge-mod-markdown" },
+  code: { label: "Code", cls: "badge-mono kv-badge-mod-code" },
 };
 
 const ALL_KINDS = Object.keys(KIND_META).filter(k => EPISODES || k !== "episode");
@@ -70,6 +96,7 @@ export function createGraphHudController({
   onOpenEvidence,
   onOpenSupersede,
   onOpenOverlay,
+  onOpenKnowledgeDoc,
   onHealthUpdate,
   onSendQueryToDebugger,
   onNodeSelectionChange,
@@ -94,6 +121,9 @@ export function createGraphHudController({
   const leftRail = document.getElementById("hud-left-rail");
   const leftRailToggle = document.getElementById("hud-left-rail-toggle");
   const graphStatPill = document.getElementById("hud-graph-stats");
+  const knowledgeRingBtn = document.getElementById("toggle-knowledge-ring");
+  const knowledgeRingLabel = document.getElementById("toggle-knowledge-ring-label");
+  const knowledgeRingCount = document.getElementById("toggle-knowledge-ring-count");
 
   const scaleToggle = document.getElementById("hud-scale-toggle");
   const scalePanel = document.getElementById("hud-scale-panel");
@@ -138,6 +168,7 @@ export function createGraphHudController({
 
   let constellationData = null;
   let visibleKinds = new Set(ALL_KINDS);
+  let showKnowledgeRing = true;
   let activeLens = "all"; // "all" | "kg" | "issues"
   let xrayActive = false;
   let graphScale = { ...DEFAULT_GRAPH_SCALE };
@@ -226,9 +257,18 @@ export function createGraphHudController({
             filtered.push(item);
           }
         }
-        // A saved all-layer preset from before conversation nodes existed.
-        if (!parsed.conversationLayer && parsed.lens === "all" && filtered.length === ALL_KINDS.length-1 && !seen.has("conversation")) {
+        // A saved all-layer preset from before conversation or Zone K knowledge nodes existed.
+        if (!parsed.conversationLayer && parsed.lens === "all" && !seen.has("conversation")) {
           filtered.push("conversation");
+          seen.add("conversation");
+        }
+        if (!parsed.knowledgeLayer && parsed.lens === "all") {
+          for (const kk of ["knowledge_card", "knowledge_doc"]) {
+            if (ALL_KINDS.includes(kk) && !seen.has(kk)) {
+              filtered.push(kk);
+              seen.add(kk);
+            }
+          }
         }
         if (filtered.length > 0) {
           kinds = filtered;
@@ -242,8 +282,17 @@ export function createGraphHudController({
       const railCollapsed = Boolean(parsed.railCollapsed);
       const xray = Boolean(parsed.xray);
       const scale = sanitizeGraphScale(parsed.scale);
+      const ringOn = parsed.showKnowledgeRing !== false;
 
-      return { visibleKinds: kinds, lens, railCollapsed, xray, scale, topics: parsed.topics === true };
+      return {
+        visibleKinds: kinds,
+        lens,
+        railCollapsed,
+        xray,
+        scale,
+        topics: parsed.topics === true,
+        showKnowledgeRing: ringOn,
+      };
     } catch {
       return null;
     }
@@ -255,6 +304,8 @@ export function createGraphHudController({
       const storedLens = VALID_LENSES.includes(activeLens) ? activeLens : "all";
       const payload = {
         conversationLayer: true,
+        knowledgeLayer: true,
+        showKnowledgeRing: Boolean(showKnowledgeRing),
         topics: useTopics,
         visibleKinds: ALL_KINDS.filter((k) => visibleKinds.has(k)),
         lens: storedLens,
@@ -272,11 +323,13 @@ export function createGraphHudController({
     const prefs = readHudPrefs();
     if (!prefs) {
       visibleKinds = new Set(ALL_KINDS);
+      showKnowledgeRing = true;
       activeLens = "all";
       xrayActive = false;
       graphScale = { ...DEFAULT_GRAPH_SCALE };
     } else {
       visibleKinds = new Set(prefs.visibleKinds);
+      showKnowledgeRing = prefs.showKnowledgeRing !== false;
       if (prefs.lens === "issues") {
         activeLens = "issues";
         xrayActive = true;
@@ -298,7 +351,9 @@ export function createGraphHudController({
     syncScaleControls();
     syncLensButtons();
     graph.setOnlyIssues(activeLens === "issues");
+    graph.setShowKnowledgeRing?.(showKnowledgeRing);
     graph.setVisibleKinds(visibleKinds);
+    syncKnowledgeRingUI();
     syncXrayUI();
     if (constellationData) {
       renderLayerFilters();
@@ -789,6 +844,7 @@ export function createGraphHudController({
       include_superseded: String(scaleParams.include_superseded),
       compact_events: "true",
       include_topics: "true",
+      include_knowledge: "true",
     };
     loadingTopics = useTopics && !graph.atlas.enabled;
     orbitLoading = !useTopics;
@@ -935,9 +991,80 @@ export function createGraphHudController({
     }
   }
 
+  function getKnowledgeNodeCount() {
+    if (typeof graph.getKnowledgeCount === "function") {
+      const live = graph.getKnowledgeCount();
+      if (live > 0 || (graph.nodes && graph.nodes.length > 0)) return live;
+    }
+    const byKind = constellationData?.counts?.by_kind || {};
+    return Number(byKind.knowledge_card || 0) + Number(byKind.knowledge_doc || 0);
+  }
+
+  function syncKnowledgeRingUI() {
+    if (!knowledgeRingBtn) return;
+    const count = getKnowledgeNodeCount();
+    const isEffectiveOn = Boolean(showKnowledgeRing && !useTopics);
+    knowledgeRingBtn.setAttribute("aria-pressed", String(isEffectiveOn));
+    knowledgeRingBtn.classList.toggle("active", isEffectiveOn);
+    if (knowledgeRingLabel) {
+      knowledgeRingLabel.textContent = "知识星环";
+    }
+    if (knowledgeRingCount) {
+      if (count > 0) {
+        knowledgeRingCount.textContent = `(${count})`;
+        knowledgeRingCount.hidden = false;
+      } else {
+        knowledgeRingCount.textContent = "";
+        knowledgeRingCount.hidden = true;
+      }
+    } else if (!knowledgeRingLabel) {
+      knowledgeRingBtn.textContent = count > 0 ? `📚 知识星环 (${count})` : "📚 知识星环";
+    }
+    knowledgeRingBtn.title = isEffectiveOn
+      ? `隐藏外环星环图书馆 (Zone K · ${count} 条知识)`
+      : `显示外环星环图书馆 (Zone K · ${count} 条知识)`;
+  }
+
+  if (knowledgeRingBtn) {
+    knowledgeRingBtn.addEventListener("click", () => {
+      if (useTopics) {
+        showKnowledgeRing = true;
+        if (!visibleKinds.has("knowledge_card") && !visibleKinds.has("knowledge_doc")) {
+          visibleKinds.add("knowledge_card");
+          visibleKinds.add("knowledge_doc");
+          graph.setVisibleKinds(visibleKinds);
+        }
+        graph.setShowKnowledgeRing?.(true);
+        chooseTopics(false);
+        syncKnowledgeRingUI();
+        renderLayerFilters();
+        updateGraphStats();
+        saveHudPrefs();
+        return;
+      }
+      showKnowledgeRing = !showKnowledgeRing;
+      if (showKnowledgeRing && !visibleKinds.has("knowledge_card") && !visibleKinds.has("knowledge_doc")) {
+        visibleKinds.add("knowledge_card");
+        visibleKinds.add("knowledge_doc");
+        graph.setVisibleKinds(visibleKinds);
+      }
+      graph.setShowKnowledgeRing?.(showKnowledgeRing);
+      respectSelectionFilters();
+      syncKnowledgeRingUI();
+      renderLayerFilters();
+      updateGraphStats();
+      saveHudPrefs();
+      if (!currentNode) {
+        syncViewportInsets();
+        graph.fitToView(true);
+      }
+    });
+  }
+
   function updateGraphStats() {
     if (!constellationData) return;
     topicHud.update();
+    syncKnowledgeRingUI();
     const vis = graph.getVisibleCounts();
     if (graphStatPill) {
       const expected = Number(constellationData.expected_node_count || 0);
@@ -1055,6 +1182,11 @@ export function createGraphHudController({
       const hit = graph.searchHits.get(node.id);
       const temporal = graph.getNodeTemporalState(node);
       const isCore = isBinaryCoreNode(node);
+      const isKnowledge = isKnowledgeNode(node);
+      const km = node.meta || {};
+      const originMeta = isKnowledge ? KNOWLEDGE_ORIGIN_META[km.origin] || null : null;
+      const modMeta = isKnowledge ? KNOWLEDGE_MODALITY_META[km.modality] || null : null;
+      const modLabel = modMeta ? modMeta.label : isKnowledge ? km.modality || "" : "";
       tooltipEl.appendChild(
         el(
           "div",
@@ -1062,17 +1194,26 @@ export function createGraphHudController({
           el("span", { className: "kind-dot", style: { background: meta.color } }),
           el("strong", { text: truncateText(node.label, 30) }),
           isCore ? badge("双生视界核心", "badge-binary-core") : null,
+          isKnowledge ? badge("Zone K", "kv-badge-zone") : null,
+          originMeta ? badge(originMeta.label, originMeta.cls) : null,
+          isKnowledge && modLabel ? badge(String(modLabel).toUpperCase(), modMeta?.cls || "badge-mono") : null,
           hit ? badge(`#${hit.rank}`, "badge-accent") : null,
           temporal.historicalActive ? badge("历史有效", "badge-ok") : null,
           temporal.supersededGhost ? badge("已过时", "badge-error") : null
         )
       );
-      tooltipEl.appendChild(
-        el("div", { className: "tooltip-sub", text: formatTooltipSubtitle(meta.label, node.subtitle) })
-      );
-      if (node.preview && !partialEpisode(node)) {
+      let subText = formatTooltipSubtitle(meta.label, node.subtitle);
+      if (isKnowledge) {
+        const catMeta = KNOWLEDGE_CATEGORY_META[km.category];
+        const catText = catMeta ? catMeta.label : km.category || "知识条目";
+        const chunks = Number(km.chunk_count || 0);
+        subText = `Zone K 知识星环 · ${catText}${chunks > 0 ? ` · ${chunks} 切片` : ""}`;
+      }
+      tooltipEl.appendChild(el("div", { className: "tooltip-sub", text: subText }));
+      const previewTxt = isKnowledge ? (node.text || node.preview || km.summary || "") : node.preview;
+      if (previewTxt && !partialEpisode(node)) {
         tooltipEl.appendChild(
-          el("div", { className: "tooltip-body", text: truncateText(node.preview, 96) })
+          el("div", { className: "tooltip-body", text: truncateText(previewTxt, 96) })
         );
       }
       const uniqueIssues = dedupeIssues(node.issues);
@@ -1114,12 +1255,36 @@ export function createGraphHudController({
     if (!filterListEl || !constellationData) return;
     renderTimelineDensity();
     clear(filterListEl);
-    const byKind = constellationData.counts?.by_kind || {};
+    const byKind = { ...(constellationData.counts?.by_kind || {}) };
+    if (Array.isArray(graph.nodes)) {
+      const liveCounts = {};
+      for (const n of graph.nodes) {
+        if (n?.kind) liveCounts[n.kind] = (liveCounts[n.kind] || 0) + 1;
+      }
+      for (const kk of ["knowledge_card", "knowledge_doc"]) {
+        if (byKind[kk] === undefined && liveCounts[kk] !== undefined) {
+          byKind[kk] = liveCounts[kk];
+        }
+      }
+    }
 
+    let insertedKnowledgeHeader = false;
     for (const kind of ALL_KINDS) {
+      const isKnowledgeKind = kind === "knowledge_card" || kind === "knowledge_doc";
+      if (isKnowledgeKind && !insertedKnowledgeHeader) {
+        insertedKnowledgeHeader = true;
+        filterListEl.appendChild(
+          el("div", {
+            className: "layer-section-label text-xs muted",
+            text: "Zone K 知识星环",
+          })
+        );
+      }
       const meta = KIND_META[kind];
       const count = byKind[kind] || 0;
-      const isOn = visibleKinds.has(kind);
+      const isOn = isKnowledgeKind
+        ? visibleKinds.has(kind) && showKnowledgeRing
+        : visibleKinds.has(kind);
       const chip = el(
         "button",
         {
@@ -1128,7 +1293,25 @@ export function createGraphHudController({
           "aria-pressed": String(isOn),
           title: `${meta.label} (${meta.desc})`,
           onClick: () => {
-            if (visibleKinds.has(kind)) {
+            if (isKnowledgeKind) {
+              if (isOn) {
+                if (visibleKinds.size === 1) {
+                  showToast("至少保留一个可见层级", "info", 1800);
+                  return;
+                }
+                visibleKinds.delete(kind);
+                if (!visibleKinds.has("knowledge_card") && !visibleKinds.has("knowledge_doc")) {
+                  showKnowledgeRing = false;
+                  graph.setShowKnowledgeRing?.(false);
+                }
+              } else {
+                visibleKinds.add(kind);
+                if (!showKnowledgeRing) {
+                  showKnowledgeRing = true;
+                  graph.setShowKnowledgeRing?.(true);
+                }
+              }
+            } else if (visibleKinds.has(kind)) {
               if (visibleKinds.size === 1) {
                 showToast("至少保留一个可见层级", "info", 1800);
                 return;
@@ -1142,6 +1325,7 @@ export function createGraphHudController({
             graph.setOnlyIssues(false);
             graph.setVisibleKinds(visibleKinds);
             respectSelectionFilters();
+            syncKnowledgeRingUI();
             saveHudPrefs();
             renderLayerFilters();
             updateGraphStats();
@@ -1153,6 +1337,7 @@ export function createGraphHudController({
       );
       filterListEl.appendChild(chip);
     }
+    syncKnowledgeRingUI();
   }
 
   function syncLensButtons() {
@@ -1741,7 +1926,28 @@ export function createGraphHudController({
           badge("双生视界核心", "badge-binary-core", "星系引力中心 · 双生视界实体核心")
         );
       }
-      inspectorBadges.appendChild(badge(`Zone ${node.zone ?? 2}`, node.zone === 1 ? "badge-info" : "badge-accent"));
+      if (isKnowledgeNode(node)) {
+        const km = node.meta || {};
+        inspectorBadges.appendChild(badge("Zone K", "kv-badge-zone"));
+        const originMeta = KNOWLEDGE_ORIGIN_META[km.origin];
+        if (originMeta) inspectorBadges.appendChild(badge(originMeta.label, originMeta.cls));
+        const catMeta = KNOWLEDGE_CATEGORY_META[km.category];
+        if (catMeta) {
+          inspectorBadges.appendChild(badge(catMeta.label, catMeta.cls));
+        } else if (km.category) {
+          inspectorBadges.appendChild(badge(km.category, "kv-badge-cat-default"));
+        }
+        const modMeta = KNOWLEDGE_MODALITY_META[km.modality];
+        if (modMeta) {
+          inspectorBadges.appendChild(badge(modMeta.label, modMeta.cls));
+        } else if (km.modality) {
+          inspectorBadges.appendChild(badge(km.modality, "badge-mono"));
+        }
+      } else {
+        inspectorBadges.appendChild(
+          badge(`Zone ${node.zone ?? 2}`, node.zone === 1 ? "badge-info" : "badge-accent")
+        );
+      }
       if (node.external) inspectorBadges.appendChild(badge("窗口外原话", "badge-info"));
       if (node.kind === "fact") {
         if (asOfTs !== null && temporal.historicalActive) {
@@ -1754,7 +1960,7 @@ export function createGraphHudController({
           inspectorBadges.appendChild(badge(tMeta.label, tMeta.cls, tMeta.title));
         }
       }
-      if (node.pinned) inspectorBadges.appendChild(badge("PINNED", "badge-ok"));
+      if (node.pinned || node.meta?.pinned) inspectorBadges.appendChild(badge("PINNED", "badge-ok"));
       if (node.vector_kind && node.vector_kind !== "none") {
         inspectorBadges.appendChild(badge(node.vector_kind, statusToBadgeClass(node.vector_kind)));
       }
@@ -1880,6 +2086,8 @@ export function createGraphHudController({
       );
     } else if (node.kind === "session") {
       renderSessionInspectorSection(node, inspectorBody);
+    } else if (isKnowledgeNode(node)) {
+      renderKnowledgeInspectorSection(node, inspectorBody);
     } else {
       // Fact
       inspectorBody.appendChild(
@@ -1937,12 +2145,18 @@ export function createGraphHudController({
       inspectorBody.appendChild(chipWrap);
     }
 
-    // 5. Layer 0 Evidence Chips
-    if (node.evidence_event_ids && node.evidence_event_ids.length && node.kind !== "event") {
+    // 5. Layer 0 Evidence Chips (supports both top-level and Zone K meta.evidence_event_ids)
+    const mergedEvidenceIds = Array.from(
+      new Set([
+        ...(Array.isArray(node.evidence_event_ids) ? node.evidence_event_ids : []),
+        ...(Array.isArray(node.meta?.evidence_event_ids) ? node.meta.evidence_event_ids : []),
+      ].filter(Boolean))
+    );
+    if (mergedEvidenceIds.length && node.kind !== "event") {
       const evSec = el("div", { className: "ni-section" });
-      evSec.appendChild(el("div", { className: "ni-label", text: `Layer 0 原话证据 (${node.evidence_event_ids.length})` }));
+      evSec.appendChild(el("div", { className: "ni-label", text: `Layer 0 原话证据 (${mergedEvidenceIds.length})` }));
       const row = el("div", { className: "flex flex-wrap gap-2" });
-      for (const evId of node.evidence_event_ids) {
+      for (const evId of mergedEvidenceIds) {
         row.appendChild(evidenceChip(evId, (id) => onOpenEvidence?.(id)));
       }
       evSec.appendChild(row);
@@ -2126,6 +2340,89 @@ export function createGraphHudController({
     container.appendChild(sec);
   }
 
+  function renderKnowledgeInspectorSection(node, container) {
+    const m = node.meta || {};
+    const docId = String(m.doc_id || node.raw_id || String(node.id || "").replace(/^knowledge:/, ""));
+    const originMeta = KNOWLEDGE_ORIGIN_META[m.origin] || {
+      label: node.kind === "knowledge_doc" ? "📄 导入文献" : "⚡ 知识卡片",
+    };
+    const catMeta = KNOWLEDGE_CATEGORY_META[m.category];
+    const catLabel = catMeta ? catMeta.label : m.category || "--";
+    const modMeta = KNOWLEDGE_MODALITY_META[m.modality];
+    const modLabel = modMeta ? modMeta.label : m.modality || "--";
+    const chunkCount = Number.isFinite(Number(m.chunk_count)) ? Number(m.chunk_count) : 1;
+
+    container.appendChild(
+      el(
+        "div",
+        { className: "ni-section ni-knowledge-actions" },
+        el("button", {
+          type: "button",
+          className: "btn btn-primary w-full",
+          text: "📚 在知识舱中查看全文与切片",
+          onClick: () => {
+            if (typeof onOpenKnowledgeDoc === "function") {
+              onOpenKnowledgeDoc(docId);
+            } else if (typeof onOpenOverlay === "function") {
+              onOpenOverlay("knowledge");
+            }
+          },
+        })
+      )
+    );
+
+    const safePreviewUrl = sanitizePreviewDataUrl(m.preview_data_url);
+    if (safePreviewUrl) {
+      const img = document.createElement("img");
+      img.className = "ni-knowledge-preview-img";
+      img.src = safePreviewUrl;
+      img.alt = node.label || "知识图表预览";
+      img.loading = "lazy";
+      container.appendChild(
+        el(
+          "div",
+          { className: "ni-section ni-knowledge-preview" },
+          img,
+          el("div", { className: "ni-knowledge-preview-caption", text: truncateText(node.label || "", 42) })
+        )
+      );
+    }
+
+    container.appendChild(
+      el(
+        "div",
+        { className: "ni-section" },
+        el("div", { className: "ni-label", text: `核心摘要 · ${originMeta.label}` }),
+        el("div", {
+          className: "ni-content-text",
+          text: node.text || node.preview || m.summary || "（暂无摘要，点击上方按钮在知识舱阅读全文）",
+        })
+      )
+    );
+
+    container.appendChild(
+      el(
+        "div",
+        { className: "ni-meta-grid" },
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "切片数量" }), el("strong", { className: "mono", text: `${chunkCount} 切片` })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "模态" }), el("strong", { className: "mono", text: modLabel })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "分类" }), el("strong", { text: catLabel })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "doc_id" }), el("strong", { className: "mono", text: truncateText(docId, 20) }))
+      )
+    );
+
+    if (m.source_uri) {
+      container.appendChild(
+        el(
+          "div",
+          { className: "ni-section mt-2" },
+          el("div", { className: "ni-label", text: "来源 URI / 文件路径" }),
+          el("div", { className: "mono text-xs muted", style: { wordBreak: "break-all" }, text: String(m.source_uri) })
+        )
+      );
+    }
+  }
+
   function renderSessionInspectorSection(node, container) {
     const m = node.meta || {};
     const sec = el(
@@ -2173,6 +2470,11 @@ export function createGraphHudController({
       if (e.kind === "followup") {
         const prev = e.target === nodeId;
         relation = e.meta?.archived ? (prev ? "前次存档" : "后续存档") : (prev ? "上轮对话" : "后续对话");
+      }
+      if (e.kind === "knowledge_evidence") {
+        relation = e.source === nodeId ? "引用原话证据" : "知识蒸馏溯源";
+      } else if (e.kind === "knowledge_entity") {
+        relation = e.source === nodeId ? "关联知识实体" : "关联星环知识";
       }
       out.push({ node: peer, relation });
     }
@@ -2236,6 +2538,20 @@ export function createGraphHudController({
       showToast("未在当前星图中找到该节点", "info", 2000);
       return;
     }
+    if (isKnowledgeNode(node)) {
+      if (useTopics) chooseTopics(false);
+      if (!showKnowledgeRing) {
+        showKnowledgeRing = true;
+        graph.setShowKnowledgeRing?.(true);
+        syncKnowledgeRingUI();
+        saveHudPrefs();
+      }
+      if (graph.onlyIssues) {
+        graph.setOnlyIssues(false);
+        activeLens = "custom";
+        syncLensButtons();
+      }
+    }
     if (asOfTs !== null && ["event","conversation"].includes(node.kind) && node.created_at > asOfTs) {
       showToast("该轮对话晚于当前回溯时间", "info");
       return;
@@ -2249,6 +2565,29 @@ export function createGraphHudController({
     }
     if (graph.atlas.focus && !graph.atlas.contains(nodeId)) chooseTopics(true);
     graph.selectNode(nodeId, { fly: true });
+  }
+
+  async function focusNodeById(nodeId) {
+    const id = String(nodeId || "").trim();
+    if (!id) return false;
+    if (id.startsWith("knowledge:")) {
+      if (useTopics) chooseTopics(false);
+      if (!showKnowledgeRing) {
+        showKnowledgeRing = true;
+        graph.setShowKnowledgeRing?.(true);
+        syncKnowledgeRingUI();
+        saveHudPrefs();
+      }
+      if (!graph.nodeById.has(id)) {
+        await load({ preservePositions: true, silent: true });
+      }
+    }
+    if (!graph.nodeById.has(id) && !id.startsWith("event:")) {
+      showToast("未在当前星图中找到该节点", "info", 2000);
+      return false;
+    }
+    jumpToNode(id);
+    return true;
   }
 
   function focusFactById(factId) {
@@ -2296,6 +2635,7 @@ export function createGraphHudController({
       return true;
     },
     focusFactById,
+    focusNodeById,
     closeNodeInspector,
     clearSpotlight,
     focusSpotlightInput,
@@ -2327,6 +2667,9 @@ export function createGraphHudController({
       orbitLoading = false;
       topicHud.reset();
       graph.setAsOfTimestamp(null);
+      showKnowledgeRing = true;
+      graph.setShowKnowledgeRing?.(true);
+      syncKnowledgeRingUI();
       xrayActive = false;
       asOfTs = null;
       syncXrayUI();
