@@ -129,8 +129,8 @@ async def post_events(
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
     if isinstance(body, EventBatchRequest):
-        return _ingest_batch(svc, body)
-    res = svc.owner.ingest_event(**_event_fields(body))
+        return await _ingest_batch(svc, body)
+    res = await asyncio.to_thread(svc.owner.ingest_event, **_event_fields(body))
     if res["recorded"]:
         svc.workers.notify_event_ingested()
     return res
@@ -142,11 +142,12 @@ async def post_events_batch(
     batch: EventBatchRequest,
     _p: Principal = Depends(require_owner_zone),
 ) -> dict[str, Any]:
-    return _ingest_batch(_svc(request), batch)
+    return await _ingest_batch(_svc(request), batch)
 
 
-def _ingest_batch(svc: Any, batch: EventBatchRequest) -> dict[str, Any]:
-    results = svc.owner.ingest_events([_event_fields(item) for item in batch.events])
+async def _ingest_batch(svc: Any, batch: EventBatchRequest) -> dict[str, Any]:
+    fields_batch = [_event_fields(item) for item in batch.events]
+    results = await asyncio.to_thread(svc.owner.ingest_events, fields_batch)
     recorded = sum(1 for r in results if r["recorded"])
     duplicates = sum(1 for r in results if r["duplicate"])
     if recorded > 0:
@@ -183,7 +184,8 @@ async def list_events(
     order: str = Query(default="desc"),
 ) -> dict[str, Any]:
     svc = _svc(request)
-    result = svc.owner.list_events(
+    result = await asyncio.to_thread(
+        svc.owner.list_events,
         archive_state=archive_state,
         source_client=source_client,
         since=since,
@@ -203,10 +205,10 @@ async def get_event(
     event_id: str,
     _p: Principal = Depends(require_owner_zone),
 ) -> dict[str, Any]:
-    ev = _svc(request).owner.get_event(event_id)
+    svc = _svc(request)
+    ev = await asyncio.to_thread(svc.owner.get_event, event_id)
     if ev is None:
         raise ApiError(404, "event_not_found", f"Event '{event_id}' not found.")
-    svc = _svc(request)
     return svc.agy.view.annotate(ev) if svc.agy is not None else ev
 
 
@@ -231,7 +233,8 @@ async def add_amendment(
     body: AmendmentCreateRequest,
     p: Principal = Depends(require_owner_zone),
 ) -> dict[str, Any]:
-    return _svc(request).owner.add_amendment(
+    return await asyncio.to_thread(
+        _svc(request).owner.add_amendment,
         event_id,
         kind=body.kind,
         content=body.content,
@@ -250,17 +253,21 @@ async def get_notebook(
     tag: str | None = Query(default=None),
 ) -> dict[str, Any]:
     svc = _svc(request)
-    entries = svc.owner.list_notebook_entries(section=section, tag=tag)
-    evergreen_md = svc.owner.render_notebook_markdown(include_index=False)
-    full_md = svc.owner.render_notebook_markdown(include_index=True)
-    ep_count = svc.owner.stats()["episodes_count"] if svc.s.episodes_enabled else 0
-    return {
-        "entries": entries,
-        "evergreen_markdown": evergreen_md,
-        "full_markdown": full_md,
-        "pinned_chars": len(evergreen_md),
-        "indexed_chunks": ep_count,
-    }
+
+    def _load() -> dict[str, Any]:
+        entries = svc.owner.list_notebook_entries(section=section, tag=tag)
+        evergreen_md = svc.owner.render_notebook_markdown(include_index=False)
+        full_md = svc.owner.render_notebook_markdown(include_index=True)
+        ep_count = svc.owner.stats()["episodes_count"] if svc.s.episodes_enabled else 0
+        return {
+            "entries": entries,
+            "evergreen_markdown": evergreen_md,
+            "full_markdown": full_md,
+            "pinned_chars": len(evergreen_md),
+            "indexed_chunks": ep_count,
+        }
+
+    return await asyncio.to_thread(_load)
 
 
 @router.post("/notebook")
@@ -269,7 +276,8 @@ async def create_notebook_entry(
     body: NotebookCreateRequest,
     p: Principal = Depends(require_owner_zone),
 ) -> JSONResponse:
-    res = _svc(request).owner.add_notebook_entry(
+    res = await asyncio.to_thread(
+        _svc(request).owner.add_notebook_entry,
         section=body.section,
         title=body.title,
         content=body.content,
@@ -289,7 +297,8 @@ async def update_notebook_entry(
     body: NotebookUpdateRequest,
     _p: Principal = Depends(require_owner_zone),
 ) -> dict[str, Any]:
-    return _svc(request).owner.update_notebook_entry(
+    return await asyncio.to_thread(
+        _svc(request).owner.update_notebook_entry,
         entry_id,
         title=body.title,
         content=body.content,
@@ -306,9 +315,10 @@ async def list_notebook_revisions(
     entry_id: str,
     _p: Principal = Depends(require_owner_zone),
 ) -> dict[str, Any]:
+    revs = await asyncio.to_thread(_svc(request).owner.list_notebook_revisions, entry_id)
     return {
         "entry_id": entry_id,
-        "revisions": _svc(request).owner.list_notebook_revisions(entry_id),
+        "revisions": revs,
     }
 
 
@@ -319,7 +329,9 @@ async def rollback_notebook_entry(
     body: NotebookRollbackRequest,
     _p: Principal = Depends(require_owner_zone),
 ) -> dict[str, Any]:
-    return _svc(request).owner.rollback_notebook_entry(entry_id, body.revision_id)
+    return await asyncio.to_thread(
+        _svc(request).owner.rollback_notebook_entry, entry_id, body.revision_id
+    )
 
 
 @router.get("/notes")
@@ -329,7 +341,7 @@ async def list_notes(
     category: str | None = Query(default=None),
     tag: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    docs = _svc(request).owner.list_note_docs(category=category, tag=tag)
+    docs = await asyncio.to_thread(_svc(request).owner.list_note_docs, category=category, tag=tag)
     return {
         "docs": [
             {
@@ -352,7 +364,7 @@ async def get_note(
     slug: str,
     _p: Principal = Depends(require_owner_zone),
 ) -> dict[str, Any]:
-    doc = _svc(request).owner.get_note_doc(slug)
+    doc = await asyncio.to_thread(_svc(request).owner.get_note_doc, slug)
     if doc is None:
         raise ApiError(404, "note_not_found", f"Note '{slug}' not found.")
     return doc
@@ -364,7 +376,8 @@ async def upsert_note(
     body: NoteUpsertRequest,
     p: Principal = Depends(require_owner_zone),
 ) -> JSONResponse:
-    res = _svc(request).owner.upsert_note_doc(
+    res = await asyncio.to_thread(
+        _svc(request).owner.upsert_note_doc,
         slug=body.slug,
         title=body.title,
         category=body.category,
@@ -388,7 +401,9 @@ async def list_episodes(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
-    return _svc(request).owner.list_episodes(month=month, tag=tag, limit=limit, offset=offset)
+    return await asyncio.to_thread(
+        _svc(request).owner.list_episodes, month=month, tag=tag, limit=limit, offset=offset
+    )
 
 
 @router.get("/episodes/{episode_id}")
@@ -398,7 +413,9 @@ async def get_episode(
     _p: Principal = Depends(require_owner_zone),
     include_events: bool = Query(default=False),
 ) -> dict[str, Any]:
-    ep = _svc(request).owner.get_episode(episode_id, include_events=include_events)
+    ep = await asyncio.to_thread(
+        _svc(request).owner.get_episode, episode_id, include_events=include_events
+    )
     if ep is None:
         raise ApiError(404, "episode_not_found", f"Episode '{episode_id}' not found.")
     return ep
@@ -460,7 +477,8 @@ async def record_fact(
     doc_text = build_titled_doc_text(svc.s.embedding_model, body.topic, body_text, max_chars=12000)
     if svc.embedder is not None and doc_text.strip():
         emb = await svc.embedder.embed_one(doc_text, task_type="RETRIEVAL_DOCUMENT")
-    return svc.owner.record_fact(
+    return await asyncio.to_thread(
+        svc.owner.record_fact,
         source=body.source,
         topic=body.topic,
         text=body.text,
@@ -490,7 +508,8 @@ async def list_facts(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
-    return _svc(request).owner.list_facts(
+    return await asyncio.to_thread(
+        _svc(request).owner.list_facts,
         include_superseded=include_superseded,
         category=category,
         entity=entity,
@@ -537,7 +556,8 @@ async def get_entity_timeline(
     include_evidence: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=300),
 ) -> dict[str, Any]:
-    return _svc(request).owner.get_entity_timeline(
+    return await asyncio.to_thread(
+        _svc(request).owner.get_entity_timeline,
         entity,
         include_evidence=include_evidence,
         limit=limit,
@@ -556,7 +576,8 @@ async def list_fact_candidates(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
-    return _svc(request).owner.list_fact_candidates(
+    return await asyncio.to_thread(
+        _svc(request).owner.list_fact_candidates,
         status=status,
         category=category,
         batch_id=batch_id,
@@ -583,7 +604,9 @@ async def import_fact_candidates(
             if vec is not None:
                 d["embedding"] = vec
         prepared.append(d)
-    return svc.owner.import_fact_candidates(prepared, batch_id=body.batch_id)
+    return await asyncio.to_thread(
+        svc.owner.import_fact_candidates, prepared, batch_id=body.batch_id
+    )
 
 
 @router.post("/facts/candidates/batch-decide")
@@ -601,7 +624,7 @@ async def batch_decide_fact_candidates(
             if cid in seen_cids:
                 continue
             seen_cids.add(cid)
-            cand = _get_candidate_for_embed(svc.owner, cid)
+            cand = await asyncio.to_thread(_get_candidate_for_embed, svc.owner, cid)
             doc_text = _candidate_embed_text(svc, cand)
             if doc_text:
                 to_embed.append((cid, doc_text))
@@ -621,7 +644,8 @@ async def batch_decide_fact_candidates(
                             embeddings_by_id[cid] = vec
             except Exception:
                 pass
-    res = svc.owner.batch_decide_fact_candidates(
+    res = await asyncio.to_thread(
+        svc.owner.batch_decide_fact_candidates,
         body.candidate_ids,
         action=body.action,
         embeddings_by_id=embeddings_by_id or None,
@@ -640,14 +664,15 @@ async def decide_fact_candidate(
     svc = _svc(request)
     emb: bytes | None = None
     if body.action == "approve" and svc.embedder is not None:
-        cand = _get_candidate_for_embed(svc.owner, candidate_id)
+        cand = await asyncio.to_thread(_get_candidate_for_embed, svc.owner, candidate_id)
         doc_text = _candidate_embed_text(svc, cand)
         if doc_text:
             try:
                 emb = await svc.embedder.embed_one(doc_text, task_type="RETRIEVAL_DOCUMENT")
             except Exception:
                 emb = None
-    res = svc.owner.decide_fact_candidate(
+    res = await asyncio.to_thread(
+        svc.owner.decide_fact_candidate,
         candidate_id,
         action=body.action,
         embedding=emb,
@@ -663,7 +688,7 @@ async def get_fact(
     fact_id: str,
     _p: Principal = Depends(require_owner_zone),
 ) -> dict[str, Any]:
-    fact = _svc(request).owner.get_fact(fact_id)
+    fact = await asyncio.to_thread(_svc(request).owner.get_fact, fact_id)
     if fact is None:
         raise ApiError(404, "fact_not_found", f"Fact '{fact_id}' not found.")
     return fact
@@ -727,22 +752,60 @@ async def sync_hot_cache(
     episodes_days: int = Query(default=90, ge=1, le=365),
 ) -> dict[str, Any]:
     svc = _svc(request)
-    now = time.time()
-    stats = svc.owner.stats(now=now)
-    cur = stats["cursor"]
-    unchanged = since_cursor is not None and int(since_cursor) == cur
-    if unchanged:
+
+    def _build_hot_cache() -> dict[str, Any]:
+        now = time.time()
+        stats = svc.owner.stats(now=now)
+        cur = stats["cursor"]
+        unchanged = since_cursor is not None and int(since_cursor) == cur
+        if unchanged:
+            return {
+                "cursor": cur,
+                "generated_at": datetime.fromtimestamp(now, UTC).isoformat().replace("+00:00", "Z"),
+                "full_snapshot": False,
+                "notebook_evergreen_md": None,
+                "notebook_entries": [],
+                "notes_docs": [],
+                "recent_events": [],
+                "recent_episodes": [],
+                "recent_facts": [],
+                "resonance_hints": [],
+                "server_stats": {
+                    "events_total": stats["events_total"],
+                    "events_active": stats["events_active"],
+                    "episodes_count": stats["episodes_count"],
+                    "facts_active": stats["active_entries"],
+                },
+            }
+
+        recent_events = list(
+            reversed(
+                svc.owner.list_events(archive_state="active", limit=recent_limit, order="desc")[
+                    "items"
+                ]
+            )
+        )
+        if svc.agy is not None:
+            recent_events = [svc.agy.view.annotate(ev) for ev in recent_events]
+        since_ts = now - int(episodes_days) * 86400.0
+        recent_episodes = (
+            svc.owner.list_episodes(since_ts=since_ts, limit=60)["items"]
+            if svc.s.episodes_enabled
+            else []
+        )
+        recent_facts = svc.owner.list_facts(include_superseded=False, limit=50)["items"]
+        resonance_hints = svc.owner.list_owner_shares(status="pending", limit=10, now=now)
         return {
             "cursor": cur,
             "generated_at": datetime.fromtimestamp(now, UTC).isoformat().replace("+00:00", "Z"),
-            "full_snapshot": False,
-            "notebook_evergreen_md": None,
-            "notebook_entries": [],
-            "notes_docs": [],
-            "recent_events": [],
-            "recent_episodes": [],
-            "recent_facts": [],
-            "resonance_hints": [],
+            "full_snapshot": True,
+            "notebook_evergreen_md": svc.owner.render_notebook_markdown(include_index=False),
+            "notebook_entries": svc.owner.list_notebook_entries(),
+            "notes_docs": svc.owner.list_note_docs(),
+            "recent_events": recent_events,
+            "recent_episodes": recent_episodes,
+            "recent_facts": recent_facts,
+            "resonance_hints": resonance_hints,
             "server_stats": {
                 "events_total": stats["events_total"],
                 "events_active": stats["events_active"],
@@ -751,36 +814,4 @@ async def sync_hot_cache(
             },
         }
 
-    recent_events = list(
-        reversed(
-            svc.owner.list_events(archive_state="active", limit=recent_limit, order="desc")["items"]
-        )
-    )
-    if svc.agy is not None:
-        recent_events = [svc.agy.view.annotate(ev) for ev in recent_events]
-    since_ts = now - int(episodes_days) * 86400.0
-    recent_episodes = (
-        svc.owner.list_episodes(since_ts=since_ts, limit=60)["items"]
-        if svc.s.episodes_enabled
-        else []
-    )
-    recent_facts = svc.owner.list_facts(include_superseded=False, limit=50)["items"]
-    resonance_hints = svc.owner.list_owner_shares(status="pending", limit=10, now=now)
-    return {
-        "cursor": cur,
-        "generated_at": datetime.fromtimestamp(now, UTC).isoformat().replace("+00:00", "Z"),
-        "full_snapshot": True,
-        "notebook_evergreen_md": svc.owner.render_notebook_markdown(include_index=False),
-        "notebook_entries": svc.owner.list_notebook_entries(),
-        "notes_docs": svc.owner.list_note_docs(),
-        "recent_events": recent_events,
-        "recent_episodes": recent_episodes,
-        "recent_facts": recent_facts,
-        "resonance_hints": resonance_hints,
-        "server_stats": {
-            "events_total": stats["events_total"],
-            "events_active": stats["events_active"],
-            "episodes_count": stats["episodes_count"],
-            "facts_active": stats["active_entries"],
-        },
-    }
+    return await asyncio.to_thread(_build_hot_cache)

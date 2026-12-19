@@ -602,7 +602,23 @@ export function createDebuggerController({ api, onOpenEvidence, onJumpToFact }) 
     );
   }
 
-  return { runSearch };
+  function reset() {
+    searchReq.cancel();
+    if (queryInput) queryInput.value = "";
+    if (asOfInput) asOfInput.value = "";
+    if (sourceInput) sourceInput.value = "";
+    if (tagInput) tagInput.value = "";
+    if (runBtn) runBtn.disabled = false;
+    if (analysisBox) {
+      clear(analysisBox);
+      analysisBox.hidden = true;
+    }
+    if (resultsBox) {
+      clear(resultsBox);
+    }
+  }
+
+  return { runSearch, reset };
 }
 
 function renderRawEvidenceSection(result, rawEvents, onOpenEvidence) {
@@ -1097,7 +1113,15 @@ export function createBenchmarkController({ api }) {
     container.appendChild(casesCard);
   }
 
-  return { runBenchmark };
+  function reset() {
+    benchReq.cancel();
+    lastResult = null;
+    activeCategory = "all";
+    if (runBtn) runBtn.disabled = false;
+    clear(container);
+  }
+
+  return { runBenchmark, reset };
 }
 
 function benchMetricCard(label, valueText, sub, rawRatio) {

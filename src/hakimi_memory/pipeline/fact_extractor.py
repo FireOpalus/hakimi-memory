@@ -408,10 +408,10 @@ class FactExtractor:
                 break
         return hints
 
-    async def prepare_from_events(
+    async def prepare_batch_from_events(
         self, batch_id: str, events: list[dict], previous: tuple[dict, ...] = ()
-    ) -> list[dict]:
-        """Finish all model work before publishing any changes to the ledger."""
+    ) -> tuple[list[dict], str | None]:
+        """Finish all model work and return (proposals, optional_conversation_title)."""
         secrets = self.owner.s.configured_secrets()
         active_facts = self._load_active_non_log_facts()
         proposals = []
@@ -464,17 +464,31 @@ class FactExtractor:
                     proposals.append({**item, "evidence_event_ids": ids})
                     seen.add(key)
 
-        if captured_title:
-            self._batch_conversation_titles[batch_id] = captured_title
-        else:
-            self._batch_conversation_titles.pop(batch_id, None)
         evidence = self.owner.entity_evidence([e["id"] for e in (*previous, *events)])
-        return [
+        prepared = [
             p
             async for p in self._prepare(
                 batch_id, evidence, proposals, set(), raw=True, active_facts=active_facts
             )
         ]
+        return prepared, captured_title
+
+    async def prepare_from_events(
+        self, batch_id: str, events: list[dict], previous: tuple[dict, ...] = ()
+    ) -> list[dict]:
+        """Finish all model work before publishing any changes to the ledger."""
+        try:
+            prepared, captured_title = await self.prepare_batch_from_events(
+                batch_id, events, previous
+            )
+        except BaseException:
+            self._batch_conversation_titles.pop(batch_id, None)
+            raise
+        if captured_title:
+            self._batch_conversation_titles[batch_id] = captured_title
+        else:
+            self._batch_conversation_titles.pop(batch_id, None)
+        return prepared
 
     async def extract_from_episode(
         self, episode: dict[str, Any], *, checkpoint: dict | None = None

@@ -7,7 +7,7 @@
 
 import { AmbientStarfield, ConstellationGraph } from "./constellation.js";
 import { createGraphHudController } from "./graph_hud.js";
-import { createRouter } from "./router.js";
+import { createRouter, serializeRoute } from "./router.js";
 import {
   ApiClient,
   createFocusTrap,
@@ -90,6 +90,9 @@ let activeExplorerSubtab = "events";
 let activeExplorerFactId = null;
 let activeKnowledgeDocId = null;
 let activeEvidenceId = null;
+let evidenceOpen = false;
+let supersedeOpen = false;
+let overlayPushedFromHash = null;
 let isAuthenticated = false;
 let authSessionSeq = 0;
 let routeApplySeq = 0;
@@ -104,6 +107,15 @@ function setGraphSuspended(flag) {
   if (typeof graph.setSuspended === "function") {
     graph.setSuspended(Boolean(flag));
   }
+}
+
+function syncGraphSuspended() {
+  if (!isAuthenticated) return;
+  const evDrawer = document.getElementById("evidence-drawer");
+  const supModal = document.getElementById("supersede-modal");
+  const isEvOpen = evidenceOpen || Boolean(evDrawer && !evDrawer.hidden);
+  const isSupOpen = supersedeOpen || Boolean(supModal && !supModal.hidden);
+  setGraphSuspended(Boolean(activeOverlay || isEvOpen || isSupOpen));
 }
 
 function withRouteSyncSuppressed(fn) {
@@ -125,20 +137,24 @@ const evidenceDrawer = createEvidenceDrawer({
   api,
   onJumpToFact: (factId) => {
     evidenceDrawer.close();
-    closeOverlay();
+    closeOverlay({ updateHistory: false });
     graphHud.focusFactById(factId);
+    if (!activeOverlay) syncRoute("replace");
   },
   onOpenChange: (eventId) => {
     activeEvidenceId = eventId || null;
+    evidenceOpen = Boolean(eventId);
+    syncGraphSuspended();
     syncRoute("replace");
   },
 });
 
 const overviewCtrl = createOverviewController({
   api, graph,
-  onJumpToFact: id => {
-    closeOverlay();
+  onJumpToFact: (id) => {
+    closeOverlay({ updateHistory: false });
     graphHud.focusFactById(id);
+    if (!activeOverlay) syncRoute("replace");
   },
   onMetadataUpdate: (data) => {
     if (data.version && badgeVersion) badgeVersion.textContent = `v${data.version}`;
@@ -161,6 +177,10 @@ const checkupCtrl = createCheckupController({
   onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
   onHealthUpdate: (report) => {
     updateHealthIndicator(report.status, report.health_score);
+  },
+  onModalOpenChange: (isOpen) => {
+    supersedeOpen = Boolean(isOpen);
+    syncGraphSuspended();
   },
   onDataMutated: () => {
     loadedOverlays.delete("overview");
@@ -198,8 +218,9 @@ const debuggerCtrl = createDebuggerController({
   api,
   onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
   onJumpToFact: (factId) => {
-    closeOverlay();
+    closeOverlay({ updateHistory: false });
     graphHud.focusFactById(factId);
+    if (!activeOverlay) syncRoute("replace");
   },
 });
 
@@ -210,8 +231,9 @@ const knowledgeCtrl = createKnowledgeController({
   api,
   onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
   onLocateInGalaxy: async (nodeId) => {
-    closeOverlay();
+    closeOverlay({ updateHistory: false });
     await graphHud.focusNodeById(nodeId);
+    if (!activeOverlay) syncRoute("replace");
   },
   onDocSelect: (docId) => {
     activeKnowledgeDocId = docId || null;
@@ -312,6 +334,7 @@ async function applyRoute(route, _meta = {}) {
   if (!isAuthenticated || !route) return;
   const mySeq = ++routeApplySeq;
   const mySession = authSessionSeq;
+  overlayPushedFromHash = null;
   graphHud.cancelPendingEvent();
 
   withRouteSyncSuppressed(() => {
@@ -350,19 +373,36 @@ async function applyRoute(route, _meta = {}) {
           return;
         }
       }
-      withRouteSyncSuppressed(() => {
-        if (graph.nodeById.has(route.nodeId) || route.nodeId.startsWith("event:")) {
+      if (graph.nodeById.has(route.nodeId) || route.nodeId.startsWith("event:")) {
+        withRouteSyncSuppressed(() => {
           graphHud.jumpToNode(route.nodeId);
-        } else if (route.nodeId.startsWith("knowledge:")) {
-          graphHud.focusNodeById(route.nodeId);
-        } else if (
-          (typeof graphHud.getSelectedNodeId === "function" && graphHud.getSelectedNodeId()) ||
-          graph.selectedId
-        ) {
-          graph.clearSelection();
-          graphHud.closeNodeInspector();
+        });
+      } else if (route.nodeId.startsWith("knowledge:")) {
+        const focused = await graphHud.focusNodeById(route.nodeId);
+        if (!isAuthenticated || mySession !== authSessionSeq || mySeq !== routeApplySeq) {
+          return;
         }
-      });
+        if (
+          !focused &&
+          ((typeof graphHud.getSelectedNodeId === "function" && graphHud.getSelectedNodeId()) ||
+            graph.selectedId)
+        ) {
+          withRouteSyncSuppressed(() => {
+            graph.clearSelection();
+            graphHud.closeNodeInspector();
+          });
+        }
+      } else {
+        withRouteSyncSuppressed(() => {
+          if (
+            (typeof graphHud.getSelectedNodeId === "function" && graphHud.getSelectedNodeId()) ||
+            graph.selectedId
+          ) {
+            graph.clearSelection();
+            graphHud.closeNodeInspector();
+          }
+        });
+      }
     } else {
       withRouteSyncSuppressed(() => {
         if (
@@ -456,7 +496,12 @@ function showLoginGate(errorMessage = "") {
   closeMoreMenu();
   closeMobileLeftRail();
   withRouteSyncSuppressed(() => {
-    checkupCtrl.closeSupersedeModal();
+    overviewCtrl.reset();
+    checkupCtrl.reset();
+    explorerCtrl.reset();
+    debuggerCtrl.reset();
+    benchmarkCtrl.reset();
+    knowledgeCtrl.reset();
     evidenceDrawer.close();
     closeOverlay({ updateHistory: false });
     graphHud.reset();
@@ -464,8 +509,12 @@ function showLoginGate(errorMessage = "") {
     if (xrayScoreText) xrayScoreText.textContent = "--分";
   });
   activeEvidenceId = null;
+  activeExplorerSubtab = "events";
   activeExplorerFactId = null;
   activeKnowledgeDocId = null;
+  evidenceOpen = false;
+  supersedeOpen = false;
+  overlayPushedFromHash = null;
   graph.stop();
   loadedOverlays.clear();
   ambientStarfield.start();
@@ -493,7 +542,7 @@ function enterAppShell() {
   graphHud.syncLayout();
   window.requestAnimationFrame(() => graphHud.syncLayout());
   graph.start();
-  setGraphSuspended(false);
+  syncGraphSuspended();
   // Load full constellation immediately + refresh overview metadata silently
   initialGraphLoadPromise = graphHud.load({ preservePositions: false });
   overviewCtrl.load(false).catch(() => {});
@@ -517,7 +566,7 @@ function openOverlay(
   }
   activeOverlay = name;
   studioOverlay.hidden = false;
-  setGraphSuspended(true);
+  syncGraphSuspended();
 
   const meta = OVERLAY_META[name];
   if (overlayTitle) overlayTitle.textContent = meta.title;
@@ -580,13 +629,22 @@ function openOverlay(
       } else if (docId) {
         knowledgeCtrl.selectDoc(docId);
       } else if (typeof knowledgeCtrl.refresh === "function") {
-        knowledgeCtrl.refresh();
+        knowledgeCtrl.refresh({ keepSelection: false, notifySelection: false });
       }
     }
   });
 
   if (updateHistory) {
-    syncRoute(wasOverlayOpen ? "replace" : "push");
+    if (!wasOverlayOpen) {
+      const prevHash = window.location.hash || "#/";
+      syncRoute("push");
+      const nextHash = window.location.hash || "#/";
+      if (nextHash !== prevHash) {
+        overlayPushedFromHash = prevHash;
+      }
+    } else {
+      syncRoute("replace");
+    }
   }
 }
 
@@ -601,11 +659,20 @@ function closeOverlay({ updateHistory = true } = {}) {
     btn.setAttribute("aria-selected", "false");
   }
   overlayFocusTrap?.deactivate();
-  if (isAuthenticated) {
-    setGraphSuspended(false);
-  }
+  syncGraphSuspended();
+  const pushedFrom = overlayPushedFromHash;
+  overlayPushedFromHash = null;
   if (wasOpen && updateHistory) {
-    syncRoute("replace");
+    const targetHash = serializeRoute(buildCurrentRoute());
+    if (
+      pushedFrom &&
+      pushedFrom === targetHash &&
+      typeof window.history.back === "function"
+    ) {
+      window.history.back();
+    } else {
+      syncRoute("replace");
+    }
   }
 }
 
@@ -873,7 +940,5 @@ async function boot() {
 
   await Promise.allSettled([healthPromise, authPromise]);
 }
-
-void benchmarkCtrl;
 
 boot();

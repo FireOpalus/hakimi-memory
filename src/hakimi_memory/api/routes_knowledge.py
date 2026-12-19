@@ -8,10 +8,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import re
 import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import Response
 
 from ..auth import ApiError, Principal, require_owner_zone
 from .schemas import (
@@ -23,6 +26,36 @@ from .schemas import (
 )
 
 router = APIRouter(prefix="/v1/knowledge", tags=["knowledge"])
+
+_INLINE_ASSET_MIMES: frozenset[str] = frozenset(
+    {"image/png", "image/jpeg", "image/webp", "application/pdf"}
+)
+_MIME_FALLBACK_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/svg+xml": ".svg",
+    "application/pdf": ".pdf",
+}
+_SAFE_ASCII_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_ASSET_CSP = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
+
+
+def _safe_ascii_disposition_filename(filename: str, mime_type: str, doc_id: str) -> str:
+    base = Path(str(filename or "").replace("\\", "/")).name
+    raw_stem = Path(base).stem if base else ""
+    raw_suffix = Path(base).suffix if base else ""
+    safe_stem = _SAFE_ASCII_FILENAME_RE.sub("_", raw_stem).strip("._")[:96]
+    safe_suffix = re.sub(r"[^A-Za-z0-9.]+", "", raw_suffix)[:16]
+    if safe_suffix and not safe_suffix.startswith("."):
+        safe_suffix = f".{safe_suffix}"
+    if not safe_suffix:
+        safe_suffix = _MIME_FALLBACK_EXT.get(mime_type, "")
+    if not safe_stem:
+        safe_stem = _SAFE_ASCII_FILENAME_RE.sub("_", str(doc_id or "asset")).strip("._")[:48]
+        if not safe_stem:
+            safe_stem = "asset"
+    return f"{safe_stem}{safe_suffix}"
 
 
 def _svc(request: Request) -> Any:
@@ -174,6 +207,33 @@ async def knowledge_get_doc(
     return {"doc": doc, "chunks": chunks}
 
 
+@router.get("/docs/{doc_id}/asset")
+async def knowledge_get_doc_asset(
+    doc_id: str,
+    request: Request,
+    _p: Principal = Depends(require_owner_zone),
+) -> Response:
+    svc = _svc(request)
+    _require_knowledge_enabled(svc)
+    asset = await asyncio.to_thread(svc.knowledge.get_document_asset, doc_id)
+    if asset is None:
+        raise ApiError(
+            404,
+            "knowledge_asset_not_found",
+            f"Knowledge asset for '{doc_id}' not found.",
+        )
+    mime = str(asset["mime_type"] or "application/octet-stream").strip().lower()
+    disp = "inline" if mime in _INLINE_ASSET_MIMES else "attachment"
+    safe_fname = _safe_ascii_disposition_filename(asset.get("filename", ""), mime, doc_id)
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=3600",
+        "Content-Security-Policy": _ASSET_CSP,
+        "Content-Disposition": f'{disp}; filename="{safe_fname}"',
+    }
+    return Response(content=asset["data"], media_type=mime, headers=headers)
+
+
 @router.post("/search")
 async def knowledge_search(
     request: Request,
@@ -193,7 +253,14 @@ async def knowledge_upload(
 ) -> dict[str, Any]:
     svc = _svc(request)
     _require_knowledge_enabled(svc)
-    raw_bytes = decode_upload_b64(body.content_b64, max_bytes=svc.s.knowledge_max_upload_bytes)
+    if len(body.content_b64) > 256 * 1024:
+        raw_bytes = await asyncio.to_thread(
+            decode_upload_b64,
+            body.content_b64,
+            max_bytes=svc.s.knowledge_max_upload_bytes,
+        )
+    else:
+        raw_bytes = decode_upload_b64(body.content_b64, max_bytes=svc.s.knowledge_max_upload_bytes)
     return await svc.knowledge_ingestor.ingest_file(
         body.filename,
         raw_bytes,
@@ -204,6 +271,7 @@ async def knowledge_upload(
         entities=body.entities,
         caption=body.caption,
         source_uri=body.source_uri,
+        preview_data_url=body.preview_data_url,
         pinned=body.pinned,
     )
 

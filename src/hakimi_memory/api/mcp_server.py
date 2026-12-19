@@ -216,7 +216,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "turns_per_thread": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 5,
+                    "maximum": 10,
                     "default": 2,
                 },
                 "source_clients": {
@@ -245,7 +245,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 200,
+                    "maximum": 300,
                     "default": 50,
                 },
             },
@@ -384,24 +384,28 @@ async def _dispatch_tool(
         if not isinstance(ids, list) or not ids:
             raise ValueError("ids must be a non-empty list")
         include_amd = bool(args.get("include_amendments", True))
-        found: list[dict[str, Any]] = []
-        missing: list[str] = []
-        for raw_id in ids[:32]:
-            ident = str(raw_id).strip()
-            ev = svc.owner.get_event(ident)
-            if ev is not None:
-                if svc.agy is not None:
-                    ev = svc.agy.view.annotate(ev)
-                if not include_amd:
-                    ev = {k: v for k, v in ev.items() if k != "amendments"}
-                found.append({"kind": "event", **ev})
-                continue
-            ep = svc.owner.get_episode(ident, include_events=False)
-            if ep is not None:
-                found.append({"kind": "episode", **ep})
-                continue
-            missing.append(ident)
-        return {"items": found, "missing": missing}
+
+        def _fetch_evidence() -> dict[str, Any]:
+            found: list[dict[str, Any]] = []
+            missing: list[str] = []
+            for raw_id in ids[:32]:
+                ident = str(raw_id).strip()
+                ev = svc.owner.get_event(ident)
+                if ev is not None:
+                    if svc.agy is not None:
+                        ev = svc.agy.view.annotate(ev)
+                    if not include_amd:
+                        ev = {k: v for k, v in ev.items() if k != "amendments"}
+                    found.append({"kind": "event", **ev})
+                    continue
+                ep = svc.owner.get_episode(ident, include_events=False)
+                if ep is not None:
+                    found.append({"kind": "episode", **ep})
+                    continue
+                missing.append(ident)
+            return {"items": found, "missing": missing}
+
+        return await asyncio.to_thread(_fetch_evidence)
 
     if name == "memory_add_note":
         section = str(args.get("section") or "manual_memo")
@@ -410,7 +414,8 @@ async def _dispatch_tool(
         tags = list(args.get("tags") or [])
         if section == "note_doc":
             slug = str(args.get("slug") or title or "general_notes").strip()
-            return svc.owner.upsert_note_doc(
+            return await asyncio.to_thread(
+                svc.owner.upsert_note_doc,
                 slug=slug,
                 title=title or slug,
                 category=tags[0] if tags else "general",
@@ -419,7 +424,8 @@ async def _dispatch_tool(
                 mode="append",
                 source_client=principal.principal,
             )
-        return svc.owner.add_notebook_entry(
+        return await asyncio.to_thread(
+            svc.owner.add_notebook_entry,
             section=section,
             title=title,
             content=content,
@@ -439,7 +445,8 @@ async def _dispatch_tool(
         visibility = str(args.get("visibility") or "owner_private")
         dedupe_key = args.get("dedupe_key")
         if visibility == "public":
-            return svc.world.record_world_event(
+            return await asyncio.to_thread(
+                svc.world.record_world_event,
                 source=source,
                 event_type="experience",
                 topic=topic,
@@ -448,7 +455,9 @@ async def _dispatch_tool(
                 entities=entities,
                 dedupe_key=dedupe_key,
             )
-        entities, origins = svc.owner.entity_resolver.direct(topic, summary, entities)
+        entities, origins = await asyncio.to_thread(
+            svc.owner.entity_resolver.direct, topic, summary, entities
+        )
         emb = None
         if svc.embedder is not None:
             explicit = embedding_labels(entities, origins)
@@ -463,7 +472,8 @@ async def _dispatch_tool(
                     doc_text,
                     task_type="RETRIEVAL_DOCUMENT",
                 )
-        return svc.owner.record_fact(
+        return await asyncio.to_thread(
+            svc.owner.record_fact,
             source=source,
             topic=topic,
             text=summary,
@@ -476,23 +486,30 @@ async def _dispatch_tool(
         )
 
     if name == "memory_list_recent":
-        result = svc.owner.list_events(
-            archive_state=str(args.get("archive_state") or "active"),
-            source_client=args.get("source_filter"),
-            limit=int(args.get("limit", 20)),
-            order="desc",
-        )
-        if svc.agy is not None:
-            result["items"] = [svc.agy.view.annotate(ev) for ev in result["items"]]
-        return result
+
+        def _list_recent() -> dict[str, Any]:
+            result = svc.owner.list_events(
+                archive_state=str(args.get("archive_state") or "active"),
+                source_client=args.get("source_filter"),
+                limit=int(args.get("limit", 20)),
+                order="desc",
+            )
+            if svc.agy is not None:
+                result["items"] = [svc.agy.view.annotate(ev) for ev in result["items"]]
+            return result
+
+        return await asyncio.to_thread(_list_recent)
 
     if name == "memory_status":
         now = time.time()
+        owner_stats, client_act = await asyncio.to_thread(
+            lambda: (svc.owner.stats(now=now), svc.owner.client_activity())
+        )
         return {
             "status": "ok",
             "principal": principal.principal,
-            "owner": svc.owner.stats(now=now),
-            "client_activity": svc.owner.client_activity(),
+            "owner": owner_stats,
+            "client_activity": client_act,
             "pipeline": {
                 **svc.workers.status(),
                 "llm_router": svc.llm_router.status(),
@@ -500,7 +517,8 @@ async def _dispatch_tool(
         }
 
     if name == "memory_amend_event":
-        return svc.owner.add_amendment(
+        return await asyncio.to_thread(
+            svc.owner.add_amendment,
             str(args.get("event_id") or ""),
             kind=str(args.get("kind") or "note"),
             content=str(args.get("content") or ""),
@@ -515,7 +533,7 @@ async def _dispatch_tool(
             else None
         )
         limit_threads = max(1, min(10, int(args.get("limit_threads", 4))))
-        turns_per_thread = max(1, min(5, int(args.get("turns_per_thread", 2))))
+        turns_per_thread = max(1, min(10, int(args.get("turns_per_thread", 2))))
         return await svc.retriever.latest_focus(
             limit_threads=limit_threads,
             turns_per_thread=turns_per_thread,
@@ -527,7 +545,7 @@ async def _dispatch_tool(
         if not entity:
             raise ValueError("entity is required")
         include_ev = bool(args.get("include_evidence", False))
-        limit_val = max(1, min(200, int(args.get("limit", 50))))
+        limit_val = max(1, min(300, int(args.get("limit", 50))))
         return await asyncio.to_thread(
             svc.owner.get_entity_timeline,
             entity,

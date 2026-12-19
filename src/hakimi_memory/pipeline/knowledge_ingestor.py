@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
@@ -29,6 +30,8 @@ from .embedder import EmbeddingService, build_titled_doc_text
 log = logging.getLogger("hakimi_memory.knowledge_ingestor")
 
 DEFAULT_MAX_CHUNK_CHARS = 6000
+MAX_MULTIMODAL_PDF_PAGES = 6
+MAX_PDF_DECOMPRESSED_STREAM_BYTES = 8 * 1024 * 1024
 
 _MD_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
 _FENCE_RE = re.compile(r"^(\s*)(```+|~~~+)")
@@ -51,6 +54,7 @@ _SVG_TEXT_RE = re.compile(r"<(?:title|desc|text)\b[^>]*>([\s\S]*?)</(?:title|des
 _XML_TAG_RE = re.compile(r"<[^>]+>")
 _PDF_STREAM_RE = re.compile(rb"stream\r?\n([\s\S]*?)\r?\n?endstream")
 _PDF_OBJ_RE = re.compile(rb"(\d+)\s+\d+\s+obj\b([\s\S]*?)\bendobj\b")
+_PDF_PAGE_TYPE_RE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
 
 _TEXT_EXTS = frozenset({".md", ".markdown", ".txt"})
 _LATEX_EXTS = frozenset({".tex", ".bib"})
@@ -654,6 +658,28 @@ def _extract_text_from_pdf_stream(stream_data: bytes) -> str:
     return clean_text(text)
 
 
+def _count_pdf_pages(raw_bytes: bytes) -> int:
+    """Count PDF page objects without matching /Type /Pages."""
+    return len(_PDF_PAGE_TYPE_RE.findall(raw_bytes))
+
+
+def _bounded_zlib_decompress(
+    raw_stream: bytes, *, max_bytes: int = MAX_PDF_DECOMPRESSED_STREAM_BYTES
+) -> bytes | None:
+    """Decompress a PDF FlateDecode stream with a hard output limit against zip bombs."""
+    for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+        for src in (raw_stream.strip(), raw_stream):
+            decomp = zlib.decompressobj(wbits)
+            try:
+                out = decomp.decompress(src, max_bytes)
+            except zlib.error:
+                continue
+            if decomp.unconsumed_tail or (not decomp.eof and len(out) >= max_bytes):
+                return None
+            return out
+    return None
+
+
 def extract_pdf_pages(raw_bytes: bytes) -> list[str]:
     """Extract per-page text via pypdf (when installed) or pure-Python FlateDecode/text parser."""
     if b"%PDF-" not in raw_bytes[:1024]:
@@ -687,17 +713,7 @@ def extract_pdf_pages(raw_bytes: bytes) -> list[str]:
         raw_stream = sm.group(1)
         data = raw_stream
         if b"/FlateDecode" in header_part:
-            decompressed: bytes | None = None
-            for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
-                try:
-                    decompressed = zlib.decompress(raw_stream.strip(), wbits)
-                    break
-                except zlib.error:
-                    try:
-                        decompressed = zlib.decompress(raw_stream, wbits)
-                        break
-                    except zlib.error:
-                        continue
+            decompressed = _bounded_zlib_decompress(raw_stream)
             if decompressed is None:
                 continue
             data = decompressed
@@ -858,7 +874,8 @@ class KnowledgeIngestor:
         eff_dkey = dedupe_key or make_content_dedupe_key(
             f"text:{origin}", f"{clean_title}\0{raw_content}"
         )
-        res = self.store.upsert_document_with_chunks(
+        res = await asyncio.to_thread(
+            self.store.upsert_document_with_chunks,
             title=clean_title,
             chunks=chunks,
             origin=origin,
@@ -889,6 +906,7 @@ class KnowledgeIngestor:
         entities: Sequence[str] = (),
         caption: str = "",
         source_uri: str = "",
+        preview_data_url: str = "",
         dedupe_key: str | None = None,
         pinned: bool = False,
     ) -> dict[str, Any]:
@@ -925,7 +943,8 @@ class KnowledgeIngestor:
             if not chunks:
                 raise ApiError(422, "empty_file", "Text document contains no readable content.")
             await self._embed_text_chunks(doc_title, chunks, tags)
-            res = self.store.upsert_document_with_chunks(
+            res = await asyncio.to_thread(
+                self.store.upsert_document_with_chunks,
                 title=doc_title,
                 chunks=chunks,
                 origin="imported_file",
@@ -950,7 +969,8 @@ class KnowledgeIngestor:
             if not chunks:
                 raise ApiError(422, "empty_file", "LaTeX/BibTeX file contains no readable content.")
             await self._embed_text_chunks(doc_title, chunks, tags)
-            res = self.store.upsert_document_with_chunks(
+            res = await asyncio.to_thread(
+                self.store.upsert_document_with_chunks,
                 title=doc_title,
                 chunks=chunks,
                 origin="imported_file",
@@ -975,7 +995,8 @@ class KnowledgeIngestor:
             if not chunks:
                 raise ApiError(422, "empty_file", "Code file is empty.")
             await self._embed_text_chunks(doc_title, chunks, tags)
-            res = self.store.upsert_document_with_chunks(
+            res = await asyncio.to_thread(
+                self.store.upsert_document_with_chunks,
                 title=doc_title,
                 chunks=chunks,
                 origin="imported_file",
@@ -995,7 +1016,10 @@ class KnowledgeIngestor:
 
         # 4. PDF (magic check + text extraction + native gemini-embedding-2 multimodal PDF embed)
         if ext == ".pdf":
-            pages = extract_pdf_pages(data)
+            pages = await asyncio.to_thread(extract_pdf_pages, data)
+            raw_page_count = _count_pdf_pages(data)
+            eff_page_count = max(len(pages), raw_page_count)
+            skip_multimodal_page_limit = eff_page_count > MAX_MULTIMODAL_PDF_PAGES
             chunks = []
             for p_idx, page_txt in enumerate(pages, start=1):
                 if not page_txt.strip():
@@ -1034,7 +1058,11 @@ class KnowledgeIngestor:
                 ]
 
             media_vec: bytes | None = None
-            if self.embedder is not None and hasattr(self.embedder, "embed_media_bytes"):
+            if (
+                not skip_multimodal_page_limit
+                and self.embedder is not None
+                and hasattr(self.embedder, "embed_media_bytes")
+            ):
                 try:
                     media_caption = " ".join(
                         p for p in (doc_title, clean_text(caption), " ".join(tags)) if p
@@ -1059,7 +1087,16 @@ class KnowledgeIngestor:
                     chunks[0]["vector"] = media_vec
 
             joined_text = "\n\n".join(c["text"] for c in chunks[:3])
-            res = self.store.upsert_document_with_chunks(
+            pdf_meta: dict[str, Any] = {
+                "bytes": len(data),
+                "page_count": max(1, eff_page_count),
+                "pdf_page_count_raw": raw_page_count,
+                "multimodal_embedded": is_semantic_blob(media_vec),
+            }
+            if skip_multimodal_page_limit:
+                pdf_meta["multimodal_skipped_page_limit"] = True
+            res = await asyncio.to_thread(
+                self.store.upsert_document_with_chunks,
                 title=doc_title,
                 chunks=chunks,
                 origin="imported_file",
@@ -1071,26 +1108,26 @@ class KnowledgeIngestor:
                 mime_type="application/pdf",
                 tags=tags,
                 entities=entities,
+                preview_data_url=sanitize_preview_data_url(preview_data_url),
                 dedupe_key=eff_dkey,
                 pinned=pinned,
-                meta={
-                    "bytes": len(data),
-                    "page_count": max(1, len(pages)),
-                    "multimodal_embedded": is_semantic_blob(media_vec),
-                },
+                meta=pdf_meta,
+                asset_bytes=data,
+                asset_mime="application/pdf",
+                asset_filename=safe_name,
             )
             return {"status": "ok", **res}
 
         # 5. Images / Figures (.png, .jpg, .jpeg, .webp, .svg)
         if ext in _IMAGE_EXT_MIME:
             canon_mime, svg_labels = _validate_image_bytes(ext, data)
-            b64_payload = base64.b64encode(data).decode("ascii")
-            candidate_url = f"data:{canon_mime};base64,{b64_payload}"
-            preview_url = (
-                sanitize_preview_data_url(candidate_url)
-                if len(candidate_url) <= MAX_PREVIEW_DATA_URL_LEN
-                else ""
-            )
+            prefix = f"data:{canon_mime};base64,"
+            expected_url_len = len(prefix) + ((len(data) + 2) // 3) * 4
+            if expected_url_len <= MAX_PREVIEW_DATA_URL_LEN:
+                b64_payload = base64.b64encode(data).decode("ascii")
+                preview_url = sanitize_preview_data_url(f"{prefix}{b64_payload}")
+            else:
+                preview_url = sanitize_preview_data_url(preview_data_url)
 
             clean_cap = clean_text(caption)
             searchable_text = " ".join(
@@ -1139,7 +1176,8 @@ class KnowledgeIngestor:
                 "vector": img_vec,
                 "meta": {"mime_type": canon_mime, "bytes": len(data)},
             }
-            res = self.store.upsert_document_with_chunks(
+            res = await asyncio.to_thread(
+                self.store.upsert_document_with_chunks,
                 title=doc_title,
                 chunks=[chunk],
                 origin="imported_file",
@@ -1160,6 +1198,9 @@ class KnowledgeIngestor:
                     "mime_type": canon_mime,
                     "has_preview": bool(preview_url),
                 },
+                asset_bytes=data,
+                asset_mime=canon_mime,
+                asset_filename=safe_name,
             )
             return {"status": "ok", **res}
 

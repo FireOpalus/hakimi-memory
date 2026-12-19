@@ -6,6 +6,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -35,14 +36,22 @@ def unit(rows):
 
 def fit(x, k, seed):
     """Seeded spherical k-means. Citation edges never enter fitting or assignment."""
+    norms = np.linalg.norm(x, axis=1)
+    valid_mask = norms > 1e-9
+    valid_idx = np.flatnonzero(valid_mask)
+    if len(valid_idx) < k:
+        raise ValueError("too_few_distinct_vectors")
     rng = np.random.default_rng(seed)
-    seeds = [rng.integers(len(x))]
+    first = int(rng.integers(len(x))) if len(valid_idx) == len(x) else int(rng.choice(valid_idx))
+    seeds = [first]
     for _ in range(k - 1):
-        distances = np.maximum(0, 1 - (x @ x[seeds].T).max(1))
-        distances[seeds] = 0
-        if distances.sum() <= 1e-9:
+        distances = np.maximum(0.0, 1.0 - (x @ x[seeds].T).max(1))
+        distances[~valid_mask] = 0.0
+        distances[seeds] = 0.0
+        total = float(distances.sum())
+        if total <= 1e-9:
             raise ValueError("too_few_distinct_vectors")
-        seeds.append(rng.choice(len(x), p=distances / distances.sum()))
+        seeds.append(int(rng.choice(len(x), p=distances / total)))
     centers = x[seeds].copy()
     previous = None
     for _ in range(40):
@@ -52,6 +61,22 @@ def fit(x, k, seed):
         previous = labels
         centers = unit(np.stack([x[labels == i].sum(0) for i in range(k)]))
     return (x @ centers.T).max(1).sum(), labels, centers
+
+
+def _best_seeded_fit(x: np.ndarray, k: int) -> tuple[float, np.ndarray, np.ndarray]:
+    """Select the highest-objective seeded spherical k-means fit with _TIE_TOL tie-breaking."""
+    best_score = -math.inf
+    best_labels: np.ndarray | None = None
+    best_centers: np.ndarray | None = None
+    for s in range(_ADAPTIVE_SEEDS):
+        score, labels, centers = fit(x, k, s)
+        score_f = float(score)
+        if best_labels is None or score_f > best_score + _TIE_TOL:
+            best_score = score_f
+            best_labels = labels
+            best_centers = centers
+    assert best_labels is not None and best_centers is not None
+    return best_score, best_labels, best_centers
 
 
 def rank_turns(scores: np.ndarray, pairs: Iterable[tuple[int, int]], ratio: float):
@@ -106,10 +131,7 @@ def _extract_micro_clusters(x: np.ndarray, reps: np.ndarray, k_target: int) -> n
     k_try = k_target
     while k_try >= 2:
         try:
-            _, cand_labels, _ = max(
-                (fit(x, k_try, s) for s in range(_ADAPTIVE_SEEDS)),
-                key=lambda r: r[0],
-            )
+            _, cand_labels, _ = _best_seeded_fit(x, k_try)
         except ValueError as err:
             if str(err) != "too_few_distinct_vectors":
                 raise
@@ -243,10 +265,7 @@ def _train(x: np.ndarray):
 
     if n < 6:
         try:
-            _, raw_labels, _ = max(
-                (fit(x, 2, s) for s in range(_ADAPTIVE_SEEDS)),
-                key=lambda r: r[0],
-            )
+            _, raw_labels, _ = _best_seeded_fit(x, 2)
         except ValueError as err:
             if str(err) != "too_few_distinct_vectors":
                 raise
@@ -660,8 +679,9 @@ def _compute_node_coords(
         if centers is not None and len(centers) > 0
         else np.zeros((1, dim), dtype=np.float64)
     )
+    basis_ids = [nid for nid in all_ids if nid not in event_set] or all_ids
     basis_2d = _complete_basis_2d(
-        all_ids,
+        basis_ids,
         event_set,
         rows,
         fact_mean,
@@ -686,7 +706,13 @@ def _compute_node_coords(
         raw_proj[start : start + len(chunk_ids)] = block @ basis_2d.T
 
     norms = np.linalg.norm(raw_proj, axis=1)
-    scale = float(np.percentile(norms, 95)) if len(norms) >= 20 else float(norms.max())
+    non_event_mask = np.array([nid not in event_set for nid in all_ids], dtype=bool)
+    scale_norms = norms[non_event_mask] if bool(np.any(non_event_mask)) else norms
+    scale = (
+        float(np.percentile(scale_norms, 95))
+        if len(scale_norms) >= 20
+        else float(scale_norms.max())
+    )
     if scale > 1e-9:
         global_2d = np.clip((raw_proj / scale) * 0.92, -1.0, 1.0)
     else:
@@ -706,10 +732,80 @@ def _compute_node_coords(
     return coords
 
 
+@dataclass(frozen=True, slots=True)
+class FittedTopicModel:
+    """Reusable fitted spherical topic clustering over active Zone 2 facts."""
+
+    dim: int
+    fact_keys: tuple[str, ...]
+    mean: np.ndarray | None
+    labels: np.ndarray | None
+    centers: np.ndarray | None
+    group_count: int
+    topic_pts: np.ndarray
+    initial_basis: tuple[np.ndarray, ...]
+    topic_affinity: list[list[float]]
+    topic_coords: list[list[float]]
+
+
+def fit_topic_model(
+    nodes: dict[str, dict[str, Any]],
+    vectors: dict[str, bytes],
+) -> FittedTopicModel:
+    """Fit spherical topic centers on active Zone 2 facts only (reusable across tiers)."""
+    valid_facts: dict[str, np.ndarray] = {}
+    dims: Counter[int] = Counter()
+    for key in sorted(vectors):
+        node = nodes.get(key)
+        if not node or node["zone"] != 2 or node["kind"] != "fact" or not node["is_active"]:
+            continue
+        v = semantic_blob_to_numpy(vectors[key])
+        if v is None or not np.any(v):
+            continue
+        valid_facts[key] = v
+        dims[len(v)] += 1
+    if not dims:
+        return FittedTopicModel(
+            dim=0,
+            fact_keys=(),
+            mean=None,
+            labels=None,
+            centers=None,
+            group_count=0,
+            topic_pts=np.array([[0.0, 0.0]], dtype=np.float64),
+            initial_basis=(),
+            topic_affinity=[],
+            topic_coords=[],
+        )
+    dim = dims.most_common(1)[0][0]
+    fact_keys = tuple(key for key, v in valid_facts.items() if len(v) == dim)
+    x = unit(np.stack([valid_facts[key] for key in fact_keys]).astype("float64"))
+    mean = x.mean(0, keepdims=True)
+    labels, centers = _train(unit(x - mean))
+    group_count = 1 if centers is None else len(centers)
+    topic_pts, basis = _compute_topic_coords(centers)
+    topic_affinity = _compute_topic_affinity(centers)
+    topic_coords = [[_round_coord(float(pt[0])), _round_coord(float(pt[1]))] for pt in topic_pts]
+    return FittedTopicModel(
+        dim=dim,
+        fact_keys=fact_keys,
+        mean=mean,
+        labels=labels,
+        centers=centers,
+        group_count=group_count,
+        topic_pts=topic_pts,
+        initial_basis=tuple(basis),
+        topic_affinity=topic_affinity,
+        topic_coords=topic_coords,
+    )
+
+
 def build_topic_map(
     nodes: dict[str, dict[str, Any]],
     edges: list[dict[str, Any]],
     vectors: dict[str, bytes],
+    *,
+    fitted: FittedTopicModel | None = None,
 ) -> dict[str, Any]:
     """Use only the owner data in this graph window. Never serialize vectors or per-turn text."""
     membership: dict[str, list[int]] = {}
@@ -751,50 +847,101 @@ def build_topic_map(
     def rows(ids):
         return unit(np.stack([valid[key] for key in ids]).astype("float64"))
 
-    x = rows(facts)
-    mean = x.mean(0, keepdims=True)
-    labels, centers = _train(unit(x - mean))
-    output["group_count"] = 1 if centers is None else len(centers)
+    if (
+        fitted is not None
+        and fitted.dim == dim
+        and fitted.mean is not None
+        and fitted.labels is not None
+        and list(fitted.fact_keys) == facts
+    ):
+        mean = fitted.mean
+        labels = fitted.labels
+        centers = fitted.centers
+        topic_pts = fitted.topic_pts
+        basis = list(fitted.initial_basis)
+        topic_affinity = [list(row) for row in fitted.topic_affinity]
+        topic_coords = [list(pt) for pt in fitted.topic_coords]
+        output["group_count"] = fitted.group_count
+    else:
+        x = rows(facts)
+        mean = x.mean(0, keepdims=True)
+        labels, centers = _train(unit(x - mean))
+        output["group_count"] = 1 if centers is None else len(centers)
+        topic_pts, basis = _compute_topic_coords(centers)
+        topic_affinity = _compute_topic_affinity(centers)
+        topic_coords = [
+            [_round_coord(float(pt[0])), _round_coord(float(pt[1]))] for pt in topic_pts
+        ]
+
     for key, group in zip(facts, labels, strict=True):
         membership[key] = [int(group)]
-    if centers is not None and old:
-        scores = unit(rows(old) - mean) @ centers.T
-        for key, row in zip(old, scores, strict=True):
-            if row.max() > 0:
-                membership[key] = [int(row.argmax())]
-    if centers is not None and events:
-        scores = _event_scores(events, rows, centers, mean)
-        index = {key: i for i, key in enumerate(events)}
-        pairs = (
-            (index[edge["source"]], index[edge["target"]])
-            for edge in edges
-            if edge["kind"] == "next_turn" and edge["source"] in index and edge["target"] in index
-        )
-        first, second, both = rank_turns(scores, pairs, SECOND_RATIO)
-        for i, key in enumerate(events):
-            if scores[i].max() > 0:
-                membership[key] = [int(first[i])]
-                if both[i]:
-                    membership[key].append(int(second[i]))
-    _project_links(nodes, edges, membership)
-    if centers is not None and docs:
-        unassigned_docs = [key for key in docs if key not in membership]
-        if unassigned_docs:
-            doc_scores = unit(rows(unassigned_docs) - mean) @ centers.T
-            for key, row in zip(unassigned_docs, doc_scores, strict=True):
+    if centers is None:
+        if output["group_count"] == 1:
+            mean_norm = float(np.linalg.norm(mean))
+            if mean_norm > 1e-9:
+                single_center = unit(mean)
+                if old:
+                    old_scores = (rows(old) @ single_center.T).ravel()
+                    for key, sc in zip(old, old_scores, strict=True):
+                        if float(sc) > 0.0:
+                            membership[key] = [0]
+                if events:
+                    for start in range(0, len(events), _BLOCK_SIZE):
+                        chunk = events[start : start + _BLOCK_SIZE]
+                        ev_scores = (rows(chunk) @ single_center.T).ravel()
+                        for key, sc in zip(chunk, ev_scores, strict=True):
+                            if float(sc) > 0.0:
+                                membership[key] = [0]
+                _project_links(nodes, edges, membership)
+                if docs:
+                    unassigned_docs = [key for key in docs if key not in membership]
+                    if unassigned_docs:
+                        doc_scores = (rows(unassigned_docs) @ single_center.T).ravel()
+                        for key, sc in zip(unassigned_docs, doc_scores, strict=True):
+                            if float(sc) > 0.0:
+                                membership[key] = [0]
+            else:
+                _project_links(nodes, edges, membership)
+        else:
+            _project_links(nodes, edges, membership)
+    else:
+        if old:
+            scores = unit(rows(old) - mean) @ centers.T
+            for key, row in zip(old, scores, strict=True):
                 if row.max() > 0:
-                    order = (-row).argsort()
-                    best_idx = int(order[0])
-                    groups = [best_idx]
-                    if len(order) > 1 and row[order[1]] >= SECOND_RATIO * row[best_idx]:
-                        groups.append(int(order[1]))
-                    membership[key] = groups
+                    membership[key] = [int(row.argmax())]
+        if events:
+            scores = _event_scores(events, rows, centers, mean)
+            index = {key: i for i, key in enumerate(events)}
+            pairs = (
+                (index[edge["source"]], index[edge["target"]])
+                for edge in edges
+                if edge["kind"] == "next_turn"
+                and edge["source"] in index
+                and edge["target"] in index
+            )
+            first, second, both = rank_turns(scores, pairs, SECOND_RATIO)
+            for i, key in enumerate(events):
+                if scores[i].max() > 0:
+                    membership[key] = [int(first[i])]
+                    if both[i]:
+                        membership[key].append(int(second[i]))
+        _project_links(nodes, edges, membership)
+        if docs:
+            unassigned_docs = [key for key in docs if key not in membership]
+            if unassigned_docs:
+                doc_scores = unit(rows(unassigned_docs) - mean) @ centers.T
+                for key, row in zip(unassigned_docs, doc_scores, strict=True):
+                    if row.max() > 0:
+                        order = (-row).argsort()
+                        best_idx = int(order[0])
+                        groups = [best_idx]
+                        if len(order) > 1 and row[order[1]] >= SECOND_RATIO * row[best_idx]:
+                            groups.append(int(order[1]))
+                        membership[key] = groups
 
-    topic_pts, basis = _compute_topic_coords(centers)
-    output["topic_affinity"] = _compute_topic_affinity(centers)
-    output["topic_coords"] = [
-        [_round_coord(float(pt[0])), _round_coord(float(pt[1]))] for pt in topic_pts
-    ]
+    output["topic_affinity"] = topic_affinity
+    output["topic_coords"] = topic_coords
     all_vec_ids = sorted([*facts, *old, *events, *docs])
     event_mean, event_varies = _event_mean_info(events, rows, mean)
     output["node_coords"] = _compute_node_coords(

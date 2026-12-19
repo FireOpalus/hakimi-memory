@@ -114,7 +114,12 @@ class MemoryService:
             self.s.knowledge_db_path.exists() or self.s.knowledge_db_path.is_symlink()
         ):
             self.knowledge.initialize()
+        check_not_symlink(self.s.sessions_dir, root=self.s.memory_data_dir)
         self.s.sessions_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            self.s.sessions_dir.chmod(0o700)
+        except OSError:
+            pass
         check_not_symlink(self.s.workspaces_dir, root=self.s.memory_data_dir)
         self.s.workspaces_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
@@ -135,6 +140,7 @@ class MemoryService:
         if self._warmup is not None:
             await asyncio.gather(self._warmup, return_exceptions=True)
             self._warmup = None
+        await self.retriever.aclose()
         self.retriever.invalidate()
         await self.embedder.close()
         await self.llm_router.close()

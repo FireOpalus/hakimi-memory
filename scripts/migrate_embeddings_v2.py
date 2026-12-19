@@ -11,6 +11,9 @@ Re-embeds all vector-bearing records across:
 - Zone V2 (`workspaces/*.sqlite3`): all `workspace_entries` with `use_owner_cache=False`,
   updating ONLY `vector_blob` & `vector_kind='semantic'` WITHOUT modifying `updated_at` or
   `workspace_meta.cursor`.
+- Zone K (`knowledge.sqlite3`): all `knowledge_chunks` with `use_owner_cache=False`,
+  updating ONLY `vector_blob` & `vector_kind='semantic'` WITHOUT modifying `updated_at` on
+  `knowledge_docs`, and updating `knowledge_meta.embedding_spec`.
 - `AgyIndex` (when `HAKIMI_AGY_INDEX_ENABLED=true`): drains all pending passages and
   follow-up contexts via `embed_strict_batch` (with per-item `embed_strict` fallback).
 
@@ -40,6 +43,7 @@ from hakimi_memory.pipeline.embedder import (
     build_titled_doc_text,
 )
 from hakimi_memory.storage.agy_index import AgyIndex
+from hakimi_memory.storage.knowledge_store import KnowledgeStore
 from hakimi_memory.storage.owner_store import OwnerStore
 from hakimi_memory.storage.sqlite_util import open_sqlite
 from hakimi_memory.storage.workspace_store import (
@@ -674,6 +678,145 @@ async def _migrate_workspaces(
     return stats
 
 
+async def _migrate_knowledge(
+    settings: Settings,
+    vault: Vault,
+    embedder: Any,
+    *,
+    concurrency: int = 3,
+    batch_size: int = 32,
+    max_retries: int = 5,
+    backoff_base: float = 1.0,
+) -> dict[str, Any]:
+    kdb_path = settings.knowledge_db_path
+    stats: dict[str, Any] = {
+        "present": kdb_path.exists(),
+        "docs_total": 0,
+        "chunks_total": 0,
+        "chunks_updated": 0,
+        "skipped_empty": 0,
+        "failed": 0,
+        "embedding_spec_written": False,
+    }
+    if not kdb_path.exists() or kdb_path.is_symlink():
+        return stats
+
+    dim = int(settings.embedding_dim)
+    kstore = KnowledgeStore(settings, vault)
+    kstore.initialize()
+
+    records: list[tuple[str, str]] = []
+    with closing(kstore._connect(readonly=True)) as conn:
+        docs_by_id: dict[str, tuple[str, list[str]]] = {}
+        for dr in conn.execute("SELECT id, payload_blob FROM knowledge_docs").fetchall():
+            did = str(dr["id"])
+            stats["docs_total"] += 1
+            opened_doc = kstore.vault.open(f"knowledge:doc:{did}", dr["payload_blob"])
+            if isinstance(opened_doc, dict):
+                doc_title = str(opened_doc.get("title") or did)
+                doc_tags = [
+                    str(t).strip() for t in (opened_doc.get("tags") or []) if str(t).strip()
+                ]
+            else:
+                doc_title = did
+                doc_tags = []
+            docs_by_id[did] = (doc_title, doc_tags)
+
+        for cr in conn.execute(
+            "SELECT id, doc_id, section_heading, payload_blob "
+            "FROM knowledge_chunks ORDER BY doc_id ASC, chunk_index ASC"
+        ).fetchall():
+            stats["chunks_total"] += 1
+            cid = str(cr["id"])
+            did = str(cr["doc_id"])
+            doc_title, doc_tags = docs_by_id.get(did, (did, []))
+            ch_open = kstore.vault.open(f"knowledge:chunk:{cid}", cr["payload_blob"])
+            if not isinstance(ch_open, dict):
+                ch_open = {}
+            heading = str(cr["section_heading"] or "").strip()
+            full_title = f"{doc_title} — {heading}" if heading else doc_title
+            body = " ".join(
+                p
+                for p in (
+                    str(ch_open.get("text") or "").strip(),
+                    str(ch_open.get("caption") or "").strip(),
+                    str(ch_open.get("formula_latex") or "").strip(),
+                    " ".join(doc_tags),
+                )
+                if p
+            ).strip()
+            embed_text = build_titled_doc_text(
+                settings.embedding_model,
+                full_title,
+                body or full_title,
+                max_chars=12000,
+            )
+            if embed_text:
+                records.append((cid, embed_text))
+            else:
+                stats["skipped_empty"] += 1
+
+    valid_updates: list[tuple[str, bytes]] = []
+    if records:
+        # STRICT ZONE ISOLATION: Zone K texts NEVER touch Zone 2 owner embedding_cache.
+        embedded = await _embed_records_concurrently(
+            embedder,
+            records,
+            expected_dim=dim,
+            use_owner_cache=False,
+            concurrency=concurrency,
+            batch_size=batch_size,
+            max_retries=max_retries,
+            backoff_base=backoff_base,
+        )
+        for cid, blob in embedded:
+            if blob is not None and _is_valid_dim_semantic(blob, dim):
+                valid_updates.append((cid, blob))
+            else:
+                stats["failed"] += 1
+
+    if valid_updates or stats["failed"] == 0:
+        with kstore._lock:
+            conn = kstore._connect(readonly=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                changed = 0
+                for cid, blob in valid_updates:
+                    sealed = seal_vector_blob(vault, f"knowledge:vec:{cid}", blob)
+                    # Update ONLY vector_blob & vector_kind; NEVER change knowledge_docs.updated_at.
+                    cur = conn.execute(
+                        "UPDATE knowledge_chunks "
+                        "SET vector_blob = ?, vector_kind = 'semantic' WHERE id = ?",
+                        (sealed, cid),
+                    )
+                    changed += max(0, int(cur.rowcount or 0))
+                stats["chunks_updated"] += changed
+                if stats["failed"] == 0:
+                    spec_str = kstore._embedding_spec()
+                    conn.execute(
+                        "INSERT INTO knowledge_meta("
+                        "singleton, cursor, embedding_spec, updated_at"
+                        ") VALUES(1, 1, ?, ?) "
+                        "ON CONFLICT(singleton) DO UPDATE SET "
+                        "cursor = cursor + ?, "
+                        "embedding_spec = excluded.embedding_spec, "
+                        "updated_at = excluded.updated_at",
+                        (spec_str, time.time(), 1 if changed > 0 else 0),
+                    )
+                    stats["embedding_spec_written"] = True
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        if changed > 0:
+            kstore.invalidate_index()
+
+    return stats
+
+
 async def _migrate_agy_index(
     owner: OwnerStore,
     embedder: Any,
@@ -993,6 +1136,50 @@ def verify_all_zones(settings: Settings, vault: Vault) -> dict[str, Any]:
             f"workspaces_incomplete:{workspaces_report['entries_valid']}/{workspaces_report['entries_total']}"
         )
 
+    knowledge_report: dict[str, Any] = {
+        "present": settings.knowledge_db_path.exists(),
+        "docs_total": 0,
+        "chunks_total": 0,
+        "chunks_valid": 0,
+        "coverage": 1.0,
+    }
+    if settings.knowledge_db_path.exists() and not settings.knowledge_db_path.is_symlink():
+        exp_k_spec = f"{settings.embedding_model}:{int(settings.embedding_dim)}"
+        with closing(
+            open_sqlite(
+                settings.knowledge_db_path,
+                readonly=True,
+                durable=settings.sqlite_durable,
+                root=settings.memory_data_dir,
+            )
+        ) as conn:
+            km_row = conn.execute(
+                "SELECT embedding_spec FROM knowledge_meta WHERE singleton=1"
+            ).fetchone()
+            actual_k_spec = str(km_row["embedding_spec"]) if km_row is not None else None
+            knowledge_report["embedding_spec"] = actual_k_spec
+            knowledge_report["embedding_spec_matches"] = actual_k_spec == exp_k_spec
+            if actual_k_spec != exp_k_spec:
+                issues.append("knowledge_embedding_spec_mismatch")
+            doc_cnt_row = conn.execute("SELECT COUNT(*) FROM knowledge_docs").fetchone()
+            knowledge_report["docs_total"] = int(doc_cnt_row[0]) if doc_cnt_row else 0
+            for r in conn.execute(
+                "SELECT id, vector_blob, vector_kind FROM knowledge_chunks"
+            ).fetchall():
+                knowledge_report["chunks_total"] += 1
+                vec = try_open_vector_blob(vault, f"knowledge:vec:{r['id']}", r["vector_blob"])
+                if str(r["vector_kind"] or "") == "semantic" and _is_valid_dim_semantic(vec, dim):
+                    knowledge_report["chunks_valid"] += 1
+        if knowledge_report["chunks_total"]:
+            knowledge_report["coverage"] = round(
+                knowledge_report["chunks_valid"] / knowledge_report["chunks_total"], 4
+            )
+        if knowledge_report["chunks_valid"] < knowledge_report["chunks_total"]:
+            issues.append(
+                f"knowledge_incomplete:"
+                f"{knowledge_report['chunks_valid']}/{knowledge_report['chunks_total']}"
+            )
+
     agy_report: dict[str, Any] = {"enabled": bool(settings.agy_index_enabled)}
     if settings.agy_index_enabled and settings.owner_db_path.exists():
         owner_ro = OwnerStore(settings, vault)
@@ -1007,6 +1194,7 @@ def verify_all_zones(settings: Settings, vault: Vault) -> dict[str, Any]:
         "owner": owner_report,
         "sessions": sessions_report,
         "workspaces": workspaces_report,
+        "knowledge": knowledge_report,
         "agy_index": agy_report,
     }
 
@@ -1073,6 +1261,15 @@ async def run_migration(
                 max_retries=max_retries,
                 backoff_base=backoff_base,
             )
+            knowledge_mig = await _migrate_knowledge(
+                settings,
+                vault,
+                emb,
+                concurrency=eff_conc,
+                batch_size=eff_batch,
+                max_retries=max_retries,
+                backoff_base=backoff_base,
+            )
             agy_mig = await _migrate_agy_index(
                 owner,
                 emb,
@@ -1090,6 +1287,7 @@ async def run_migration(
                 )
                 + int(sessions_mig["failed"])
                 + int(workspaces_mig["failed"])
+                + int(knowledge_mig["failed"])
                 + int(agy_mig.get("failed", 0))
             )
 
@@ -1109,6 +1307,7 @@ async def run_migration(
                 "owner": owner_mig,
                 "sessions": sessions_mig,
                 "workspaces": workspaces_mig,
+                "knowledge": knowledge_mig,
                 "agy_index": agy_mig,
             }
         finally:

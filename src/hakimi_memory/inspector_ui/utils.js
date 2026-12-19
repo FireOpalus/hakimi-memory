@@ -744,6 +744,9 @@ export class ApiClient {
     }
 
     const headers = { Accept: "application/json" };
+    if (upperMethod !== "GET" && upperMethod !== "HEAD") {
+      headers["X-Hakimi-Inspector"] = "1";
+    }
     const opts = {
       method: upperMethod,
       credentials: "same-origin",

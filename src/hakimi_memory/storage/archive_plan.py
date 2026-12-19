@@ -286,6 +286,7 @@ def commit_raw_batch(
                 convo.id,
                 conversation_title,
                 source="llm",
+                overwrite=False,
                 _transaction=db,
             )
         _bump_cursor(db)

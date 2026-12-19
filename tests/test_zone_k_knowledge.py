@@ -101,6 +101,18 @@ class FakeMultimodalEmbedder(FakeEmbedder):
         self.media_calls: list[dict[str, Any]] = []
         self.owner_cache_flags: list[bool] = []
 
+    async def embed_texts(
+        self,
+        texts: Any,
+        *,
+        task_type: str = "RETRIEVAL_DOCUMENT",
+        use_owner_cache: bool = True,
+    ) -> list[bytes | None]:
+        self.owner_cache_flags.append(bool(use_owner_cache))
+        return await super().embed_texts(
+            texts, task_type=task_type, use_owner_cache=use_owner_cache
+        )
+
     async def embed_one(
         self,
         text: str,
@@ -1111,3 +1123,375 @@ def test_mac_cli_knowledge_subcommands_parse() -> None:
     assert a2.k_action == "import" and a2.file == "paper.pdf"
     a3 = parser.parse_args(["knowledge", "distill", "--dry-run", "--limit", "20"])
     assert a3.k_action == "distill" and a3.dry_run is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Hardening Regression Tests: Cooldown, >6p PDF, Encrypted Assets, SVG, Zip Bomb, Migration
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_embedder_400_does_not_trip_cooldown_while_transient_does(
+    settings: Settings,
+) -> None:
+    from google.genai import errors as genai_errors
+
+    from hakimi_memory.pipeline.embedder import _is_transient_embed_error
+
+    err_400 = genai_errors.ClientError(
+        400,
+        {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "PDF exceeds 6 pages"}},
+    )
+    err_429 = genai_errors.ClientError(
+        429,
+        {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Rate limit"}},
+    )
+    err_503 = genai_errors.ServerError(
+        503,
+        {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Service unavailable"}},
+    )
+    assert _is_transient_embed_error(err_400) is False
+    assert _is_transient_embed_error(ValueError("bad input")) is False
+    assert _is_transient_embed_error(err_429) is True
+    assert _is_transient_embed_error(err_503) is True
+    assert _is_transient_embed_error(TimeoutError("timeout")) is True
+
+    calls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, dim: int) -> None:
+            self.embeddings = [type("E", (), {"values": [0.5] * dim})()]
+
+    class _ModeModels:
+        def __init__(self) -> None:
+            self.fail_with: Exception | None = None
+
+        async def embed_content(self, *, model: str, contents: Any, config: Any) -> _FakeResp:
+            calls.append(model)
+            if self.fail_with is not None:
+                raise self.fail_with
+            return _FakeResp(settings.embedding_dim)
+
+    models = _ModeModels()
+    fake_client = type("C", (), {"aio": type("A", (), {"models": models})()})()
+    now_clock = 1000.0
+    emb = EmbeddingService(
+        settings,
+        owner_store=None,
+        vertex_client=fake_client,
+        monotonic_clock=lambda: now_clock,
+    )
+
+    # 400 INVALID_ARGUMENT on embed_media_bytes MUST NOT trip the 30s cooldown.
+    models.fail_with = err_400
+    assert await emb.embed_media_bytes(TINY_PNG_BYTES, mime_type="image/png") is None
+    assert emb._vertex_cooldown_until == 0.0
+
+    # Immediate follow-up text embedding still hits Vertex without waiting 30s.
+    models.fail_with = None
+    blobs = await emb.embed_texts(["healthy text after 400"], use_owner_cache=False)
+    assert len(blobs) == 1 and is_semantic_blob(blobs[0])
+    assert len(calls) == 2
+
+    # Transient 503 ServerError DOES trip the 30s cooldown.
+    models.fail_with = err_503
+    assert await emb.embed_media_bytes(TINY_PNG_BYTES + b"1", mime_type="image/png") is None
+    assert emb._vertex_cooldown_until == pytest.approx(now_clock + 30.0)
+
+
+@pytest.mark.asyncio
+async def test_pdf_over_six_pages_skips_multimodal_and_embeds_text_chunks(
+    settings: Settings, vault_key: str
+) -> None:
+    vault = Vault(vault_key)
+    store = KnowledgeStore(settings, vault)
+    emb = FakeMultimodalEmbedder(dim=32)
+    ingestor = KnowledgeIngestor(settings, store, emb)
+
+    # Build a valid 7-page PDF (7 /Type /Page dicts + 7 compressed content streams)
+    kids = " ".join(f"{3 + 2 * i} 0 R" for i in range(7))
+    parts: list[bytes] = [
+        b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        f"2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count 7 >>\nendobj\n".encode("ascii"),
+    ]
+    obj_id = 3
+    for page_idx in range(1, 8):
+        content_id = obj_id + 1
+        stream = f"BT /F1 12 Tf 72 720 Td (Long Thesis Page {page_idx} content) Tj ET".encode(
+            "latin-1"
+        )
+        payload = zlib.compress(stream)
+        page_dict = f"<< /Type /Page /Parent 2 0 R /Contents {content_id} 0 R >>"
+        stream_dict = f"<< /Length {len(payload)} /Filter /FlateDecode >>"
+        parts.append(f"{obj_id} 0 obj\n{page_dict}\nendobj\n".encode("ascii"))
+        parts.append(
+            f"{content_id} 0 obj\n{stream_dict}\nstream\n".encode("ascii")
+            + payload
+            + b"\nendstream\nendobj\n"
+        )
+        obj_id += 2
+    parts.append(b"%%EOF\n")
+    pdf_7p = b"".join(parts)
+
+    res = await ingestor.ingest_file(
+        "long_paper_7p.pdf",
+        pdf_7p,
+        category="thesis",
+        tags=["long-pdf"],
+    )
+    doc = res["doc"]
+    assert doc["modality"] == "pdf"
+    assert doc["has_asset"] is True
+    assert doc["meta"]["has_asset"] is True
+    assert doc["meta"]["pdf_page_count_raw"] == 7
+    assert doc["meta"]["multimodal_skipped_page_limit"] is True
+    assert doc["meta"]["multimodal_embedded"] is False
+    assert emb.media_calls == []
+
+    full = store.get_document(doc["id"], include_chunks=True)
+    assert full is not None
+    assert len(full["chunks"]) == 7
+    assert all(ch["vector_kind"] == "semantic" for ch in full["chunks"])
+
+    # Encrypted original PDF bytes retrievable from knowledge_assets
+    asset = store.get_document_asset(doc["id"])
+    assert asset is not None
+    assert asset["mime_type"] == "application/pdf"
+    assert asset["data"] == pdf_7p
+
+
+def test_large_png_upload_encrypted_asset_preview_headers_and_cascade_delete(
+    client: TestClient, service: MemoryService
+) -> None:
+    sentinel = b"LARGE_PNG_ENCRYPTED_ASSET_SENTINEL_8842"
+    large_png = TINY_PNG_BYTES + sentinel + (b"\x00" * 68000)
+    assert len(base64.b64encode(large_png)) > 88000
+    client_thumb = "data:image/png;base64," + base64.b64encode(TINY_PNG_BYTES).decode("ascii")
+
+    up = client.post(
+        "/v1/knowledge/upload",
+        headers=auth_header(OWNER_TOKEN),
+        json={
+            "filename": "large_figure.png",
+            "content_b64": base64.b64encode(large_png).decode("ascii"),
+            "category": "research",
+            "caption": "超过 64KB 的高清实验图",
+            "preview_data_url": client_thumb,
+        },
+    )
+    assert up.status_code == 200
+    doc = up.json()["doc"]
+    doc_id = doc["id"]
+    assert doc["preview_data_url"] == client_thumb
+    assert doc["has_asset"] is True
+    assert doc["meta"]["has_asset"] is True
+
+    # ZERO raw PNG bytes/sentinel persisted on disk in knowledge.sqlite3
+    assert sentinel not in service.knowledge.db_path.read_bytes()
+
+    # Context-bound prefix rejects cross-doc ciphertext substitution
+    conn = service.knowledge._connect(readonly=True)
+    try:
+        row = conn.execute(
+            "SELECT asset_blob FROM knowledge_assets WHERE doc_id=?", (doc_id,)
+        ).fetchone()
+        assert row is not None
+        assert service.knowledge._open_asset_bytes("kdoc_wrong_id", row["asset_blob"]) is None
+    finally:
+        conn.close()
+
+    # Zone 0 / Zone 1 tokens are strictly blocked from /asset
+    for tok in (WORLD_TOKEN, SESSION_TOKEN):
+        denied = client.get(f"/v1/knowledge/docs/{doc_id}/asset", headers=auth_header(tok))
+        assert denied.status_code == 403
+        assert denied.json()["error"]["code"] == "zone_forbidden"
+
+    # Owner receives original bytes + strict security headers
+    resp = client.get(f"/v1/knowledge/docs/{doc_id}/asset", headers=auth_header(OWNER_TOKEN))
+    assert resp.status_code == 200
+    assert resp.content == large_png
+    assert resp.headers["content-type"] == "image/png"
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    assert resp.headers["cache-control"] == "private, max-age=3600"
+    csp = resp.headers["content-security-policy"]
+    assert "default-src 'none'" in csp and "sandbox" in csp
+    assert resp.headers["content-disposition"] == 'inline; filename="large_figure.png"'
+
+    # SVG assets MUST be served as attachment (never inline)
+    up_svg = client.post(
+        "/v1/knowledge/upload",
+        headers=auth_header(OWNER_TOKEN),
+        json={
+            "filename": "中文拓扑.svg",
+            "content_b64": base64.b64encode(CLEAN_SVG_BYTES).decode("ascii"),
+            "category": "architecture",
+        },
+    )
+    assert up_svg.status_code == 200
+    svg_id = up_svg.json()["doc"]["id"]
+    svg_resp = client.get(f"/v1/knowledge/docs/{svg_id}/asset", headers=auth_header(OWNER_TOKEN))
+    assert svg_resp.status_code == 200
+    assert svg_resp.content == CLEAN_SVG_BYTES
+    assert svg_resp.headers["content-disposition"].startswith("attachment; filename=")
+    assert svg_resp.headers["content-disposition"].endswith('.svg"')
+
+    # Deleting the document cascades to knowledge_assets
+    del_res = client.delete(f"/v1/knowledge/docs/{doc_id}", headers=auth_header(OWNER_TOKEN))
+    assert del_res.status_code == 200 and del_res.json()["deleted"] is True
+    gone = client.get(f"/v1/knowledge/docs/{doc_id}/asset", headers=auth_header(OWNER_TOKEN))
+    assert gone.status_code == 404
+    conn = service.knowledge._connect(readonly=True)
+    try:
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM knowledge_assets WHERE doc_id=?", (doc_id,)
+        ).fetchone()[0]
+        assert int(cnt) == 0
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_svg_animation_and_nested_svg_data_url_rejected(
+    settings: Settings, vault_key: str
+) -> None:
+    malicious_svgs = [
+        (b'<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="fill" to="red"/></svg>'),
+        (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<animate attributeName="opacity" values="0;1"/></svg>'
+        ),
+        b'<svg xmlns="http://www.w3.org/2000/svg"><animateMotion path="M0,0 L10,10"/></svg>',
+        (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<animateTransform attributeName="transform"/></svg>'
+        ),
+        (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<image href="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="/></svg>'
+        ),
+    ]
+    vault = Vault(vault_key)
+    store = KnowledgeStore(settings, vault)
+    ingestor = KnowledgeIngestor(settings, store, FakeMultimodalEmbedder(dim=32))
+    for raw in malicious_svgs:
+        url = "data:image/svg+xml;base64," + base64.b64encode(raw).decode("ascii")
+        assert sanitize_preview_data_url(url) == "", f"Expected rejection for {raw!r}"
+        with pytest.raises(Exception) as exc_info:
+            await ingestor.ingest_file("attack.svg", raw)
+        assert getattr(exc_info.value, "status_code", 0) == 422
+        assert getattr(exc_info.value, "code", "") == "unsafe_svg"
+
+
+def test_bounded_pdf_flate_decompression_skips_oversized_stream() -> None:
+    bomb_plain = b"BT (OVERSIZED_BOMB_MARKER) Tj ET\n" + (b"A" * (9 * 1024 * 1024))
+    bomb_comp = zlib.compress(bomb_plain, level=9)
+    good_plain = b"BT /F1 12 Tf 72 720 Td (Safe Page After Oversized Stream) Tj ET"
+    good_comp = zlib.compress(good_plain)
+    pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n"
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n"
+        + f"4 0 obj\n<< /Length {len(bomb_comp)} /Filter /FlateDecode >>\nstream\n".encode("ascii")
+        + bomb_comp
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n"
+        + f"6 0 obj\n<< /Length {len(good_comp)} /Filter /FlateDecode >>\nstream\n".encode("ascii")
+        + good_comp
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    pages = extract_pdf_pages(pdf)
+    assert len(pages) == 1
+    assert "Safe Page After Oversized Stream" in pages[0]
+    assert "OVERSIZED_BOMB_MARKER" not in pages[0]
+
+
+@pytest.mark.asyncio
+async def test_mcp_limits_and_migrate_knowledge_v2(
+    tmp_path: Path, vault_key: str, client: TestClient
+) -> None:
+    from scripts.migrate_embeddings_v2 import run_migration, verify_all_zones
+
+    # 1. Verify MCP tool schema bounds aligned to 10 & 300
+    tools_resp = client.post(
+        "/mcp",
+        headers=auth_header(OWNER_TOKEN),
+        json={"jsonrpc": "2.0", "id": 10, "method": "tools/list"},
+    )
+    tools = {
+        t["name"]: t["inputSchema"]["properties"] for t in tools_resp.json()["result"]["tools"]
+    }
+    assert tools["memory_latest_focus"]["turns_per_thread"]["maximum"] == 10
+    assert tools["memory_entity_timeline"]["limit"]["maximum"] == 300
+
+    # Verify offloaded MCP tools (memory_status, memory_list_recent) work cleanly
+    status_resp = client.post(
+        "/mcp",
+        headers=auth_header(OWNER_TOKEN),
+        json={
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "memory_status", "arguments": {}},
+        },
+    )
+    assert status_resp.status_code == 200
+    assert status_resp.json()["result"]["isError"] is False
+
+    # 2. Verify run_migration + _migrate_knowledge re-embeds chunks, preserves
+    #    knowledge_docs.updated_at, never touches owner cache, and updates embedding_spec.
+    data_dir = tmp_path / "mig_k_data"
+    s_old = Settings(
+        memory_data_dir=data_dir,
+        memory_encryption_key=vault_key,
+        embedding_model="gemini-embedding-001",
+        embedding_dim=64,
+        sqlite_durable=False,
+        background_workers_enabled=False,
+        vertex_enabled=False,
+    )
+    vault = Vault(vault_key)
+    kstore_old = KnowledgeStore(s_old, vault)
+    old_vec = pack_semantic_vector([1.0] + [0.0] * 63)
+    saved = kstore_old.upsert_document_with_chunks(
+        title="Migration Zone K Doc",
+        origin="manual_note",
+        category="architecture",
+        modality="markdown",
+        chunks=[{"modality": "text", "text": "Zone K migration body", "vector": old_vec}],
+        now=1700001234.5,
+    )
+    doc_id = saved["doc"]["id"]
+    orig_updated_at = saved["doc"]["updated_at"]
+
+    s_new = s_old.model_copy(update={"embedding_model": "gemini-embedding-2"})
+    emb = FakeMultimodalEmbedder(dim=64)
+    report = await run_migration(
+        s_new,
+        concurrency=2,
+        batch_size=8,
+        embedder=emb,
+        max_retries=2,
+        backoff_base=0.001,
+    )
+    assert report["verified"] is True
+    mig = report["migration"]["knowledge"]
+    assert mig["present"] is True
+    assert mig["docs_total"] == 1
+    assert mig["chunks_total"] == 1
+    assert mig["chunks_updated"] == 1
+    assert mig["failed"] == 0
+    assert mig["embedding_spec_written"] is True
+    assert emb.owner_cache_flags and all(flag is False for flag in emb.owner_cache_flags)
+
+    kstore_new = KnowledgeStore(s_new, vault)
+    doc_after = kstore_new.get_document(doc_id, include_chunks=False)
+    assert doc_after is not None
+    assert doc_after["updated_at"] == pytest.approx(orig_updated_at)
+    assert kstore_new.stats()["embedding_spec"] == "gemini-embedding-2:64"
+
+    ver = verify_all_zones(s_new, vault)
+    assert ver["verified"] is True
+    assert ver["knowledge"]["present"] is True
+    assert ver["knowledge"]["chunks_valid"] == 1
+    assert ver["knowledge"]["embedding_spec_matches"] is True

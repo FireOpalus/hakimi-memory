@@ -32,29 +32,245 @@ import {
    ========================================================================== */
 
 export const MAX_PREVIEW_DATA_URL_LENGTH = 90000;
+export const MAX_CLIENT_THUMBNAIL_LENGTH = 84000;
+const MAX_UPLOAD_PREVIEW_LENGTH = 88000;
+const THUMBNAIL_MAX_EDGE = 720;
 export const MAX_UPLOAD_CLIENT_BYTES = 15 * 1024 * 1024;
 export const PREVIEW_DATA_URL_RE =
   /^data:image\/(png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/;
+const RASTER_DATA_URL_RE =
+  /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
 
-const UNSAFE_SVG_PATTERNS = [
-  /<\s*script\b/i,
-  /<\s*foreignobject\b/i,
-  /<\s*iframe\b/i,
-  /<\s*object\b/i,
-  /<\s*embed\b/i,
-  /\bon[a-z]+\s*=/i,
-  /javascript\s*:/i,
-  /data\s*:\s*text\/html/i,
-];
+const BLOCKED_SVG_TAGS = new Set([
+  "script",
+  "foreignobject",
+  "iframe",
+  "object",
+  "embed",
+  "set",
+  "animate",
+  "animatemotion",
+  "animatetransform",
+]);
 
-function decodeBase64Safe(b64) {
+const UNSAFE_SVG_URI_RE =
+  /(?:javascript|vbscript)\s*:|data\s*:\s*(?:text\/html|image\/svg\+xml)/i;
+
+function decodeBase64Utf8Safe(b64) {
   if (typeof atob === "function") {
-    return atob(b64);
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    if (typeof TextDecoder !== "undefined") {
+      return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    }
+    return bin;
   }
   if (typeof Buffer !== "undefined") {
-    return Buffer.from(b64, "base64").toString("latin1");
+    return Buffer.from(b64, "base64").toString("utf8");
   }
   return "";
+}
+
+function stripXmlPrefix(name) {
+  const s = String(name || "").trim().toLowerCase();
+  const idx = s.indexOf(":");
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+function decodeXmlEntitiesBasic(str) {
+  return String(str || "")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&colon;/gi, ":")
+    .replace(/&tab;/gi, "\t")
+    .replace(/&newline;/gi, "\n");
+}
+
+function hasUnsafeSvgUri(value) {
+  const raw = decodeXmlEntitiesBasic(value);
+  if (UNSAFE_SVG_URI_RE.test(raw)) return true;
+  const compact = raw.replace(/[\u0000-\u0020]+/g, "");
+  return UNSAFE_SVG_URI_RE.test(compact);
+}
+
+function isUnsafeSvgAttrName(rawName, localName = "") {
+  const raw = String(rawName || "").trim().toLowerCase();
+  const local = String(localName || stripXmlPrefix(raw)).trim().toLowerCase();
+  return /^on[a-z]/i.test(raw) || /^on[a-z]/i.test(local);
+}
+
+function isSafeSvgMarkupFallback(decoded) {
+  const src = String(decoded || "");
+  const len = src.length;
+  let i = 0;
+  let sawSvgRoot = false;
+
+  while (i < len) {
+    const lt = src.indexOf("<", i);
+    if (lt === -1) break;
+
+    if (src.startsWith("<!--", lt)) {
+      const end = src.indexOf("-->", lt + 4);
+      if (end === -1) return false;
+      i = end + 3;
+      continue;
+    }
+
+    if (src.startsWith("<![CDATA[", lt)) {
+      const end = src.indexOf("]]>", lt + 9);
+      if (end === -1) return false;
+      i = end + 3;
+      continue;
+    }
+
+    if (src.startsWith("<?", lt)) {
+      const end = src.indexOf("?>", lt + 2);
+      if (end === -1) return false;
+      const pi = src.slice(lt + 2, end).trim();
+      if (/^xml-stylesheet\b/i.test(pi)) return false;
+      i = end + 2;
+      continue;
+    }
+
+    if (src.startsWith("<!", lt)) {
+      const end = src.indexOf(">", lt + 2);
+      if (end === -1) return false;
+      const decl = src.slice(lt + 2, end);
+      if (/\bentity\b/i.test(decl)) return false;
+      i = end + 1;
+      continue;
+    }
+
+    if (src.startsWith("</", lt)) {
+      const end = src.indexOf(">", lt + 2);
+      if (end === -1) return false;
+      i = end + 1;
+      continue;
+    }
+
+    // Opening or self-closing tag
+    let pos = lt + 1;
+    while (pos < len && /\s/.test(src[pos])) pos += 1;
+    const nameStart = pos;
+    while (pos < len && !/[\s/>]/.test(src[pos])) pos += 1;
+    const rawTag = src.slice(nameStart, pos);
+    const localTag = stripXmlPrefix(rawTag);
+    if (!localTag || BLOCKED_SVG_TAGS.has(localTag)) return false;
+    if (localTag === "svg") sawSvgRoot = true;
+
+    let closed = false;
+    let selfClosing = false;
+    while (pos < len) {
+      while (pos < len && /\s/.test(src[pos])) pos += 1;
+      if (pos >= len) return false;
+      if (src[pos] === ">") {
+        pos += 1;
+        closed = true;
+        break;
+      }
+      if (src[pos] === "/" && src[pos + 1] === ">") {
+        pos += 2;
+        closed = true;
+        selfClosing = true;
+        break;
+      }
+
+      const attrStart = pos;
+      while (pos < len && !/[\s=/>]/.test(src[pos])) pos += 1;
+      const attrName = src.slice(attrStart, pos);
+      if (!attrName) return false;
+      if (isUnsafeSvgAttrName(attrName)) return false;
+
+      while (pos < len && /\s/.test(src[pos])) pos += 1;
+      let attrVal = "";
+      if (pos < len && src[pos] === "=") {
+        pos += 1;
+        while (pos < len && /\s/.test(src[pos])) pos += 1;
+        if (pos >= len) return false;
+        const quote = src[pos];
+        if (quote === '"' || quote === "'") {
+          pos += 1;
+          const valStart = pos;
+          const valEnd = src.indexOf(quote, pos);
+          if (valEnd === -1) return false;
+          attrVal = src.slice(valStart, valEnd);
+          pos = valEnd + 1;
+        } else {
+          const valStart = pos;
+          while (pos < len && !/[\s/>]/.test(src[pos])) pos += 1;
+          attrVal = src.slice(valStart, pos);
+        }
+      }
+      if (attrVal && hasUnsafeSvgUri(attrVal)) return false;
+    }
+
+    if (!closed) return false;
+
+    if (localTag === "style" && !selfClosing) {
+      const rest = src.slice(pos);
+      const closeMatch = rest.match(/<\/\s*(?:[a-z0-9_-]+:)?style\s*>/i);
+      const styleEnd = closeMatch ? pos + closeMatch.index : len;
+      if (hasUnsafeSvgUri(src.slice(pos, styleEnd))) return false;
+      i = closeMatch ? styleEnd + closeMatch[0].length : len;
+      continue;
+    }
+
+    i = pos;
+  }
+
+  return sawSvgRoot;
+}
+
+function isSafeSvgMarkup(decoded) {
+  if (!decoded || typeof decoded !== "string") return false;
+  if (/<!\s*entity\b/i.test(decoded) || /<\?\s*xml-stylesheet\b/i.test(decoded)) {
+    return false;
+  }
+
+  if (typeof DOMParser === "function") {
+    try {
+      const parser = new DOMParser();
+      const xmlDoc = parser.parseFromString(decoded, "image/svg+xml");
+      if (!xmlDoc || xmlDoc.getElementsByTagName("parsererror").length > 0) {
+        return false;
+      }
+      const root = xmlDoc.documentElement;
+      if (!root || stripXmlPrefix(root.localName || root.tagName) !== "svg") {
+        return false;
+      }
+      const elements = xmlDoc.getElementsByTagName("*");
+      for (let idx = 0; idx < elements.length; idx += 1) {
+        const node = elements[idx];
+        const tag = stripXmlPrefix(node.localName || node.tagName);
+        if (!tag || BLOCKED_SVG_TAGS.has(tag)) return false;
+        if (tag === "style" && hasUnsafeSvgUri(node.textContent || "")) {
+          return false;
+        }
+        const attrs = node.attributes;
+        if (attrs) {
+          for (let a = 0; a < attrs.length; a += 1) {
+            const attr = attrs[a];
+            if (isUnsafeSvgAttrName(attr.name, attr.localName)) return false;
+            if (hasUnsafeSvgUri(attr.value || "")) return false;
+          }
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  return isSafeSvgMarkupFallback(decoded);
 }
 
 /**
@@ -72,13 +288,11 @@ export function sanitizePreviewDataUrl(url) {
     const payload = trimmed.slice(commaIdx + 1);
     let decoded = "";
     try {
-      decoded = decodeBase64Safe(payload);
+      decoded = decodeBase64Utf8Safe(payload);
     } catch {
       return null;
     }
-    for (const pattern of UNSAFE_SVG_PATTERNS) {
-      if (pattern.test(decoded)) return null;
-    }
+    if (!isSafeSvgMarkup(decoded)) return null;
   }
 
   return trimmed;
@@ -264,9 +478,10 @@ export function formatOriginMeta(origin) {
   };
 }
 
-const FENCE_OPEN_RE = /^\s{0,3}```([A-Za-z0-9_+#.-]*)\s*$/;
-const FENCE_CLOSE_RE = /^\s{0,3}```\s*$/;
-const FORMULA_ENV_OPEN_RE = /^\s*\\begin\{(equation\*?|align\*?|gather\*?|eqnarray\*?|multline\*?)\}\s*$/;
+const FENCE_OPEN_RE = /^(\s{0,3})(`{3,}|~{3,})([^\r\n]*)$/;
+const FENCE_CLOSE_CANDIDATE_RE = /^\s{0,3}(`{3,}|~{3,})\s*$/;
+const FORMULA_ENV_OPEN_RE =
+  /^\s*\\begin\{(equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?)\}/;
 
 /**
  * Split mixed Markdown/LaTeX/code body text into ordered structured blocks:
@@ -294,26 +509,39 @@ export function extractFormulaAndCodeBlocks(text) {
     const line = lines[i];
     const trimmed = line.trim();
 
-    // 1. Fenced code block ```lang ... ```
+    // 1. Fenced code block ```lang ... ``` or ~~~lang ... ~~~
     const fenceMatch = line.match(FENCE_OPEN_RE);
     if (fenceMatch) {
-      flushText();
-      const language = (fenceMatch[1] || "").trim().toLowerCase();
-      i += 1;
-      const codeLines = [];
-      while (i < lines.length && !FENCE_CLOSE_RE.test(lines[i])) {
-        codeLines.push(lines[i]);
+      const fenceSeq = fenceMatch[2];
+      const fenceChar = fenceSeq[0];
+      const fenceLen = fenceSeq.length;
+      const rawInfo = (fenceMatch[3] || "").trim();
+      if (fenceChar !== "`" || !rawInfo.includes("`")) {
+        flushText();
+        const firstToken = rawInfo ? rawInfo.split(/[\s{]+/, 1)[0] : "";
+        const language = firstToken.replace(/^\{?\.?/, "").toLowerCase();
         i += 1;
+        const codeLines = [];
+        while (i < lines.length) {
+          const closeMatch = lines[i].match(FENCE_CLOSE_CANDIDATE_RE);
+          if (
+            closeMatch &&
+            closeMatch[1][0] === fenceChar &&
+            closeMatch[1].length >= fenceLen
+          ) {
+            i += 1;
+            break;
+          }
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        blocks.push({
+          type: "code",
+          language,
+          content: codeLines.join("\n"),
+        });
+        continue;
       }
-      if (i < lines.length && FENCE_CLOSE_RE.test(lines[i])) {
-        i += 1;
-      }
-      blocks.push({
-        type: "code",
-        language,
-        content: codeLines.join("\n"),
-      });
-      continue;
     }
 
     // 2. Single-line display formula: $$ ... $$ or \[ ... \]
@@ -393,12 +621,12 @@ export function extractFormulaAndCodeBlocks(text) {
       const envName = envMatch[1];
       const endToken = `\\end{${envName}}`;
       const formulaLines = [line];
+      let hasEnd = line.includes(endToken);
       i += 1;
-      while (i < lines.length) {
+      while (!hasEnd && i < lines.length) {
         formulaLines.push(lines[i]);
-        const hasEnd = lines[i].includes(endToken);
+        hasEnd = lines[i].includes(endToken);
         i += 1;
-        if (hasEnd) break;
       }
       blocks.push({
         type: "formula",
@@ -469,8 +697,74 @@ function parseCsvList(raw) {
     .slice(0, 20);
 }
 
+const CODE_UPLOAD_EXTENSIONS = [
+  ".py",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".rs",
+  ".go",
+  ".c",
+  ".cpp",
+  ".cc",
+  ".h",
+  ".hpp",
+  ".java",
+  ".sql",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".yaml",
+  ".yml",
+  ".json",
+  ".toml",
+  ".css",
+];
+
+const UPLOAD_ACCEPT_ATTR = [
+  ".pdf",
+  ".tex",
+  ".bib",
+  ".md",
+  ".markdown",
+  ".txt",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".svg",
+  ...CODE_UPLOAD_EXTENSIONS,
+].join(",");
+
 function getDocId(item) {
   return String(item?.id || item?.doc_id || "").trim();
+}
+
+function docHasAsset(doc) {
+  return Boolean(doc?.has_asset || doc?.meta?.has_asset);
+}
+
+function buildKnowledgeAssetUrl(docId) {
+  const cleanId = String(docId || "").trim();
+  if (!cleanId) return null;
+  return `/api/knowledge/docs/${encodeURIComponent(cleanId)}/asset`;
+}
+
+function isRasterImageFile(name, mimeType = "") {
+  const lower = String(name || "").toLowerCase();
+  const mime = String(mimeType || "").toLowerCase();
+  return (
+    lower.endsWith(".png") ||
+    lower.endsWith(".jpg") ||
+    lower.endsWith(".jpeg") ||
+    lower.endsWith(".webp") ||
+    mime === "image/png" ||
+    mime === "image/jpeg" ||
+    mime === "image/webp"
+  );
 }
 
 function inferModalityFromFilename(name, mimeType = "") {
@@ -488,18 +782,71 @@ function inferModalityFromFilename(name, mimeType = "") {
   ) {
     return "image";
   }
-  if (
-    lower.endsWith(".py") ||
-    lower.endsWith(".js") ||
-    lower.endsWith(".ts") ||
-    lower.endsWith(".mjs") ||
-    lower.endsWith(".rs") ||
-    lower.endsWith(".go") ||
-    lower.endsWith(".cpp")
-  ) {
+  if (CODE_UPLOAD_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
     return "code";
   }
   return "markdown";
+}
+
+async function generateRasterThumbnailDataUrl(rawDataUrl) {
+  if (typeof rawDataUrl !== "string" || !RASTER_DATA_URL_RE.test(rawDataUrl)) {
+    return null;
+  }
+  if (typeof Image === "undefined" || typeof document === "undefined") {
+    return null;
+  }
+
+  const img = new Image();
+  const loaded = await new Promise((resolve) => {
+    img.addEventListener("load", () => resolve(true), { once: true });
+    img.addEventListener("error", () => resolve(false), { once: true });
+    img.src = rawDataUrl;
+  });
+  if (!loaded) return null;
+
+  const natW = img.naturalWidth || img.width || 0;
+  const natH = img.naturalHeight || img.height || 0;
+  if (natW <= 0 || natH <= 0) return null;
+
+  const tryEncodeAtMaxEdge = (maxEdge, attempts) => {
+    const scale = Math.min(1, maxEdge / Math.max(natW, natH));
+    const targetW = Math.max(1, Math.round(natW * scale));
+    const targetH = Math.max(1, Math.round(natH * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+
+    for (const [mime, quality] of attempts) {
+      try {
+        const candidate = canvas.toDataURL(mime, quality);
+        if (
+          candidate &&
+          candidate.length <= MAX_CLIENT_THUMBNAIL_LENGTH &&
+          sanitizePreviewDataUrl(candidate)
+        ) {
+          return candidate;
+        }
+      } catch {
+        // Ignore unsupported encoder formats
+      }
+    }
+    return null;
+  };
+
+  const primary = tryEncodeAtMaxEdge(THUMBNAIL_MAX_EDGE, [
+    ["image/webp", 0.82],
+    ["image/jpeg", 0.8],
+    ["image/jpeg", 0.62],
+  ]);
+  if (primary) return primary;
+
+  return tryEncodeAtMaxEdge(480, [
+    ["image/webp", 0.72],
+    ["image/jpeg", 0.62],
+  ]);
 }
 
 function formatCoveragePct(rawCoverage) {
@@ -598,6 +945,10 @@ export function createKnowledgeController({
   const listReq = createLatestRequest();
   const detailReq = createLatestRequest();
   const searchReq = createLatestRequest();
+  const distillReq = createLatestRequest();
+
+  let resetSeq = 0;
+  let uploadReadPromise = null;
 
   const state = {
     mounted: false,
@@ -621,9 +972,11 @@ export function createKnowledgeController({
     ingestOpen: false,
     ingestTab: "upload",
     selectedUploadFile: null,
+    selectedUploadB64: null,
     selectedUploadPreview: null,
     distillOpen: false,
     distillLoading: false,
+    distillCommitting: false,
     distillLimit: 40,
     distillResult: null,
     deleteConfirmDocId: null,
@@ -834,7 +1187,7 @@ export function createKnowledgeController({
       type: "file",
       id: "kv-file-input",
       className: "kv-hidden-file-input",
-      accept: ".pdf,.tex,.bib,.md,.txt,.png,.jpg,.jpeg,.webp,.svg",
+      accept: UPLOAD_ACCEPT_ATTR,
     });
     const fileStatusBox = el("div", { className: "kv-file-selected", hidden: true });
 
@@ -860,11 +1213,11 @@ export function createKnowledgeController({
       ),
       el("div", {
         className: "kv-dropzone-title",
-        text: "拖拽 PDF / LaTeX / BibTeX / Markdown / 图表到此处，或点击选择文件",
+        text: "拖拽 PDF / LaTeX / BibTeX / Markdown / 图表 / 代码到此处，或点击选择文件",
       }),
       el("div", {
         className: "kv-dropzone-hint",
-        text: "支持 .pdf .tex .bib .md .txt .png .jpg .jpeg .webp .svg（单文件 ≤ 15 MB · 自动切片与 768d 多模态向量化）",
+        text: "支持 .pdf .tex .bib .md .txt .png .jpg .jpeg .webp .svg 及常见源码文件（单文件 ≤ 15 MB · 自动切片与 768d 多模态向量化）",
       }),
       fileInput
     );
@@ -879,17 +1232,46 @@ export function createKnowledgeController({
         return;
       }
       state.selectedUploadFile = file;
+      state.selectedUploadB64 = null;
       state.selectedUploadPreview = null;
-      const inferred = inferModalityFromFilename(file.name, file.type);
-      if (inferred === "image") {
-        try {
-          const { dataUrl } = await readFileAsBase64(file);
-          state.selectedUploadPreview = sanitizePreviewDataUrl(dataUrl);
-        } catch {
-          state.selectedUploadPreview = null;
-        }
-      }
       renderSelectedFilePreview();
+
+      const myResetSeq = resetSeq;
+      const readTask = (async () => {
+        let readResult;
+        try {
+          readResult = await readFileAsBase64(file);
+        } catch (err) {
+          if (myResetSeq !== resetSeq || state.selectedUploadFile !== file) return;
+          showToast(`读取本地文件失败：${err?.message || err}`, "error");
+          return;
+        }
+        if (myResetSeq !== resetSeq || state.selectedUploadFile !== file) return;
+
+        state.selectedUploadB64 = readResult.base64;
+
+        const inferred = inferModalityFromFilename(file.name, file.type);
+        if (inferred === "image") {
+          const isRaster = isRasterImageFile(file.name, file.type);
+          if (isRaster && readResult.dataUrl.length > MAX_CLIENT_THUMBNAIL_LENGTH) {
+            try {
+              const downscaled = await generateRasterThumbnailDataUrl(readResult.dataUrl);
+              if (myResetSeq !== resetSeq || state.selectedUploadFile !== file) return;
+              state.selectedUploadPreview = sanitizePreviewDataUrl(downscaled);
+            } catch {
+              if (myResetSeq !== resetSeq || state.selectedUploadFile !== file) return;
+              state.selectedUploadPreview = null;
+            }
+          } else {
+            state.selectedUploadPreview = sanitizePreviewDataUrl(readResult.dataUrl);
+          }
+        }
+        if (myResetSeq !== resetSeq || state.selectedUploadFile !== file) return;
+        renderSelectedFilePreview();
+      })();
+
+      uploadReadPromise = readTask;
+      await readTask;
     };
 
     dropzone.addEventListener("click", (ev) => {
@@ -986,26 +1368,38 @@ export function createKnowledgeController({
 
     uploadForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      if (!state.selectedUploadFile) {
+      const file = state.selectedUploadFile;
+      if (!file) {
         showToast("请先选择或拖拽要导入的文件", "warn");
         return;
       }
+      const myResetSeq = resetSeq;
       uploadSubmitBtn.disabled = true;
       uploadSubmitBtn.textContent = "正在解析并索引...";
       try {
-        const file = state.selectedUploadFile;
-        const { base64 } = await readFileAsBase64(file);
+        if (uploadReadPromise) {
+          await uploadReadPromise;
+        }
+        if (myResetSeq !== resetSeq) return;
+        if (state.selectedUploadFile !== file || !state.selectedUploadB64) {
+          throw new Error("文件内容尚未读取完成，请重新选择文件");
+        }
         const payload = {
           filename: file.name,
-          content_b64: base64,
+          content_b64: state.selectedUploadB64,
           category: uploadCategory.value || "research",
           tags: parseCsvList(uploadTags.value),
         };
         if (file.type) payload.mime_type = file.type;
         if (uploadTitle.value.trim()) payload.title = uploadTitle.value.trim();
         if (uploadCaption.value.trim()) payload.caption = uploadCaption.value.trim();
+        const previewDataUrl = sanitizePreviewDataUrl(state.selectedUploadPreview);
+        if (previewDataUrl && previewDataUrl.length <= MAX_UPLOAD_PREVIEW_LENGTH) {
+          payload.preview_data_url = previewDataUrl;
+        }
 
         const res = await api.post("/api/knowledge/upload", payload);
+        if (myResetSeq !== resetSeq) return;
         const createdDoc = res?.doc;
         const chunksCreated = res?.chunks_created ?? createdDoc?.chunk_count ?? 1;
         showToast(
@@ -1014,7 +1408,9 @@ export function createKnowledgeController({
         );
         // Reset form
         state.selectedUploadFile = null;
+        state.selectedUploadB64 = null;
         state.selectedUploadPreview = null;
+        uploadReadPromise = null;
         fileInput.value = "";
         uploadTitle.value = "";
         uploadTags.value = "";
@@ -1025,10 +1421,13 @@ export function createKnowledgeController({
         const newDocId = getDocId(createdDoc);
         await load(newDocId || null);
       } catch (err) {
+        if (myResetSeq !== resetSeq) return;
         showToast(`文件导入失败：${err?.message || err}`, "error");
       } finally {
-        uploadSubmitBtn.disabled = false;
-        uploadSubmitBtn.textContent = "上传并构建 768d 索引";
+        if (myResetSeq === resetSeq && uploadSubmitBtn.isConnected) {
+          uploadSubmitBtn.disabled = false;
+          uploadSubmitBtn.textContent = "上传并构建 768d 索引";
+        }
       }
     });
 
@@ -1130,6 +1529,7 @@ export function createKnowledgeController({
         showToast("请填写标题与正文内容", "warn");
         return;
       }
+      const myResetSeq = resetSeq;
       textSubmitBtn.disabled = true;
       textSubmitBtn.textContent = "正在写入知识舱...";
       try {
@@ -1145,6 +1545,7 @@ export function createKnowledgeController({
           payload.source_uri = textSourceUri.value.trim();
         }
         const res = await api.post("/api/knowledge/ingest-text", payload);
+        if (myResetSeq !== resetSeq) return;
         const createdDoc = res?.doc;
         const chunksCreated = res?.chunks_created ?? createdDoc?.chunk_count ?? 1;
         showToast(`已创建知识卡片《${createdDoc?.title || title}》（${chunksCreated} 切片）`, "ok");
@@ -1158,10 +1559,13 @@ export function createKnowledgeController({
         const newDocId = getDocId(createdDoc);
         await load(newDocId || null);
       } catch (err) {
+        if (myResetSeq !== resetSeq) return;
         showToast(`创建卡片失败：${err?.message || err}`, "error");
       } finally {
-        textSubmitBtn.disabled = false;
-        textSubmitBtn.textContent = "存入知识舱并向量化";
+        if (myResetSeq === resetSeq && textSubmitBtn.isConnected) {
+          textSubmitBtn.disabled = false;
+          textSubmitBtn.textContent = "存入知识舱并向量化";
+        }
       }
     });
 
@@ -1233,7 +1637,9 @@ export function createKnowledgeController({
         text: "移除",
         onClick: () => {
           state.selectedUploadFile = null;
+          state.selectedUploadB64 = null;
           state.selectedUploadPreview = null;
+          uploadReadPromise = null;
           if (refs.fileInput) refs.fileInput.value = "";
           renderSelectedFilePreview();
         },
@@ -1506,37 +1912,62 @@ export function createKnowledgeController({
 
   /* ---------- Strict Auto-Distillation Preview & Commit ---------- */
 
+  function syncDistillButtonState() {
+    if (refs.distillBtn) {
+      refs.distillBtn.disabled = Boolean(state.distillLoading || state.distillCommitting);
+    }
+  }
+
   async function runDistillPreview(limitOverride = null) {
+    if (state.distillCommitting) return;
     if (limitOverride !== null) {
       state.distillLimit = limitOverride;
     }
+    const req = distillReq.begin();
+    const myResetSeq = resetSeq;
     state.distillOpen = true;
     state.distillLoading = true;
     state.distillResult = null;
+    syncDistillButtonState();
     renderDistillDrawer();
 
     try {
-      const res = await api.post("/api/knowledge/distill", {
-        limit: state.distillLimit,
-        dry_run: true,
-      });
+      const res = await api.post(
+        "/api/knowledge/distill",
+        {
+          limit: state.distillLimit,
+          dry_run: true,
+        },
+        { signal: req.signal }
+      );
+      if (req.isStale() || myResetSeq !== resetSeq) return;
       state.distillResult = res;
     } catch (err) {
+      if (req.isStale() || myResetSeq !== resetSeq || isAbortError(err)) return;
       state.distillResult = { error: err?.message || String(err) };
     } finally {
-      state.distillLoading = false;
-      renderDistillDrawer();
+      if (!req.isStale() && myResetSeq === resetSeq) {
+        state.distillLoading = false;
+        syncDistillButtonState();
+        renderDistillDrawer();
+      }
     }
   }
 
   async function commitDistill() {
+    if (state.distillCommitting || state.distillLoading) return;
+    distillReq.cancel();
+    const myResetSeq = resetSeq;
     state.distillLoading = true;
+    state.distillCommitting = true;
+    syncDistillButtonState();
     renderDistillDrawer();
     try {
       const res = await api.post("/api/knowledge/distill", {
         limit: state.distillLimit,
         dry_run: false,
       });
+      if (myResetSeq !== resetSeq) return;
       const accepted = res?.accepted ?? res?.cards?.length ?? 0;
       const rejected = res?.rejected ?? 0;
       showToast(
@@ -1544,14 +1975,20 @@ export function createKnowledgeController({
         accepted > 0 ? "ok" : "info"
       );
       state.distillOpen = false;
+      state.distillLoading = false;
+      state.distillCommitting = false;
       state.distillResult = null;
+      syncDistillButtonState();
       renderDistillDrawer();
       notifyMutated();
       const firstId = getDocId(res?.cards?.[0]);
       await load(firstId || null);
     } catch (err) {
+      if (myResetSeq !== resetSeq) return;
       showToast(`严格蒸馏提交失败：${err?.message || err}`, "error");
       state.distillLoading = false;
+      state.distillCommitting = false;
+      syncDistillButtonState();
       renderDistillDrawer();
     }
   }
@@ -1563,11 +2000,13 @@ export function createKnowledgeController({
     if (!state.distillOpen) return;
     clear(drawer);
 
+    const distillBusy = Boolean(state.distillLoading || state.distillCommitting);
     const limitSelect = el(
       "select",
       {
         className: "select kv-distill-limit",
         "aria-label": "扫描近轮原话数量",
+        disabled: distillBusy,
         onChange: (ev) => {
           const val = Number.parseInt(ev.target.value, 10);
           if (Number.isFinite(val)) runDistillPreview(val);
@@ -1597,9 +2036,14 @@ export function createKnowledgeController({
           type: "button",
           className: "btn btn-icon btn-xs btn-ghost",
           "aria-label": "关闭蒸馏预览",
+          disabled: state.distillCommitting,
           text: "×",
           onClick: () => {
+            if (state.distillCommitting) return;
+            distillReq.cancel();
             state.distillOpen = false;
+            state.distillLoading = false;
+            syncDistillButtonState();
             renderDistillDrawer();
           },
         })
@@ -1613,7 +2057,11 @@ export function createKnowledgeController({
           "div",
           { className: "loading-box kv-distill-loading" },
           el("span", { className: "spinner" }),
-          el("span", { text: "正在按严格高信噪比门控评估近期原话，过滤日常寒暄与临时修补..." })
+          el("span", {
+            text: state.distillCommitting
+              ? "正在写入严格蒸馏卡片并构建 768d 语义索引..."
+              : "正在按严格高信噪比门控评估近期原话，过滤日常寒暄与临时修补...",
+          })
         )
       );
       return;
@@ -1743,8 +2191,50 @@ export function createKnowledgeController({
 
   /* ---------- Data Fetching: Docs List & Hybrid Search ---------- */
 
-  async function fetchDocsList({ selectAfter = null, keepSelection = true } = {}) {
+  function buildDocsListQueryParams() {
+    const params = {
+      include_archived: state.filters.include_archived ? "true" : "false",
+      limit: 100,
+    };
+    if (state.filters.origin) params.origin = state.filters.origin;
+    if (state.filters.category && state.filters.category !== "concept_idea") {
+      params.category = state.filters.category;
+    }
+    if (state.filters.modality) params.modality = state.filters.modality;
+    if (state.filters.tag) params.tag = state.filters.tag;
+    return params;
+  }
+
+  async function syncListWithoutReselect() {
     if (!ensureMounted()) return;
+    searchReq.cancel();
+    const req = listReq.begin();
+    try {
+      const data = await api.get("/api/knowledge/docs", buildDocsListQueryParams(), {
+        signal: req.signal,
+      });
+      if (req.isStale()) return;
+      state.stats = data?.stats || state.stats;
+      let items = Array.isArray(data?.items) ? data.items : [];
+      if (state.filters.category === "concept_idea") {
+        items = items.filter((item) => matchesCategoryFilter(item.category, "concept_idea"));
+      }
+      state.docs = items;
+      renderKpis();
+      renderList();
+      highlightSelectedCard();
+    } catch (err) {
+      if (req.isStale() || isAbortError(err)) return;
+    }
+  }
+
+  async function fetchDocsList({
+    selectAfter = null,
+    keepSelection = true,
+    notifySelection = true,
+  } = {}) {
+    if (!ensureMounted()) return;
+    searchReq.cancel();
     const req = listReq.begin();
     state.searchMode = false;
     renderSearchBanner();
@@ -1762,18 +2252,9 @@ export function createKnowledgeController({
     }
 
     try {
-      const params = {
-        include_archived: state.filters.include_archived ? "true" : "false",
-        limit: 100,
-      };
-      if (state.filters.origin) params.origin = state.filters.origin;
-      if (state.filters.category && state.filters.category !== "concept_idea") {
-        params.category = state.filters.category;
-      }
-      if (state.filters.modality) params.modality = state.filters.modality;
-      if (state.filters.tag) params.tag = state.filters.tag;
-
-      const data = await api.get("/api/knowledge/docs", params, { signal: req.signal });
+      const data = await api.get("/api/knowledge/docs", buildDocsListQueryParams(), {
+        signal: req.signal,
+      });
       if (req.isStale()) return;
 
       state.stats = data?.stats || state.stats;
@@ -1794,10 +2275,16 @@ export function createKnowledgeController({
         (items.length > 0 ? getDocId(items[0]) : null);
 
       if (targetDocId) {
-        await selectDoc(targetDocId);
+        await selectDoc(targetDocId, {
+          notify: notifySelection,
+          skipListSync: true,
+        });
       } else {
+        detailReq.cancel();
         state.selectedDocId = null;
+        state.selectedChunkId = null;
         state.selectedDetail = null;
+        notifyDocSelect(null);
         renderReaderEmpty();
       }
     } catch (err) {
@@ -1813,7 +2300,7 @@ export function createKnowledgeController({
               type: "button",
               className: "btn btn-xs",
               text: "重试",
-              onClick: () => fetchDocsList({ selectAfter }),
+              onClick: () => fetchDocsList({ selectAfter, keepSelection, notifySelection }),
             })
           )
         );
@@ -1821,7 +2308,7 @@ export function createKnowledgeController({
     }
   }
 
-  async function runHybridSearch(queryText) {
+  async function runHybridSearch(queryText, { notifySelection = true } = {}) {
     if (!ensureMounted()) return;
     const q = String(queryText || "").trim();
     if (!q) {
@@ -1829,6 +2316,7 @@ export function createKnowledgeController({
       return;
     }
 
+    listReq.cancel();
     const req = searchReq.begin();
     state.searchMode = true;
     state.searchQuery = q;
@@ -1852,6 +2340,7 @@ export function createKnowledgeController({
       const body = {
         query: q,
         top_k: state.filters.category === "concept_idea" ? 30 : 18,
+        include_archived: Boolean(state.filters.include_archived),
       };
       if (state.filters.origin) body.origin = state.filters.origin;
       if (state.filters.category && state.filters.category !== "concept_idea") {
@@ -1875,10 +2364,17 @@ export function createKnowledgeController({
 
       if (hits.length > 0) {
         const firstHit = hits[0];
-        await selectDoc(getDocId(firstHit), { chunkId: firstHit.chunk_id || null });
+        await selectDoc(getDocId(firstHit), {
+          chunkId: firstHit.chunk_id || null,
+          notify: notifySelection,
+          skipListSync: true,
+        });
       } else {
+        detailReq.cancel();
         state.selectedDocId = null;
+        state.selectedChunkId = null;
         state.selectedDetail = null;
+        notifyDocSelect(null);
         renderReaderEmpty(`未找到与 “${q}” 匹配的知识切片，可尝试放宽上方筛选条件。`);
       }
     } catch (err) {
@@ -1894,6 +2390,7 @@ export function createKnowledgeController({
   }
 
   function clearSearch() {
+    searchReq.cancel();
     state.searchMode = false;
     state.searchQuery = "";
     state.searchHits = [];
@@ -1984,7 +2481,12 @@ export function createKnowledgeController({
       const mod = formatModalityMeta(item.modality);
       const cat = formatCategoryMeta(item.category);
       const orig = formatOriginMeta(item.origin);
-      const thumbUrl = sanitizePreviewDataUrl(item.preview_data_url);
+      const thumbDataUrl = sanitizePreviewDataUrl(item.preview_data_url);
+      const thumbUrl =
+        thumbDataUrl ||
+        (docHasAsset(item) && String(item.modality || "").trim().toLowerCase() === "image"
+          ? buildKnowledgeAssetUrl(docId)
+          : null);
       const isPinned = Boolean(item.pinned);
       const isArchived = Boolean(item.archived);
 
@@ -2105,14 +2607,55 @@ export function createKnowledgeController({
 
   /* ---------- Right Detail Reader ---------- */
 
-  async function selectDoc(docId, { chunkId = null } = {}) {
+  async function selectDoc(
+    docId,
+    { chunkId = null, notify = true, skipListSync = false } = {}
+  ) {
     if (!ensureMounted()) return;
     const cleanId = String(docId || "").trim();
     if (!cleanId) {
+      detailReq.cancel();
       state.selectedDocId = null;
+      state.selectedChunkId = null;
       state.selectedDetail = null;
+      highlightSelectedCard();
+      if (notify) notifyDocSelect(null);
       renderReaderEmpty();
       return;
+    }
+
+    if (!skipListSync) {
+      const currentRows = state.searchMode ? state.searchHits : state.docs;
+      const inCurrentList = currentRows.some((d) => getDocId(d) === cleanId);
+      const hasIncompatibleFilters =
+        state.searchMode ||
+        Boolean(
+          state.filters.origin ||
+            state.filters.category ||
+            state.filters.modality ||
+            state.filters.tag
+        );
+      if (!inCurrentList && hasIncompatibleFilters) {
+        searchReq.cancel();
+        state.searchMode = false;
+        state.searchQuery = "";
+        state.searchHits = [];
+        state.searchElapsedMs = null;
+        if (refs.searchInput) refs.searchInput.value = "";
+        if (refs.clearSearchBtn) refs.clearSearchBtn.hidden = true;
+        renderSearchBanner();
+        state.filters.origin = "";
+        state.filters.category = "";
+        state.filters.modality = "";
+        state.filters.tag = "";
+        renderFacetPills();
+        await fetchDocsList({
+          selectAfter: cleanId,
+          keepSelection: false,
+          notifySelection: notify,
+        });
+        return;
+      }
     }
 
     state.selectedDocId = cleanId;
@@ -2121,10 +2664,11 @@ export function createKnowledgeController({
     state.deleteConfirmDocId = null;
     state.figureZoomed = false;
     highlightSelectedCard();
-    notifyDocSelect(cleanId);
+    if (notify) notifyDocSelect(cleanId);
 
     const req = detailReq.begin();
     if (refs.readerPane) {
+      refs.readerPane.scrollTop = 0;
       clear(refs.readerPane);
       refs.readerPane.appendChild(
         el(
@@ -2143,6 +2687,17 @@ export function createKnowledgeController({
       if (req.isStale()) return;
       state.selectedDetail = detail;
       renderReader();
+      if (refs.readerPane) refs.readerPane.scrollTop = 0;
+
+      if (!state.searchMode && detail?.doc && !state.docs.some((d) => getDocId(d) === cleanId)) {
+        if (detail.doc.archived && !state.filters.include_archived) {
+          state.filters.include_archived = true;
+          if (refs.archiveCheck) refs.archiveCheck.checked = true;
+          syncListWithoutReselect();
+        } else if (!skipListSync) {
+          syncListWithoutReselect();
+        }
+      }
     } catch (err) {
       if (req.isStale() || isAbortError(err)) return;
       if (refs.readerPane) {
@@ -2156,7 +2711,7 @@ export function createKnowledgeController({
               type: "button",
               className: "btn btn-xs",
               text: "重试",
-              onClick: () => selectDoc(cleanId, { chunkId }),
+              onClick: () => selectDoc(cleanId, { chunkId, notify, skipListSync }),
             })
           )
         );
@@ -2344,43 +2899,79 @@ export function createKnowledgeController({
       el("span", { text: "🪐 在外环星带中定位" })
     );
 
-    const pinBtn = el("button", {
+    const docModKey = String(doc.modality || "").trim().toLowerCase();
+    const assetUrl = docHasAsset(doc) ? buildKnowledgeAssetUrl(docId) : null;
+    const assetLink =
+      assetUrl && (docModKey === "pdf" || docModKey === "image")
+        ? el("a", {
+            className: "btn btn-sm kv-asset-link",
+            href: assetUrl,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            text: docModKey === "pdf" ? "📄 打开 / 下载原始 PDF" : "🖼️ 查看原图",
+          })
+        : null;
+
+    let pinBtn;
+    let archiveBtn;
+    let deleteBtn;
+    const setReaderMutationBusy = (busy) => {
+      if (pinBtn && pinBtn.isConnected) pinBtn.disabled = busy;
+      if (archiveBtn && archiveBtn.isConnected) archiveBtn.disabled = busy;
+      if (deleteBtn && deleteBtn.isConnected) deleteBtn.disabled = busy;
+    };
+
+    pinBtn = el("button", {
       type: "button",
       className: `btn btn-sm${isPinned ? " kv-btn-pinned" : ""}`,
       text: isPinned ? "📌 已置顶" : "📌 置顶",
       onClick: async () => {
+        if (pinBtn.disabled) return;
+        const myResetSeq = resetSeq;
+        setReaderMutationBusy(true);
         try {
           await apiPatch(api, `/api/knowledge/docs/${encodeURIComponent(docId)}`, {
             pinned: !isPinned,
           });
+          if (myResetSeq !== resetSeq) return;
           showToast(isPinned ? "已取消置顶" : "已置顶该知识条目", "ok", 2200);
           notifyMutated();
-          await refresh();
+          await refresh({ keepSelection: true, notifySelection: false });
         } catch (err) {
+          if (myResetSeq !== resetSeq) return;
           showToast(`更新置顶状态失败：${err?.message || err}`, "error");
+        } finally {
+          if (myResetSeq === resetSeq) setReaderMutationBusy(false);
         }
       },
     });
 
-    const archiveBtn = el("button", {
+    archiveBtn = el("button", {
       type: "button",
       className: "btn btn-sm btn-ghost",
       text: isArchived ? "恢复归档" : "归档",
       onClick: async () => {
+        if (archiveBtn.disabled) return;
+        const myResetSeq = resetSeq;
+        setReaderMutationBusy(true);
         try {
           await apiPatch(api, `/api/knowledge/docs/${encodeURIComponent(docId)}`, {
             archived: !isArchived,
           });
+          if (myResetSeq !== resetSeq) return;
           showToast(isArchived ? "已恢复至活跃知识舱" : "已归档该知识条目", "ok", 2400);
           notifyMutated();
-          await refresh();
+          await refresh({ keepSelection: true, notifySelection: true });
         } catch (err) {
+          if (myResetSeq !== resetSeq) return;
           showToast(`归档操作失败：${err?.message || err}`, "error");
+        } finally {
+          if (myResetSeq === resetSeq) setReaderMutationBusy(false);
         }
       },
     });
 
-    const deleteBtn = el("button", {
+    deleteBtn = el("button", {
       type: "button",
       className: "btn btn-sm btn-danger",
       text: "删除",
@@ -2415,12 +3006,61 @@ export function createKnowledgeController({
       headerBadges,
       el("h3", { className: "kv-reader-title", text: doc.title || "(未命名条目)" }),
       el("div", { className: "kv-reader-meta text-xs muted" }, ...metaBits),
-      el("div", { className: "kv-reader-actions" }, locateBtn, pinBtn, archiveBtn, deleteBtn)
+      el("div", { className: "kv-reader-actions" }, locateBtn, assetLink, pinBtn, archiveBtn, deleteBtn)
     );
     pane.appendChild(readerHeader);
 
     // Inline Safe Delete Confirmation Bar
     if (state.deleteConfirmDocId === docId) {
+      const cancelDeleteBtn = el("button", {
+        type: "button",
+        className: "btn btn-xs btn-ghost",
+        text: "取消",
+        onClick: () => {
+          state.deleteConfirmDocId = null;
+          renderReader();
+        },
+      });
+      const confirmDeleteBtn = el("button", {
+        type: "button",
+        className: "btn btn-xs btn-danger",
+        text: "确认删除",
+        onClick: async () => {
+          if (confirmDeleteBtn.disabled) return;
+          const myResetSeq = resetSeq;
+          confirmDeleteBtn.disabled = true;
+          cancelDeleteBtn.disabled = true;
+          setReaderMutationBusy(true);
+          confirmDeleteBtn.textContent = "删除中...";
+          try {
+            await apiDelete(api, `/api/knowledge/docs/${encodeURIComponent(docId)}`);
+            if (myResetSeq !== resetSeq) return;
+            showToast("已删除该知识条目", "ok");
+            if (state.deleteConfirmDocId === docId) {
+              state.deleteConfirmDocId = null;
+            }
+            const deletedWasSelected = state.selectedDocId === docId;
+            if (deletedWasSelected) {
+              state.selectedDocId = null;
+              state.selectedChunkId = null;
+              state.selectedDetail = null;
+              notifyDocSelect(null);
+            }
+            notifyMutated();
+            await fetchDocsList({ keepSelection: !deletedWasSelected });
+          } catch (err) {
+            if (myResetSeq !== resetSeq) return;
+            showToast(`删除失败：${err?.message || err}`, "error");
+            if (confirmDeleteBtn.isConnected) {
+              confirmDeleteBtn.disabled = false;
+              confirmDeleteBtn.textContent = "确认删除";
+            }
+            if (cancelDeleteBtn.isConnected) cancelDeleteBtn.disabled = false;
+            setReaderMutationBusy(false);
+          }
+        },
+      });
+
       pane.appendChild(
         el(
           "div",
@@ -2429,37 +3069,7 @@ export function createKnowledgeController({
             className: "text-sm",
             text: `确认永久删除《${truncateText(doc.title || docId, 32)}》及其全部切片与 768d 向量？（不会影响 Layer 0 原话）`,
           }),
-          el(
-            "div",
-            { className: "flex items-center gap-2" },
-            el("button", {
-              type: "button",
-              className: "btn btn-xs btn-ghost",
-              text: "取消",
-              onClick: () => {
-                state.deleteConfirmDocId = null;
-                renderReader();
-              },
-            }),
-            el("button", {
-              type: "button",
-              className: "btn btn-xs btn-danger",
-              text: "确认删除",
-              onClick: async () => {
-                try {
-                  await apiDelete(api, `/api/knowledge/docs/${encodeURIComponent(docId)}`);
-                  showToast("已删除该知识条目", "ok");
-                  state.deleteConfirmDocId = null;
-                  state.selectedDocId = null;
-                  state.selectedDetail = null;
-                  notifyMutated();
-                  await fetchDocsList({ keepSelection: false });
-                } catch (err) {
-                  showToast(`删除失败：${err?.message || err}`, "error");
-                }
-              },
-            })
-          )
+          el("div", { className: "flex items-center gap-2" }, cancelDeleteBtn, confirmDeleteBtn)
         )
       );
     }
@@ -2476,14 +3086,16 @@ export function createKnowledgeController({
       );
     }
 
-    // 3. High-Res Figure Preview Frame (strictly sanitized data URL)
-    const previewUrl = sanitizePreviewDataUrl(
+    // 3. High-Res Figure Preview Frame (strictly sanitized data URL or authenticated image asset)
+    const previewDataUrl = sanitizePreviewDataUrl(
       selectedChunkObj?.preview_data_url || doc.preview_data_url
     );
+    const previewUrl = previewDataUrl || (assetUrl && docModKey === "image" ? assetUrl : null);
     if (previewUrl) {
       const figImg = el("img", {
         className: `kv-figure-img${state.figureZoomed ? " is-zoomed" : ""}`,
         alt: doc.title || "多模态图表预览",
+        loading: "lazy",
       });
       figImg.src = previewUrl;
 
@@ -2725,7 +3337,11 @@ export function createKnowledgeController({
   async function load(initialDocId = null) {
     if (!ensureMounted()) return;
     const cleanTarget = initialDocId ? String(initialDocId).trim() : null;
-    await fetchDocsList({ selectAfter: cleanTarget, keepSelection: true });
+    await fetchDocsList({
+      selectAfter: cleanTarget,
+      keepSelection: Boolean(cleanTarget),
+      notifySelection: Boolean(cleanTarget),
+    });
   }
 
   function openIngestDrawer(defaultTab = "upload") {
@@ -2737,12 +3353,14 @@ export function createKnowledgeController({
     }
   }
 
-  async function refresh() {
+  async function refresh({ keepSelection = true, notifySelection = true } = {}) {
     if (!ensureMounted()) return;
     if (state.searchMode && state.searchQuery) {
+      const myResetSeq = resetSeq;
       // Refresh both KPI stats and active hybrid search
       try {
         const statsResp = await api.get("/api/knowledge/docs", { limit: 1 });
+        if (myResetSeq !== resetSeq) return;
         if (statsResp?.stats) {
           state.stats = statsResp.stats;
           renderKpis();
@@ -2750,14 +3368,60 @@ export function createKnowledgeController({
       } catch {
         // Non-blocking stats refresh
       }
-      await runHybridSearch(state.searchQuery);
+      if (myResetSeq !== resetSeq) return;
+      await runHybridSearch(state.searchQuery, { notifySelection });
     } else {
-      await fetchDocsList({ keepSelection: true });
+      await fetchDocsList({ keepSelection, notifySelection });
     }
   }
 
   function getSelectedDocId() {
     return state.selectedDocId;
+  }
+
+  function reset() {
+    resetSeq += 1;
+    listReq.cancel();
+    detailReq.cancel();
+    searchReq.cancel();
+    distillReq.cancel();
+    uploadReadPromise = null;
+    state.mounted = false;
+    state.stats = null;
+    state.docs = [];
+    state.searchMode = false;
+    state.searchQuery = "";
+    state.searchElapsedMs = null;
+    state.searchHits = [];
+    state.filters = {
+      origin: "",
+      category: "",
+      modality: "",
+      tag: "",
+      include_archived: false,
+    };
+    state.selectedDocId = null;
+    state.selectedChunkId = null;
+    state.activeChunkView = "auto";
+    state.selectedDetail = null;
+    state.ingestOpen = false;
+    state.ingestTab = "upload";
+    state.selectedUploadFile = null;
+    state.selectedUploadB64 = null;
+    state.selectedUploadPreview = null;
+    state.distillOpen = false;
+    state.distillLoading = false;
+    state.distillCommitting = false;
+    state.distillLimit = 40;
+    state.distillResult = null;
+    state.deleteConfirmDocId = null;
+    state.figureZoomed = false;
+    for (const key of Object.keys(refs)) {
+      delete refs[key];
+    }
+    rootEl = null;
+    const target = resolveContainer();
+    if (target) clear(target);
   }
 
   return {
@@ -2766,5 +3430,6 @@ export function createKnowledgeController({
     openIngestDrawer,
     refresh,
     getSelectedDocId,
+    reset,
   };
 }

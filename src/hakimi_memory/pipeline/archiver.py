@@ -104,12 +104,18 @@ class EpisodeArchiver:
                 conv_title: str | None = None
                 try:
                     if plan.events:
-                        facts = await extractor.prepare_from_events(
-                            batch_id, plan.events, plan.previous_turns
-                        )
-                        pop_title = getattr(extractor, "pop_batch_conversation_title", None)
-                        if callable(pop_title):
-                            conv_title = pop_title(batch_id)
+                        prepare_batch = getattr(extractor, "prepare_batch_from_events", None)
+                        if callable(prepare_batch):
+                            facts, conv_title = await prepare_batch(
+                                batch_id, plan.events, plan.previous_turns
+                            )
+                        else:
+                            facts = await extractor.prepare_from_events(
+                                batch_id, plan.events, plan.previous_turns
+                            )
+                            pop_title = getattr(extractor, "pop_batch_conversation_title", None)
+                            if callable(pop_title):
+                                conv_title = pop_title(batch_id)
                 except (LLMProviderError, ValueError) as exc:
                     log.warning("event=raw_extraction_failed reason=%s", type(exc).__name__)
                     return {**result, "reason": "raw_extraction_failed"}

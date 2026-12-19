@@ -77,7 +77,16 @@ function addFilterSheet(form) {
     query.before(advanced);
   });
   dialog.addEventListener("click", event => {
-    if (event.target === dialog && event.clientY < dialog.getBoundingClientRect().top) dialog.close();
+    if (event.target !== dialog) return;
+    const r = dialog.getBoundingClientRect();
+    if (
+      event.clientX < r.left ||
+      event.clientX > r.right ||
+      event.clientY < r.top ||
+      event.clientY > r.bottom
+    ) {
+      dialog.close();
+    }
   });
   form.classList.add("search-filters");
   const submit = form.querySelector('button[type="submit"]');

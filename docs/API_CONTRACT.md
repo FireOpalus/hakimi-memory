@@ -278,14 +278,14 @@ Fast single-call boot context for Mac `SessionStart`, Cloud Sandbox, Hermes, and
   "rendered_context": "【哈基米记忆中枢已连接】\n..."
 }
 ```
-Note: `rendered_context` strictly escapes `<` → `\u003c` and `>` → `\u003e` and respects `max_chars`. `recall_mode` is `"none"` (no `query`), `"hybrid"` (vector + lexical + graph + recency), or `"lexical_fast_fallback"` (sub-timeout lexical + graph + recency fallback when embedding exceeds `query_embed_timeout_ms`).
+Note: `rendered_context` strictly escapes `<` → `\u003c` and `>` → `\u003e` and respects `max_chars`. `recall_mode` is `"none"` (no `query`), `"hybrid_semantic"` (vector + lexical + graph + recency), or `"lexical_fast_fallback"` (sub-timeout lexical + graph + recency fallback when embedding exceeds `query_embed_timeout_ms`).
 
 #### `GET /v1/focus` (Cross-Client Active Thread Focus)
 
 Returns distinct active conversation threads across clients ordered by latest turn timestamp so a single bursty session does not drown out concurrent threads.
 
 - Query params: `limit_threads` (`1..10`, default `4`), `turns_per_thread` (`1..10`, default `2`), `source_client` (optional filter), `lookback_events` (`20..200`, default `120`).
-- Response `200`: `{threads: [{thread_key, conversation_id, source_client, source_badge, latest_timestamp, latest_iso, turn_count, latest_tag, turns: [...]}], total_threads: int, lookback_events: int}`.
+- Response `200`: `{threads: [{thread_id, conversation_id, source_client, source_badge, tag, turn_count_in_window, started_at, updated_at, updated_at_epoch, latest_event_id, tail_turns: [{id, timestamp, user, assistant}]}], total_threads_in_window: int, lookback_events: int}`.
 
 ### 3.2 `POST /v1/events` & `POST /v1/events/batch` (Immutable Layer 0 Ingest)
 
@@ -726,7 +726,7 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
 
 - `GET  /v1/admin/stats` — Full cross-zone observability (Zone 2 + Zone 0 + Zone 1 aggregates, vector coverage, queue depths, LLM router failover stats, last export/backup timestamps).
 - `GET  /v1/admin/sessions` — List all Zone 1 session DB summaries (`scope`, `scope_hash`, `enabled`, `ready`, `epoch`, `version`, `dual_entries_count`, `dual_chars`, `archive_failed_slices`, `archive_unconfirmed_slices`).
-- `POST /v1/admin/backfill` — `{zone: "owner"|"sessions"|"workspaces"|"all", limit: 50}` → `{zone, updated: int}` (Workspace V2 backfill strictly uses `use_owner_cache=False` and 4-part AAD `workspace:<sha256>:workspace_entries:vector:<entry_id>`).
+- `POST /v1/admin/backfill` — `{zone: "owner"|"sessions"|"workspaces"|"knowledge"|"all", limit: 50}` → `{zone, updated: int}` (Workspace V2 backfill strictly uses `use_owner_cache=False` and 4-part AAD `workspace:<sha256>:workspace_entries:vector:<entry_id>`).
 - `POST /v1/admin/export` — Trigger one-way Google Drive readable Markdown export to `Antigravity_Memory_Export/` (strictly never touches `Antigravity_Memory/`).
 - `POST /v1/admin/backup` — Create and verify an encrypted SQLite snapshot. `verified` describes local integrity. `drive_status` is `disabled`, `missing_oauth`, `failed` or `uploaded`. Only `uploaded` includes a confirmed `drive_file_id`. A verified local snapshot can return HTTP 200 with a failed upload.
 - Scheduled exports and backups run independently when enabled. Drive retries use the newest verified encrypted snapshot and recheck its SHA-256 before upload. The pending retry lives in memory. Pipeline status reports local verification time, the last successful upload, errors and the next retry time separately.
@@ -741,7 +741,7 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
   - `initialize` → protocolVersion `"2025-03-26"`, capabilities `{tools: {}}`, serverInfo `{name: "hakimi-memory", version: "1.0.0"}`
   - `notifications/initialized` → `202 Accepted` (or `200` empty ack)
   - `ping` → `{}`
-  - `tools/list` → lists all 11 tools below
+  - `tools/list` → lists all 13 tools below
   - `tools/call` → executes tool and returns MCP `{content: [{type: "text", text: "<json>"}], isError: false}`
 
 ### Exposed MCP Tools
@@ -757,8 +757,10 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
 | `memory_list_recent` | *(none)* | `limit` (20), `source_filter`, `archive_state` (`active`) | Chronological cross-client interaction timeline with `[AGY]`/`[AGY-Cloud]`/`[QQ]`/`[TG]`/`[Voice]`/`[Hermes]` badges |
 | `memory_status` | *(none)* | *(none)* | Unified memory health, counts, vector coverage, archive progress, per-client last active time |
 | `memory_amend_event` | `event_id`, `content` | `kind` (`note`\|`correction`\|`tag_override`\|`retraction_note`) | Attach non-destructive annotation to an immutable Layer 0 event |
-| `memory_latest_focus` | *(none)* | `limit_threads` (4), `turns_per_thread` (2), `source_clients` | Distinct active conversation threads across clients ordered by latest turn timestamp |
-| `memory_entity_timeline` | `entity` | `include_evidence` (false), `limit` (50) | Chronological bi-temporal evolution timeline and supersession chains for an entity or alias |
+| `memory_latest_focus` | *(none)* | `limit_threads` (4), `turns_per_thread` (2, max `10`), `source_clients` | Distinct active conversation threads across clients ordered by latest turn timestamp |
+| `memory_entity_timeline` | `entity` | `include_evidence` (false), `limit` (50, max `300`) | Chronological bi-temporal evolution timeline and supersession chains for an entity or alias |
+| `memory_search_knowledge` | `query` | `top_k` (8, max `30`), `origin`, `category`, `modality`, `tag` | Hybrid CJK FTS5 + 768d multimodal semantic RRF search across Zone K isolated Knowledge Vault (`knowledge.sqlite3`) |
+| `memory_save_knowledge` | `title`, `content` | `summary`, `category` (`concept`), `modality` (`markdown`\|`latex`\|`code`), `tags`, `entities`, `source_uri`, `formula_latex`, `pinned` (false) | Save a curated durable knowledge card into Zone K `knowledge.sqlite3` without polluting `SessionStart` context |
 
 ---
 
@@ -787,7 +789,7 @@ Omit the six optional query parameters to load all eligible records. Each of `ma
 
 The six booleans in `truncated` use the same names without `max_`. A flag is true only if a limit excluded eligible records. `counts.by_kind` describes loaded nodes before client-side visibility and time filters. Entities are derived from the selected facts. Edges require both endpoints. Session nodes expose summaries. Passage embeddings do not produce separate stars.
 
-The web UI requests `compact_events=true` and loads the constellation progressively in three tiers. Optional query parameters `tier` (`"core"` | `"full"`, default `"full"`) and `include_checkup` (`bool`, default `true`) control progressive payloads while preserving backward compatibility for direct callers. When `tier="core"`, the response returns only `fact`, `entity`, `notebook` and `note` nodes and edges between them (plus fact-vector `topic_map` when `include_topics=true`), skipping `event`, `episode`, `conversation`, `dialogue_turns` and `session` rows while reporting the full eligible node scale in `expected_node_count`. When `include_checkup=false`, `run_checkup()` is skipped and the response returns `checkup_pending=true`, `health_score=null`, `health_status="pending"`, `summary_counts={}` and `duplicate_pairs=[]` so the client can fetch `GET /api/checkup` asynchronously in the background. Every response includes `tier`, `expected_node_count` and `checkup_pending`. Every selected event remains in the graph with a preview, a shortened `text`, `meta.compact=true` and an amendment count. Selecting a star loads its original dialogue from `GET /api/explore/events/{event_id}`. The default for direct API calls remains `compact_events=false`, which includes `meta.dialogue`. For large graphs clients may request gzip with `Accept-Encoding: gzip`. The browser's scale controls start in unrestricted mode even if an older build saved numeric defaults.
+The web UI requests `compact_events=true` and loads the constellation progressively in three tiers. Optional query parameters `tier` (`"core"` | `"full"`, default `"full"`), `include_checkup` (`bool`, default `true`), and `refresh` (`bool`, default `false`, bypasses & invalidates the server-side cursor-keyed constellation/topic-model cache) control progressive payloads while preserving backward compatibility for direct callers. When `tier="core"`, the response returns only `fact`, `entity`, `notebook` and `note` nodes and edges between them (plus fact-vector `topic_map` when `include_topics=true`), skipping `event`, `episode`, `conversation`, `dialogue_turns` and `session` rows while reporting the full eligible node scale in `expected_node_count`. When `include_checkup=false`, `run_checkup()` is skipped and the response returns `checkup_pending=true`, `health_score=null`, `health_status="pending"`, `summary_counts={}` and `duplicate_pairs=[]` so the client can fetch `GET /api/checkup` asynchronously in the background. Every response includes `tier`, `expected_node_count` and `checkup_pending`. Every selected event remains in the graph with a preview, a shortened `text`, `meta.compact=true` and an amendment count. Selecting a star loads its original dialogue from `GET /api/explore/events/{event_id}`. The default for direct API calls remains `compact_events=false`, which includes `meta.dialogue`. For large graphs clients may request gzip with `Accept-Encoding: gzip`. The browser's scale controls start in unrestricted mode even if an older build saved numeric defaults.
 
 With [AGY indexing](AGY_CONTEXT.md) enabled, `dialogue_turns` contains brief previews from linked Zone 2 events, including events outside the graph's `max_events` window. Each turn has `id`, `created_at` (Unix seconds), `source`, `user` and `assistant`. A follow-up also has `previous_id`, an excerpt of the earlier answer in `proposal`, and `archived`. When `archived` is true, the previous saved turn may be separated by missing steps. Only directly linked pairs whose endpoints are loaded produce directed `followup` edges. The UI filters both endpoints at the selected time. With indexing disabled the array is empty.
 
@@ -832,7 +834,7 @@ In addition to `GET /api/overview` and `GET /api/checkup` (which includes `contr
 - `GET /api/explore/workspaces` — Workspace V2 summary cards and decrypted entry browsing (`workspace_id?`, `kind?`, `harness?`, `q?`, `include_superseded=false`, `limit=50`, `offset=0`).
 - `GET /api/explore/entities/timeline?entity=<name>` — Entity bi-temporal evolution timeline and supersession chains (`include_evidence=true`, `limit=100`).
 - `GET /api/triage/candidates`, `POST /api/triage/candidates/{candidate_id}/decide`, `POST /api/triage/candidates/batch-decide` — Protected Fact Triage Inbox listing, single approve/skip/reset (with optional `supersede_id`), and batch decisions.
-- `POST /api/actions/backfill` — Multi-zone vector backfill (`zone: "owner"|"sessions"|"workspaces"|"all"`, `limit: 50`).
+- `POST /api/actions/backfill` — Multi-zone vector backfill (`zone: "owner"|"sessions"|"workspaces"|"knowledge"|"all"`, `limit: 32`, max `200`).
 
 ---
 
@@ -903,10 +905,11 @@ Physically isolated in `data/knowledge.sqlite3` (`0o600`, Fernet-encrypted paylo
 ### 11.2 REST & Inspector Endpoints
 
 - `GET /v1/knowledge/stats` (Inspector: `GET /api/knowledge/stats`) — counts by `origin`, `category`, `modality`, total chunks, and embedding coverage.
-- `GET /v1/knowledge/docs` (Inspector: `GET /api/knowledge/docs`) — list/filter documents (`origin?`, `category?`, `modality?`, `tag?`, `include_archived=false`, `limit`, `offset`).
-- `GET /v1/knowledge/docs/{doc_id}` (Inspector: `GET /api/knowledge/docs/{doc_id}`) — full decrypted knowledge document, chunks, formula/code metadata, and Layer 0 evidence provenance IDs.
-- `POST /v1/knowledge/search` (Inspector: `POST /api/knowledge/search`) — hybrid CJK FTS5 + 768d multimodal semantic RRF search (`query`, `top_k`, `origin?`, `category?`, `modality?`, `tag?`).
-- `POST /v1/knowledge/upload` (Inspector: `POST /api/knowledge/upload`) — multipart upload & multimodal ingestion (Markdown, PDF, LaTeX/BibTeX, code, images up to `HAKIMI_KNOWLEDGE_MAX_UPLOAD_BYTES`, default 15 MiB).
+- `GET /v1/knowledge/docs` (Inspector: `GET /api/knowledge/docs`) — list/filter documents (`origin?`, `category?`, `modality?`, `tag?`, `include_archived=false`, `limit`, `offset`); each doc includes `has_asset: bool`.
+- `GET /v1/knowledge/docs/{doc_id}` (Inspector: `GET /api/knowledge/docs/{doc_id}`) — full decrypted knowledge document (`has_asset: bool`), chunks, formula/code metadata, and Layer 0 evidence provenance IDs.
+- `GET /v1/knowledge/docs/{doc_id}/asset` (Inspector: `GET /api/knowledge/docs/{doc_id}/asset`) — decrypt and stream the original encrypted binary asset (images/PDFs) from `knowledge_assets` with `X-Content-Type-Options: nosniff`, `Cache-Control: private, max-age=3600`, sandboxed `Content-Security-Policy` (`default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox`), and `Content-Disposition` (`inline` for PNG/JPEG/WebP/PDF; `attachment` for SVG or other types); returns `404 knowledge_asset_not_found` if absent.
+- `POST /v1/knowledge/search` (Inspector: `POST /api/knowledge/search`) — hybrid CJK FTS5 + 768d multimodal semantic RRF search (`query`, `top_k`, `origin?`, `category?`, `modality?`, `tag?`, `include_archived=false`).
+- `POST /v1/knowledge/upload` (Inspector: `POST /api/knowledge/upload`) — JSON base64 upload & multimodal ingestion (`{filename, content_b64, mime_type?, title?, category?, tags?, entities?, caption?, source_uri?, pinned?, preview_data_url?}`) supporting Markdown, PDF, LaTeX/BibTeX, code, and images up to `HAKIMI_KNOWLEDGE_MAX_UPLOAD_BYTES` (default 15 MiB).
 - `POST /v1/knowledge/ingest-text` (Inspector: `POST /api/knowledge/ingest-text`) — save structured Markdown/LaTeX/code knowledge cards directly.
 - `POST /v1/knowledge/distill` (Inspector: `POST /api/knowledge/distill`) — trigger strict manual/batch distillation from recent Layer 0 dialogues into durable `auto_distilled` cards.
 - `PATCH /v1/knowledge/docs/{doc_id}` / `DELETE /v1/knowledge/docs/{doc_id}` (and Inspector mirrors) — pin/archive/update metadata or delete documents.

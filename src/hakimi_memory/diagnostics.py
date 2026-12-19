@@ -8,9 +8,10 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 import time
 import unicodedata
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,8 +31,8 @@ from .storage.archive_plan import _active_turn_ids
 from .storage.episode_threads import EpisodeThreads
 from .storage.owner_events import _bump_cursor
 from .storage.session_store import RECENT_SLICE_WINDOW_DAYS, RECENT_SLICE_WINDOW_SECONDS
-from .storage.sqlite_util import open_sqlite
-from .topic_layout import build_topic_map
+from .storage.sqlite_util import db_fingerprint, open_sqlite
+from .topic_layout import FittedTopicModel, build_topic_map, fit_topic_model
 from .vault import (
     is_semantic_blob,
     semantic_blob_to_numpy,
@@ -161,14 +162,17 @@ def synthesize_conversation_title(
     event_to_facts: dict[str, list[dict[str, Any]]],
     *,
     fallback_label: str = "",
+    fact_convo_fanout: dict[str, int] | None = None,
 ) -> str:
     """Derive a concise whole-conversation title from visible cited facts or multi-turn prompts."""
-    # Strategy A: Condense highest-signal visible fact cited from this conversation.
+    convo_eids: set[str] = set()
     seen_fids: set[str] = set()
     cited_facts: list[dict[str, Any]] = []
     for m in members:
         for t in (m, *(m.get("earlier_replies") or ())):
             eid = str(t.get("id") or "")
+            if eid:
+                convo_eids.add(eid)
             for fact_node in event_to_facts.get(eid) or ():
                 fid = str(fact_node.get("id") or "")
                 if fid and fid not in seen_fids:
@@ -176,22 +180,41 @@ def synthesize_conversation_title(
                     cited_facts.append(fact_node)
     non_recap = [f for f in cited_facts if str(f.get("category") or "") != "turn_recap"]
     fact_pool = non_recap or cited_facts
-    if fact_pool:
+
+    def _fact_spread(f: dict[str, Any]) -> tuple[int, int]:
+        fid = str(f.get("id") or "")
+        fanout = max(1, int(fact_convo_fanout.get(fid, 1))) if fact_convo_fanout is not None else 1
+        ev_ids = [str(eid) for eid in (f.get("evidence_event_ids") or ()) if str(eid)]
+        external_ev = sum(1 for eid in ev_ids if eid not in convo_eids)
+        return fanout, external_ev
+
+    def _pick_fact_title(pool: list[dict[str, Any]]) -> tuple[str, int, int]:
         cat_rank = {"milestone": 4, "decision": 3, "preference": 2, "fact": 2, "event": 1}
-        fact_pool.sort(
-            key=lambda f: (
-                bool(f.get("is_active", True) and not f.get("superseded_by")),
+
+        def _sort_key(f: dict[str, Any]) -> tuple[bool, bool, int, int, int, float, float]:
+            fanout, external_ev = _fact_spread(f)
+            spread = max(fanout, 1 + external_ev)
+            is_exclusive = fanout == 1 and external_ev == 0
+            is_active = bool(f.get("is_active", True) and not f.get("superseded_by"))
+            eff_heat = float(int(f.get("heat") or 1)) / float(spread * spread)
+            return (
+                is_exclusive,
+                is_active,
+                -fanout,
+                -external_ev,
                 cat_rank.get(str(f.get("category") or "fact"), 1),
-                int(f.get("heat") or 1),
+                eff_heat,
                 -float(f.get("created_at") or 0.0),
-            ),
-            reverse=True,
-        )
-        primary = _condense_session_title(str(fact_pool[0].get("label") or ""), max_len=22)
+            )
+
+        pool.sort(key=_sort_key, reverse=True)
+        top = pool[0]
+        top_fanout, top_ext = _fact_spread(top)
+        primary = _condense_session_title(str(top.get("label") or ""), max_len=22)
         if primary:
             if len(primary) <= 11:
                 ent_counts: Counter[str] = Counter()
-                for f in fact_pool:
+                for f in pool:
                     for raw_ent in f.get("entities") or ():
                         ent = str(raw_ent or "").strip().lstrip("@")
                         if ent and ent.casefold() not in _CONVO_CORE_ENTITIES and len(ent) <= 16:
@@ -201,8 +224,17 @@ def synthesize_conversation_title(
                     if top_ent.casefold() not in primary.casefold():
                         combined = f"{top_ent}：{primary}"
                         if len(combined) <= 22:
-                            return combined
-            return primary
+                            return combined, top_fanout, top_ext
+            return primary, top_fanout, top_ext
+        return "", top_fanout, top_ext
+
+    fact_title = ""
+    fact_is_global = False
+    if fact_pool:
+        fact_title, top_fanout, top_ext = _pick_fact_title(fact_pool)
+        fact_is_global = top_fanout >= 3 or top_ext >= 3
+        if fact_title and not fact_is_global:
+            return fact_title
 
     # Strategy B: Cross-turn substantive user prompt extraction (skips /swarm & bare confirmations).
     best_phrase = ""
@@ -232,6 +264,8 @@ def synthesize_conversation_title(
                     return combined
         return best_phrase
 
+    if fact_title:
+        return fact_title
     if best_phrase:
         return best_phrase
     return _condense_session_title(fallback_label, max_len=22) or str(fallback_label or "")
@@ -503,6 +537,26 @@ class MemoryDiagnostics:
         self.world = service.world
         self.sessions = service.sessions
         self.retriever = service.retriever
+        self._cache_lock = threading.RLock()
+        self._constellation_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self._topic_model_cache: OrderedDict[tuple[Any, ...], FittedTopicModel] = OrderedDict()
+        self._constellation_cache_max = 6
+        self._topic_model_cache_max = 8
+
+    def invalidate_caches(self) -> None:
+        """Clear cached constellation payloads and fitted topic models."""
+        with self._cache_lock:
+            self._constellation_cache.clear()
+            self._topic_model_cache.clear()
+
+    @staticmethod
+    def _safe_db_fp(path: Path | None) -> tuple[int, ...] | None:
+        if path is None:
+            return None
+        try:
+            return db_fingerprint(path)
+        except (OSError, ValueError):
+            return None
 
     # ------------------------------------------------------------------
     # Storage & Client Overview Helpers
@@ -617,11 +671,14 @@ class MemoryDiagnostics:
 
         conn = self.owner._connect(readonly=True)
         try:
+            preloaded_ev = self.owner._preload_fact_evidence(conn)
             facts_raw: list[tuple[dict[str, Any], bytes | None, str]] = []
             for row in conn.execute(
                 "SELECT * FROM semantic_facts ORDER BY updated_at DESC"
             ).fetchall():
-                item, vec = self.owner._decode_fact_row(conn, row, ts=ts)
+                item, vec = self.owner._decode_fact_row(
+                    conn, row, ts=ts, preloaded_evidence=preloaded_ev
+                )
                 facts_raw.append((item, vec, str(row["topic_digest"])))
 
             facts_by_id = {f["id"]: f for f, _, _ in facts_raw}
@@ -1017,11 +1074,14 @@ class MemoryDiagnostics:
         self.owner.initialize()
         conn = self.owner._connect(readonly=True)
         try:
+            preloaded_ev = self.owner._preload_fact_evidence(conn)
             active_facts: list[tuple[dict[str, Any], bytes | None, str]] = []
             for row in conn.execute(
                 "SELECT * FROM semantic_facts WHERE superseded_by IS NULL ORDER BY updated_at DESC"
             ).fetchall():
-                item, vec = self.owner._decode_fact_row(conn, row, ts=ts)
+                item, vec = self.owner._decode_fact_row(
+                    conn, row, ts=ts, preloaded_evidence=preloaded_ev
+                )
                 if item["is_active"]:
                     active_facts.append((item, vec, str(row["topic_digest"])))
         finally:
@@ -1892,7 +1952,7 @@ class MemoryDiagnostics:
 
         k_counts = {"semantic": 0, "legacy_hash": 0, "none": 0}
         k_db_path = self.s.knowledge_db_path
-        if k_db_path.exists() and not k_db_path.is_symlink():
+        if self.s.knowledge_enabled and k_db_path.exists() and not k_db_path.is_symlink():
             k_conn: sqlite3.Connection | None = None
             try:
                 k_conn = open_sqlite(
@@ -1939,16 +1999,35 @@ class MemoryDiagnostics:
         }
 
         overall_cov = round(sem_all / total_all, 4) if total_all else 1.0
+        total_missing = missing_all + k_non_sem
+        combined_total = total_all + k_total
+        combined_sem = sem_all + k_sem
+        combined_cov = round(combined_sem / combined_total, 4) if combined_total else 1.0
         sample_candidates = self.owner.select_backfill_candidates(limit=20)
-        items: list[dict[str, Any]] = [
-            {
+        note_ids = [item_id for layer, item_id, _ in sample_candidates if layer == "notes"]
+        note_slug_by_id: dict[str, str] = {}
+        if note_ids:
+            ph = ",".join("?" for _ in note_ids)
+            for nr in conn.execute(
+                f"SELECT id, slug FROM notes_docs WHERE id IN ({ph})",
+                tuple(note_ids),
+            ).fetchall():
+                slug_val = str(nr["slug"] or "").strip()
+                if slug_val:
+                    note_slug_by_id[str(nr["id"])] = slug_val
+        items: list[dict[str, Any]] = []
+        for layer, item_id, txt in sample_candidates:
+            entry: dict[str, Any] = {
                 "layer": layer,
                 "item_id": item_id,
                 "preview": txt[:120],
                 "detail": f"{layer}:{item_id} 尚未升级为 E1 语义向量",
             }
-            for layer, item_id, txt in sample_candidates
-        ]
+            if layer == "notes":
+                slug_val = note_slug_by_id.get(item_id)
+                if slug_val:
+                    entry["node_id"] = f"note:{slug_val}"
+            items.append(entry)
         if ws_non_sem > 0:
             items.append(
                 {
@@ -1970,7 +2049,7 @@ class MemoryDiagnostics:
                 {
                     "layer": "knowledge",
                     "item_id": "zone_k_knowledge",
-                    "severity": "info",
+                    "severity": "warn",
                     "preview": (
                         f"Zone K 知识舱共有 {k_non_sem}/{k_total} 个切片尚未补齐 E1 语义向量"
                     ),
@@ -1981,39 +2060,52 @@ class MemoryDiagnostics:
                 }
             )
 
-        if missing_all == 0:
+        if total_missing == 0:
             status = "ok"
             severity = "info"
             penalty = 0
         else:
             status = "warn"
             severity = "warn"
-            penalty = min(10, max(2, int(round((1.0 - overall_cov) * 10))))
+            penalty = min(10, max(2, int(round((1.0 - combined_cov) * 10))))
 
         ws_note = (
             f"（Workspace V2 活跃条目: {ws_sem}/{ws_total} E1 语义向量）" if ws_total > 0 else ""
         )
+        k_note = (
+            f"（Zone K 知识舱活跃切片: {k_sem}/{k_total} E1 语义向量）"
+            if (self.s.knowledge_enabled and k_total > 0)
+            else ""
+        )
+        if total_missing == 0:
+            summary_txt = (
+                f"全部 {total_all} 条可向量化记忆均已覆盖 E1 语义向量 (100%)。{k_note}{ws_note}"
+            )
+        elif missing_all == 0 and k_non_sem > 0:
+            summary_txt = (
+                f"Zone 2 记忆已覆盖 E1 语义向量，但 Zone K 知识舱尚有 {k_non_sem}/{k_total} 个切片"
+                f"处于 legacy_hash 或缺失状态，可运行 Backfill 补齐。{ws_note}"
+            )
+        else:
+            k_missing_part = f"及 {k_non_sem} 个 Zone K 切片" if k_non_sem > 0 else ""
+            summary_txt = (
+                f"语义向量总覆盖率 {overall_cov * 100:.1f}%（{sem_all}/{total_all}），"
+                f"尚有 {missing_all} 条 Zone 2 记忆{k_missing_part}处于 legacy_hash 或缺失状态，"
+                f"可运行 Backfill 补齐。{ws_note}"
+            )
         return {
             "id": "embedding_coverage",
             "title": "E1 语义向量覆盖率",
             "category": "vectors",
             "status": status,
             "severity": severity,
-            "count": missing_all,
+            "count": total_missing,
             "score_penalty": penalty,
-            "summary": (
-                f"全部 {total_all} 条可向量化记忆均已覆盖 E1 语义向量 (100%)。{ws_note}"
-                if missing_all == 0
-                else (
-                    f"语义向量总覆盖率 {overall_cov * 100:.1f}%（{sem_all}/{total_all}），"
-                    f"尚有 {missing_all} 条处于 legacy_hash 或缺失状态，"
-                    f"可运行 Backfill 补齐。{ws_note}"
-                )
-            ),
+            "summary": summary_txt,
             "metrics": {
                 "total_docs": total_all,
                 "semantic_docs": sem_all,
-                "missing_or_legacy": missing_all,
+                "missing_or_legacy": total_missing,
                 "overall_coverage": overall_cov,
                 "workspaces_entries_total": ws_total,
                 "workspaces_semantic_entries": ws_sem,
@@ -2399,11 +2491,71 @@ class MemoryDiagnostics:
                 }
             )
 
+        blobs_verified = 0
+        unencrypted_blobs = 0
+        zone_leaks = 0
         session_dbs_checked = 0
         session_dbs_failed = 0
-        if self.sessions.sessions_dir.exists():
-            for p in sorted(self.sessions.sessions_dir.glob("*.sqlite3")):
+        sess_dir = self.sessions.sessions_dir
+        if sess_dir.is_symlink():
+            session_dbs_failed += 1
+            items.append(
+                {
+                    "kind": "session_symlink_detected",
+                    "target": "sessions",
+                    "detail": "sessions 目录检测到非法符号链接 (symlink)",
+                }
+            )
+        elif sess_dir.exists():
+            if os.name == "posix":
+                try:
+                    s_dir_mode = stat.S_IMODE(sess_dir.lstat().st_mode) & 0o777
+                except OSError:
+                    s_dir_mode = -1
+                if s_dir_mode != 0o700:
+                    items.append(
+                        {
+                            "kind": "session_permission_violation",
+                            "target": "sessions",
+                            "detail": (
+                                "sessions 目录权限异常 "
+                                f"({oct(s_dir_mode) if s_dir_mode >= 0 else 'unknown'})，"
+                                "必须为 0o700"
+                            ),
+                        }
+                    )
+            for p in sorted(
+                (cand for cand in sess_dir.iterdir() if cand.name.endswith(".sqlite3")),
+                key=lambda x: x.name,
+            ):
                 session_dbs_checked += 1
+                if p.is_symlink() or Path(f"{p}-wal").is_symlink() or Path(f"{p}-shm").is_symlink():
+                    session_dbs_failed += 1
+                    items.append(
+                        {
+                            "kind": "session_symlink_detected",
+                            "target": f"sessions/{p.name}",
+                            "detail": f"Zone 1 会话库检测到非法符号链接: sessions/{p.name}",
+                        }
+                    )
+                    continue
+                if os.name == "posix":
+                    try:
+                        s_file_mode = stat.S_IMODE(p.lstat().st_mode) & 0o777
+                    except OSError:
+                        s_file_mode = -1
+                    if s_file_mode != 0o600:
+                        items.append(
+                            {
+                                "kind": "session_permission_violation",
+                                "target": f"sessions/{p.name}",
+                                "detail": (
+                                    "Zone 1 会话库文件权限异常 "
+                                    f"({oct(s_file_mode) if s_file_mode >= 0 else 'unknown'})，"
+                                    "必须为 0o600"
+                                ),
+                            }
+                        )
                 ok_s, msg_s = _quick_check_sqlite(
                     p, root=self.s.memory_data_dir, durable=self.s.sqlite_durable
                 )
@@ -2416,10 +2568,99 @@ class MemoryDiagnostics:
                             "detail": f"Zone 1 会话库 PRAGMA quick_check 失败: {msg_s}",
                         }
                     )
+                    continue
+                s_conn: sqlite3.Connection | None = None
+                try:
+                    s_conn = open_sqlite(
+                        p,
+                        readonly=True,
+                        durable=self.s.sqlite_durable,
+                        root=self.s.memory_data_dir,
+                    )
+                    s_tables = {
+                        str(r[0])
+                        for r in s_conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        ).fetchall()
+                    }
+                    for tbl, col in (
+                        ("session_meta", "identity"),
+                        ("rolling_state", "summary"),
+                        ("member_profiles", "payload"),
+                        ("chronicle_events", "payload"),
+                        ("chronicle_events", "vector"),
+                        ("cold_history_slices", "payload"),
+                    ):
+                        if tbl not in s_tables:
+                            continue
+                        for sr in s_conn.execute(
+                            f"SELECT {col} FROM {tbl} WHERE {col} IS NOT NULL LIMIT 200"
+                        ).fetchall():
+                            blobs_verified += 1
+                            if not bytes(sr[0]).startswith(_FERNET_PREFIX):
+                                unencrypted_blobs += 1
+                                items.append(
+                                    {
+                                        "kind": "non_fernet_blob",
+                                        "target": f"sessions/{p.name}.{tbl}.{col}",
+                                        "detail": (
+                                            "检测到非 Fernet 密文前缀的 payload "
+                                            f"(sessions/{p.name}.{tbl}.{col})"
+                                        ),
+                                    }
+                                )
+                    for tbl, cols in (
+                        ("member_profiles", ("member_id", "slot", "source_id")),
+                        ("chronicle_events", ("id", "source_id")),
+                        ("cold_history_slices", ("id", "kind")),
+                    ):
+                        if tbl not in s_tables:
+                            continue
+                        col_sql = ", ".join(cols)
+                        s_meta_rows = s_conn.execute(
+                            f"SELECT {col_sql} FROM {tbl} LIMIT 200"
+                        ).fetchall()
+                        for lr in s_meta_rows:
+                            leaked_cols = [
+                                c
+                                for c in cols
+                                if str(lr[c] or "").casefold()
+                                and any(
+                                    m in str(lr[c] or "").casefold() for m in _OWNER_LEAK_MARKERS
+                                )
+                            ]
+                            if leaked_cols:
+                                zone_leaks += len(leaked_cols)
+                                items.append(
+                                    {
+                                        "kind": "session_owner_marker_leak",
+                                        "target": f"sessions/{p.name}.{tbl}",
+                                        "columns": leaked_cols,
+                                        "detail": (
+                                            f"Zone 1 会话库明文列 ({', '.join(leaked_cols)}) "
+                                            "检测到 Owner 私有标记越界泄漏"
+                                        ),
+                                    }
+                                )
+                except Exception as exc:
+                    session_dbs_failed += 1
+                    items.append(
+                        {
+                            "kind": "sqlite_integrity_failed",
+                            "target": f"sessions/{p.name}",
+                            "detail": f"Zone 1 会话库审计读取失败: error:{type(exc).__name__}",
+                        }
+                    )
+                finally:
+                    if s_conn is not None:
+                        s_conn.close()
+        db_checks["sessions"] = {
+            "ok": session_dbs_failed == 0,
+            "checked": session_dbs_checked,
+            "failed": session_dbs_failed,
+        }
 
         # 2. Fernet ciphertext verification (gAAAAA prefix) on Owner & World DBs
-        blobs_verified = 0
-        unencrypted_blobs = 0
         owner_blob_tables = [
             ("events", "payload_blob"),
             ("semantic_facts", "payload_blob"),
@@ -2454,7 +2695,6 @@ class MemoryDiagnostics:
                     )
 
         # 3. Zone 0 isolation verification on world.sqlite3
-        zone_leaks = 0
         world_conn = self.world._connect(readonly=True)
         try:
             world_blob_tables = (
@@ -2770,6 +3010,7 @@ class MemoryDiagnostics:
                         ("knowledge_docs", "payload_blob"),
                         ("knowledge_chunks", "payload_blob"),
                         ("knowledge_chunks", "vector_blob"),
+                        ("knowledge_assets", "asset_blob"),
                     ):
                         if tbl not in k_tables:
                             continue
@@ -2990,6 +3231,7 @@ class MemoryDiagnostics:
                 conn.close()
 
         self.retriever.invalidate()
+        self.invalidate_caches()
         updated_dup = self.owner.get_fact(dup_id)
         updated_canon = self.owner.get_fact(canon_id)
         return {
@@ -3043,36 +3285,91 @@ class MemoryDiagnostics:
                     "SELECT DISTINCT source_client FROM events ORDER BY source_client ASC"
                 ).fetchall()
             ]
-            rows = conn.execute(
-                f"SELECT * FROM events {where} ORDER BY timestamp_utc {direction}, seq {direction}",
-                params,
-            ).fetchall()
             tag_needle = tag.strip().lstrip("#").casefold() if tag else ""
             q_needle = q.strip().casefold() if q else ""
 
             all_tags: set[str] = set()
-            matched: list[dict[str, Any]] = []
-            for r in rows:
-                ev = self.owner._decode_event_row(conn, r, include_amendments=True)
-                if ev["tag"]:
-                    all_tags.add(ev["tag"])
-                if tag_needle and tag_needle not in ev["tag"].casefold():
-                    continue
-                if q_needle:
-                    hay = (
-                        f"{ev['id']} {ev['source_client']} {ev['tag']} "
-                        f"{ev['dialogue'].get('user', '')} {ev['dialogue'].get('assistant', '')}"
-                    ).casefold()
-                    if q_needle not in hay:
+            if not tag_needle and not q_needle:
+                total = int(
+                    conn.execute(f"SELECT COUNT(*) FROM events {where}", params).fetchone()[0]
+                )
+                rows = conn.execute(
+                    f"SELECT * FROM events {where} "
+                    f"ORDER BY timestamp_utc {direction}, seq {direction} LIMIT ? OFFSET ?",
+                    (*params, bounded, off),
+                ).fetchall()
+                page_items = [
+                    self.owner._decode_event_row(conn, r, include_amendments=False) for r in rows
+                ]
+                for ev in page_items:
+                    if ev["tag"]:
+                        all_tags.add(ev["tag"])
+            else:
+                rows = conn.execute(
+                    f"SELECT * FROM events {where} "
+                    f"ORDER BY timestamp_utc {direction}, seq {direction}",
+                    params,
+                ).fetchall()
+                matched: list[dict[str, Any]] = []
+                for r in rows:
+                    ev = self.owner._decode_event_row(conn, r, include_amendments=False)
+                    if ev["tag"]:
+                        all_tags.add(ev["tag"])
+                    if tag_needle and tag_needle not in ev["tag"].casefold():
                         continue
-                ev["amendments_count"] = len(ev["amendments"])
-                matched.append(ev)
+                    if q_needle:
+                        hay = (
+                            f"{ev['id']} {ev['source_client']} {ev['tag']} "
+                            f"{ev['dialogue'].get('user', '')} "
+                            f"{ev['dialogue'].get('assistant', '')}"
+                        ).casefold()
+                        if q_needle not in hay:
+                            continue
+                    matched.append(ev)
+                total = len(matched)
+                page_items = matched[off : off + bounded]
+
+            # Batch-preload amendments for the returned page only (eliminates N+1 queries).
+            page_ids = [ev["id"] for ev in page_items]
+            amd_by_ev: dict[str, list[dict[str, Any]]] = {}
+            for start_i in range(0, len(page_ids), 500):
+                chunk = page_ids[start_i : start_i + 500]
+                ph = ",".join("?" for _ in chunk)
+                arows = conn.execute(
+                    f"SELECT id, event_id, kind, author, content_blob, created_at "
+                    f"FROM event_amendments WHERE event_id IN ({ph}) ORDER BY created_at ASC",
+                    tuple(chunk),
+                ).fetchall()
+                for ar in arows:
+                    ev_id = str(ar["event_id"])
+                    content = self.owner.vault.open(
+                        f"owner:amendment:{ar['id']}", ar["content_blob"]
+                    )
+                    amd_by_ev.setdefault(ev_id, []).append(
+                        {
+                            "id": str(ar["id"]),
+                            "event_id": ev_id,
+                            "kind": str(ar["kind"]),
+                            "author": str(ar["author"]),
+                            "content": str(content),
+                            "created_at": float(ar["created_at"]),
+                        }
+                    )
+
+            final_items: list[dict[str, Any]] = []
+            for ev in page_items:
+                amds = amd_by_ev.get(ev["id"], [])
+                ev["amendments"] = amds
+                ev["amendments_count"] = len(amds)
+                if self.svc.agy is not None:
+                    ev = self.svc.agy.view.annotate(ev)
+                final_items.append(ev)
         finally:
             conn.close()
 
         return {
-            "items": matched[off : off + bounded],
-            "total": len(matched),
+            "items": final_items,
+            "total": total,
             "limit": bounded,
             "offset": off,
             "sources": sources,
@@ -3096,9 +3393,12 @@ class MemoryDiagnostics:
                 "WHERE fe.event_id=? ORDER BY sf.updated_at DESC",
                 (event_id,),
             ).fetchall()
+            preloaded_ev = self.owner._preload_fact_evidence(conn) if frows else {}
             reverse_facts: list[dict[str, Any]] = []
             for fr in frows:
-                fact, _ = self.owner._decode_fact_row(conn, fr, ts=ts)
+                fact, _ = self.owner._decode_fact_row(
+                    conn, fr, ts=ts, preloaded_evidence=preloaded_ev
+                )
                 reverse_facts.append(
                     {
                         "id": fact["id"],
@@ -3136,6 +3436,8 @@ class MemoryDiagnostics:
         finally:
             conn.close()
 
+        if self.svc.agy is not None:
+            ev = self.svc.agy.view.annotate(ev)
         ev["reverse_facts"] = reverse_facts
         ev["reverse_episodes"] = reverse_episodes
         return ev
@@ -3159,6 +3461,7 @@ class MemoryDiagnostics:
         conn = self.owner._connect(readonly=True)
         try:
             rows = conn.execute("SELECT * FROM semantic_facts ORDER BY updated_at DESC").fetchall()
+            preloaded_ev = self.owner._preload_fact_evidence(conn)
             link_counts: dict[str, int] = {}
             for lr in conn.execute("SELECT src_id, dst_id FROM fact_links").fetchall():
                 s_id = str(lr["src_id"])
@@ -3177,7 +3480,9 @@ class MemoryDiagnostics:
             q_needle = q.strip().casefold() if q else ""
 
             for r in rows:
-                fact, _ = self.owner._decode_fact_row(conn, r, ts=ts)
+                fact, _ = self.owner._decode_fact_row(
+                    conn, r, ts=ts, preloaded_evidence=preloaded_ev
+                )
                 cnt_all += 1
                 is_superseded = fact["superseded_by"] is not None
                 if fact["is_active"]:
@@ -3785,6 +4090,7 @@ class MemoryDiagnostics:
         include_knowledge: bool = True,
         tier: Literal["core", "full"] = "full",
         include_checkup: bool = True,
+        refresh: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Load every eligible node by default. Explicit limits apply only to that layer."""
@@ -3813,6 +4119,84 @@ class MemoryDiagnostics:
         self.owner.initialize()
         self.world.initialize()
         ts = float(self.owner._now() if now is None else now)
+
+        owner_cursor = self.owner.cursor()
+        owner_fp = self._safe_db_fp(getattr(self.owner, "db_path", None))
+        now_bucket: tuple[str, float | int] = (
+            ("exact", float(now)) if now is not None else ("live", int(ts // 30))
+        )
+        agy_gen = self.svc.agy.view.generation if self.svc.agy is not None else 0
+        k_sig: Any = None
+        if (
+            (include_knowledge or include_checkup)
+            and self.s.knowledge_enabled
+            and getattr(self.svc, "knowledge", None) is not None
+        ):
+            k_fp = self._safe_db_fp(self.s.knowledge_db_path)
+            k_cursor = int(self.svc.knowledge.stats().get("cursor", 0)) if k_fp is not None else 0
+            k_sig = (k_fp, k_cursor)
+        sessions_sig: Any = None
+        if tier == "full" or include_checkup:
+            s_dir = self.sessions.sessions_dir
+            if s_dir.exists() and not s_dir.is_symlink():
+                sessions_sig = tuple(
+                    (p.name, self._safe_db_fp(p))
+                    for p in sorted(s_dir.iterdir(), key=lambda x: x.name)
+                    if p.name.endswith(".sqlite3") and not p.is_symlink()
+                )
+        checkup_sig: Any = None
+        if include_checkup:
+            w_fp = self._safe_db_fp(getattr(self.world, "db_path", None))
+            ws_sig: tuple[Any, ...] = ()
+            ws_dir = self.s.workspaces_dir
+            if ws_dir.exists() and not ws_dir.is_symlink():
+                ws_sig = tuple(
+                    (p.name, self._safe_db_fp(p))
+                    for p in sorted(ws_dir.iterdir(), key=lambda x: x.name)
+                    if p.name.endswith(".sqlite3") and not p.is_symlink()
+                )
+            checkup_sig = (w_fp, ws_sig)
+
+        topic_cache_key = (
+            owner_cursor,
+            owner_fp,
+            include_superseded,
+            max_facts,
+            max_notebook,
+            max_notes,
+            now_bucket,
+        )
+        constellation_key = (
+            owner_cursor,
+            owner_fp,
+            include_superseded,
+            max_facts,
+            max_events,
+            max_episodes,
+            max_notebook,
+            max_notes,
+            max_sessions,
+            compact_events,
+            include_topics,
+            include_knowledge,
+            tier,
+            include_checkup,
+            now_bucket,
+            agy_gen,
+            bool(self.s.episodes_enabled),
+            bool(self.s.knowledge_enabled),
+            k_sig,
+            sessions_sig,
+            checkup_sig,
+        )
+        if refresh:
+            self.invalidate_caches()
+        else:
+            with self._cache_lock:
+                cached_graph = self._constellation_cache.get(constellation_key)
+                if cached_graph is not None:
+                    self._constellation_cache.move_to_end(constellation_key)
+                    return cached_graph
 
         checkup: dict[str, Any] | None = self.run_checkup(now=ts) if include_checkup else None
         issues_by_node: dict[str, list[dict[str, Any]]] = {}
@@ -3903,10 +4287,19 @@ class MemoryDiagnostics:
                 for it in items:
                     layer = str(it.get("layer") or "")
                     iid = str(it.get("item_id") or "")
-                    prefix = {"facts": "fact", "episodes": "episode", "events": "event"}.get(layer)
-                    if prefix and iid:
+                    prefix = {
+                        "facts": "fact",
+                        "episodes": "episode",
+                        "events": "event",
+                        "notebook": "notebook",
+                        "notes": "note",
+                    }.get(layer)
+                    node_key = str(it.get("node_id") or "").strip() or (
+                        f"{prefix}:{iid}" if prefix and iid else ""
+                    )
+                    if node_key:
                         _push_issue(
-                            f"{prefix}:{iid}",
+                            node_key,
                             {
                                 "check": cid,
                                 "severity": "warn",
@@ -3974,6 +4367,7 @@ class MemoryDiagnostics:
         conn = self.owner._connect(readonly=True)
         try:
             conn.execute("BEGIN")
+            preloaded_ev = self.owner._preload_fact_evidence(conn)
             # 1. Layer 2 Semantic Facts
             fact_rows = conn.execute(
                 "SELECT * FROM semantic_facts WHERE ? OR superseded_by IS NULL "
@@ -3982,7 +4376,9 @@ class MemoryDiagnostics:
             )
             kept_facts: list[dict[str, Any]] = []
             for row in window("facts", fact_rows):
-                fact, vector = self.owner._decode_fact_row(conn, row, ts=ts)
+                fact, vector = self.owner._decode_fact_row(
+                    conn, row, ts=ts, preloaded_evidence=preloaded_ev
+                )
                 if include_topics and vector:
                     topic_vectors[f"fact:{fact['id']}"] = vector
                 kept_facts.append(fact)
@@ -4205,8 +4601,21 @@ class MemoryDiagnostics:
                         )
                     ]
                     ids.sort(key=lambda eid: eid not in referenced_event_ids)
-                    for eid in window("events", ids):
-                        yield conn.execute("SELECT * FROM events WHERE id=?", (eid,)).fetchone()
+                    selected_ids = list(window("events", ids))
+                    for start_i in range(0, len(selected_ids), 500):
+                        chunk = selected_ids[start_i : start_i + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        row_map = {
+                            str(row["id"]): row
+                            for row in conn.execute(
+                                f"SELECT * FROM events WHERE id IN ({ph})",
+                                tuple(chunk),
+                            ).fetchall()
+                        }
+                        for eid in chunk:
+                            row = row_map.get(eid)
+                            if row is not None:
+                                yield row
 
                 amendments = dict(
                     conn.execute(
@@ -4278,13 +4687,56 @@ class MemoryDiagnostics:
                 # Each private conversation anchors its contiguous runs. The remaining
                 # links go from one original turn to the next, never through a summary.
                 conversations = paths.conversations(nodes_map)
-                stored_convo_titles = self.owner.list_conversation_titles() if now is None else {}
+                stored_convo_titles: dict[str, str] = {}
+                has_titles_tbl = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master "
+                        "WHERE type='table' AND name='conversation_titles'"
+                    ).fetchone()
+                    is not None
+                )
+                if has_titles_tbl:
+                    if now is not None:
+                        title_rows = conn.execute(
+                            "SELECT conversation_key, payload_blob FROM conversation_titles "
+                            "WHERE updated_at <= ?",
+                            (ts,),
+                        ).fetchall()
+                    else:
+                        title_rows = conn.execute(
+                            "SELECT conversation_key, payload_blob FROM conversation_titles"
+                        ).fetchall()
+                    for tr in title_rows:
+                        ckey = str(tr["conversation_key"] or "").strip()
+                        if not ckey:
+                            continue
+                        try:
+                            tdata = self.owner.vault.open(
+                                f"owner:conversation_title:{ckey}", tr["payload_blob"]
+                            )
+                        except Exception:
+                            continue
+                        if isinstance(tdata, dict):
+                            t_val = clean_text(str(tdata.get("title") or ""))[:36]
+                            if t_val:
+                                stored_convo_titles[ckey] = t_val
                 event_to_facts: dict[str, list[dict[str, Any]]] = {}
                 for node in nodes_map.values():
                     if node.get("kind") != "fact":
                         continue
                     for eid in node.get("evidence_event_ids") or ():
                         event_to_facts.setdefault(str(eid), []).append(node)
+                fact_convos: dict[str, set[str]] = {}
+                for convo in conversations:
+                    cid = str(convo["id"])
+                    for m in convo["turns"]:
+                        for t in (m, *(m.get("earlier_replies") or ())):
+                            eid = str(t.get("id") or "")
+                            for fnode in event_to_facts.get(eid) or ():
+                                fid = str(fnode.get("id") or "")
+                                if fid:
+                                    fact_convos.setdefault(fid, set()).add(cid)
+                fact_convo_fanout = {fid: len(cids) for fid, cids in fact_convos.items()}
                 for convo in conversations:
                     members = convo["turns"]
                     hub = f"conversation:{convo['id']}"
@@ -4301,6 +4753,7 @@ class MemoryDiagnostics:
                         nodes_map,
                         event_to_facts,
                         fallback_label=str(root.get("label") or ""),
+                        fact_convo_fanout=fact_convo_fanout,
                     )
                     convo["title"] = convo_title
                     nodes_map[hub] = {
@@ -4398,6 +4851,166 @@ class MemoryDiagnostics:
                             if evnid in nodes_map:
                                 _add_edge(nid, evnid, "evidence", "summarizes", 0.68, directed=True)
 
+            # 5. Layer 1 Notebook entries & Notes docs (read inside the single BEGIN snapshot conn)
+            def _bridge_by_tags(node_id: str, tags: list[str]) -> None:
+                linked = 0
+                for tg in tags:
+                    tkey = str(tg).strip().casefold()
+                    if not tkey:
+                        continue
+                    if tkey in entity_name_to_node:
+                        _add_edge(
+                            node_id,
+                            entity_name_to_node[tkey],
+                            "tag_affinity",
+                            f"#{tkey}",
+                            0.42,
+                        )
+                        linked += 1
+                    elif tkey in fact_tag_index:
+                        best_fnid = sorted(fact_tag_index[tkey], reverse=True)[0][1]
+                        _add_edge(node_id, best_fnid, "tag_affinity", f"#{tkey}", 0.35)
+                        linked += 1
+                    if linked >= 2:
+                        break
+
+            nb_revs_by_entry: dict[str, list[dict[str, Any]]] = {}
+            for rr in conn.execute(
+                "SELECT id, entry_id, payload_blob, created_at FROM notebook_revisions "
+                "ORDER BY created_at DESC"
+            ).fetchall():
+                entry_id = str(rr["entry_id"])
+                rdata = self.owner.vault.open(f"owner:notebook_rev:{rr['id']}", rr["payload_blob"])
+                nb_revs_by_entry.setdefault(entry_id, []).append(
+                    {
+                        "id": str(rr["id"]),
+                        "entry_id": entry_id,
+                        "title": str(rdata.get("title") or ""),
+                        "content": str(rdata.get("content") or ""),
+                        "section": str(rdata.get("section") or ""),
+                        "tags": list(rdata.get("tags") or []),
+                        "reason": str(rdata.get("reason") or ""),
+                        "created_at": float(rr["created_at"]),
+                    }
+                )
+
+            nb_rows = conn.execute(
+                "SELECT * FROM notebook_entries ORDER BY sort_order ASC, created_at ASC"
+            )
+            for nb_row in window("notebook", nb_rows):
+                nb = self.owner._decode_notebook_row(nb_row)
+                nbid = f"notebook:{nb['id']}"
+                _track_ts(nb["created_at"])
+                _track_ts(nb["updated_at"])
+                nb_raw_vec = (
+                    try_open_vector_blob(
+                        self.owner.vault, f"owner:notebook_vec:{nb['id']}", nb_row["vector_blob"]
+                    )
+                    if nb_row["vector_blob"] is not None
+                    else None
+                )
+                if is_semantic_blob(nb_raw_vec):
+                    nb_vkind = "semantic"
+                    if include_topics and nb_raw_vec is not None:
+                        topic_vectors[nbid] = nb_raw_vec
+                elif nb.get("vector_kind") in {"legacy_hash", "none"}:
+                    nb_vkind = str(nb["vector_kind"])
+                elif nb_raw_vec is not None:
+                    nb_vkind = "legacy_hash"
+                else:
+                    nb_vkind = "none"
+                revs = nb_revs_by_entry.get(nb["id"], [])
+                nodes_map[nbid] = {
+                    "id": nbid,
+                    "raw_id": nb["id"],
+                    "kind": "notebook",
+                    "zone": 2,
+                    "label": nb["title"] or nb["section"],
+                    "subtitle": f"小本本 · {nb['section']}" + (" · 置顶" if nb["pinned"] else ""),
+                    "preview": nb["content"][:260],
+                    "text": nb["content"],
+                    "category": nb["section"],
+                    "source": nb["source_client"] or "notebook",
+                    "source_badge": source_badge_for(nb["source_client"] or "notebook"),
+                    "tags": list(nb.get("tags") or ()),
+                    "entities": [],
+                    "heat": 9 if nb["pinned"] else 4,
+                    "pinned": bool(nb["pinned"]),
+                    "vector_kind": nb_vkind,
+                    "created_at": nb["created_at"],
+                    "updated_at": nb["updated_at"],
+                    "valid_from": nb["created_at"],
+                    "valid_until": None,
+                    "superseded_by": None,
+                    "is_active": True,
+                    "evidence_event_ids": [],
+                    "issues": issues_by_node.get(nbid, []),
+                    "meta": {
+                        "section": nb["section"],
+                        "revisions_count": len(revs),
+                        "revisions": revs,
+                    },
+                }
+                _bridge_by_tags(nbid, list(nb.get("tags") or ()))
+
+            note_rows = conn.execute("SELECT * FROM notes_docs ORDER BY updated_at DESC")
+            for note_row in window("notes", note_rows):
+                doc = self.owner._decode_note_row(note_row)
+                docid = f"note:{doc['slug']}"
+                _track_ts(doc["created_at"])
+                _track_ts(doc["updated_at"])
+                note_raw_vec = (
+                    try_open_vector_blob(
+                        self.owner.vault, f"owner:note_vec:{doc['id']}", note_row["vector_blob"]
+                    )
+                    if note_row["vector_blob"] is not None
+                    else None
+                )
+                if is_semantic_blob(note_raw_vec):
+                    note_vkind = "semantic"
+                    if include_topics and note_raw_vec is not None:
+                        topic_vectors[docid] = note_raw_vec
+                elif doc.get("vector_kind") in {"legacy_hash", "none"}:
+                    note_vkind = str(doc["vector_kind"])
+                elif note_raw_vec is not None:
+                    note_vkind = "legacy_hash"
+                else:
+                    note_vkind = "none"
+                note_issues = list(issues_by_node.get(docid, ()))
+                alt_note_key = f"note:{doc['id']}"
+                if alt_note_key != docid and alt_note_key in issues_by_node:
+                    for iss in issues_by_node[alt_note_key]:
+                        if len(note_issues) < 8:
+                            note_issues.append(iss)
+                nodes_map[docid] = {
+                    "id": docid,
+                    "raw_id": doc["slug"],
+                    "kind": "note",
+                    "zone": 2,
+                    "label": doc["title"] or doc["slug"],
+                    "subtitle": f"笔记 · {doc['category']}",
+                    "preview": doc["content"][:260],
+                    "text": doc["content"],
+                    "category": doc["category"],
+                    "source": doc["source_client"] or "notes",
+                    "source_badge": source_badge_for(doc["source_client"] or "notes"),
+                    "tags": list(doc.get("tags") or ()),
+                    "entities": [],
+                    "heat": 5,
+                    "pinned": False,
+                    "vector_kind": note_vkind,
+                    "created_at": doc["created_at"],
+                    "updated_at": doc["updated_at"],
+                    "valid_from": doc["created_at"],
+                    "valid_until": None,
+                    "superseded_by": None,
+                    "is_active": True,
+                    "evidence_event_ids": [],
+                    "issues": note_issues,
+                    "meta": {"slug": doc["slug"], "chars": len(doc["content"])},
+                }
+                _bridge_by_tags(docid, list(doc.get("tags") or ()))
+
         finally:
             conn.close()
 
@@ -4420,100 +5033,6 @@ class MemoryDiagnostics:
                         directed=True,
                         meta={"archived": turn["archived"]},
                     )
-
-        # 5. Layer 1 Notebook entries & Notes docs
-        def _bridge_by_tags(node_id: str, tags: list[str]) -> None:
-            linked = 0
-            for tg in tags:
-                tkey = str(tg).strip().casefold()
-                if not tkey:
-                    continue
-                if tkey in entity_name_to_node:
-                    _add_edge(
-                        node_id,
-                        entity_name_to_node[tkey],
-                        "tag_affinity",
-                        f"#{tkey}",
-                        0.42,
-                    )
-                    linked += 1
-                elif tkey in fact_tag_index:
-                    best_fnid = sorted(fact_tag_index[tkey], reverse=True)[0][1]
-                    _add_edge(node_id, best_fnid, "tag_affinity", f"#{tkey}", 0.35)
-                    linked += 1
-                if linked >= 2:
-                    break
-
-        for nb in window("notebook", self.owner.list_notebook_entries()):
-            nbid = f"notebook:{nb['id']}"
-            _track_ts(nb["created_at"])
-            _track_ts(nb["updated_at"])
-            revs = self.owner.list_notebook_revisions(nb["id"])
-            nodes_map[nbid] = {
-                "id": nbid,
-                "raw_id": nb["id"],
-                "kind": "notebook",
-                "zone": 2,
-                "label": nb["title"] or nb["section"],
-                "subtitle": f"小本本 · {nb['section']}" + (" · 置顶" if nb["pinned"] else ""),
-                "preview": nb["content"][:260],
-                "text": nb["content"],
-                "category": nb["section"],
-                "source": nb["source_client"] or "notebook",
-                "source_badge": source_badge_for(nb["source_client"] or "notebook"),
-                "tags": list(nb.get("tags") or ()),
-                "entities": [],
-                "heat": 9 if nb["pinned"] else 4,
-                "pinned": bool(nb["pinned"]),
-                "vector_kind": "legacy_hash",
-                "created_at": nb["created_at"],
-                "updated_at": nb["updated_at"],
-                "valid_from": nb["created_at"],
-                "valid_until": None,
-                "superseded_by": None,
-                "is_active": True,
-                "evidence_event_ids": [],
-                "issues": [],
-                "meta": {
-                    "section": nb["section"],
-                    "revisions_count": len(revs),
-                    "revisions": revs,
-                },
-            }
-            _bridge_by_tags(nbid, list(nb.get("tags") or ()))
-
-        for doc in window("notes", self.owner.list_note_docs()):
-            docid = f"note:{doc['slug']}"
-            _track_ts(doc["created_at"])
-            _track_ts(doc["updated_at"])
-            nodes_map[docid] = {
-                "id": docid,
-                "raw_id": doc["slug"],
-                "kind": "note",
-                "zone": 2,
-                "label": doc["title"] or doc["slug"],
-                "subtitle": f"笔记 · {doc['category']}",
-                "preview": doc["content"][:260],
-                "text": doc["content"],
-                "category": doc["category"],
-                "source": doc["source_client"] or "notes",
-                "source_badge": source_badge_for(doc["source_client"] or "notes"),
-                "tags": list(doc.get("tags") or ()),
-                "entities": [],
-                "heat": 5,
-                "pinned": False,
-                "vector_kind": "legacy_hash",
-                "created_at": doc["created_at"],
-                "updated_at": doc["updated_at"],
-                "valid_from": doc["created_at"],
-                "valid_until": None,
-                "superseded_by": None,
-                "is_active": True,
-                "evidence_event_ids": [],
-                "issues": [],
-                "meta": {"slug": doc["slug"], "chars": len(doc["content"])},
-            }
-            _bridge_by_tags(docid, list(doc.get("tags") or ()))
 
         # 6. Zone 1 Isolated Sessions (outer-orbit isolated nodes)
         if tier == "core":
@@ -4618,9 +5137,22 @@ class MemoryDiagnostics:
 
         # Build inner-galaxy topic_map BEFORE appending Zone K knowledge nodes.
         # INVARIANT: Zone K knowledge docs NEVER enter topic_layout.py Spherical K-means!
-        topic_map_out: dict[str, Any] | None = (
-            build_topic_map(nodes_map, edges, topic_vectors) if include_topics else None
-        )
+        topic_map_out: dict[str, Any] | None = None
+        if include_topics:
+            cached_fitted: FittedTopicModel | None = None
+            if not refresh:
+                with self._cache_lock:
+                    cached_fitted = self._topic_model_cache.get(topic_cache_key)
+                    if cached_fitted is not None:
+                        self._topic_model_cache.move_to_end(topic_cache_key)
+            if cached_fitted is None:
+                cached_fitted = fit_topic_model(nodes_map, topic_vectors)
+                with self._cache_lock:
+                    self._topic_model_cache[topic_cache_key] = cached_fitted
+                    self._topic_model_cache.move_to_end(topic_cache_key)
+                    while len(self._topic_model_cache) > self._topic_model_cache_max:
+                        self._topic_model_cache.popitem(last=False)
+            topic_map_out = build_topic_map(nodes_map, edges, topic_vectors, fitted=cached_fitted)
 
         # 8. Zone K Outer Knowledge Ring (zone=4, strictly post-topic_layout projection)
         if (
@@ -4694,6 +5226,11 @@ class MemoryDiagnostics:
                 }
 
                 for kdoc in k_items:
+                    if now is not None and float(kdoc.get("created_at") or 0.0) > ts:
+                        continue
+                    _track_ts(kdoc.get("created_at"))
+                    if now is None or float(kdoc.get("updated_at") or 0.0) <= ts:
+                        _track_ts(kdoc.get("updated_at"))
                     doc_id = str(kdoc["id"])
                     nid = f"knowledge:{doc_id}"
                     origin = str(kdoc["origin"])
@@ -4763,10 +5300,15 @@ class MemoryDiagnostics:
                         if votes:
                             primary_topic_id = sorted(votes, key=lambda g: (-votes[g], g))[0]
 
+                    topic_affinity_angle: float | None = None
                     if primary_topic_id is not None and 0 <= primary_topic_id < len(topic_coords):
-                        tx, ty = topic_coords[primary_topic_id]
-                        topic_affinity_angle = round(math.atan2(float(ty), float(tx)), 4)
-                    else:
+                        tx, ty = (
+                            float(topic_coords[primary_topic_id][0]),
+                            float(topic_coords[primary_topic_id][1]),
+                        )
+                        if math.hypot(tx, ty) > 1e-6:
+                            topic_affinity_angle = round(math.atan2(ty, tx), 4)
+                    if topic_affinity_angle is None:
                         base_ang = category_angles.get(str(kdoc["category"]), 0.0)
                         jitter_h = int(
                             hashlib.blake2s(doc_id.encode("utf-8"), digest_size=2).hexdigest(), 16
@@ -4807,6 +5349,7 @@ class MemoryDiagnostics:
                             "chunk_count": int(kdoc.get("chunk_count") or 0),
                             "source_uri": str(kdoc.get("source_uri") or ""),
                             "pinned": bool(kdoc.get("pinned")),
+                            "has_asset": bool(kdoc.get("has_asset")),
                             "preview_data_url": str(kdoc.get("preview_data_url") or ""),
                             "evidence_event_ids": k_eids,
                             "primary_topic_id": primary_topic_id,
@@ -4843,7 +5386,7 @@ class MemoryDiagnostics:
             else len(nodes_map)
         )
 
-        return {
+        result = {
             "generated_at": _iso_utc(ts),
             "tier": tier,
             "checkup_pending": not include_checkup,
@@ -4872,3 +5415,9 @@ class MemoryDiagnostics:
             "truncated": truncated,
             **({"topic_map": topic_map_out} if topic_map_out is not None else {}),
         }
+        with self._cache_lock:
+            self._constellation_cache[constellation_key] = result
+            self._constellation_cache.move_to_end(constellation_key)
+            while len(self._constellation_cache) > self._constellation_cache_max:
+                self._constellation_cache.popitem(last=False)
+        return result

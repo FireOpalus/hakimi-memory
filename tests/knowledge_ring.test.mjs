@@ -4,10 +4,11 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { ConstellationGraph } from "../src/hakimi_memory/inspector_ui/constellation.js";
+import { ConstellationGraph, extractCheckupOverlay } from "../src/hakimi_memory/inspector_ui/constellation.js";
 import {
   applyGalaxyForces,
   seedSemanticGalaxy,
+  synthesizeBinaryCoreTidalEdges,
 } from "../src/hakimi_memory/inspector_ui/galaxy_layout.js";
 import {
   isKnowledgeEdge,
@@ -675,4 +676,369 @@ test("merged Observatory outer nebula labels clear the Zone K astrolabe ring on 
       `expected outer label "${p.name}" pinX (${p.pinX.toFixed(1)}) outside Zone K ring chord (${ringChordHalfWidth.toFixed(1)})`
     );
   }
+});
+
+test("Stage-1 -> Stage-2 progressive moons realigns unpinned Zone K stars onto Stage-2 ring while keeping pinned stars fixed", () => {
+  const { nodes, edges, topicMap } = makeInnerFixture();
+  const { knowledgeNodes, knowledgeEdges } = makeKnowledgeFixture();
+
+  // Stage 1: core only (omit events and sessions so provenance-linked figImg has no event target yet)
+  const stage1Nodes = [
+    ...nodes.filter((n) => n.kind !== "event" && n.kind !== "session"),
+    ...knowledgeNodes.map((n) => ({ ...n, meta: { ...n.meta } })),
+  ];
+  const stage1Ids = new Set(stage1Nodes.map((n) => n.id));
+  const stage1Edges = [...edges, ...knowledgeEdges].filter(
+    (e) => stage1Ids.has(e.source) && stage1Ids.has(e.target)
+  );
+
+  const graph = Object.assign(Object.create(ConstellationGraph.prototype), {
+    atlas: new TopicAtlas(),
+    nodes: [],
+    nodeById: new Map(),
+    edges: [],
+    adjacency: new Map(),
+    coreAffinityAdjacency: new Map(),
+    coreIds: new Set(),
+    visibleKinds: new Set([
+      "entity",
+      "fact",
+      "conversation",
+      "episode",
+      "notebook",
+      "note",
+      "event",
+      "session",
+      "knowledge_card",
+      "knowledge_doc",
+    ]),
+    showKnowledgeRing: true,
+    onlyIssues: false,
+    xrayMode: false,
+    asOfTs: null,
+    selectedId: null,
+    hoveredId: null,
+    hoveredEdge: null,
+    searchHits: new Map(),
+    searchPathEdges: new Set(),
+    width: 1440,
+    height: 900,
+    autoFit: true,
+    physicsPaused: false,
+    reducedMotion: true,
+    cam: { x: 0, y: 0, scale: 1 },
+    callbacks: {},
+    viewportInsets: { top: 70, right: 16, bottom: 80, left: 16 },
+    _requestRender() {},
+  });
+
+  graph.setData(
+    { tier: "core", nodes: stage1Nodes, edges: stage1Edges, topic_map: topicMap },
+    { preservePositions: false }
+  );
+
+  const stage1Fig = graph.nodeById.get("knowledge:doc_fig_img");
+  const stage1Pinned = graph.nodeById.get("knowledge:doc_mem_card");
+  assert(stage1Fig && stage1Pinned);
+  const stage1FigPos = { x: stage1Fig.x, y: stage1Fig.y };
+
+  // Pin doc_mem_card to a custom user coordinate before Stage 2 arrives
+  stage1Pinned.pinnedPos = true;
+  stage1Pinned.x = 777;
+  stage1Pinned.y = -555;
+  stage1Pinned.fx = 777;
+  stage1Pinned.fy = -555;
+
+  // Stage 2: full payload adds events (including event:ev_mem1) + extra facts expanding the galaxy
+  const extraStage2Nodes = [];
+  const extraStage2Edges = [];
+  const extraTopicByNode = { ...topicMap.by_node };
+  for (let i = 0; i < 40; i += 1) {
+    const fid = `fact:extra_${i}`;
+    extraStage2Nodes.push({
+      id: fid,
+      raw_id: `extra_${i}`,
+      kind: "fact",
+      zone: 2,
+      label: `扩展事实 ${i}`,
+      degree: 3,
+      is_active: true,
+      tags: ["memory"],
+      entities: ["DX4600"],
+      meta: {},
+      radius: 10,
+    });
+    extraStage2Edges.push({ id: `ex_e_${i}`, source: fid, target: "entity:dx4600", kind: "has_entity" });
+    extraTopicByNode[fid] = [i % 3];
+  }
+  const stage2TopicMap = { ...topicMap, by_node: extraTopicByNode };
+
+  graph.setData(
+    {
+      tier: "full",
+      truncated: { events: false },
+      nodes: [...nodes, ...extraStage2Nodes, ...knowledgeNodes.map((n) => ({ ...n, meta: { ...n.meta } }))],
+      edges: [...edges, ...extraStage2Edges, ...knowledgeEdges],
+      topic_map: stage2TopicMap,
+    },
+    { preservePositions: true, progressiveStage: "moons" }
+  );
+
+  const stage2Fig = graph.nodeById.get("knowledge:doc_fig_img");
+  const stage2Pinned = graph.nodeById.get("knowledge:doc_mem_card");
+  const ringMeta = graph.galaxyState.knowledgeRing;
+  assert(stage2Fig && stage2Pinned && ringMeta);
+
+  // Unpinned Zone K star MUST move to its new Stage-2 homeX/homeY on the expanded ring (not stale Stage-1 pos)
+  assert.equal(stage2Fig.x, stage2Fig.homeX);
+  assert.equal(stage2Fig.y, stage2Fig.homeY);
+  const figDistMoved = Math.hypot(stage2Fig.x - stage1FigPos.x, stage2Fig.y - stage1FigPos.y);
+  assert(figDistMoved > 5, `expected unpinned Zone K star to move onto Stage-2 ring (delta=${figDistMoved.toFixed(2)})`);
+  const figR = Math.hypot(stage2Fig.x, stage2Fig.y);
+  assert(
+    figR >= ringMeta.innerR - 1 && figR <= ringMeta.outerR + 1,
+    `expected unpinned Zone K star radius ${figR.toFixed(1)} inside Stage-2 ring [${ringMeta.innerR}, ${ringMeta.outerR}]`
+  );
+
+  // Pinned Zone K star MUST keep its exact user-pinned coordinates
+  assert.equal(stage2Pinned.pinnedPos, true);
+  assert.equal(stage2Pinned.x, 777);
+  assert.equal(stage2Pinned.y, -555);
+  assert.equal(stage2Pinned.fx, 777);
+  assert.equal(stage2Pinned.fy, -555);
+});
+
+test("sanitizePreviewDataUrl allows safe UTF-8 SVG text containing 'one = 1' while rejecting SMIL, event attrs, and nested SVG data URLs", () => {
+  const b64Svg = (markup) => "data:image/svg+xml;base64," + Buffer.from(markup, "utf8").toString("base64");
+
+  const safeTextEq = b64Svg(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><text x="8" y="24">中文标注: one = 1, only = 2</text></svg>'
+  );
+  assert.equal(sanitizePreviewDataUrl(safeTextEq), safeTextEq);
+
+  const badSet = b64Svg(
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"><set attributeName="onmouseover" to="alert(1)"/></rect></svg>'
+  );
+  const badAnimate = b64Svg(
+    '<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="href" values="javascript:alert(1)"/></svg>'
+  );
+  const badAnimateMotion = b64Svg(
+    '<svg xmlns="http://www.w3.org/2000/svg"><animateMotion path="M0,0 L10,10"/></svg>'
+  );
+  const badForeign = b64Svg(
+    '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="10" height="10"><div/></foreignObject></svg>'
+  );
+  const badNestedSvg = b64Svg(
+    '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/svg+xml;base64,PHN2Zz48c2NyaXB0Lz48L3N2Zz4="/></svg>'
+  );
+  const badAttrAfterQuotedGt = b64Svg(
+    '<svg xmlns="http://www.w3.org/2000/svg"><g data-expr="a > b" onclick="alert(1)"/></svg>'
+  );
+
+  assert.equal(sanitizePreviewDataUrl(badSet), null);
+  assert.equal(sanitizePreviewDataUrl(badAnimate), null);
+  assert.equal(sanitizePreviewDataUrl(badAnimateMotion), null);
+  assert.equal(sanitizePreviewDataUrl(badForeign), null);
+  assert.equal(sanitizePreviewDataUrl(badNestedSvg), null);
+  assert.equal(sanitizePreviewDataUrl(badAttrAfterQuotedGt), null);
+});
+
+test("qq_group Stage-1 guard, superseded fact_count exclusion, core_affinity adjacency isolation, and @Hakimi Spotlight 1-hop matching", () => {
+  const nodes = [
+    { id: "entity:boiser", raw_id: "boiser", kind: "entity", zone: 2, label: "@BOISER", degree: 2, meta: { fact_ids: ["f_active", "f_old"] } },
+    { id: "entity:hakimi", raw_id: "hakimi", kind: "entity", zone: 2, label: "@哈基米", degree: 2, meta: { fact_ids: [] } },
+    { id: "fact:f_active", raw_id: "f_active", kind: "fact", zone: 2, label: "显式事实", text: "BOISER 现行规则", category: "fact", source: "events:1", is_active: true, superseded_by: null },
+    { id: "fact:f_old", raw_id: "f_old", kind: "fact", zone: 2, label: "旧偏好", text: "用户偏好旧方案", category: "preference", source: "events:2", is_active: false, superseded_by: "f_active" },
+    { id: "fact:f_pref_ok", raw_id: "f_pref_ok", kind: "fact", zone: 2, label: "现行偏好", text: "喜欢深蓝星空", category: "preference", source: "events:3", is_active: true, superseded_by: null },
+    { id: "fact:f_qq_pref", raw_id: "f_qq_pref", kind: "fact", zone: 2, label: "群聊偏好", text: "群友偏好奶茶", category: "preference", source: "qq_group", is_active: true, superseded_by: null },
+    { id: "fact:f_qq_asst", raw_id: "f_qq_asst", kind: "fact", zone: 2, label: "助手群聊复盘", text: "助手随后核查了群聊消息", category: "fact", source: "qq_group", is_active: true, superseded_by: null },
+    { id: "fact:f_sup_asst", raw_id: "f_sup_asst", kind: "fact", zone: 2, label: "旧助手协作", text: "助手协助完成旧迁移", category: "fact", source: "events:4", is_active: false, superseded_by: "f_active" },
+    { id: "fact:f_hakimi_hop", raw_id: "f_hakimi_hop", kind: "fact", zone: 2, label: "哈基米记忆规则", text: "星图检索联动", category: "fact", source: "events:5", is_active: true, superseded_by: null },
+  ];
+  const rawEdges = [
+    { id: "e_ex_b", source: "fact:f_active", target: "entity:boiser", kind: "has_entity" },
+    { id: "e_ex_h1", source: "fact:f_active", target: "entity:hakimi", kind: "has_entity" },
+    { id: "e_ex_h2", source: "fact:f_hakimi_hop", target: "entity:hakimi", kind: "has_entity" },
+  ];
+
+  const synth = synthesizeBinaryCoreTidalEdges(nodes, rawEdges);
+  const hasSynth = (src, dst) => synth.some((e) => e.source === src && e.target === dst && e.kind === "core_affinity");
+
+  // Stage-1 qq_group facts (no event nodes loaded) MUST be guarded for both preference and ASST_COLLAB_RE
+  assert.equal(hasSynth("fact:f_qq_pref", "entity:boiser"), false);
+  assert.equal(hasSynth("fact:f_qq_asst", "entity:hakimi"), false);
+  assert.equal(hasSynth("fact:f_pref_ok", "entity:boiser"), true);
+
+  // Superseded facts excluded from coreNode.meta.fact_count
+  const boiser = nodes.find((n) => n.id === "entity:boiser");
+  const hakimi = nodes.find((n) => n.id === "entity:hakimi");
+  assert.equal(boiser.meta.fact_count, 2); // f_active + f_pref_ok (excludes f_old!)
+  assert.equal(boiser.meta.fact_ids.includes("f_old"), false);
+  assert.equal(hakimi.meta.fact_count, 2); // f_active + f_hakimi_hop (excludes f_sup_asst!)
+  assert.equal(hakimi.meta.fact_ids.includes("f_sup_asst"), false);
+
+  // ConstellationGraph isolates core_affinity from this.adjacency and matches @Hakimi Spotlight via_entity="哈基米"
+  const graph = Object.assign(Object.create(ConstellationGraph.prototype), {
+    atlas: new TopicAtlas(),
+    nodes: [],
+    nodeById: new Map(),
+    edges: [],
+    adjacency: new Map(),
+    coreAffinityAdjacency: new Map(),
+    coreIds: new Set(),
+    visibleKinds: new Set(["entity", "fact"]),
+    showKnowledgeRing: true,
+    onlyIssues: false,
+    xrayMode: false,
+    asOfTs: null,
+    selectedId: null,
+    hoveredId: null,
+    hoveredEdge: null,
+    pointer: { down: false, mode: null, dragNode: null, clickedEdge: null },
+    searchHits: new Map(),
+    searchPathEdges: new Set(),
+    width: 1200,
+    height: 800,
+    autoFit: true,
+    physicsPaused: false,
+    reducedMotion: true,
+    cam: { x: 0, y: 0, scale: 1 },
+    callbacks: {},
+    viewportInsets: { top: 60, right: 16, bottom: 60, left: 16 },
+    _requestRender() {},
+  });
+
+  graph.setData(
+    {
+      tier: "full",
+      truncated: { events: true },
+      nodes: nodes.map((n) => ({ ...n, meta: { ...n.meta } })),
+      edges: rawEdges.map((e) => ({ ...e })),
+      topic_map: {
+        version: 1,
+        group_count: 2,
+        by_node: {
+          "fact:f_active": [0],
+          "fact:f_pref_ok": [1],
+          "fact:f_hakimi_hop": [0],
+          "entity:boiser": [0],
+          "entity:hakimi": [0],
+        },
+      },
+    },
+    { preservePositions: false }
+  );
+
+  // core_affinity stays OUT of graph.adjacency and lives in graph.coreAffinityAdjacency
+  assert.equal(graph.adjacency.get("entity:boiser")?.has("fact:f_pref_ok") || false, false);
+  assert.equal(graph.coreAffinityAdjacency.get("entity:boiser")?.has("fact:f_pref_ok") || false, true);
+
+  // Pointer & hover rebinding on subsequent setData({ preservePositions: true })
+  const oldNode = graph.nodeById.get("fact:f_active");
+  const oldEdge = graph.edges.find((e) => e.id === "e_ex_b");
+  graph.pointer.dragNode = oldNode;
+  graph.pointer.clickedEdge = oldEdge;
+  graph.hoveredEdge = oldEdge;
+  graph.setData(
+    {
+      tier: "full",
+      truncated: { events: true },
+      nodes: nodes.map((n) => ({ ...n, meta: { ...n.meta } })),
+      edges: rawEdges.map((e) => ({ ...e })),
+      topic_map: graph.atlas.data,
+    },
+    { preservePositions: true }
+  );
+  assert.notEqual(graph.pointer.dragNode, oldNode);
+  assert.equal(graph.pointer.dragNode?.id, "fact:f_active");
+  assert.notEqual(graph.pointer.clickedEdge, oldEdge);
+  assert.equal(graph.pointer.clickedEdge?.id, "e_ex_b");
+  assert.notEqual(graph.hoveredEdge, oldEdge);
+  assert.equal(graph.hoveredEdge?.id, "e_ex_b");
+
+  // relayout() preserves dataTier and dataTruncated
+  graph.relayout();
+  assert.equal(graph.dataTier, "full");
+  assert.deepEqual(graph.dataTruncated, { events: true });
+
+  // setAsOfTimestamp aligns newlyBorn with getNodeTemporalState(n, before).visible cutoff
+  graph.reducedMotion = false;
+  const fAct = graph.nodeById.get("fact:f_active");
+  fAct.valid_from = 100.5;
+  fAct.created_at = 100.5;
+  graph.setAsOfTimestamp(100);
+  assert.equal(graph.getNodeTemporalState(fAct, 100).visible, true);
+  graph.setAsOfTimestamp(105);
+  assert.equal(fAct._inflow, null, "already-visible fact within (before, before + 1] must not re-inflow");
+  graph.setAsOfTimestamp(null);
+  graph.reducedMotion = true;
+
+  // applyCheckupOverlay uses canonical edge IDs and fits view when onlyIssues && autoFit receives issue nodes
+  let fitCount = 0;
+  const origFit = graph.fitToView.bind(graph);
+  graph.fitToView = (anim) => {
+    fitCount += 1;
+    return origFit(anim);
+  };
+  graph.onlyIssues = true;
+  graph.autoFit = true;
+  graph.applyCheckupOverlay({
+    checks: [
+      {
+        id: "duplicate_facts",
+        severity: "warn",
+        items: [{ duplicate_fact_id: "f_pref_ok", canonical_fact_id: "f_active", similarity: 0.94, match_type: "semantic" }],
+      },
+    ],
+  });
+  assert.equal(fitCount, 1);
+  assert.ok(graph.edges.some((e) => e.id === "e:dup:f_pref_ok:f_active"));
+  const covOverlay = extractCheckupOverlay({
+    checks: [
+      {
+        id: "embedding_coverage",
+        severity: "warn",
+        items: [
+          { layer: "notes", item_id: "note_uuid_1", node_id: "note:thesis-notes", detail: "legacy_hash" },
+          { layer: "notebook", item_id: "nb_1", detail: "none" },
+        ],
+      },
+    ],
+  });
+  assert.equal(covOverlay.issuesByNode.get("note:thesis-notes")?.length, 1);
+  assert.equal(covOverlay.issuesByNode.get("notebook:nb_1")?.length, 1);
+  graph.onlyIssues = false;
+  graph.fitToView = origFit;
+
+  // Spotlight 1-hop via_entity="哈基米" matches entity node whose display label was renamed to "@Hakimi"
+  graph.setSearchOverlay(
+    {
+      results: [
+        { layer: "facts", id: "f_active", rank: 1, score: 0.9, via_hop: 0, score_breakdown: {} },
+        {
+          layer: "facts",
+          id: "f_hakimi_hop",
+          rank: 2,
+          score: 0.7,
+          via_hop: 1,
+          score_breakdown: { graph_paths: [{ seed_fact_id: "f_active", via_entity: "哈基米", hop_score: 0.2 }] },
+        },
+      ],
+    },
+    { fly: false }
+  );
+  assert.equal(graph.searchPathEdges.has("e_ex_h1"), true);
+  assert.equal(graph.searchPathEdges.has("e_ex_h2"), true);
+
+  // Cached coreIds works in TopicAtlas (galaxyState === null) under onlyIssues
+  graph.setTopicView(true);
+  assert.equal(graph.galaxyState, null);
+  graph.setOnlyIssues(true);
+  assert.equal(graph.inBaseLayer(graph.nodeById.get("entity:boiser")), false);
+  assert.equal(
+    graph.edges.filter((e) => e.kind === "core_affinity").every((e) => !graph.isEdgeVisible(e)),
+    true
+  );
+  // Only the 1 X-Ray duplicate edge (f_pref_ok -> f_active) is visible; core_affinity is excluded
+  assert.equal(graph.getVisibleCounts().edges, 1);
 });

@@ -609,7 +609,8 @@ class OwnerEventsMixin:
 
     def checkpoint_extraction(self, episode_id: str, facts: list | None) -> None:
         """Save the exact proposals until processing completes, or clear on completion."""
-        with closing(self._connect()) as db, db:
+        self._ensure_initialized()
+        with self._lock, closing(self._connect()) as db, db:  # type: ignore[attr-defined]
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT value FROM meta_state WHERE key='pending_episode_extraction'"
@@ -714,12 +715,33 @@ class OwnerEventsMixin:
         finally:
             conn.close()
 
+    def _read_conversation_title_row(
+        self, conn: sqlite3.Connection, conversation_key: str
+    ) -> str | None:
+        row = conn.execute(
+            "SELECT payload_blob FROM conversation_titles WHERE conversation_key=?",
+            (conversation_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = self.vault.open(
+                f"owner:conversation_title:{conversation_key}", row["payload_blob"]
+            )
+        except Exception:
+            return None
+        if isinstance(data, dict):
+            title = clean_text(str(data.get("title") or ""))[:36]
+            return title or None
+        return None
+
     def set_conversation_title(
         self,
         conversation_key: str,
         title: str,
         *,
         source: str = "llm",
+        overwrite: bool = True,
         now: float | None = None,
         _transaction: sqlite3.Connection | None = None,
     ) -> str | None:
@@ -739,29 +761,46 @@ class OwnerEventsMixin:
             f"owner:conversation_title:{ckey}",
             {"title": cleaned, "source": src},
         )
-        sql = (
-            "INSERT INTO conversation_titles(conversation_key, payload_blob, updated_at) "
-            "VALUES (?,?,?) "
-            "ON CONFLICT(conversation_key) DO UPDATE SET "
-            "payload_blob=excluded.payload_blob, updated_at=excluded.updated_at"
-        )
+        if overwrite:
+            sql = (
+                "INSERT INTO conversation_titles(conversation_key, payload_blob, updated_at) "
+                "VALUES (?,?,?) "
+                "ON CONFLICT(conversation_key) DO UPDATE SET "
+                "payload_blob=excluded.payload_blob, updated_at=excluded.updated_at"
+            )
+        else:
+            sql = (
+                "INSERT INTO conversation_titles(conversation_key, payload_blob, updated_at) "
+                "VALUES (?,?,?) "
+                "ON CONFLICT(conversation_key) DO NOTHING"
+            )
         if _transaction is not None:
-            _transaction.execute(sql, (ckey, blob, ts))
+            cur = _transaction.execute(sql, (ckey, blob, ts))
+            if not overwrite and cur.rowcount == 0:
+                return self._read_conversation_title_row(_transaction, ckey)
             return cleaned
         self._ensure_initialized()
+        mutated = False
+        result_title: str | None = cleaned
         with self._lock:  # type: ignore[attr-defined]
             conn = self._connect(readonly=False)
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute(sql, (ckey, blob, ts))
-                _bump_cursor(conn)
+                cur = conn.execute(sql, (ckey, blob, ts))
+                if not overwrite and cur.rowcount == 0:
+                    result_title = self._read_conversation_title_row(conn, ckey)
+                else:
+                    _bump_cursor(conn)
+                    mutated = True
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
-        return cleaned
+        if mutated:
+            self._on_mutation("conversation_titles", ckey)
+        return result_title
 
     def list_conversation_titles(self) -> dict[str, str]:
         """Read all encrypted conversation titles without mutating the SQLite file."""
