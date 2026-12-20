@@ -2,6 +2,14 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-20 17:54 DX4600 上线星图渐进加载动效防卡死修复（`anim-freeze-20261220`）
+
+**发布范围**　在 `db20940`（`self-homing-zonek-20261220` 基线）上合入修复提交 `0f97621`（`0f976213146b0f74ff2a704b55e9a2e06bc89ca4`，5 文件：`galaxy_layout.js`、`galaxy_worker_client.js`、`constellation.js`、`graph_hud.js`、`tests/galaxy_perf_engine.test.mjs`），仅通过轻量 Overlay 平滑重建 DX4600 `hakimi-memory` 容器（镜像 `hakimi-memory:anim-freeze-20261220-0f97621`，`sha256:6cce43da725d...`），未触碰 `.env`、`compose.yaml`、`/run/secrets`、在线 SQLite 数据卷与其余容器：
+- **消除渐进加载未固定星点冻死（`galaxy_layout.js`、`galaxy_worker_client.js`、`constellation.js`）**：新增 `shouldPreserveUnpinnedGalaxyPos()`，在 `core -> galaxy`、`galaxy -> full` 与 `refresh` 时严格保留手动 Pin 节点与锚点未偏移星点，不再用过期坐标覆写或临时钉死已偏移星云内的未固定星点，并在检测到锚点偏移时自动抬升预热步数与初始 `alpha` 一次性收敛至精确稳态（DX4600 实库回放：`core -> galaxy` 偏离 >200px 节点 `683 -> 0`、最大偏差 `3,207px -> 97px`；`galaxy -> full` 偏离 >200px 节点 `823 -> 0`、最大偏差 `4,938px -> 106px`）。
+- **确定性全量滑行、最后帧必绘与直出 `tier=galaxy`（`constellation.js`、`graph_hud.js`）**：新增 `_evalPrevVisualState()` 与 `flight` 中途交接，为所有偏移未固定星点（含 `moons`/`refresh`/入场中途/话题 `flight` 中途）挂载确定性 `420ms` 平滑滑行并在完结帧刷新空间索引与标签缓存；`_tick()` 在任意物理或相机步进帧后强制 `_forceBaseRedraw = true` 防止最后 1 帧被双画布缓存跳过；稳态 Galaxy 模式下 `setVisibleKinds` / `setOnlyIssues` 改为直接重绘不再无谓 `reheat`；首屏默认加载直出 `tier=galaxy`，消除冗余 `core -> galaxy` 双次拉取打断首屏入场动效。
+
+**线上实测与验证**　本地 RAM-disk 回归全绿：`ruff check/format --check` 全过、JS `node --test tests/*.test.mjs` **115 passed, 0 failed**（含 4 项新增动效回归测试）、Python Inspector/Progressive 定向回归 **30 passed**。DX4600 离线只读 UID `10001` 冒烟通过，容器 `(healthy)`（12s），`127.0.0.1` 与 `100.64.0.1` 双端口 `12150`/`12151` `healthz` 均 `200`，未鉴权 `/api/graph/constellation?tier=galaxy` 严格 `401`，4 个更新静态 JS 均返回 `200` 且新符号生效，热命中 `tier=galaxy` **`7.2 ms`**（`1,352,851 B` gzip）；`src/hakimi_memory/` 全部 **90 个**运行文件四端 SHA-256 100% 一致（聚合指纹 `c92df5b50d76`）。回退包：`/volume2/docker/hakimi/memory/rollbacks/anim-freeze-20261220-0f97621/`（`old.id` `f5fa1548524d`、`new.id` `6cce43da725d`、`rollback.sh`，旧镜像 `hakimi-memory:before-anim-freeze-20261220-0f97621`）。
+
 ## 2026-12-20 17:01 DX4600 上线 Self 混合归巢（去硬分桶全语义主题分簇）与 Zone K 知识库跨模态记忆关联（`self-homing-zonek-20261220`）
 
 **发布范围**　在 `f98d8ea`（`constellation-stats-20261220` 基线）上合入主提交 `91d3433`（`91d34330a05b1b6b00c1262b37ecc966efffff3a`，21 文件；并已清理 DX4600 `:18155` 临时预览容器与 `/tmp/hakimi_preview_18155`），仅通过轻量 Overlay 平滑重建 DX4600 `hakimi-memory` 容器（镜像 `hakimi-memory:self-homing-zonek-20261220-91d3433`，`sha256:f5fa1548524d...`），未触碰 `.env`、`compose.yaml`、`compose.tailscale.yaml`、`/run/secrets`、在线 SQLite 数据卷、其余容器与 `topic_layout.py` Zone 2 聚类内核：
