@@ -707,6 +707,257 @@ def _extract_lineage_id(item: dict[str, Any]) -> str:
     return ""
 
 
+def _slice_galaxy_from_full(full_graph: dict[str, Any]) -> dict[str, Any]:
+    """Derive a lightweight tier='galaxy' LOD payload from a full constellation graph.
+
+    Never mutates ``full_graph`` or any nested node/edge/conversation/topic_map dict in place.
+    """
+    full_nodes = full_graph.get("nodes") or []
+    full_edges = full_graph.get("edges") or []
+    full_conversations = full_graph.get("conversations") or []
+
+    event_by_id: dict[str, dict[str, Any]] = {}
+    event_to_conv: dict[str, str] = {}
+    conv_member_events: dict[str, list[str]] = {}
+    conv_member_seen: dict[str, set[str]] = {}
+    full_event_count = 0
+
+    def _register_conv_event(cnid: str, evnid: str) -> None:
+        seen = conv_member_seen.setdefault(cnid, set())
+        if evnid not in seen:
+            seen.add(evnid)
+            conv_member_events.setdefault(cnid, []).append(evnid)
+
+    for node in full_nodes:
+        if not isinstance(node, dict) or node.get("kind") != "event":
+            continue
+        full_event_count += 1
+        evnid = str(node.get("id") or "")
+        raw_id = str(
+            node.get("raw_id")
+            or (evnid.removeprefix("event:") if evnid.startswith("event:") else "")
+        )
+        if raw_id:
+            event_by_id[raw_id] = node
+        if not evnid and raw_id:
+            evnid = f"event:{raw_id}"
+        meta = node.get("meta")
+        if isinstance(meta, dict):
+            ckey = str(meta.get("conversation_key") or "").strip()
+            if ckey and evnid:
+                cnid = f"conversation:{ckey}"
+                event_to_conv[evnid] = cnid
+                _register_conv_event(cnid, evnid)
+
+    for convo in full_conversations:
+        if not isinstance(convo, dict):
+            continue
+        cid = str(convo.get("id") or "").strip()
+        if not cid:
+            continue
+        cnid = f"conversation:{cid}"
+        for turn in convo.get("turns") or ():
+            if not isinstance(turn, dict):
+                continue
+            for item in (turn, *(turn.get("earlier_replies") or ())):
+                if not isinstance(item, dict):
+                    continue
+                eid = str(item.get("id") or "").strip()
+                if eid:
+                    evnid = f"event:{eid}"
+                    event_to_conv.setdefault(evnid, cnid)
+                    _register_conv_event(cnid, evnid)
+
+    kept_ids: set[str] = {
+        str(n["id"])
+        for n in full_nodes
+        if isinstance(n, dict) and n.get("kind") != "event" and "id" in n
+    }
+
+    kept_edges: list[dict[str, Any]] = []
+    cited_facts_by_conv: dict[str, set[str]] = {}
+    seen_projected: set[tuple[str, str]] = set()
+    projected_edges: list[dict[str, Any]] = []
+
+    for edge in full_edges:
+        if not isinstance(edge, dict):
+            continue
+        src = str(edge.get("source") or "")
+        dst = str(edge.get("target") or "")
+        if src in kept_ids and dst in kept_ids:
+            kept_edges.append(dict(edge))
+            if (
+                edge.get("kind") == "evidence"
+                and src.startswith("fact:")
+                and dst.startswith("conversation:")
+            ):
+                cited_facts_by_conv.setdefault(dst, set()).add(src)
+                seen_projected.add((src, dst))
+            continue
+        if edge.get("kind") == "evidence" and src in kept_ids and src.startswith("fact:"):
+            cnid = event_to_conv.get(dst)
+            if cnid and cnid in kept_ids:
+                cited_facts_by_conv.setdefault(cnid, set()).add(src)
+                pair = (src, cnid)
+                if pair not in seen_projected:
+                    seen_projected.add(pair)
+                    fid = src.removeprefix("fact:")
+                    cid = cnid.removeprefix("conversation:")
+                    projected_edges.append(
+                        {
+                            "id": f"proj_ev:{fid}:{cid}",
+                            "source": src,
+                            "target": cnid,
+                            "kind": "evidence",
+                            "relation": "evidenced_in",
+                            "weight": 0.55,
+                            "directed": True,
+                            "xray_only": False,
+                            "meta": {"projected_conversation": True},
+                        }
+                    )
+
+    kept_edges.extend(projected_edges)
+
+    degree_counts: dict[str, int] = {}
+    for edge in kept_edges:
+        if not edge.get("xray_only"):
+            src = str(edge.get("source") or "")
+            dst = str(edge.get("target") or "")
+            degree_counts[src] = degree_counts.get(src, 0) + 1
+            degree_counts[dst] = degree_counts.get(dst, 0) + 1
+
+    kept_nodes: list[dict[str, Any]] = []
+    by_kind: dict[str, int] = {}
+    issue_nodes = 0
+    for node in full_nodes:
+        if not isinstance(node, dict) or node.get("kind") == "event":
+            continue
+        copied = dict(node)
+        nid = str(copied.get("id") or "")
+        if copied.get("kind") == "conversation":
+            orig_meta = copied.get("meta") if isinstance(copied.get("meta"), dict) else {}
+            copied["meta"] = {
+                **orig_meta,
+                "cited_fact_ids": sorted(cited_facts_by_conv.get(nid, ())),
+            }
+        copied["degree"] = degree_counts.get(nid, 0)
+        kept_nodes.append(copied)
+        k = str(copied.get("kind") or "fact")
+        by_kind[k] = by_kind.get(k, 0) + 1
+        if copied.get("issues"):
+            issue_nodes += 1
+
+    def _enrich_turn(turn: dict[str, Any]) -> dict[str, Any]:
+        out_turn = dict(turn)
+        ev_node = event_by_id.get(str(turn.get("id") or ""))
+        if ev_node is not None:
+            if not out_turn.get("preview"):
+                raw_preview = str(ev_node.get("preview") or "").strip()
+                if raw_preview:
+                    out_turn["preview"] = raw_preview[:140]
+            if not out_turn.get("text"):
+                raw_text = str(ev_node.get("text") or ev_node.get("label") or "").strip()
+                if raw_text:
+                    out_turn["text"] = raw_text[:100]
+        raw_earlier = turn.get("earlier_replies")
+        if isinstance(raw_earlier, list):
+            out_turn["earlier_replies"] = [
+                _enrich_turn(r) if isinstance(r, dict) else r for r in raw_earlier
+            ]
+        return out_turn
+
+    enriched_conversations: list[dict[str, Any]] = []
+    for convo in full_conversations:
+        if not isinstance(convo, dict):
+            continue
+        out_convo = dict(convo)
+        raw_turns = convo.get("turns")
+        if isinstance(raw_turns, list):
+            out_convo["turns"] = [_enrich_turn(t) if isinstance(t, dict) else t for t in raw_turns]
+        enriched_conversations.append(out_convo)
+
+    orig_counts = full_graph.get("counts") if isinstance(full_graph.get("counts"), dict) else {}
+    counts = {
+        **orig_counts,
+        "nodes": len(kept_nodes),
+        "edges": len(kept_edges),
+        "by_kind": by_kind,
+        "issue_nodes": issue_nodes,
+        "deferred_events": full_event_count,
+    }
+    expected_node_count = (
+        int(full_graph["expected_node_count"])
+        if full_graph.get("expected_node_count") is not None
+        else len(full_nodes)
+    )
+
+    out = dict(full_graph)
+    out["tier"] = "galaxy"
+    out["checkup_pending"] = bool(
+        full_graph.get("checkup_pending", full_graph.get("health_score") is None)
+    )
+    out["expected_node_count"] = max(len(full_nodes), expected_node_count)
+    if isinstance(full_graph.get("summary_counts"), dict):
+        out["summary_counts"] = dict(full_graph["summary_counts"])
+    if isinstance(full_graph.get("time_range"), dict):
+        out["time_range"] = dict(full_graph["time_range"])
+    if isinstance(full_graph.get("truncated"), dict):
+        out["truncated"] = dict(full_graph["truncated"])
+    if isinstance(full_graph.get("stats"), dict):
+        out["stats"] = dict(full_graph["stats"])
+    out["counts"] = counts
+    out["nodes"] = kept_nodes
+    out["edges"] = kept_edges
+    out["conversations"] = enriched_conversations
+
+    raw_tm = full_graph.get("topic_map")
+    if isinstance(raw_tm, dict):
+        sliced_tm = dict(raw_tm)
+        if isinstance(raw_tm.get("topic_affinity"), list):
+            sliced_tm["topic_affinity"] = [
+                list(row) if isinstance(row, list) else row for row in raw_tm["topic_affinity"]
+            ]
+        if isinstance(raw_tm.get("topic_coords"), list):
+            sliced_tm["topic_coords"] = [
+                list(pt) if isinstance(pt, list) else pt for pt in raw_tm["topic_coords"]
+            ]
+        raw_by_node = raw_tm.get("by_node")
+        if isinstance(raw_by_node, dict):
+            new_by_node: dict[str, list[int]] = {
+                nid: list(groups)
+                for nid, groups in raw_by_node.items()
+                if nid in kept_ids and isinstance(groups, list)
+            }
+            for node in kept_nodes:
+                if node.get("kind") != "conversation":
+                    continue
+                cnid = str(node.get("id") or "")
+                if cnid in new_by_node and new_by_node[cnid]:
+                    continue
+                votes: Counter[int] = Counter()
+                for evnid in conv_member_events.get(cnid, ()):
+                    for rank, gid in enumerate(raw_by_node.get(evnid) or ()):
+                        votes[int(gid)] += 2 if rank == 0 else 1
+                if not votes:
+                    for fnid in sorted(cited_facts_by_conv.get(cnid, ())):
+                        for rank, gid in enumerate(raw_by_node.get(fnid) or ()):
+                            votes[int(gid)] += 2 if rank == 0 else 1
+                if votes:
+                    new_by_node[cnid] = sorted(votes, key=lambda g: (-votes[g], g))[:2]
+            sliced_tm["by_node"] = new_by_node
+        raw_node_coords = raw_tm.get("node_coords")
+        if isinstance(raw_node_coords, dict):
+            sliced_tm["node_coords"] = {
+                nid: list(coords) if isinstance(coords, list) else coords
+                for nid, coords in raw_node_coords.items()
+                if nid in kept_ids
+            }
+        out["topic_map"] = sliced_tm
+
+    return out
+
+
 class MemoryDiagnostics:
     """Comprehensive read-only diagnostics + single safe bi-temporal supersede action."""
 
@@ -721,7 +972,7 @@ class MemoryDiagnostics:
         self._cache_lock = threading.RLock()
         self._constellation_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._topic_model_cache: OrderedDict[tuple[Any, ...], FittedTopicModel] = OrderedDict()
-        self._constellation_cache_max = 6
+        self._constellation_cache_max = 12
         self._topic_model_cache_max = 8
 
     def invalidate_caches(self) -> None:
@@ -735,9 +986,15 @@ class MemoryDiagnostics:
         if path is None:
             return None
         try:
-            return db_fingerprint(path)
+            fp = db_fingerprint(path)
         except (OSError, ValueError):
             return None
+        # Opening a WAL-mode DB read-only can create/unlink an empty 0-byte -wal
+        # file containing zero frames; treat 0-byte -wal identically to absent -wal
+        # so the very first warm cache lookup never misses falsely.
+        if fp is not None and len(fp) >= 8 and fp[6] <= 0:
+            return (*fp[:5], -1, -1, -1)
+        return fp
 
     # ------------------------------------------------------------------
     # Storage & Client Overview Helpers
@@ -4666,13 +4923,13 @@ class MemoryDiagnostics:
         compact_events: bool = False,
         include_topics: bool = False,
         include_knowledge: bool = True,
-        tier: Literal["core", "full"] = "full",
+        tier: Literal["core", "galaxy", "full"] = "full",
         include_checkup: bool = True,
         refresh: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Load every eligible node by default. Explicit limits apply only to that layer."""
-        if tier not in ("core", "full"):
+        if tier not in ("core", "galaxy", "full"):
             raise ValueError(f"Unsupported constellation tier: {tier!r}")
         limits = {
             "facts": max_facts,
@@ -4700,9 +4957,24 @@ class MemoryDiagnostics:
 
         owner_cursor = self.owner.cursor()
         owner_fp = self._safe_db_fp(getattr(self.owner, "db_path", None))
-        now_bucket: tuple[str, float | int] = (
-            ("exact", float(now)) if now is not None else ("live", int(ts // 30))
-        )
+        if now is not None:
+            time_sig: tuple[str, float | int] = ("exact", float(now))
+        else:
+            expired_until_count = 0
+            _ts_conn = self.owner._connect(readonly=True)
+            try:
+                row = _ts_conn.execute(
+                    "SELECT COUNT(*) FROM semantic_facts "
+                    "WHERE valid_until IS NOT NULL AND valid_until <= ?",
+                    (ts,),
+                ).fetchone()
+                if row is not None:
+                    expired_until_count = int(row[0] or 0)
+            except sqlite3.OperationalError:
+                expired_until_count = 0
+            finally:
+                _ts_conn.close()
+            time_sig = ("live", expired_until_count)
         agy_gen = self.svc.agy.view.generation if self.svc.agy is not None else 0
         k_sig: Any = None
         if (
@@ -4734,7 +5006,7 @@ class MemoryDiagnostics:
             else 0,
         )
         sessions_sig: Any = None
-        if tier == "full" or include_checkup:
+        if tier in ("full", "galaxy") or include_checkup:
             s_dir = self.sessions.sessions_dir
             if s_dir.exists() and not s_dir.is_symlink():
                 sessions_sig = tuple(
@@ -4762,33 +5034,37 @@ class MemoryDiagnostics:
             max_facts,
             max_notebook,
             max_notes,
-            now_bucket,
+            time_sig,
         )
-        constellation_key = (
-            owner_cursor,
-            owner_fp,
-            include_superseded,
-            max_facts,
-            max_events,
-            max_episodes,
-            max_notebook,
-            max_notes,
-            max_sessions,
-            compact_events,
-            include_topics,
-            include_knowledge,
-            tier,
-            include_checkup,
-            now_bucket,
-            agy_gen,
-            bool(self.s.episodes_enabled),
-            bool(self.s.knowledge_enabled),
-            k_sig,
-            self_sig,
-            world_sig,
-            sessions_sig,
-            checkup_sig,
-        )
+
+        def _make_constellation_key(tier_name: str) -> tuple[Any, ...]:
+            return (
+                owner_cursor,
+                owner_fp,
+                include_superseded,
+                max_facts,
+                max_events,
+                max_episodes,
+                max_notebook,
+                max_notes,
+                max_sessions,
+                compact_events,
+                include_topics,
+                include_knowledge,
+                tier_name,
+                include_checkup,
+                time_sig,
+                agy_gen,
+                bool(self.s.episodes_enabled),
+                bool(self.s.knowledge_enabled),
+                k_sig,
+                self_sig,
+                world_sig,
+                sessions_sig,
+                checkup_sig,
+            )
+
+        constellation_key = _make_constellation_key(tier)
         if refresh:
             self.invalidate_caches()
         else:
@@ -4797,6 +5073,39 @@ class MemoryDiagnostics:
                 if cached_graph is not None:
                     self._constellation_cache.move_to_end(constellation_key)
                     return cached_graph
+
+        if tier == "galaxy":
+            full_key = _make_constellation_key("full")
+            full_graph: dict[str, Any] | None = None
+            if not refresh:
+                with self._cache_lock:
+                    full_graph = self._constellation_cache.get(full_key)
+                    if full_graph is not None:
+                        self._constellation_cache.move_to_end(full_key)
+            if full_graph is None:
+                full_graph = self.build_constellation_graph(
+                    include_superseded=include_superseded,
+                    max_facts=max_facts,
+                    max_events=max_events,
+                    max_episodes=max_episodes,
+                    max_notebook=max_notebook,
+                    max_notes=max_notes,
+                    max_sessions=max_sessions,
+                    compact_events=compact_events,
+                    include_topics=include_topics,
+                    include_knowledge=include_knowledge,
+                    tier="full",
+                    include_checkup=include_checkup,
+                    refresh=False,
+                    now=now,
+                )
+            galaxy_graph = _slice_galaxy_from_full(full_graph)
+            with self._cache_lock:
+                self._constellation_cache[constellation_key] = galaxy_graph
+                self._constellation_cache.move_to_end(constellation_key)
+                while len(self._constellation_cache) > self._constellation_cache_max:
+                    self._constellation_cache.popitem(last=False)
+            return galaxy_graph
 
         checkup: dict[str, Any] | None = self.run_checkup(now=ts) if include_checkup else None
         issues_by_node: dict[str, list[dict[str, Any]]] = {}

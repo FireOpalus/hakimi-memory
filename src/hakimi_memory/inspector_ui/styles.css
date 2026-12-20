@@ -66,9 +66,9 @@
   --bg-code: #091527;
   --bg-overlay: rgba(5, 7, 12, 0.72);
 
-  --glass-bg: rgba(11, 16, 30, 0.72);
-  --glass-bg-strong: rgba(11, 16, 30, 0.88);
-  --glass-bg-hover: rgba(24, 33, 58, 0.84);
+  --glass-bg: rgba(11, 16, 30, 0.80);
+  --glass-bg-strong: rgba(11, 16, 30, 0.92);
+  --glass-bg-hover: rgba(24, 33, 58, 0.88);
   --glass-border: rgba(148, 163, 184, 0.20);
   --glass-highlight: rgba(255, 255, 255, 0.06);
   --glass-shadow: 0 12px 36px rgba(2, 6, 23, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.06);
@@ -171,9 +171,9 @@
   --bg-code: #f1f5f9;
   --bg-overlay: rgba(15, 23, 42, 0.45);
 
-  --glass-bg: rgba(255, 255, 255, 0.78);
-  --glass-bg-strong: rgba(255, 255, 255, 0.92);
-  --glass-bg-hover: rgba(241, 245, 255, 0.95);
+  --glass-bg: rgba(255, 255, 255, 0.84);
+  --glass-bg-strong: rgba(255, 255, 255, 0.95);
+  --glass-bg-hover: rgba(241, 245, 255, 0.96);
   --glass-border: rgba(15, 23, 42, 0.12);
   --glass-highlight: rgba(255, 255, 255, 0.85);
   --glass-shadow: 0 12px 34px rgba(15, 23, 42, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.9);
@@ -1804,10 +1804,12 @@ code, pre, .mono {
   position: relative;
   z-index: 2; /* login-gate local layer */
   background: var(--glass-bg-strong);
-  backdrop-filter: blur(22px) saturate(150%);
-  -webkit-backdrop-filter: blur(22px) saturate(150%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 
 .login-theme-btn.glass-btn {
@@ -1816,9 +1818,11 @@ code, pre, .mono {
   right: 20px;
   z-index: 5; /* login-gate local layer */
   background: var(--glass-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border-color: var(--glass-border);
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 
 .glass-pill {
@@ -1826,15 +1830,16 @@ code, pre, .mono {
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-pill);
   padding: 14px var(--space-6);
-  backdrop-filter: blur(18px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 }
 
 /* ---------- Full-Viewport Constellation Shell ---------- */
 
 .constellation-shell {
   --atlas-accent: #cfe0ff;
-  --atlas-glass: rgba(9, 16, 32, 0.72);
-  --atlas-glass-strong: rgba(8, 14, 29, 0.89);
+  --atlas-glass: rgba(9, 16, 32, 0.80);
+  --atlas-glass-strong: rgba(8, 14, 29, 0.92);
   --atlas-edge: rgba(164, 196, 240, 0.22);
   --atlas-inner-highlight: rgba(255, 255, 255, 0.08);
   --atlas-aurora-hairline: linear-gradient(
@@ -1854,8 +1859,8 @@ code, pre, .mono {
 
 [data-theme="light"] .constellation-shell {
   --atlas-accent: #2c4a6e;
-  --atlas-glass: rgba(252, 248, 238, 0.84);
-  --atlas-glass-strong: rgba(253, 250, 242, 0.94);
+  --atlas-glass: rgba(252, 248, 238, 0.89);
+  --atlas-glass-strong: rgba(253, 250, 242, 0.96);
   --atlas-edge: rgba(92, 76, 48, 0.20);
   --atlas-inner-highlight: rgba(255, 255, 255, 0.90);
   --atlas-aurora-hairline: linear-gradient(
@@ -1901,14 +1906,21 @@ code, pre, .mono {
   z-index: var(--z-canvas);
 }
 
+.constellation-overlay-canvas {
+  pointer-events: none;
+  z-index: 1;
+}
+
 .hud-island {
   background: var(--glass-bg);
-  backdrop-filter: blur(20px) saturate(145%);
-  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
   border-radius: var(--radius-lg);
   color: var(--text-primary);
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 
 .kind-dot {
@@ -1952,6 +1964,8 @@ code, pre, .mono {
   padding-left: 5px;
   justify-self: start;
   flex-shrink: 0;
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 
 .hud-brand-island .brand-mark {
@@ -2644,11 +2658,13 @@ code, pre, .mono {
   padding: var(--space-2_5) var(--space-3);
   border-radius: var(--radius-md);
   background: var(--glass-bg-strong);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
   pointer-events: none;
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 
 .graph-tooltip[hidden] {
@@ -2956,14 +2972,16 @@ code, pre, .mono {
   width: min(1220px, 100%);
   height: min(88vh, 880px);
   background: var(--glass-bg-strong);
-  backdrop-filter: blur(24px) saturate(145%);
-  -webkit-backdrop-filter: blur(24px) saturate(145%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 
 .overlay-header {
@@ -4042,11 +4060,13 @@ code, pre, .mono {
 .dialogue-stage .dialogue-map {
   border: 1px solid var(--atlas-edge);
   border-radius: 20px;
-  backdrop-filter: blur(18px) saturate(115%);
-  -webkit-backdrop-filter: blur(18px) saturate(115%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   background: radial-gradient(ellipse at 1% 0, color-mix(in srgb, var(--thread-color) 9%, transparent), transparent 64%), var(--glass-bg-strong);
   padding: 15px 16px 17px;
   box-shadow: 0 16px 52px rgba(0, 6, 23, .16);
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 .dialogue-map-head {
   border-bottom: 1px solid var(--border-subtle);
@@ -4330,7 +4350,8 @@ code, pre, .mono {
   margin: -14px -16px 12px;
   padding: 8px 16px 10px;
   background: var(--glass-bg-strong);
-  backdrop-filter: blur(24px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border-default);
 }
 .et-route {

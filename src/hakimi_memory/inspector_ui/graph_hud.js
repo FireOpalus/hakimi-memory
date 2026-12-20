@@ -192,6 +192,7 @@ export function createGraphHudController({
   const spotlightTrayBody = document.getElementById("spotlight-tray-body");
   const spotlightTrayClose = document.getElementById("spotlight-tray-close");
   const spotlightOpenLabBtn = document.getElementById("spotlight-open-lab");
+  const dialogueToggleBtn = document.getElementById("dialogue-toggle");
 
   const timelineSlider = document.getElementById("timeline-slider");
   const timelineBars = document.getElementById("timeline-bars");
@@ -221,6 +222,10 @@ export function createGraphHudController({
   let orbitLoading = false;
   let loadInFlight = false;
   let stage2InFlight = false;
+  let activeLoadGen = 0;
+  let lastCheckupReport = null;
+  let fullUpgradePromise = null;
+  const fullUpgradeReq = createLatestRequest();
   const topicHud = createTopicHud(graph, chooseTopics);
   const nebulaLabels = mountNebulaLabels(graph,
     document.getElementById("nebula-labels"), document.getElementById("nebula-more"));
@@ -398,6 +403,8 @@ export function createGraphHudController({
     graph.externalLabels = external;
     graph.hoveredNebula = null;
     graph.nebulaHitTargets = [];
+    graph.invalidateScene?.();
+    graph.wakeAmbient?.();
     inlineLabels?.setAttribute("aria-pressed", String(!external));
     outerLabels?.setAttribute("aria-pressed", String(external));
     graph._requestRender();
@@ -657,10 +664,19 @@ export function createGraphHudController({
     renderTooltip(node, edge, sx, sy, clientX, clientY);
   };
 
+  graph.callbacks.onZoomChange = (zoom) => {
+    if (zoom >= 1.22 && constellationData?.tier === "galaxy") {
+      void ensureFullEventsLoaded("zoom");
+    }
+  };
+
   graph.callbacks.onNodeSelect = (node) => {
     cancelLensFitTimer();
     showSearchTray(false);
     eventReq.cancel();
+    if (node?.kind === "conversation" && constellationData?.tier === "galaxy") {
+      void ensureFullEventsLoaded("conversation");
+    }
     if (graph.atlas.focus) updateGraphStats();
     openNodeInspector(node);
   };
@@ -683,7 +699,23 @@ export function createGraphHudController({
   graph.callbacks.onEdgeClick = (edge) => {
     if (edge.meta?.conversation_key) {
       hideTooltip();
+      if (constellationData?.tier === "galaxy") {
+        void ensureFullEventsLoaded("conversation_edge");
+      }
       conversations.openEdge(edge);
+      return;
+    }
+    if (edge.meta?.projected_conversation) {
+      hideTooltip();
+      if (constellationData?.tier === "galaxy") {
+        void ensureFullEventsLoaded("conversation_edge");
+      }
+      const convId = String(edge.target || "").startsWith("conversation:")
+        ? edge.target
+        : String(edge.source || "").startsWith("conversation:")
+          ? edge.source
+          : null;
+      if (convId) jumpToNode(convId);
       return;
     }
     if (edge.kind === "episode_thread") {
@@ -697,6 +729,14 @@ export function createGraphHudController({
       }
     }
   };
+
+  if (dialogueToggleBtn) {
+    dialogueToggleBtn.addEventListener("click", () => {
+      if (constellationData?.tier === "galaxy") {
+        void ensureFullEventsLoaded("dialogue_toggle");
+      }
+    });
+  }
 
   /* ---------- Loading Constellation Data ---------- */
 
@@ -718,10 +758,51 @@ export function createGraphHudController({
   }
 
   function showScaleStatus(data) {
-    if (!scaleStatus) return;
+    if (!scaleStatus || !data) return;
     const count = data.nodes?.length || 0;
+    const deferredEvents = Number(data.counts?.deferred_events) || 0;
+    if (data.tier === "galaxy" && deferredEvents > 0) {
+      scaleStatus.textContent = `已载入 ${count.toLocaleString()} 核心星 · ${deferredEvents.toLocaleString()} 原话星尘缩放按需唤醒`;
+      return;
+    }
     const limited = Object.values(data.truncated || {}).some(Boolean);
     scaleStatus.textContent = `已载入 ${count.toLocaleString()} 个节点${limited ? " · 部分图层限量" : ""}`;
+  }
+
+  function buildBaseQuery(scaleParams) {
+    const query = {
+      include_superseded: String(scaleParams.include_superseded),
+      compact_events: "true",
+      include_topics: "true",
+      include_knowledge: "true",
+    };
+    if (scaleParams.mode === "custom") {
+      for (const key of SCALE_KEYS) {
+        if (scaleParams[key]) query[key] = scaleParams[key];
+      }
+    }
+    return query;
+  }
+
+  function routeTargetsEvent() {
+    try {
+      const rawHash = decodeURIComponent(String(window.location?.hash || ""));
+      if (/^#\/node\/event:/i.test(rawHash)) return true;
+    } catch {
+      // Ignore malformed URI sequences
+    }
+    return Boolean(
+      currentNode?.id?.startsWith("event:") ||
+        graph.selectedId?.startsWith("event:")
+    );
+  }
+
+  async function applyGraphData(data, opts) {
+    if (typeof graph.setDataAsync === "function") {
+      return await graph.setDataAsync(data, opts);
+    }
+    graph.setData(data, opts);
+    return true;
   }
 
   function patchConstellationWithCheckup(data, checkup) {
@@ -786,18 +867,19 @@ export function createGraphHudController({
     updateXrayBanner();
   }
 
-  async function runBackgroundCheckup(req, targetData, delayMs) {
+  async function runBackgroundCheckup(req, loadGen, delayMs) {
     try {
       if (delayMs > 0) {
         await new Promise((resolve) => window.setTimeout(resolve, delayMs));
-        if (req.isStale()) return;
+        if (req.isStale() || loadGen !== activeLoadGen) return;
       }
       const checkup = await api.get("/api/checkup", null, {
         signal: req.signal,
         timeoutMs: 120000,
       });
-      if (req.isStale() || constellationData !== targetData) return;
+      if (req.isStale() || loadGen !== activeLoadGen || !constellationData) return;
 
+      lastCheckupReport = checkup;
       patchConstellationWithCheckup(constellationData, checkup);
       graph.applyCheckupOverlay?.(checkup);
       applyHealthUI(constellationData);
@@ -806,12 +888,12 @@ export function createGraphHudController({
         const refreshed = graph.nodeById.get(currentNode.id);
         if (refreshed) openNodeInspector(refreshed);
       }
-      setTierLoading(false);
+      if (!fullUpgradePromise) setTierLoading(false);
       showScaleStatus(constellationData);
     } catch (err) {
-      if (req.isStale() || isAbortError(err)) return;
-      setTierLoading(false);
-      if (constellationData === targetData) {
+      if (req.isStale() || loadGen !== activeLoadGen || isAbortError(err)) return;
+      if (!fullUpgradePromise) setTierLoading(false);
+      if (constellationData) {
         constellationData.checkup_pending = false;
         constellationData.checkup_failed = true;
         updateXrayBanner();
@@ -819,6 +901,112 @@ export function createGraphHudController({
       }
       showToast(`后台健康体检暂未完成：${err?.message || "请稍后重试"}`, "info", 2600);
     }
+  }
+
+  function ensureFullEventsLoaded(reason = "lod") {
+    if (constellationData?.tier !== "galaxy") {
+      return Promise.resolve(constellationData);
+    }
+    if (fullUpgradePromise) {
+      return fullUpgradePromise;
+    }
+    const myLoadGen = activeLoadGen;
+    const upgradeReq = fullUpgradeReq.begin();
+    const scaleParams = sanitizeGraphScale(graphScale);
+    const fullQuery = {
+      ...buildBaseQuery(scaleParams),
+      tier: "full",
+      include_checkup: "false",
+    };
+
+    const task = (async () => {
+      setTierLoading(true);
+      if (scaleStatus) {
+        scaleStatus.textContent = "正在按需唤醒原话星尘…";
+      }
+      try {
+        const fullData = await api.get("/api/graph/constellation", fullQuery, {
+          signal: upgradeReq.signal,
+          timeoutMs: 120000,
+        });
+        if (
+          upgradeReq.isStale() ||
+          myLoadGen !== activeLoadGen ||
+          constellationData?.tier !== "galaxy"
+        ) {
+          return null;
+        }
+
+        const prevData = constellationData;
+        if (lastCheckupReport) {
+          patchConstellationWithCheckup(fullData, lastCheckupReport);
+        } else if (prevData) {
+          fullData.checkup_pending = prevData.checkup_pending;
+          fullData.checkup_failed = prevData.checkup_failed;
+          if (prevData.health_score !== null && prevData.health_score !== undefined) {
+            fullData.health_score = prevData.health_score;
+            fullData.health_status = prevData.health_status;
+          }
+        }
+
+        constellationData = fullData;
+        syncViewportInsets();
+        const applied = await applyGraphData(fullData, {
+          preservePositions: true,
+          topics: useTopics,
+          progressiveStage: "moons",
+        });
+        if (upgradeReq.isStale() || myLoadGen !== activeLoadGen || applied === false) {
+          return null;
+        }
+
+        if (lastCheckupReport) {
+          graph.applyCheckupOverlay?.(lastCheckupReport);
+          applyHealthUI(fullData);
+        } else {
+          updateXrayBanner();
+        }
+        if (lastSearchResponse) {
+          graph.setSearchOverlay(lastSearchResponse, { fly: false });
+        }
+        conversations.update(fullData.conversations, asOfTs);
+        episodes.update(fullData.episode_threads, asOfTs);
+        dialogues.update(fullData.dialogue_turns, asOfTs);
+        graph.invalidateScene?.();
+        renderLayerFilters();
+        syncTimelineBounds();
+        updateGraphStats();
+        showScaleStatus(fullData);
+
+        if (currentNode) {
+          const refreshed = graph.nodeById.get(currentNode.id);
+          if (refreshed) {
+            if (currentNode.external) graph.selectNode(refreshed.id, { fly: false });
+            else openNodeInspector(refreshed);
+          }
+        }
+        return fullData;
+      } catch (err) {
+        if (upgradeReq.isStale() || myLoadGen !== activeLoadGen || isAbortError(err)) {
+          return null;
+        }
+        if (constellationData) showScaleStatus(constellationData);
+        if (reason !== "zoom") {
+          showToast(`原话层按需唤醒失败：${err?.message || "请稍后重试"}`, "error");
+        }
+        return null;
+      } finally {
+        if (fullUpgradePromise === task) {
+          fullUpgradePromise = null;
+        }
+        if (myLoadGen === activeLoadGen && !loadInFlight && !constellationData?.checkup_pending) {
+          setTierLoading(false);
+        }
+      }
+    })();
+
+    fullUpgradePromise = task;
+    return task;
   }
 
   function chooseTopics(enabled, key = null) {
@@ -885,32 +1073,39 @@ export function createGraphHudController({
     startAtFull = false,
   } = {}) {
     stopPlayback();
+    fullUpgradeReq.cancel();
+    fullUpgradePromise = null;
+    activeLoadGen += 1;
+    const myLoadGen = activeLoadGen;
+    if (forceRefresh || !preservePositions) {
+      lastCheckupReport = null;
+    }
     const req = constellationReq.begin();
     loadInFlight = true;
     stage2InFlight = false;
     // A complete map is a better placeholder than throwing the conversation
-    // layer away on every refresh. Keep its positions until the new full frame.
+    // layer away on every refresh. Keep its positions until the new frame arrives.
     const isResumeFull = Boolean(startAtFull && constellationData?.tier === "core");
-    const refreshing = preservePositions && constellationData?.tier === "full";
+    const refreshing =
+      preservePositions &&
+      (constellationData?.tier === "full" || constellationData?.tier === "galaxy");
     const scaleParams = sanitizeGraphScale(graphScale);
-    const baseQuery = {
-      include_superseded: String(scaleParams.include_superseded),
-      compact_events: "true",
-      include_topics: "true",
-      include_knowledge: "true",
-    };
+    const wantImmediateFull = Boolean(
+      (scaleParams.mode === "custom" && scaleParams.max_events) || routeTargetsEvent()
+    );
+    const stage2Tier = wantImmediateFull ? "full" : "galaxy";
+    const refreshTier =
+      constellationData?.tier === "full" || wantImmediateFull ? "full" : "galaxy";
+    const baseQuery = buildBaseQuery(scaleParams);
     loadingTopics = !isResumeFull && useTopics && !graph.atlas.enabled && !graph.atlas.index;
     orbitLoading = !isResumeFull && !useTopics && !constellationData?.topic_map;
     topicHud.busy(loadingTopics);
-    if (scaleParams.mode === "custom") {
-      for (const key of SCALE_KEYS) {
-        if (scaleParams[key]) baseQuery[key] = scaleParams[key];
-      }
-    }
     setTierLoading(true);
     if (scaleStatus) {
       scaleStatus.textContent = isResumeFull
-        ? "第 2/3 层 · 核心星系已就绪，正在渐进载入原话星尘…"
+        ? stage2Tier === "full"
+          ? "第 2/3 层 · 核心星系已就绪，正在渐进载入原话星尘…"
+          : "第 2/3 层 · 核心星系已就绪，正在载入星系全貌…"
         : refreshing
           ? "同步星图中…"
           : "正在点亮核心星系…";
@@ -924,7 +1119,7 @@ export function createGraphHudController({
       if (!isResumeFull) {
         const coreQuery = {
           ...baseQuery,
-          tier: refreshing ? "full" : "core",
+          tier: refreshing ? refreshTier : "core",
           include_checkup: "false",
           ...(forceRefresh ? { refresh: "1" } : {}),
         };
@@ -932,17 +1127,18 @@ export function createGraphHudController({
           signal: req.signal,
           timeoutMs: refreshing ? 120000 : 60000,
         });
-        if (req.isStale()) return null;
+        if (req.isStale() || myLoadGen !== activeLoadGen) return null;
 
         coreNodeCount = Array.isArray(coreData?.nodes) ? coreData.nodes.length : 0;
         const prevAtlasEnabled = graph.atlas.enabled;
         constellationData = coreData;
         syncViewportInsets();
-        graph.setData(coreData, {
+        const applied1 = await applyGraphData(coreData, {
           preservePositions,
           topics: useTopics,
           progressiveStage: refreshing ? "refresh" : null,
         });
+        if (req.isStale() || myLoadGen !== activeLoadGen || applied1 === false) return null;
         stage1Rendered = true;
         // Clear Topic busy indicator immediately once Stage 1 populates graph.atlas.index
         if (graph.atlas.index) {
@@ -967,16 +1163,19 @@ export function createGraphHudController({
         }
       }
 
-      // Stage 2: Full Constellation (events, conversations, episodes, sessions; skip checkup)
+      // Stage 2: Galaxy Constellation (default LOD) or Full Constellation (when explicitly requested)
       let fullData = coreData;
       if (isResumeFull || coreData?.tier === "core") {
         stage2InFlight = true;
         if (scaleStatus) {
-          scaleStatus.textContent = "第 2/3 层 · 核心星系已就绪，正在渐进载入原话星尘…";
+          scaleStatus.textContent =
+            stage2Tier === "full"
+              ? "第 2/3 层 · 核心星系已就绪，正在渐进载入原话星尘…"
+              : "第 2/3 层 · 核心星系已就绪，正在载入星系全貌…";
         }
         const fullQuery = {
           ...baseQuery,
-          tier: "full",
+          tier: stage2Tier,
           include_checkup: "false",
           ...(forceRefresh ? { refresh: "1" } : {}),
         };
@@ -984,17 +1183,18 @@ export function createGraphHudController({
           signal: req.signal,
           timeoutMs: 120000, // Full archives can outlast the ordinary GET timeout on a remote link.
         });
-        if (req.isStale()) return null;
+        if (req.isStale() || myLoadGen !== activeLoadGen) return null;
 
         stage2InFlight = false;
         const prevAtlasEnabled2 = graph.atlas.enabled;
         constellationData = fullData;
         syncViewportInsets();
-        graph.setData(fullData, {
+        const applied2 = await applyGraphData(fullData, {
           preservePositions: true,
           topics: useTopics,
           progressiveStage: "moons",
         });
+        if (req.isStale() || myLoadGen !== activeLoadGen || applied2 === false) return null;
         if (graph.atlas.enabled !== prevAtlasEnabled2) {
           syncViewportInsets();
           graph.fitToView(false);
@@ -1015,6 +1215,7 @@ export function createGraphHudController({
       conversations.update(fullData.conversations, asOfTs);
       episodes.update(fullData.episode_threads, asOfTs);
       dialogues.update(fullData.dialogue_turns, asOfTs);
+      graph.invalidateScene?.();
       const totalNodes = Array.isArray(fullData?.nodes) ? fullData.nodes.length : 0;
       if (totalNodes === 0) {
         showGraphEmptyCard();
@@ -1060,12 +1261,12 @@ export function createGraphHudController({
           scaleStatus.textContent = "第 3/3 层 · 星图已载入，后台同步健康体检…";
         }
         const yieldMs = xrayActive || activeLens === "issues" ? 0 : 950;
-        void runBackgroundCheckup(req, fullData, yieldMs);
+        void runBackgroundCheckup(req, myLoadGen, yieldMs);
       }
 
       return fullData;
     } catch (err) {
-      if (req.isStale() || isAbortError(err)) return null;
+      if (req.isStale() || myLoadGen !== activeLoadGen || isAbortError(err)) return null;
       loadInFlight = false;
       stage2InFlight = false;
       loadingTopics = false;
@@ -1175,18 +1376,6 @@ export function createGraphHudController({
       || (currentNode && graph.width <= 760)) {
       tooltipEl.hidden = true;
       return;
-    }
-    if (typeof document.elementFromPoint === "function") {
-      const canvasRect = graph.canvas?.getBoundingClientRect();
-      const cx = clientX !== null && clientX !== undefined ? clientX : canvasRect ? canvasRect.left + sx : sx;
-      const cy = clientY !== null && clientY !== undefined ? clientY : canvasRect ? canvasRect.top + sy : sy;
-      const underPointer = document.elementFromPoint(cx, cy);
-      const overHudIsland =
-        underPointer && typeof underPointer.closest === "function" && Boolean(underPointer.closest(".hud-island"));
-      if (underPointer !== graph.canvas || overHudIsland) {
-        tooltipEl.hidden = true;
-        return;
-      }
     }
 
     clear(tooltipEl);
@@ -1348,8 +1537,14 @@ export function createGraphHudController({
         );
       }
       const meta = KIND_META[kind];
+      const deferredEvents =
+        kind === "event" && constellationData.tier === "galaxy"
+          ? Number(constellationData.counts?.deferred_events) || 0
+          : 0;
       const count =
-        kind === "public_experience" ? (byKind[kind] || 0) + foldedPublicCount : byKind[kind] || 0;
+        kind === "public_experience"
+          ? (byKind[kind] || 0) + foldedPublicCount
+          : (byKind[kind] || 0) + deferredEvents;
       const isOn = visibleKinds.has(kind);
       const chip = el(
         "button",
@@ -1359,6 +1554,7 @@ export function createGraphHudController({
           "aria-pressed": String(isOn),
           title: `${meta.label} (${meta.desc})`,
           onClick: () => {
+            let enablingEvents = false;
             if (visibleKinds.has(kind)) {
               if (visibleKinds.size === 1) {
                 showToast("至少保留一个可见层级", "info", 1800);
@@ -1369,6 +1565,7 @@ export function createGraphHudController({
             } else {
               visibleKinds.add(kind);
               if (isKnowledgeKind) savedKnowledgeKinds.add(kind);
+              if (kind === "event") enablingEvents = true;
             }
             activeLens = "custom";
             activeDomain = inferDomainFromKinds(visibleKinds);
@@ -1381,6 +1578,9 @@ export function createGraphHudController({
             saveHudPrefs();
             renderLayerFilters();
             updateGraphStats();
+            if (enablingEvents && constellationData?.tier === "galaxy") {
+              void ensureFullEventsLoaded("event_layer");
+            }
           },
         },
         el("span", { className: "kind-dot", style: { background: meta.color } }),
@@ -1689,6 +1889,14 @@ export function createGraphHudController({
       }
       renderSpotlightTray(res);
       graph.setSearchOverlay(res);
+      if (constellationData?.tier === "galaxy") {
+        const hasMissingEventHit = (res.results || []).some(
+          (r) => r.layer === "events" && !graph.nodeById.has(`event:${r.id}`)
+        );
+        if (hasMissingEventHit) {
+          void ensureFullEventsLoaded("search_event");
+        }
+      }
     } catch (err) {
       if (mySeq !== searchSeq) return;
       showToast(`星图检索失败：${err.message}`, "error");
@@ -1908,6 +2116,7 @@ export function createGraphHudController({
     conversations.update(constellationData.conversations, asOfTs);
     episodes.update(constellationData.episode_threads, asOfTs);
     dialogues.update(constellationData.dialogue_turns, asOfTs);
+    graph.invalidateScene?.();
     // Never leave a previous query's future matches in a historical view.
     if (lastSearchResponse || spotlightSubmitBtn?.disabled) {
       searchSeq += 1;
@@ -2077,6 +2286,8 @@ export function createGraphHudController({
       currentNode.fx = currentNode.pinnedPos ? currentNode.x : null;
       currentNode.fy = currentNode.pinnedPos ? currentNode.y : null;
       updatePinButton(currentNode);
+      graph.invalidateScene?.();
+      graph._requestRender();
     });
   }
 
@@ -2878,6 +3089,8 @@ export function createGraphHudController({
         relation = e.relation || "潮汐归属";
       } else if (e.kind === "projection") {
         relation = e.relation || (e.source === nodeId ? "脱敏投影至" : "跨区溯源自");
+      } else if (e.meta?.projected_conversation) {
+        relation = e.source === nodeId ? "引用原话会话" : "关联语义事实";
       }
       let rank = 2;
       if (isCoreFocus) {
@@ -2953,6 +3166,9 @@ export function createGraphHudController({
         graph.setVisibleKinds(visibleKinds);
         renderLayerFilters();
         updateGraphStats();
+      }
+      if (constellationData?.tier === "galaxy") {
+        void ensureFullEventsLoaded("jump_event");
       }
       return openOutsideEvent(nodeId);
     }
@@ -3047,6 +3263,7 @@ export function createGraphHudController({
 
   return {
     load,
+    ensureFullEventsLoaded,
     jumpToNode,
     // Routes can open a drawer while keeping the same node selected. Its
     // transcript is cancelled by changing or closing the node inspector.
@@ -3078,6 +3295,10 @@ export function createGraphHudController({
         scaleReloadTimer = null;
       }
       constellationReq.cancel();
+      fullUpgradeReq.cancel();
+      fullUpgradePromise = null;
+      activeLoadGen += 1;
+      lastCheckupReport = null;
       loadInFlight = false;
       stage2InFlight = false;
       setTierLoading(false);

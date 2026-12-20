@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import sys
 import time
@@ -14,8 +15,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from hakimi_memory.diagnostics import MemoryDiagnostics
-from hakimi_memory.inspector_app import create_inspector_app
+from hakimi_memory import inspector_app as inspector_app_mod
+from hakimi_memory.diagnostics import MemoryDiagnostics, _slice_galaxy_from_full
+from hakimi_memory.inspector_app import CSP_HEADER, create_inspector_app
 from hakimi_memory.vault import pack_semantic_vector
 
 from .conftest import PINNED_SCOPE, auth_header
@@ -871,3 +873,494 @@ def test_proxy_cache_bounds_lru_eviction_and_non_200_never_cached() -> None:
         resp1_again = client.get(GRAPH, headers=hdrs, params={"tier": "full", "max_facts": 1})
         assert resp1_again.status_code == 200
         assert len(calls) == count_before + 1
+
+
+def test_live_constellation_cache_persists_past_30s_and_invalidates_on_write_or_expiry(
+    tmp_path: Path, vault_key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s, svc = _seed_progressive_db(tmp_path, vault_key, episodes_enabled=True)
+    diag = MemoryDiagnostics(svc)
+    assert diag._constellation_cache_max == 12
+    assert diag._topic_model_cache_max == 8
+
+    clock = {"t": BASE_TS + 10_000.0}
+    monkeypatch.setattr(svc.owner, "_now", lambda: clock["t"])
+
+    build_calls = 0
+    orig_preload = svc.owner._preload_fact_evidence
+
+    def _counting_preload(conn):
+        nonlocal build_calls
+        build_calls += 1
+        return orig_preload(conn)
+
+    monkeypatch.setattr(svc.owner, "_preload_fact_evidence", _counting_preload)
+
+    # 1. Cold live build
+    g1 = diag.build_constellation_graph(tier="full", include_topics=True, include_checkup=False)
+    assert build_calls == 1
+
+    # 2. +45s and +120s simulated live clock advance -> zero rebuilds (no 30s forced expiry!)
+    clock["t"] += 45.0
+    g2 = diag.build_constellation_graph(tier="full", include_topics=True, include_checkup=False)
+    assert g2 is g1
+    assert build_calls == 1
+
+    clock["t"] += 75.0  # +120s total
+    g3 = diag.build_constellation_graph(tier="full", include_topics=True, include_checkup=False)
+    assert g3 is g1
+    assert build_calls == 1
+
+    # 3. Immediate invalidation on owner.record_fact(...) (also carries future valid_until)
+    expiry_ts = clock["t"] + 30.0
+    svc.owner.record_fact(
+        fact_id="f_temp_expiry",
+        source="unit",
+        topic="临时缓存失效测试",
+        text="用于验证写入立即失效与 valid_until 过期失效",
+        tags=["dx4600"],
+        entities=["DX4600"],
+        valid_until=expiry_ts,
+        embedding=pack_semantic_vector([1.0, 0.05, 0.0, 0.0]),
+        now=clock["t"],
+    )
+    g4 = diag.build_constellation_graph(tier="full", include_topics=True, include_checkup=False)
+    assert g4 is not g1
+    assert build_calls == 2
+    assert any(n["id"] == "fact:f_temp_expiry" for n in g4["nodes"])
+
+    # 4. Immediate invalidation on owner.ingest_events(...)
+    svc.owner.ingest_events(
+        [
+            {
+                "event_id": "ev_live_new",
+                "dedupe_key": "live-new-1",
+                "user_text": "新增实时对话事件触发缓存刷新",
+                "assistant_text": "立即同步新 cursor",
+                "timestamp_utc": clock["t"] + 1.0,
+            }
+        ]
+    )
+    g5 = diag.build_constellation_graph(tier="full", include_topics=True, include_checkup=False)
+    assert g5 is not g4
+    assert build_calls == 3
+    assert any(n["id"] == "event:ev_live_new" for n in g5["nodes"])
+
+    # 5. Advancing past valid_until increments expired_until_count -> immediate invalidation!
+    clock["t"] = expiry_ts + 5.0
+    g6 = diag.build_constellation_graph(tier="full", include_topics=True, include_checkup=False)
+    assert g6 is not g5
+    assert build_calls == 4
+
+    # 6. Further +90s idle advance with no new writes/expiries -> stays warm!
+    clock["t"] += 90.0
+    g7 = diag.build_constellation_graph(tier="full", include_topics=True, include_checkup=False)
+    assert g7 is g6
+    assert build_calls == 4
+
+
+def test_constellation_etag_304_refresh_bypass_and_warm_gzip_parity(
+    tmp_path: Path, vault_key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s, svc = _seed_progressive_db(tmp_path, vault_key, episodes_enabled=True)
+    app = create_inspector_app(s, service=svc)
+    headers = auth_header(INSPECTOR_TOKEN)
+    params = {"tier": "full", "include_topics": "true", "include_checkup": "false"}
+
+    gzip_calls = 0
+    orig_compress = inspector_app_mod.gzip.compress
+
+    def _counting_compress(*args, **kwargs):
+        nonlocal gzip_calls
+        gzip_calls += 1
+        return orig_compress(*args, **kwargs)
+
+    monkeypatch.setattr(inspector_app_mod.gzip, "compress", _counting_compress)
+
+    with TestClient(app) as client:
+        # 1. Cold gzip request populates pre-encoded JSON/Gzip cache & returns ETag
+        r1 = client.get(
+            GRAPH,
+            headers={**headers, "Accept-Encoding": "gzip"},
+            params=params,
+        )
+        assert r1.status_code == 200
+        assert r1.headers["cache-control"] == "no-store"
+        assert "Accept-Encoding" in r1.headers["vary"]
+        assert r1.headers.get("content-encoding") == "gzip"
+        etag = r1.headers.get("etag", "")
+        assert etag.startswith('"') and etag.endswith('"') and len(etag) == 26
+        assert gzip_calls == 1
+        payload1 = r1.json()
+        assert len(r1.content) >= 2048
+
+        # 2. Warm gzip request reuses cached gzip bytes (0 extra compressions) & exact parity
+        r2 = client.get(
+            GRAPH,
+            headers={**headers, "Accept-Encoding": "gzip, deflate, br"},
+            params=params,
+        )
+        assert r2.status_code == 200
+        assert r2.headers["etag"] == etag
+        assert r2.headers.get("content-encoding") == "gzip"
+        assert r2.headers["cache-control"] == "no-store"
+        assert gzip_calls == 1
+        assert r2.json() == payload1
+
+        # 3. Identity request serves pre-encoded JSON bytes with matching ETag & parity
+        r_plain = client.get(
+            GRAPH,
+            headers={**headers, "Accept-Encoding": "identity"},
+            params=params,
+        )
+        assert r_plain.status_code == 200
+        assert r_plain.headers["etag"] == etag
+        assert "content-encoding" not in r_plain.headers
+        assert r_plain.headers["cache-control"] == "no-store"
+        assert gzip_calls == 1
+        assert r_plain.json() == payload1
+
+        # 4. Matching If-None-Match (exact, weak W/, comma-separated) -> 304 Not Modified
+        for inm in (etag, f"W/{etag}", f'"other-0000", W/{etag}'):
+            r_304 = client.get(
+                GRAPH,
+                headers={**headers, "Accept-Encoding": "gzip", "If-None-Match": inm},
+                params=params,
+            )
+            assert r_304.status_code == 304
+            assert r_304.content == b""
+            assert r_304.headers["etag"] == etag
+            assert r_304.headers["cache-control"] == "no-store"
+            assert "Accept-Encoding" in r_304.headers["vary"]
+        assert gzip_calls == 1
+
+        # 5. refresh=1 bypasses 304 and clears/rebuilds encoded cache
+        r_ref = client.get(
+            GRAPH,
+            headers={**headers, "Accept-Encoding": "gzip", "If-None-Match": etag},
+            params={**params, "refresh": "1"},
+        )
+        assert r_ref.status_code == 200
+        assert r_ref.headers["cache-control"] == "no-store"
+        assert r_ref.headers.get("content-encoding") == "gzip"
+        assert gzip_calls == 2
+        assert r_ref.json()["tier"] == "full"
+
+        # 6. /api/actions/invalidate-index clears encoded response cache cleanly
+        assert len(app.state.encoded_graph_cache) >= 1
+        r_inv = client.post("/api/actions/invalidate-index", headers=headers)
+        assert r_inv.status_code == 200
+        assert len(app.state.encoded_graph_cache) == 0
+
+
+def test_constellation_tier_galaxy_lod_projection_enrichment_and_warm_full_hit(
+    tmp_path: Path, vault_key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s, svc = _seed_progressive_db(tmp_path, vault_key, episodes_enabled=True)
+    seed_ts = time.time() - 1800.0
+
+    # Add real conversation turns (long text > 160 chars to test preview<=140 & text<=100 caps)
+    long_user = "BOISER 长提问内容：" + ("星图性能优化与懒加载架构设计细节" * 10)
+    long_asst = "哈基米详细回复：" + ("采用双画布分层渲染与银河LOD投影方案" * 10)
+    svc.owner.ingest_events(
+        [
+            {
+                "event_id": "ev_c0",
+                "dedupe_key": "conv-turn-0",
+                "source_client": "antigravity_mac",
+                "conversation_id": "conv-galaxy-alpha",
+                "user_text": long_user,
+                "assistant_text": long_asst,
+                "timestamp_utc": seed_ts + 10.0,
+                "embedding": pack_semantic_vector([1.0, 0.0, 0.0, 0.0]),
+            },
+            {
+                "event_id": "ev_c1",
+                "dedupe_key": "conv-turn-1",
+                "source_client": "antigravity_mac",
+                "conversation_id": "conv-galaxy-alpha",
+                "user_text": "继续讨论第二轮对话与原话按需展开",
+                "assistant_text": "好的，第二轮将复用同一会话节点",
+                "timestamp_utc": seed_ts + 25.0,
+                "embedding": pack_semantic_vector([1.0, 0.02, 0.0, 0.0]),
+            },
+        ]
+    )
+    # Fact citing BOTH turns in the same conversation -> must project ONE deduplicated edge!
+    svc.owner.record_fact(
+        fact_id="f_conv_cite",
+        source="antigravity_mac",
+        topic="银河 LOD 投影契约",
+        text="事实对原话的引用在 galaxy 层投影为 fact -> conversation 边。",
+        tags=["galaxy"],
+        entities=["GalaxyUI"],
+        evidence_event_ids=["ev_c0", "ev_c1"],
+        embedding=pack_semantic_vector([1.0, 0.01, 0.0, 0.0]),
+        now=seed_ts + 30.0,
+    )
+    # Seed Self Memory node & Zone K Knowledge node
+    svc.self_store.record_experience(
+        source="minecraft",
+        topic="银河测试自身经历",
+        text="验证 tier=galaxy 完整保留 self_fact 节点。",
+        visibility_tier="self_personal",
+        domain_scope="minecraft:server:main",
+        now=seed_ts + 35.0,
+    )
+    svc.knowledge.upsert_document_with_chunks(
+        title="星图性能架构说明",
+        summary="验证 tier=galaxy 完整保留 Zone K 知识卡片。",
+        origin="manual_note",
+        category="architecture",
+        modality="markdown",
+        tags=["galaxy"],
+        entities=["GalaxyUI"],
+        evidence_event_ids=["ev_c0"],
+        chunks=[
+            {
+                "modality": "text",
+                "section_heading": "Overview",
+                "text": "星图性能架构与知识环外圈节点。",
+                "vector": pack_semantic_vector([0.0, 1.0, 0.0, 0.0]),
+            }
+        ],
+    )
+
+    build_calls = 0
+    orig_preload = svc.owner._preload_fact_evidence
+
+    def _counting_preload(conn):
+        nonlocal build_calls
+        build_calls += 1
+        return orig_preload(conn)
+
+    monkeypatch.setattr(svc.owner, "_preload_fact_evidence", _counting_preload)
+
+    headers = auth_header(INSPECTOR_TOKEN)
+    common = {
+        "compact_events": "true",
+        "include_topics": "true",
+        "include_checkup": "false",
+    }
+
+    with TestClient(create_inspector_app(s, service=svc)) as client:
+        # 1. Request tier="galaxy" cold -> builds full once, caches both full & galaxy
+        r_galaxy = client.get(GRAPH, headers=headers, params={**common, "tier": "galaxy"})
+        assert r_galaxy.status_code == 200
+        galaxy = r_galaxy.json()
+        assert build_calls == 1
+        assert galaxy["tier"] == "galaxy"
+
+        # Omits event nodes; keeps conversation, session, fact, entity, episode, self, knowledge
+        galaxy_kinds = set(galaxy["counts"]["by_kind"])
+        assert "event" not in galaxy_kinds
+        assert all(n["kind"] != "event" for n in galaxy["nodes"])
+        assert {
+            "fact",
+            "entity",
+            "conversation",
+            "episode",
+            "notebook",
+            "note",
+            "session",
+            "self_fact",
+            "knowledge_card",
+        } <= galaxy_kinds
+        assert galaxy["counts"]["deferred_events"] == 8  # 6 base + 2 conversation events
+
+        # Projected deduplicated evidence edge fact:f_conv_cite -> conversation:<cid>
+        conv_nodes = [n for n in galaxy["nodes"] if n["kind"] == "conversation"]
+        assert len(conv_nodes) >= 1
+        conv_node = conv_nodes[0]
+        cid = conv_node["raw_id"]
+        cnid = conv_node["id"]
+        assert "fact:f_conv_cite" in conv_node["meta"]["cited_fact_ids"]
+
+        proj_edges = [
+            e for e in galaxy["edges"] if e["source"] == "fact:f_conv_cite" and e["target"] == cnid
+        ]
+        assert len(proj_edges) == 1
+        pe = proj_edges[0]
+        assert pe["id"] == f"proj_ev:f_conv_cite:{cid}"
+        assert pe["kind"] == "evidence"
+        assert pe["relation"] == "evidenced_in"
+        assert pe["weight"] == 0.55
+        assert pe["directed"] is True
+        assert pe["xray_only"] is False
+        assert pe["meta"] == {"projected_conversation": True}
+
+        # Conversation turns enriched with compact preview <= 140 and text <= 100
+        assert len(galaxy["conversations"]) >= 1
+        turn0 = galaxy["conversations"][0]["turns"][0]
+        assert 0 < len(turn0["preview"]) <= 140
+        assert 0 < len(turn0["text"]) <= 100
+
+        # topic_map omits event:* keys and populates conversation:* entry
+        tm_galaxy = galaxy["topic_map"]
+        assert all(not k.startswith("event:") for k in tm_galaxy["by_node"])
+        assert all(not k.startswith("event:") for k in tm_galaxy["node_coords"])
+        assert cnid in tm_galaxy["by_node"]
+        assert len(tm_galaxy["by_node"][cnid]) >= 1
+
+        # 2. Immediately following tier="full" request is an instant warm cache hit!
+        r_full = client.get(GRAPH, headers=headers, params={**common, "tier": "full"})
+        assert r_full.status_code == 200
+        full = r_full.json()
+        assert build_calls == 1  # ZERO DB rebuild!
+        assert full["tier"] == "full"
+        assert galaxy["expected_node_count"] == full["expected_node_count"] == len(full["nodes"])
+        assert full["counts"]["by_kind"]["event"] == galaxy["counts"]["deferred_events"]
+        assert tm_galaxy["by_node"][cnid] == full["topic_map"]["by_node"][cnid]
+
+        # Full graph was NEVER mutated in place by galaxy slicing
+        full_conv = next(n for n in full["nodes"] if n["id"] == cnid)
+        assert "cited_fact_ids" not in full_conv["meta"]
+        assert "preview" not in full["conversations"][0]["turns"][0]
+
+    # 3. Direct check of majority-vote fallback + earlier_replies enrichment
+    full_copy = copy.deepcopy(full)
+    full_copy["topic_map"]["by_node"].pop(cnid, None)
+    full_copy["conversations"][0]["turns"][0]["earlier_replies"] = [
+        {"id": "ev_c1", "created_at": seed_ts + 25.0, "reply_step": 1}
+    ]
+    sliced = _slice_galaxy_from_full(full_copy)
+    assert cnid in sliced["topic_map"]["by_node"]
+    assert len(sliced["topic_map"]["by_node"][cnid]) in (1, 2)
+    reply_turn = sliced["conversations"][0]["turns"][0]["earlier_replies"][0]
+    assert 0 < len(reply_turn["preview"]) <= 140
+    assert 0 < len(reply_turn["text"]) <= 100
+    assert "preview" not in full_copy["conversations"][0]["turns"][0]["earlier_replies"][0]
+
+
+def test_csp_worker_src_self_and_preview_proxy_tier_galaxy() -> None:
+    # 1. Strict CSP includes worker-src 'self' with zero external URLs or blob:
+    assert "worker-src 'self'" in CSP_HEADER
+    assert "script-src 'self'" in CSP_HEADER
+    assert "default-src 'self'" in CSP_HEADER
+    assert "frame-ancestors 'none'" in CSP_HEADER
+    assert "https://" not in CSP_HEADER
+    assert "blob:" not in CSP_HEADER
+
+    # 2. Preview proxy supports tier="galaxy" slicing & warms cache for subsequent tier="full"
+    fixtures = _make_upstream_fixtures(total_facts=12)
+    full_payload = fixtures["full"]
+    # Attach a conversation hub + conversation_key on events + conversations list
+    full_payload["nodes"].append(
+        {
+            "id": "conversation:c0",
+            "raw_id": "c0",
+            "kind": "conversation",
+            "zone": 2,
+            "label": "代理测试会话",
+            "subtitle": "[Mac] · 2 轮会话",
+            "preview": "BOISER: 提问 0",
+            "text": "提问 0",
+            "category": "conversation",
+            "source": "antigravity_mac",
+            "source_badge": "[Mac]",
+            "tags": [],
+            "entities": [],
+            "heat": 4,
+            "pinned": False,
+            "vector_kind": "none",
+            "created_at": BASE_TS,
+            "updated_at": BASE_TS + 10,
+            "valid_from": BASE_TS,
+            "valid_until": None,
+            "superseded_by": None,
+            "is_active": True,
+            "evidence_event_ids": [],
+            "issues": [],
+            "meta": {"order": "time", "turn_count": 2},
+            "degree": 1,
+        }
+    )
+    for node in full_payload["nodes"]:
+        if node["id"] in {"event:e0", "event:e1"}:
+            node["meta"]["conversation_key"] = "c0"
+    full_payload["conversations"] = [
+        {
+            "id": "c0",
+            "source_badge": "[Mac]",
+            "order": "time",
+            "title": "代理测试会话",
+            "turns": [
+                {
+                    "id": "e0",
+                    "created_at": BASE_TS,
+                    "linked": False,
+                    "earlier_replies": [{"id": "e1", "created_at": BASE_TS + 1}],
+                }
+            ],
+        }
+    ]
+    full_payload["counts"]["nodes"] = len(full_payload["nodes"])
+    full_payload["counts"]["by_kind"]["conversation"] = 1
+    # Intentionally omit conversation:c0 from upstream topic_map["by_node"] to test vote fallback
+    full_payload["topic_map"]["by_node"].pop("conversation:c0", None)
+
+    valid_auth = "Bearer secret-inspector-galaxy"
+    hits = {"constellation": 0}
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("authorization", "") != valid_auth:
+            return httpx.Response(401, json={"error": {"code": "unauthorized"}})
+        if request.url.path == GRAPH:
+            hits["constellation"] += 1
+            return httpx.Response(200, json=full_payload)
+        return httpx.Response(404, json={"error": "not_found"})
+
+    proxy_app = create_proxy_app(
+        "http://dx4600.invalid:12151",
+        transport=httpx.MockTransport(_handler),
+    )
+
+    with TestClient(proxy_app) as client:
+        r_galaxy = client.get(
+            GRAPH,
+            headers={"Authorization": valid_auth},
+            params={"tier": "galaxy", "include_topics": "true"},
+        )
+        assert r_galaxy.status_code == 200
+        assert "worker-src 'self'" in r_galaxy.headers["content-security-policy"]
+        assert r_galaxy.headers["cache-control"] == "no-store"
+        assert hits["constellation"] == 1
+
+        gdata = r_galaxy.json()
+        assert gdata["tier"] == "galaxy"
+        assert all(n["kind"] != "event" for n in gdata["nodes"])
+        assert "event" not in gdata["counts"]["by_kind"]
+        assert gdata["counts"]["deferred_events"] == 40
+        assert gdata["expected_node_count"] == len(full_payload["nodes"])
+        conv = next(n for n in gdata["nodes"] if n["id"] == "conversation:c0")
+        assert conv["meta"]["cited_fact_ids"] == ["fact:f0"]
+        assert any(
+            e["id"] == "proj_ev:f0:c0"
+            and e["source"] == "fact:f0"
+            and e["target"] == "conversation:c0"
+            and e["meta"].get("projected_conversation") is True
+            for e in gdata["edges"]
+        )
+        assert "conversation:c0" in gdata["topic_map"]["by_node"]
+        assert all(not k.startswith("event:") for k in gdata["topic_map"]["by_node"])
+        t0 = gdata["conversations"][0]["turns"][0]
+        assert 0 < len(t0["preview"]) <= 140
+        assert 0 < len(t0["text"]) <= 100
+        assert 0 < len(t0["earlier_replies"][0]["preview"]) <= 140
+
+        # Subsequent tier="full" hits warm proxy cache (0 extra upstream calls)
+        r_full = client.get(
+            GRAPH,
+            headers={"Authorization": valid_auth},
+            params={"tier": "full", "include_topics": "true"},
+        )
+        assert r_full.status_code == 200
+        assert hits["constellation"] == 1
+        fdata = r_full.json()
+        assert fdata["tier"] == "full"
+        assert fdata["counts"]["by_kind"]["event"] == 40
+
+        # Unauthenticated tier="galaxy" must never leak cached payload
+        r_unauth = client.get(GRAPH, params={"tier": "galaxy", "include_topics": "true"})
+        assert r_unauth.status_code == 401
+        assert "fact:f0" not in r_unauth.text

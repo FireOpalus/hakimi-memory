@@ -22,10 +22,13 @@ import gzip
 import hashlib
 import hmac
 import inspect
+import json
 import mimetypes
 import secrets
+import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -67,6 +70,7 @@ INSPECTOR_UI_DIR = Path(__file__).resolve().parent / "inspector_ui"
 CSP_HEADER = (
     "default-src 'self'; "
     "script-src 'self'; "
+    "worker-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; "
     "font-src 'self'; "
@@ -345,17 +349,106 @@ def _ui_asset_version(root: Path) -> str:
     return digest.hexdigest()[:16]
 
 
-def _graph_response(data: dict[str, Any], accept_encoding: str) -> Response:
-    """Serialize the full chart off the event loop. Only compress on explicit opt-in."""
-    headers = {"Vary": "Accept-Encoding"}
-    response = JSONResponse(data, headers=headers)
-    encodings = {item.strip().lower() for item in accept_encoding.split(",")}
-    if len(response.body) < 2048 or "gzip" not in encodings:
-        return response
+_ENCODED_GRAPH_CACHE_MAX = 12
+
+
+def _normalize_etag(tag: str) -> str:
+    cleaned = tag.strip()
+    if cleaned.startswith(("W/", "w/")):
+        cleaned = cleaned[2:].strip()
+    return cleaned
+
+
+def _if_none_match_matches(header_value: str, etag: str) -> bool:
+    if not header_value or not etag:
+        return False
+    target = _normalize_etag(etag)
+    for raw_part in header_value.split(","):
+        candidate = raw_part.strip()
+        if not candidate:
+            continue
+        if candidate == "*":
+            return True
+        if _normalize_etag(candidate) == target:
+            return True
+    return False
+
+
+def _accepts_gzip(accept_encoding: str) -> bool:
+    for part in accept_encoding.split(","):
+        token, *params = part.split(";")
+        if token.strip().lower() != "gzip":
+            continue
+        for param in params:
+            key, sep, val = param.partition("=")
+            if sep and key.strip().lower() == "q":
+                try:
+                    if float(val.strip()) <= 0.0:
+                        return False
+                except ValueError:
+                    pass
+        return True
+    return False
+
+
+def _encode_graph_cached(
+    data: dict[str, Any],
+    encoded_cache: OrderedDict[int, tuple[dict[str, Any], bytes, bytes | None, str]] | None,
+    cache_lock: threading.Lock | None,
+) -> tuple[bytes, bytes | None, str]:
+    key = id(data)
+    if encoded_cache is not None and cache_lock is not None:
+        with cache_lock:
+            cached = encoded_cache.get(key)
+            if cached is not None and cached[0] is data:
+                encoded_cache.move_to_end(key)
+                return cached[1], cached[2], cached[3]
+
+    json_bytes = json.dumps(
+        data,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    gzip_bytes = (
+        gzip.compress(json_bytes, compresslevel=2, mtime=0) if len(json_bytes) >= 2048 else None
+    )
+    etag = f'"{hashlib.sha256(json_bytes).hexdigest()[:24]}"'
+
+    if encoded_cache is not None and cache_lock is not None:
+        with cache_lock:
+            encoded_cache[key] = (data, json_bytes, gzip_bytes, etag)
+            encoded_cache.move_to_end(key)
+            while len(encoded_cache) > _ENCODED_GRAPH_CACHE_MAX:
+                encoded_cache.popitem(last=False)
+
+    return json_bytes, gzip_bytes, etag
+
+
+def _graph_response(
+    data: dict[str, Any],
+    accept_encoding: str,
+    *,
+    if_none_match: str = "",
+    refresh: bool = False,
+    encoded_cache: OrderedDict[int, tuple[dict[str, Any], bytes, bytes | None, str]] | None = None,
+    cache_lock: threading.Lock | None = None,
+) -> Response:
+    """Serialize & gzip the chart once per cached graph object, with ETag / 304 support."""
+    json_bytes, gzip_bytes, etag = _encode_graph_cached(data, encoded_cache, cache_lock)
+    base_headers = {"ETag": etag, "Vary": "Accept-Encoding"}
+    if not refresh and _if_none_match_matches(if_none_match, etag):
+        return Response(status_code=304, headers=base_headers)
+    if gzip_bytes is not None and _accepts_gzip(accept_encoding):
+        return Response(
+            content=gzip_bytes,
+            media_type="application/json",
+            headers={**base_headers, "Content-Encoding": "gzip"},
+        )
     return Response(
-        gzip.compress(response.body, compresslevel=2, mtime=0),
+        content=json_bytes,
         media_type="application/json",
-        headers={**headers, "Content-Encoding": "gzip"},
+        headers=base_headers,
     )
 
 
@@ -378,6 +471,15 @@ def create_inspector_app(
         (service is None) if manage_service_lifecycle is None else bool(manage_service_lifecycle)
     )
     diag = MemoryDiagnostics(svc)
+    _encoded_graph_cache_lock = threading.Lock()
+    _encoded_graph_cache: OrderedDict[int, tuple[dict[str, Any], bytes, bytes | None, str]] = (
+        OrderedDict()
+    )
+
+    def _clear_encoded_graph_cache() -> None:
+        with _encoded_graph_cache_lock:
+            _encoded_graph_cache.clear()
+
     static_root = (Path(ui_dir) if ui_dir is not None else INSPECTOR_UI_DIR).resolve()
     asset_prefix = f"{_ui_asset_version(static_root)}/"
 
@@ -404,6 +506,7 @@ def create_inspector_app(
     app.state.settings = cfg
     app.state.service = svc
     app.state.diagnostics = diag
+    app.state.encoded_graph_cache = _encoded_graph_cache
     app.state.started_at = time.time()
     app.state.standalone = bool(standalone)
 
@@ -678,10 +781,12 @@ def create_inspector_app(
         compact_events: bool = Query(default=False),
         include_topics: bool = Query(default=False),
         include_knowledge: bool = Query(default=True),
-        tier: Literal["core", "full"] = Query(default="full"),
+        tier: Literal["core", "galaxy", "full"] = Query(default="full"),
         include_checkup: bool = Query(default=True),
         refresh: bool = Query(default=False),
     ) -> Response:
+        if refresh:
+            _clear_encoded_graph_cache()
         graph = await asyncio.to_thread(
             diag.build_constellation_graph,
             include_superseded=include_superseded,
@@ -699,7 +804,13 @@ def create_inspector_app(
             refresh=refresh,
         )
         return await asyncio.to_thread(
-            _graph_response, graph, request.headers.get("accept-encoding", "")
+            _graph_response,
+            graph,
+            request.headers.get("accept-encoding", ""),
+            if_none_match=request.headers.get("if-none-match", ""),
+            refresh=refresh,
+            encoded_cache=_encoded_graph_cache,
+            cache_lock=_encoded_graph_cache_lock,
         )
 
     @app.post("/api/checkup/supersede-fact")
@@ -1083,6 +1194,7 @@ def create_inspector_app(
         )
         svc.retriever.invalidate()
         diag.invalidate_caches()
+        _clear_encoded_graph_cache()
         return result
 
     @app.post("/api/triage/candidates/{candidate_id}/decide")
@@ -1111,6 +1223,7 @@ def create_inspector_app(
         )
         svc.retriever.invalidate()
         diag.invalidate_caches()
+        _clear_encoded_graph_cache()
         return result
 
     # ------------------------------------------------------------------
@@ -1346,8 +1459,10 @@ def create_inspector_app(
         if owner_updated > 0:
             svc.retriever.invalidate()
             diag.invalidate_caches()
+            _clear_encoded_graph_cache()
         elif knowledge_updated > 0 or self_updated > 0 or world_updated > 0:
             diag.invalidate_caches()
+            _clear_encoded_graph_cache()
 
         def _count_remaining() -> tuple[int, int, int, int, int, int]:
             o_rem = len(svc.owner.select_backfill_candidates(limit=100))
@@ -1453,6 +1568,7 @@ def create_inspector_app(
         def _invalidate_and_stats() -> dict[str, Any]:
             svc.retriever.invalidate()
             diag.invalidate_caches()
+            _clear_encoded_graph_cache()
             return svc.retriever.snapshot_stats()
 
         stats = await asyncio.to_thread(_invalidate_and_stats)

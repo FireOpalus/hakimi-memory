@@ -25,7 +25,7 @@ import os
 import shutil
 import struct
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, closing, suppress
 from dataclasses import dataclass
@@ -361,6 +361,249 @@ def _slice_core_from_full_payload(
         if isinstance(raw_tm.get("node_coords"), dict):
             sliced_tm["node_coords"] = {
                 nid: coords for nid, coords in raw_tm["node_coords"].items() if nid in core_ids
+            }
+        out["topic_map"] = sliced_tm
+    return out
+
+
+def _slice_galaxy_from_full_payload(full_payload: dict[str, Any]) -> dict[str, Any]:
+    """Slice a tier='galaxy' LOD view from a cached full upstream payload without mutating it."""
+    full_nodes = full_payload.get("nodes") or []
+    full_edges = full_payload.get("edges") or []
+    full_conversations = full_payload.get("conversations") or []
+
+    event_by_id: dict[str, dict[str, Any]] = {}
+    event_to_conv: dict[str, str] = {}
+    conv_member_events: dict[str, list[str]] = {}
+    conv_member_seen: dict[str, set[str]] = {}
+    full_event_count = 0
+
+    def _register_conv_event(cnid: str, evnid: str) -> None:
+        seen = conv_member_seen.setdefault(cnid, set())
+        if evnid not in seen:
+            seen.add(evnid)
+            conv_member_events.setdefault(cnid, []).append(evnid)
+
+    for node in full_nodes:
+        if not isinstance(node, dict) or node.get("kind") != "event":
+            continue
+        full_event_count += 1
+        evnid = str(node.get("id") or "")
+        raw_id = str(
+            node.get("raw_id")
+            or (evnid.removeprefix("event:") if evnid.startswith("event:") else "")
+        )
+        if raw_id:
+            event_by_id[raw_id] = node
+        if not evnid and raw_id:
+            evnid = f"event:{raw_id}"
+        meta = node.get("meta")
+        if isinstance(meta, dict):
+            ckey = str(meta.get("conversation_key") or "").strip()
+            if ckey and evnid:
+                cnid = f"conversation:{ckey}"
+                event_to_conv[evnid] = cnid
+                _register_conv_event(cnid, evnid)
+
+    for convo in full_conversations:
+        if not isinstance(convo, dict):
+            continue
+        cid = str(convo.get("id") or "").strip()
+        if not cid:
+            continue
+        cnid = f"conversation:{cid}"
+        for turn in convo.get("turns") or ():
+            if not isinstance(turn, dict):
+                continue
+            for item in (turn, *(turn.get("earlier_replies") or ())):
+                if not isinstance(item, dict):
+                    continue
+                eid = str(item.get("id") or "").strip()
+                if eid:
+                    evnid = f"event:{eid}"
+                    event_to_conv.setdefault(evnid, cnid)
+                    _register_conv_event(cnid, evnid)
+
+    kept_ids: set[str] = {
+        str(n["id"])
+        for n in full_nodes
+        if isinstance(n, dict) and n.get("kind") != "event" and "id" in n
+    }
+
+    kept_edges: list[dict[str, Any]] = []
+    cited_facts_by_conv: dict[str, set[str]] = {}
+    seen_projected: set[tuple[str, str]] = set()
+    projected_edges: list[dict[str, Any]] = []
+
+    for edge in full_edges:
+        if not isinstance(edge, dict):
+            continue
+        src = str(edge.get("source") or "")
+        dst = str(edge.get("target") or "")
+        if src in kept_ids and dst in kept_ids:
+            kept_edges.append(dict(edge))
+            if (
+                edge.get("kind") == "evidence"
+                and src.startswith("fact:")
+                and dst.startswith("conversation:")
+            ):
+                cited_facts_by_conv.setdefault(dst, set()).add(src)
+                seen_projected.add((src, dst))
+            continue
+        if edge.get("kind") == "evidence" and src in kept_ids and src.startswith("fact:"):
+            cnid = event_to_conv.get(dst)
+            if cnid and cnid in kept_ids:
+                cited_facts_by_conv.setdefault(cnid, set()).add(src)
+                pair = (src, cnid)
+                if pair not in seen_projected:
+                    seen_projected.add(pair)
+                    fid = src.removeprefix("fact:")
+                    cid = cnid.removeprefix("conversation:")
+                    projected_edges.append(
+                        {
+                            "id": f"proj_ev:{fid}:{cid}",
+                            "source": src,
+                            "target": cnid,
+                            "kind": "evidence",
+                            "relation": "evidenced_in",
+                            "weight": 0.55,
+                            "directed": True,
+                            "xray_only": False,
+                            "meta": {"projected_conversation": True},
+                        }
+                    )
+
+    kept_edges.extend(projected_edges)
+
+    degree_counts: dict[str, int] = {}
+    for edge in kept_edges:
+        if not edge.get("xray_only"):
+            src = str(edge.get("source") or "")
+            dst = str(edge.get("target") or "")
+            degree_counts[src] = degree_counts.get(src, 0) + 1
+            degree_counts[dst] = degree_counts.get(dst, 0) + 1
+
+    kept_nodes: list[dict[str, Any]] = []
+    by_kind: dict[str, int] = {}
+    issue_nodes = 0
+    for node in full_nodes:
+        if not isinstance(node, dict) or node.get("kind") == "event":
+            continue
+        copied = dict(node)
+        nid = str(copied.get("id") or "")
+        if copied.get("kind") == "conversation":
+            orig_meta = copied.get("meta") if isinstance(copied.get("meta"), dict) else {}
+            copied["meta"] = {
+                **orig_meta,
+                "cited_fact_ids": sorted(cited_facts_by_conv.get(nid, ())),
+            }
+        copied["degree"] = degree_counts.get(nid, 0)
+        kept_nodes.append(copied)
+        k = str(copied.get("kind") or "fact")
+        by_kind[k] = by_kind.get(k, 0) + 1
+        if copied.get("issues"):
+            issue_nodes += 1
+
+    def _enrich_turn(turn: dict[str, Any]) -> dict[str, Any]:
+        out_turn = dict(turn)
+        ev_node = event_by_id.get(str(turn.get("id") or ""))
+        if ev_node is not None:
+            if not out_turn.get("preview"):
+                raw_preview = str(ev_node.get("preview") or "").strip()
+                if raw_preview:
+                    out_turn["preview"] = raw_preview[:140]
+            if not out_turn.get("text"):
+                raw_text = str(ev_node.get("text") or ev_node.get("label") or "").strip()
+                if raw_text:
+                    out_turn["text"] = raw_text[:100]
+        raw_earlier = turn.get("earlier_replies")
+        if isinstance(raw_earlier, list):
+            out_turn["earlier_replies"] = [
+                _enrich_turn(r) if isinstance(r, dict) else r for r in raw_earlier
+            ]
+        return out_turn
+
+    enriched_conversations: list[dict[str, Any]] = []
+    for convo in full_conversations:
+        if not isinstance(convo, dict):
+            continue
+        out_convo = dict(convo)
+        raw_turns = convo.get("turns")
+        if isinstance(raw_turns, list):
+            out_convo["turns"] = [_enrich_turn(t) if isinstance(t, dict) else t for t in raw_turns]
+        enriched_conversations.append(out_convo)
+
+    orig_counts = full_payload.get("counts") if isinstance(full_payload.get("counts"), dict) else {}
+    out = dict(full_payload)
+    out["generated_at"] = full_payload.get("generated_at") or _iso_utc_now()
+    out["tier"] = "galaxy"
+    out["checkup_pending"] = bool(
+        full_payload.get("checkup_pending", full_payload.get("health_score") is None)
+    )
+    out["expected_node_count"] = max(
+        len(full_nodes), int(full_payload.get("expected_node_count") or 0)
+    )
+    if isinstance(full_payload.get("summary_counts"), dict):
+        out["summary_counts"] = dict(full_payload["summary_counts"])
+    if isinstance(full_payload.get("time_range"), dict):
+        out["time_range"] = dict(full_payload["time_range"])
+    if isinstance(full_payload.get("truncated"), dict):
+        out["truncated"] = dict(full_payload["truncated"])
+    if isinstance(full_payload.get("stats"), dict):
+        out["stats"] = dict(full_payload["stats"])
+    out["counts"] = {
+        **orig_counts,
+        "nodes": len(kept_nodes),
+        "edges": len(kept_edges),
+        "by_kind": by_kind,
+        "issue_nodes": issue_nodes,
+        "deferred_events": full_event_count,
+    }
+    out["nodes"] = kept_nodes
+    out["edges"] = kept_edges
+    out["conversations"] = enriched_conversations
+
+    raw_tm = full_payload.get("topic_map")
+    if isinstance(raw_tm, dict):
+        sliced_tm = dict(raw_tm)
+        if isinstance(raw_tm.get("topic_affinity"), list):
+            sliced_tm["topic_affinity"] = [
+                list(row) if isinstance(row, list) else row for row in raw_tm["topic_affinity"]
+            ]
+        if isinstance(raw_tm.get("topic_coords"), list):
+            sliced_tm["topic_coords"] = [
+                list(pt) if isinstance(pt, list) else pt for pt in raw_tm["topic_coords"]
+            ]
+        raw_by_node = raw_tm.get("by_node")
+        if isinstance(raw_by_node, dict):
+            new_by_node: dict[str, list[int]] = {
+                nid: list(groups)
+                for nid, groups in raw_by_node.items()
+                if nid in kept_ids and isinstance(groups, list)
+            }
+            for node in kept_nodes:
+                if node.get("kind") != "conversation":
+                    continue
+                cnid = str(node.get("id") or "")
+                if cnid in new_by_node and new_by_node[cnid]:
+                    continue
+                votes: Counter[int] = Counter()
+                for evnid in conv_member_events.get(cnid, ()):
+                    for rank, gid in enumerate(raw_by_node.get(evnid) or ()):
+                        votes[int(gid)] += 2 if rank == 0 else 1
+                if not votes:
+                    for fnid in sorted(cited_facts_by_conv.get(cnid, ())):
+                        for rank, gid in enumerate(raw_by_node.get(fnid) or ()):
+                            votes[int(gid)] += 2 if rank == 0 else 1
+                if votes:
+                    new_by_node[cnid] = sorted(votes, key=lambda g: (-votes[g], g))[:2]
+            sliced_tm["by_node"] = new_by_node
+        raw_node_coords = raw_tm.get("node_coords")
+        if isinstance(raw_node_coords, dict):
+            sliced_tm["node_coords"] = {
+                nid: list(coords) if isinstance(coords, list) else coords
+                for nid, coords in raw_node_coords.items()
+                if nid in kept_ids
             }
         out["topic_map"] = sliced_tm
     return out
@@ -1356,7 +1599,7 @@ def create_proxy_app(
             def _maybe_overlay_zk(payload: dict[str, Any]) -> dict[str, Any]:
                 return _overlay_local_knowledge_on_graph(payload) if include_knowledge else payload
 
-            if auth_key is not None and valid_limits and tier_param in {"core", "full"}:
+            if auth_key is not None and valid_limits and tier_param in {"core", "galaxy", "full"}:
                 base_query = _canonical_constellation_query(request)
                 cache_key = (auth_key, base_query)
                 force_refresh = _parse_bool_param(
@@ -1439,6 +1682,29 @@ def create_proxy_app(
                                     res.payload, include_checkup=include_checkup
                                 )
                             ),
+                            res.set_cookies or (),
+                        )
+                    return _result_to_response(res)
+
+                if tier_param == "galaxy":
+                    if not force_refresh:
+                        cached = _get_cached_snapshot(cache_key)
+                        if cached is not None:
+                            return _json_response_with_cookies(
+                                _maybe_overlay_zk(_slice_galaxy_from_full_payload(cached))
+                            )
+
+                    full_task = _start_or_join_full_fetch(
+                        client,
+                        cache_key,
+                        base_query,
+                        get_headers,
+                        force_new=force_refresh,
+                    )
+                    res = await asyncio.shield(full_task)
+                    if res.status_code == 200 and isinstance(res.payload, dict):
+                        return _json_response_with_cookies(
+                            _maybe_overlay_zk(_slice_galaxy_from_full_payload(res.payload)),
                             res.set_cookies or (),
                         )
                     return _result_to_response(res)
