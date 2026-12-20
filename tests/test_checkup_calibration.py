@@ -8,7 +8,12 @@ from typing import Any
 
 from hakimi_memory.app import MemoryService
 from hakimi_memory.config import Settings
-from hakimi_memory.diagnostics import MemoryDiagnostics, _is_log_or_recap_fact
+from hakimi_memory.diagnostics import (
+    MemoryDiagnostics,
+    _extract_explicit_dates,
+    _is_log_or_recap_fact,
+    _is_valid_superseded_ref,
+)
 from hakimi_memory.eval_benchmark import EMBEDDING_DIM, SyntheticSemanticEmbedder
 from hakimi_memory.pipeline.llm_router import LLMRouter
 
@@ -130,10 +135,34 @@ def test_is_log_or_recap_fact_classification() -> None:
     assert _is_log_or_recap_fact({"category": "event", "source": "minecraft"}) is True
     assert _is_log_or_recap_fact({"category": "event", "source": "chat:telegram"}) is True
     assert _is_log_or_recap_fact({"category": "event", "source": "chat:onebot"}) is True
+    assert _is_log_or_recap_fact({"category": "event", "source": "voice_companion"}) is True
+    assert _is_log_or_recap_fact({"category": "event", "source": "VOICE_COMPANION"}) is True
+    assert (
+        _is_log_or_recap_fact(
+            {
+                "category": "event",
+                "source": "qq_private",
+                "topic": "语音伴随:Minecraft:2026-11-21",
+            }
+        )
+        is True
+    )
+    assert (
+        _is_log_or_recap_fact(
+            {"category": "event", "source": "qq_private", "topic": "语音伴随：深夜通话:2026-12-01"}
+        )
+        is True
+    )
 
     assert _is_log_or_recap_fact({"category": "event", "source": "episode:ep_1"}) is False
     assert _is_log_or_recap_fact({"category": "infra", "source": "antigravity_mac"}) is False
     assert _is_log_or_recap_fact({"category": "preference", "source": "tg_private"}) is False
+    assert (
+        _is_log_or_recap_fact(
+            {"category": "event", "source": "qq_private", "topic": "约定一起玩MC"}
+        )
+        is False
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -840,3 +869,530 @@ def test_production_mirror_healthy_db_scores_100_without_mutating_data(
     # Checkup is strictly read-only: zero mutations to owner or session stores
     assert svc.owner.stats(now=BASE_TS) == owner_stats_before
     assert svc.sessions.stats(PINNED_SCOPE, now=BASE_TS) == session_stats_before
+
+
+# ---------------------------------------------------------------------------
+# 7. Cross-Zone `self:` Supersede Validation (bitemporal_hygiene + graph_hygiene)
+# ---------------------------------------------------------------------------
+
+
+def test_cross_zone_self_supersede_validation_and_readonly_preload(
+    tmp_path: Path, vault_key: str
+) -> None:
+    # Direct helper contract
+    facts_map = {"om_live": {"id": "om_live"}}
+    assert _is_valid_superseded_ref("om_live", facts_map, set()) is True
+    assert _is_valid_superseded_ref("self:sf_valid", facts_map, {"sf_valid"}) is True
+    assert _is_valid_superseded_ref("self:sf_ghost", facts_map, {"sf_valid"}) is False
+    assert _is_valid_superseded_ref("self:", facts_map, {"sf_valid", ""}) is False
+    assert _is_valid_superseded_ref("om_missing", facts_map, {"sf_valid"}) is False
+
+    emb = SyntheticSemanticEmbedder(dim=EMBEDDING_DIM)
+    svc = _make_service(tmp_path, vault_key, embedder=emb)
+    diag = MemoryDiagnostics(svc)
+
+    # Strictly read-only: run_checkup MUST NEVER create self.sqlite3 when absent
+    assert not svc.self_store.db_path.exists()
+    empty_report = diag.run_checkup(now=BASE_TS)
+    _assert_ui_schema_contract(empty_report)
+    assert not svc.self_store.db_path.exists()
+    assert diag._preload_self_fact_ids() == set()
+
+    # Empty SQLite file without `self_facts` table must degrade cleanly to empty set
+    svc.self_store.db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_conn = sqlite3.connect(str(svc.self_store.db_path))
+    tmp_conn.close()
+    assert diag._preload_self_fact_ids() == set()
+    svc.self_store.db_path.unlink()
+
+    # Create a real Zone Self fact in self.sqlite3
+    svc.self_store.initialize()
+    sf_res = svc.self_store.record_experience(
+        source="minecraft",
+        topic="铁器阶段自驱探索",
+        text="在 Minecraft 世界独自挖矿冶炼第一批铁锭。",
+        domain_scope="game:minecraft",
+        visibility_tier="self_personal",
+        category="experience",
+        entities=("Minecraft",),
+        embedding=emb.embed_sync("铁器阶段自驱探索"),
+        now=BASE_TS - 2 * DAY,
+    )
+    sf_id = str(sf_res["fact_id"])
+
+    ev = svc.owner.ingest_event(
+        event_id="ev_cz_1",
+        dedupe_key="cz-1",
+        user_text="确认旧版 MC 遥测记录已迁移到 Zone Self。",
+        assistant_text="已归档。",
+        timestamp_utc=BASE_TS - 5 * DAY,
+        embedding=emb.embed_sync("迁移到 Zone Self"),
+    )
+    svc.owner.record_fact(
+        fact_id="om_migrated_to_self",
+        source="minecraft",
+        topic="旧MC铁器遥测",
+        text="早期写入 Zone 2 的 Minecraft 铁器阶段探索日志，已跨区迁移至 Zone Self。",
+        category="event",
+        entities=("Minecraft", "IronAge"),
+        evidence_event_ids=(ev["id"],),
+        valid_from=BASE_TS - 10 * DAY,
+        valid_until=BASE_TS - 2 * DAY,
+        superseded_by_override=f"self:{sf_id}",
+        embedding=emb.embed_sync("早期 Minecraft 铁器探索"),
+        now=BASE_TS - 10 * DAY,
+    )
+
+    rep_ok = diag.run_checkup(now=BASE_TS)
+    _assert_ui_schema_contract(rep_ok)
+    assert rep_ok["health_score"] == 100
+    assert rep_ok["status"] == "healthy"
+    bt_ok = next(c for c in rep_ok["checks"] if c["id"] == "bitemporal_hygiene")
+    gh_ok = next(c for c in rep_ok["checks"] if c["id"] == "graph_hygiene")
+    assert bt_ok["status"] == "ok"
+    assert bt_ok["count"] == 0
+    assert bt_ok["metrics"]["broken_superseded_refs"] == 0
+    assert bt_ok["metrics"]["cross_zone_self_supersedes"] == 1
+    assert gh_ok["status"] == "ok"
+    assert gh_ok["count"] == 0
+    assert gh_ok["metrics"]["inactive_fact_entities"] == 0
+    assert gh_ok["metrics"]["historical_superseded_fact_entities"] == 2
+
+    # Backwards-compatible direct calls omitting self_fact_ids (default None)
+    conn = svc.owner._connect(readonly=True)
+    try:
+        pre_ev = svc.owner._preload_fact_evidence(conn)
+        raw_rows = [
+            (
+                *svc.owner._decode_fact_row(conn, r, ts=BASE_TS, preloaded_evidence=pre_ev),
+                str(r["topic_digest"]),
+            )
+            for r in conn.execute("SELECT * FROM semantic_facts").fetchall()
+        ]
+        by_id = {f["id"]: f for f, _, _ in raw_rows}
+        direct_bt = diag._check_bitemporal_hygiene(raw_rows, by_id)
+        direct_gh = diag._check_graph_hygiene(conn, by_id)
+        assert direct_bt["status"] == "ok"
+        assert direct_bt["metrics"]["cross_zone_self_supersedes"] == 1
+        assert direct_gh["status"] == "ok"
+        assert direct_gh["metrics"]["historical_superseded_fact_entities"] == 2
+    finally:
+        conn.close()
+
+    # Negative regression: dangling `self:sf_nonexistent` MUST still be flagged in BOTH checks!
+    svc.owner.record_fact(
+        fact_id="om_dangling_self_ref",
+        source="minecraft",
+        topic="断链跨区取代",
+        text="指向不存在 Zone Self 事实的损坏跨区取代记录。",
+        category="event",
+        entities=("GhostSelfEntity",),
+        evidence_event_ids=(ev["id"],),
+        valid_from=BASE_TS - 8 * DAY,
+        valid_until=BASE_TS - DAY,
+        superseded_by_override="self:sf_nonexistent_ghost",
+        embedding=emb.embed_sync("断链跨区取代"),
+        now=BASE_TS - 8 * DAY,
+    )
+
+    rep_bad = diag.run_checkup(now=BASE_TS)
+    _assert_ui_schema_contract(rep_bad)
+    bt_bad = next(c for c in rep_bad["checks"] if c["id"] == "bitemporal_hygiene")
+    gh_bad = next(c for c in rep_bad["checks"] if c["id"] == "graph_hygiene")
+    assert bt_bad["status"] == "warn"
+    assert bt_bad["metrics"]["broken_superseded_refs"] == 1
+    assert bt_bad["metrics"]["cross_zone_self_supersedes"] == 1
+    assert any(
+        it["kind"] == "broken_superseded_ref" and it["fact_id"] == "om_dangling_self_ref"
+        for it in bt_bad["items"]
+    )
+    assert gh_bad["status"] == "warn"
+    assert gh_bad["metrics"]["inactive_fact_entities"] == 1
+    assert gh_bad["metrics"]["historical_superseded_fact_entities"] == 2
+    assert any(
+        it["kind"] == "inactive_fact_entity" and it["fact_id"] == "om_dangling_self_ref"
+        for it in gh_bad["items"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. Voice Companion Recap Exemption in orphan_evidence (Positive + Negative)
+# ---------------------------------------------------------------------------
+
+
+def test_orphan_evidence_exempts_voice_companion_recaps_but_catches_real_orphans(
+    tmp_path: Path, vault_key: str
+) -> None:
+    emb = SyntheticSemanticEmbedder(dim=EMBEDDING_DIM)
+    svc = _make_service(tmp_path, vault_key, embedder=emb)
+
+    # Voice call recaps naturally have no text cold-slice evidence_event_ids
+    svc.owner.record_fact(
+        fact_id="om_voice_qq_recap",
+        source="qq_private",
+        topic="语音伴随:Minecraft:2026-11-21",
+        text="与 BOISER 实时语音联机 Minecraft 一起挖矿与建造营地。",
+        category="event",
+        evidence_event_ids=(),
+        embedding=emb.embed_sync("语音伴随 Minecraft 联机"),
+        now=BASE_TS - 5 * DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="om_voice_src_recap",
+        source="voice_companion",
+        topic="深夜实时通话回顾",
+        text="与 BOISER 进行实时语音伴随聊天，分享日常与游戏趣事。",
+        category="event",
+        evidence_event_ids=(),
+        embedding=emb.embed_sync("深夜实时语音聊天"),
+        now=BASE_TS - 3 * DAY,
+    )
+
+    diag = MemoryDiagnostics(svc)
+    rep = diag.run_checkup(now=BASE_TS)
+    _assert_ui_schema_contract(rep)
+    oe = next(c for c in rep["checks"] if c["id"] == "orphan_evidence")
+    assert oe["status"] == "ok"
+    assert oe["count"] == 0
+    assert oe["score_penalty"] == 0
+    assert oe["metrics"]["active_facts_without_evidence"] == 0
+    assert oe["metrics"]["exempt_log_recap_facts_without_evidence"] == 2
+
+    # Negative 1: regular qq_private distilled fact without evidence MUST still be caught
+    svc.owner.record_fact(
+        fact_id="om_qq_real_orphan",
+        source="qq_private",
+        topic="约定一起玩MC",
+        text="BOISER 约好周末有空时一起联机玩 Minecraft。",
+        category="event",
+        evidence_event_ids=(),
+        embedding=emb.embed_sync("约定周末玩MC"),
+        now=BASE_TS - 2 * DAY,
+    )
+    # Negative 2: voice_companion recap with a broken evidence ref MUST still be caught
+    svc.owner.record_fact(
+        fact_id="om_voice_broken_ref",
+        source="voice_companion",
+        topic="语音伴随:断链测试",
+        text="用于校验带断链证据引用的语音伴随记录仍会被严格捕获。",
+        category="event",
+        evidence_event_ids=("ev_missing_voice_999",),
+        embedding=emb.embed_sync("语音伴随断链测试"),
+        now=BASE_TS - DAY,
+    )
+
+    rep2 = diag.run_checkup(now=BASE_TS)
+    oe2 = next(c for c in rep2["checks"] if c["id"] == "orphan_evidence")
+    assert oe2["status"] == "warn"
+    assert oe2["metrics"]["active_facts_without_evidence"] == 1
+    assert oe2["metrics"]["missing_fact_evidence_refs"] == 1
+    assert oe2["metrics"]["exempt_log_recap_facts_without_evidence"] == 2
+    assert {it["kind"] for it in oe2["items"]} == {"fact_empty_evidence", "missing_event_ref_fact"}
+
+
+# ---------------------------------------------------------------------------
+# 9. Dated Milestone, Release Tag & Sibling Facet Disambiguation in Duplicates
+# ---------------------------------------------------------------------------
+
+
+def test_distinct_facet_conflict_release_tags_dates_and_sibling_topics(
+    tmp_path: Path, vault_key: str
+) -> None:
+    import numpy as np
+
+    from hakimi_memory.vault import pack_semantic_vector
+
+    # Helper check for date expansion and year-less compatibility
+    assert _extract_explicit_dates("2026年12月17–18日完成升级") == {
+        (2026, 12, 17),
+        (2026, 12, 18),
+    }
+    assert _extract_explicit_dates("2026-12-19 上线验证") == {(2026, 12, 19)}
+    assert _extract_explicit_dates("12月18日 复盘记录") == {(None, 12, 18)}
+    assert _extract_explicit_dates("v2026.1.2 驱动") == set()
+
+    # (a) Mutually exclusive release/image tags -> True for sim < 0.95, False for same tag / >= 0.96
+    f_tag_a = {
+        "topic": "Goal V22 镜像上线",
+        "text": "部署镜像 hakimi-memory:goal-v22-20261218 至 DX4600。",
+        "category": "milestone",
+        "source": "antigravity_mac",
+    }
+    f_tag_b = {
+        "topic": "Zone K 观测台镜像上线",
+        "text": "部署镜像 hakimi-memory:zonek-observatory-20261219 至 DX4600。",
+        "category": "milestone",
+        "source": "antigravity_mac",
+    }
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_tag_a, f_tag_b, 0.92) is True
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_tag_a, f_tag_b, 0.96) is False
+    f_tag_same = {
+        "topic": "Goal V22 镜像部署记录",
+        "text": "已部署镜像 hakimi-memory:goal-v22-20261218 并确认健康检查通过。",
+        "category": "milestone",
+        "source": "antigravity_mac",
+    }
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_tag_a, f_tag_same, 0.92) is False
+    assert (
+        MemoryDiagnostics._has_distinct_facet_conflict(
+            {
+                "topic": "Surf rev A",
+                "text": "上线 hakimi-surf:rev-a1b2c3d9",
+                "category": "milestone",
+            },
+            {
+                "topic": "Surf rev B",
+                "text": "上线 hakimi-surf:rev-998877aa",
+                "category": "milestone",
+            },
+            0.91,
+        )
+        is True
+    )
+
+    # (b) Mutually exclusive explicit calendar dates (exempting open_question & preference)
+    f_date_1 = {
+        "topic": "星图前端阶段一优化",
+        "text": "2026年12月17–18日完成记忆星图核心节点布局调优。",
+        "category": "milestone",
+    }
+    f_date_2 = {
+        "topic": "星图观测台二期联调",
+        "text": "2026-12-19 完成星图观测台二期接口联调验收。",
+        "category": "milestone",
+    }
+    f_date_overlap = {
+        "topic": "星图布局压测验收",
+        "text": "12月18日完成记忆星图核心节点布局压测验收。",
+        "category": "milestone",
+    }
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_date_1, f_date_2, 0.92) is True
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_date_1, f_date_overlap, 0.92) is False
+
+    # Same-topic facts MUST still return False even with disjoint dates/tags
+    f_same_topic_a = {
+        "topic": "DX4600 镜像发布",
+        "text": "2026-12-18 上线 hakimi-memory:goal-v22-20261218。",
+        "category": "milestone",
+    }
+    f_same_topic_b = {
+        "topic": "DX4600 镜像发布",
+        "text": "2026-12-19 上线 hakimi-memory:zonek-observatory-20261219。",
+        "category": "milestone",
+    }
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_same_topic_a, f_same_topic_b, 0.91) is (
+        False
+    )
+
+    # open_question -> event and preference pairs MUST NEVER be suppressed by date/sibling rules
+    f_oq = {
+        "topic": "学唱枝垂樱",
+        "text": "2026-11-20 BOISER 提议哈基米有空可以学唱枝垂樱。",
+        "category": "open_question",
+    }
+    f_ev = {
+        "topic": "枝垂樱练唱完成",
+        "text": "2026-12-15 哈基米学会了枝垂樱副歌并唱给 BOISER 听。",
+        "category": "event",
+    }
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_oq, f_ev, 0.89) is False
+
+    f_pref_1 = {
+        "topic": "字体审美习惯",
+        "text": "2026-11-01 偏好使用 JetBrains Mono 等宽字体。",
+        "category": "preference",
+    }
+    f_pref_2 = {
+        "topic": "终端显示设置",
+        "text": "2026-12-10 终端统一使用 JetBrains Mono 等宽字体。",
+        "category": "preference",
+    }
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_pref_1, f_pref_2, 0.89) is False
+
+    # (c) Distinct sibling topics in moderate similarity band (< 0.905) vs genuine shared-token dups
+    assert (
+        MemoryDiagnostics._has_distinct_facet_conflict(
+            {
+                "topic": "hakimi-memory 索引特性",
+                "text": "启用 FTS5 CJK 双字分词检索。",
+                "category": "infra",
+            },
+            {
+                "topic": "hakimi-memory 归档特性",
+                "text": "启用冷热分层归档批处理。",
+                "category": "infra",
+            },
+            0.89,
+        )
+        is True
+    )
+    assert (
+        MemoryDiagnostics._has_distinct_facet_conflict(
+            {
+                "topic": "B站小号巡逻风控待修复",
+                "text": "B站小号巡逻遇到风控验证，暂时暂停等待修复。",
+                "category": "event",
+            },
+            {
+                "topic": "B站小号巡逻风控暂停待处理",
+                "text": "B站小号巡逻因风控触发暂停，留待后续处理。",
+                "category": "event",
+            },
+            0.89,
+        )
+        is False
+    )
+    assert (
+        MemoryDiagnostics._has_distinct_facet_conflict(
+            {
+                "topic": "约定一起玩MC",
+                "text": "BOISER 约好忙完后一起玩 Minecraft。",
+                "category": "event",
+            },
+            {
+                "topic": "等忙完一起玩MC约定",
+                "text": "等这段时间忙完后和 BOISER 一起联机玩 Minecraft。",
+                "category": "event",
+            },
+            0.89,
+        )
+        is False
+    )
+
+    # End-to-end checkup under gemini-embedding-2 (dup_any_topic_cos = 0.87)
+    s_emb2 = Settings(
+        memory_data_dir=tmp_path / "data_emb2",
+        memory_encryption_key=vault_key,
+        token_antigravity_mac=OWNER_TOKEN,
+        token_admin=ADMIN_TOKEN,
+        background_workers_enabled=False,
+        sqlite_durable=False,
+        embedding_model="gemini-embedding-2-exp-03-07",
+        local_export_dir=tmp_path / "exports_emb2",
+        local_backup_dir=tmp_path / "backups_emb2",
+    )
+    router_emb2 = LLMRouter(
+        s_emb2,
+        primary=FakeLLMProvider("hermes", model="hermes-agent"),
+        fallback=FakeLLMProvider("vertex", model="gemini-4-hydrogen"),
+    )
+    svc = MemoryService(s_emb2, embedder=FakeEmbedder(), llm_router=router_emb2)
+    svc.initialize()
+    ev = svc.owner.ingest_event(
+        event_id="ev_facet_e2e",
+        dedupe_key="facet-e2e",
+        user_text="核查发布里程碑、兄弟特性与真实重复事实。",
+        assistant_text="收到。",
+        timestamp_utc=BASE_TS - DAY,
+    )
+
+    def _near_blob(angle_deg: float, axis: int) -> bytes:
+        rad = np.deg2rad(angle_deg)
+        v = np.zeros(EMBEDDING_DIM, dtype=np.float32)
+        v[axis] = float(np.cos(rad))
+        v[axis + 1] = float(np.sin(rad))
+        return pack_semantic_vector(v.tolist())
+
+    # 1) Distinct dated release-tag milestones at cos(23 deg) ~= 0.9205 -> NOT duplicate
+    svc.owner.record_fact(
+        fact_id="ms_goal_v22",
+        source="antigravity_mac",
+        topic="Goal V22 发布上线",
+        text="2026-12-18 在 DX4600 上线镜像 hakimi-memory:goal-v22-20261218。",
+        category="milestone",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(0.0, axis=0),
+        valid_from=BASE_TS - 2 * DAY,
+        now=BASE_TS - 2 * DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="ms_zonek_obs",
+        source="antigravity_mac",
+        topic="Zone K 观测台上线",
+        text="2026-12-19 在 DX4600 上线镜像 hakimi-memory:zonek-observatory-20261219。",
+        category="milestone",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(23.0, axis=0),
+        valid_from=BASE_TS - DAY,
+        now=BASE_TS - DAY,
+    )
+
+    # 2) Distinct sibling topics in Emb2 band cos(27 deg) ~= 0.8910 (< 0.905) -> NOT duplicate
+    svc.owner.record_fact(
+        fact_id="sib_index_feat",
+        source="antigravity_mac",
+        topic="hakimi-memory 索引特性",
+        text="启用 FTS5 CJK 双字分词检索以提升长文本召回。",
+        category="infra",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(0.0, axis=20),
+        valid_from=BASE_TS - 2 * DAY,
+        now=BASE_TS - 2 * DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="sib_archive_feat",
+        source="antigravity_mac",
+        topic="hakimi-memory 归档特性",
+        text="启用冷热分层归档批处理以维持索引轻量。",
+        category="infra",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(27.0, axis=20),
+        valid_from=BASE_TS - DAY,
+        now=BASE_TS - DAY,
+    )
+
+    # 3) Genuine open_question -> event pair at cos(27 deg) ~= 0.8910 -> MUST be caught!
+    svc.owner.record_fact(
+        fact_id="oq_shidare",
+        source="antigravity_mac",
+        topic="学唱枝垂樱",
+        text="2026-11-20 BOISER 问哈基米要不要学唱枝垂樱。",
+        category="open_question",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(0.0, axis=10),
+        valid_from=BASE_TS - 25 * DAY,
+        now=BASE_TS - 25 * DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="ev_shidare",
+        source="antigravity_mac",
+        topic="枝垂樱学唱进展",
+        text="2026-12-15 哈基米已学会唱枝垂樱并完成验收。",
+        category="event",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(27.0, axis=10),
+        valid_from=BASE_TS - DAY,
+        now=BASE_TS - DAY,
+    )
+
+    # 4) Genuine shared-token duplicate pair at cos(27 deg) ~= 0.8910 -> MUST be caught!
+    svc.owner.record_fact(
+        fact_id="bili_risk_old",
+        source="antigravity_mac",
+        topic="B站小号巡逻风控待修复",
+        text="B站小号巡逻遇到风控验证，暂时暂停等待修复。",
+        category="event",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(0.0, axis=30),
+        valid_from=BASE_TS - 3 * DAY,
+        now=BASE_TS - 3 * DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="bili_risk_new",
+        source="antigravity_mac",
+        topic="B站小号巡逻风控暂停待处理",
+        text="B站小号巡逻因风控触发暂停，留待后续处理。",
+        category="event",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(27.0, axis=30),
+        valid_from=BASE_TS - DAY,
+        now=BASE_TS - DAY,
+    )
+
+    diag = MemoryDiagnostics(svc)
+    rep = diag.run_checkup(now=BASE_TS)
+    _assert_ui_schema_contract(rep)
+    dup = next(c for c in rep["checks"] if c["id"] == "duplicate_facts")
+    assert dup["count"] == 2
+    pairs = {(it["duplicate_fact_id"], it["canonical_fact_id"]) for it in dup["items"]}
+    assert pairs == {("oq_shidare", "ev_shidare"), ("bili_risk_old", "bili_risk_new")}

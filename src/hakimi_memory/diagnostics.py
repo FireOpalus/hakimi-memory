@@ -44,6 +44,23 @@ from .vault import (
 _PUNCT_SPACE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
 _SEMVER_RE = re.compile(r"\bv?(\d+\.\d+(?:\.\d+)+)\b", re.IGNORECASE)
 _ISSUE_PR_RE = re.compile(r"(?:(?:\bpr|\bissue)\s*#?|#)(\d{2,})\b", re.IGNORECASE)
+_RELEASE_IMAGE_TAG_RE = re.compile(
+    r"\b[a-z][a-z0-9_-]*:(?:[a-z0-9]+-[a-z0-9._-]*20\d{6}[a-z0-9._-]*|rev-[0-9a-f]{7,12}|v\d+\.\d+[a-z0-9._-]*)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_DATE_YMD_RE = re.compile(
+    r"(?<![\d.vV])(20\d{2})\s*[-年/.]\s*(\d{1,2})\s*[-月/.]\s*(\d{1,2})(?:日|号)?"
+    r"(?:\s*[–—~至-]\s*(\d{1,2})(?:日|号)?(?!\d|[:：点时分秒年月]|[-/.]\d))?(?!\d)"
+)
+_EXPLICIT_DATE_MD_RE = re.compile(
+    r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})(?:\s*(?:日|号)?\s*[–—~至-]\s*(\d{1,2}))?\s*(?:日|号)"
+)
+_FACET_EXEMPT_CATEGORIES = frozenset({"open_question", "preference"})
+_ARTIFACT_ATTR_PREFIX_RE = re.compile(
+    r"(?:镜像|容器|标签|分支|提交|\bimage|\btag|\bcommit)[\s`\"'‘“(\[（【]*$",
+    re.IGNORECASE,
+)
+_URL_SPAN_RE = re.compile(r"\b(?:https?|wss?|ftp|file)://[^\s<>\"'）)】\]，。；;]+", re.IGNORECASE)
 _CONVO_DATE_PREFIX_RE = re.compile(
     r"^(?:20\d{2}\s*[年/-]\s*\d{1,2}\s*[月/-]\s*\d{1,2}\s*日?|\d{1,2}月\d{1,2}日)[，,：:\s]*"
 )
@@ -497,10 +514,74 @@ def _normalize_dedupe_text(topic: str, text: str) -> str:
 
 
 def _is_log_or_recap_fact(fact: dict[str, Any]) -> bool:
-    """Return True for chronological event logs / raw chat recaps, not distilled facts."""
+    """Return True for chronological event logs / raw chat or voice recaps, not distilled facts."""
     category = str(fact.get("category") or "").strip().casefold()
     source = str(fact.get("source") or "").strip().casefold()
-    return category == "turn_recap" or source == "minecraft" or source.startswith("chat:")
+    topic = str(fact.get("topic") or "").strip()
+    return (
+        category == "turn_recap"
+        or source in {"minecraft", "voice_companion"}
+        or source.startswith("chat:")
+        or topic.startswith(("语音伴随:", "语音伴随："))
+    )
+
+
+def _is_valid_superseded_ref(
+    sup: str,
+    facts_by_id: dict[str, Any],
+    self_fact_ids: set[str] | None = None,
+) -> bool:
+    """Return True when ``sup`` points to a live Zone 2 fact or a verified Zone Self fact."""
+    if sup in facts_by_id:
+        return True
+    if sup.startswith("self:") and self_fact_ids:
+        target_id = sup[5:]
+        return bool(target_id) and target_id in self_fact_ids
+    return False
+
+
+def _extract_explicit_dates(text: str) -> set[tuple[int | None, int, int]]:
+    """Extract explicit calendar dates, expanding short same-month day ranges."""
+    raw = str(text or "")
+    dates: set[tuple[int | None, int, int]] = set()
+    if not raw:
+        return dates
+
+    def _add_day_span(year: int | None, month: int, d1: int, d2_raw: str | None) -> None:
+        if not (1 <= month <= 12 and 1 <= d1 <= 31):
+            return
+        dates.add((year, month, d1))
+        if d2_raw is not None:
+            d2 = int(d2_raw)
+            if d1 <= d2 <= 31 and (d2 - d1) <= 14:
+                for day in range(d1 + 1, d2 + 1):
+                    dates.add((year, month, day))
+
+    masked = list(raw)
+    for m in _EXPLICIT_DATE_YMD_RE.finditer(raw):
+        _add_day_span(int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
+        for idx in range(m.start(), m.end()):
+            masked[idx] = " "
+
+    remainder = "".join(masked)
+    for m in _EXPLICIT_DATE_MD_RE.finditer(remainder):
+        _add_day_span(None, int(m.group(1)), int(m.group(2)), m.group(3))
+
+    return dates
+
+
+def _dates_are_disjoint(
+    dates1: set[tuple[int | None, int, int]],
+    dates2: set[tuple[int | None, int, int]],
+) -> bool:
+    """Return True when two non-empty explicit date sets share no compatible calendar day."""
+    if not dates1 or not dates2:
+        return False
+    for y1, m1, d1 in dates1:
+        for y2, m2, d2 in dates2:
+            if m1 == m2 and d1 == d2 and (y1 is None or y2 is None or y1 == y2):
+                return False
+    return True
 
 
 def _file_size(path: Path) -> int:
@@ -634,6 +715,7 @@ class MemoryDiagnostics:
         self.world = service.world
         self.sessions = service.sessions
         self.retriever = service.retriever
+        self.self_store = getattr(service, "self_store", None)
         self._cache_lock = threading.RLock()
         self._constellation_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._topic_model_cache: OrderedDict[tuple[Any, ...], FittedTopicModel] = OrderedDict()
@@ -769,10 +851,41 @@ class MemoryDiagnostics:
     # Full 8-Category Memory Checkup Engine (100% Read-Only)
     # ------------------------------------------------------------------
 
+    def _preload_self_fact_ids(self) -> set[str]:
+        """Read-only preload of Zone Self `self_facts` IDs (never creates `self.sqlite3`)."""
+        store = self.self_store
+        if store is None:
+            return set()
+        db_path = getattr(store, "db_path", None)
+        if db_path is None:
+            return set()
+        path = Path(db_path)
+        if not path.exists() or path.is_symlink():
+            return set()
+        conn: sqlite3.Connection | None = None
+        try:
+            if hasattr(store, "_connect"):
+                conn = store._connect(readonly=True)
+            else:
+                conn = open_sqlite(
+                    path,
+                    readonly=True,
+                    durable=self.s.sqlite_durable,
+                    root=self.s.memory_data_dir,
+                )
+            rows = conn.execute("SELECT id FROM self_facts").fetchall()
+            return {str(r[0]) for r in rows if r[0]}
+        except (sqlite3.Error, OSError, ValueError):
+            return set()
+        finally:
+            if conn is not None:
+                conn.close()
+
     def run_checkup(self, *, now: float | None = None) -> dict[str, Any]:
         ts = float(self.owner._now() if now is None else now)
         self.owner.initialize()
         self.world.initialize()
+        self_fact_ids = self._preload_self_fact_ids()
 
         conn = self.owner._connect(readonly=True)
         try:
@@ -800,13 +913,14 @@ class MemoryDiagnostics:
                 facts_raw,
                 facts_by_id,
                 contradictions=contradictions,
+                self_fact_ids=self_fact_ids,
             )
 
             checks = [
                 dup_check,
                 self._check_fragmented_facts(active_facts),
                 self._check_orphan_evidence(conn, facts_by_id),
-                self._check_graph_hygiene(conn, facts_by_id),
+                self._check_graph_hygiene(conn, facts_by_id, self_fact_ids=self_fact_ids),
                 bt_check,
                 self._check_embedding_coverage(conn),
                 self._check_archive_backlog(ts, owner_conn=conn),
@@ -900,6 +1014,48 @@ class MemoryDiagnostics:
         if src1 and src1 == src2 and src1.startswith("events:raw_") and sim < 0.945:
             return True
 
+        tags1 = {m.lower() for m in _RELEASE_IMAGE_TAG_RE.findall(full1)}
+        tags2 = {m.lower() for m in _RELEASE_IMAGE_TAG_RE.findall(full2)}
+        if tags1 and tags2 and tags1.isdisjoint(tags2) and sim < 0.95:
+            return True
+
+        cat1 = str(f1.get("category") or "").strip().casefold()
+        cat2 = str(f2.get("category") or "").strip().casefold()
+        exempt_pair = cat1 in _FACET_EXEMPT_CATEGORIES or cat2 in _FACET_EXEMPT_CATEGORIES
+
+        if not exempt_pair and sim < 0.945:
+            dates1 = _extract_explicit_dates(full1)
+            dates2 = _extract_explicit_dates(full2)
+            if _dates_are_disjoint(dates1, dates2):
+                return True
+
+        if not exempt_pair and sim < 0.905 and t1 and t2:
+            norm_t1 = _PUNCT_SPACE_RE.sub("", unicodedata.normalize("NFKC", t1))
+            norm_t2 = _PUNCT_SPACE_RE.sub("", unicodedata.normalize("NFKC", t2))
+            subj1 = _normalize_subject_key(t1)
+            subj2 = _normalize_subject_key(t2)
+            is_substring_or_variant = bool(
+                (norm_t1 and norm_t2 and (norm_t1 in norm_t2 or norm_t2 in norm_t1))
+                or (
+                    subj1
+                    and subj2
+                    and (
+                        subj1 == subj2
+                        or (
+                            (subj1 in subj2 or subj2 in subj1) and abs(len(subj1) - len(subj2)) <= 3
+                        )
+                    )
+                )
+            )
+            if not is_substring_or_variant:
+                toks1 = tokenize_cjk_terms(t1)
+                toks2 = tokenize_cjk_terms(t2)
+                if toks1 and toks2:
+                    union_sz = len(toks1 | toks2)
+                    topic_jaccard = len(toks1 & toks2) / union_sz if union_sz else 0.0
+                    if topic_jaccard < 0.45:
+                        return True
+
         return False
 
     @staticmethod
@@ -989,9 +1145,12 @@ class MemoryDiagnostics:
     @staticmethod
     def _extract_exclusive_assignments(topic: str, text: str) -> dict[str, tuple[str, str]]:
         full = f"{topic} ： {text}"
+        full_url_spans = [(um.start(), um.end()) for um in _URL_SPAN_RE.finditer(full)]
         out: dict[str, tuple[str, str]] = {}
         for attr_key, rx in _EXCLUSIVE_ATTR_SPECS:
             for m in rx.finditer(full):
+                if any(us <= m.start() < ue for us, ue in full_url_spans):
+                    continue
                 tail = full[m.end() : m.end() + 24]
                 if _MULTI_VALUE_JOIN_RE.match(tail):
                     continue
@@ -1001,9 +1160,10 @@ class MemoryDiagnostics:
                     out.setdefault(attr_key, (norm_val, raw_val))
 
         generic_eq_re = re.compile(
+            r"(?<![A-Za-z0-9_./:?&-])"
             r"(?P<attr>(?:默认|唯一|最大|最小|主|当前)?"
             r"[\u4e00-\u9fffA-Za-z][A-Za-z0-9_\u4e00-\u9fff-]{1,18})"
-            r"\s*(?:=|:|：|设为|设置为|配置为|定为)\s*"
+            r"(?:\s*(?:=|：|设为|设置为|配置为|定为)\s*|\s*:\s+)"
             r"(?P<val>[A-Za-z0-9][A-Za-z0-9_./:-]{0,39}"
             r"|[\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff.-]{0,18})",
             re.IGNORECASE,
@@ -1016,6 +1176,10 @@ class MemoryDiagnostics:
             "编号",
             "来源",
             "标签",
+            "镜像",
+            "容器",
+            "分支",
+            "提交",
             "主题",
             "摘要",
             "备注",
@@ -1023,12 +1187,21 @@ class MemoryDiagnostics:
             "seq",
             "batch",
             "step",
+            "image",
+            "tag",
+            "commit",
             "boiser",
             "哈基米",
         }
+        text_url_spans = [(um.start(), um.end()) for um in _URL_SPAN_RE.finditer(text)]
         for m in generic_eq_re.finditer(text):
+            if any(us <= m.start() < ue for us, ue in text_url_spans):
+                continue
             tail = text[m.end() : m.end() + 24]
             if _MULTI_VALUE_JOIN_RE.match(tail):
+                continue
+            prefix = text[max(0, m.start() - 24) : m.start()]
+            if _ARTIFACT_ATTR_PREFIX_RE.search(prefix):
                 continue
             raw_attr = unicodedata.normalize("NFKC", m.group("attr")).strip()
             attr_norm = _PUNCT_SPACE_RE.sub("", raw_attr.casefold())
@@ -1063,8 +1236,16 @@ class MemoryDiagnostics:
         has_cond1 = bool(_CONDITIONAL_QUALIFIER_RE.search(full1))
         has_cond2 = bool(_CONDITIONAL_QUALIFIER_RE.search(full2))
 
+        cat1 = str(older.get("category") or "").strip().casefold()
+        cat2 = str(newer.get("category") or "").strip().casefold()
+        distinct_milestones = (
+            cat1 == "milestone"
+            and cat2 == "milestone"
+            and _normalize_subject_key(t1) != _normalize_subject_key(t2)
+        )
+
         # (b) Mutually exclusive single-valued assignment on identical subject+attribute cue
-        if not (has_cond1 ^ has_cond2):
+        if not (has_cond1 ^ has_cond2) and not distinct_milestones:
             assigns1 = cls._extract_exclusive_assignments(t1, x1)
             assigns2 = cls._extract_exclusive_assignments(t2, x2)
             full1_fold = unicodedata.normalize("NFKC", full1).casefold()
@@ -1654,8 +1835,13 @@ class MemoryDiagnostics:
         }
 
     def _check_graph_hygiene(
-        self, conn: sqlite3.Connection, facts_by_id: dict[str, dict[str, Any]]
+        self,
+        conn: sqlite3.Connection,
+        facts_by_id: dict[str, dict[str, Any]],
+        *,
+        self_fact_ids: set[str] | None = None,
     ) -> dict[str, Any]:
+        eff_self_ids = self._preload_self_fact_ids() if self_fact_ids is None else self_fact_ids
         items: list[dict[str, Any]] = []
         orphan_entities = 0
         inactive_entities = 0
@@ -1680,7 +1866,11 @@ class MemoryDiagnostics:
                 )
             elif not fact["is_active"]:
                 sup = fact.get("superseded_by")
-                if sup is not None and sup != fid and sup in facts_by_id:
+                if (
+                    sup is not None
+                    and sup != fid
+                    and _is_valid_superseded_ref(str(sup), facts_by_id, eff_self_ids)
+                ):
                     historical_superseded_entities += 1
                 else:
                     inactive_entities += 1
@@ -1779,9 +1969,12 @@ class MemoryDiagnostics:
         facts_by_id: dict[str, dict[str, Any]],
         *,
         contradictions: Sequence[dict[str, Any]] = (),
+        self_fact_ids: set[str] | None = None,
     ) -> dict[str, Any]:
+        eff_self_ids = self._preload_self_fact_ids() if self_fact_ids is None else self_fact_ids
         items: list[dict[str, Any]] = []
         broken_refs = 0
+        cross_zone_self_supersedes = 0
         cycles = 0
         inverted_windows = 0
         missing_valid_until = 0
@@ -1820,7 +2013,7 @@ class MemoryDiagnostics:
                             "detail": f"事实已被 '{sup}' 取代但缺少 valid_until 截止时间戳",
                         }
                     )
-                if sup not in facts_by_id:
+                if not _is_valid_superseded_ref(str(sup), facts_by_id, eff_self_ids):
                     broken_refs += 1
                     items.append(
                         {
@@ -1831,6 +2024,8 @@ class MemoryDiagnostics:
                             "detail": f"superseded_by 指向不存在的事实 '{sup}'",
                         }
                     )
+                elif str(sup).startswith("self:") and str(sup) not in facts_by_id:
+                    cross_zone_self_supersedes += 1
                 else:
                     # Cycle detection along superseded_by chain
                     visited: list[str] = [fid]
@@ -1929,6 +2124,11 @@ class MemoryDiagnostics:
             if skipped_log_recap > 0
             else ""
         )
+        cross_zone_note = (
+            f"（含 {cross_zone_self_supersedes} 条跨区迁移至 Zone Self 的有效取代记录）"
+            if cross_zone_self_supersedes > 0
+            else ""
+        )
         return {
             "id": "bitemporal_hygiene",
             "title": "双时态版本链与冲突检查",
@@ -1938,17 +2138,18 @@ class MemoryDiagnostics:
             "count": cnt,
             "score_penalty": penalty,
             "summary": (
-                f"双时态有效窗口与 superseded_by 演化链完整无冲突。{skipped_note}"
+                f"双时态有效窗口与 superseded_by 演化链完整无冲突。{cross_zone_note}{skipped_note}"
                 if cnt == 0
                 else (
                     f"发现 {cnt} 项双时态异常（环路 {cycles}、断链引用 {broken_refs}、"
                     f"窗口倒置 {inverted_windows}、同主题潜在冲突 {conflicting_topics}、"
                     f"跨主题事实冲突 {cross_topic_contradictions}）。"
-                    f"{skipped_note}"
+                    f"{cross_zone_note}{skipped_note}"
                 )
             ),
             "metrics": {
                 "broken_superseded_refs": broken_refs,
+                "cross_zone_self_supersedes": cross_zone_self_supersedes,
                 "supersede_cycles": cycles,
                 "inverted_windows": inverted_windows,
                 "superseded_missing_valid_until": missing_valid_until,

@@ -573,6 +573,185 @@ def test_contradiction_detector_zero_false_positives_on_healthy_complementary_an
     assert diag.detect_fact_contradictions(now=BASE_TS) == []
 
 
+def test_exclusive_assignments_ignores_docker_tags_and_milestone_guard_preserves_real_configs(
+    tmp_path: Path, vault_key: str
+) -> None:
+    # 1. Direct unit checks on _extract_exclusive_assignments
+    for non_config_text in (
+        "2026-12-18 上线镜像 hakimi-memory:goal-v22-20261218 到 DX4600。",
+        "2026-12-19 上线镜像 hakimi-memory:zonek-observatory-20261219 到 DX4600。",
+        "记录来源 events:raw_20261218_batch1 与跨区 self:sf_abc123456。",
+        "会话作用域 home:telegram:bot1:private:998877 同步完成。",
+        "健康检查访问 https://example.com:8443/v1/health?mode=ro&timeout=5 正常。",
+        "本地服务 http://127.0.0.1:12150/healthz 返回 200。",
+        "部署容器 hakimi-memory = running，分支 main: ok，提交 sha = deadbeef。",
+        "构建 image hakimi-memory: v2.4.0，tag release: v20261219，commit rev: abc1234。",
+    ):
+        extracted = MemoryDiagnostics._extract_exclusive_assignments("部署记录", non_config_text)
+        assert extracted == {}, f"Unexpected assignment extracted from: {non_config_text}"
+
+    assert "端口" in MemoryDiagnostics._extract_exclusive_assignments("服务", "监听 port: 8080")
+    assert MemoryDiagnostics._extract_exclusive_assignments("服务", "监听 port: 8080")["port"] == (
+        "8080",
+        "8080",
+    )
+    assert MemoryDiagnostics._extract_exclusive_assignments("推理", "默认配置 model: gemini-2.5")[
+        "model"
+    ] == ("gemini-2.5", "gemini-2.5")
+    assert MemoryDiagnostics._extract_exclusive_assignments("推理", "参数 model=foo")["model"] == (
+        "foo",
+        "foo",
+    )
+    assert MemoryDiagnostics._extract_exclusive_assignments("缓存", "缓存策略：strict")[
+        "缓存策略"
+    ] == ("strict", "strict")
+    assert MemoryDiagnostics._extract_exclusive_assignments("同步", "同步模式设为 incremental")[
+        "同步模式"
+    ] == ("incremental", "incremental")
+    assert MemoryDiagnostics._extract_exclusive_assignments("重试", "重试策略配置为 exponential")[
+        "重试策略"
+    ] == ("exponential", "exponential")
+    assert MemoryDiagnostics._extract_exclusive_assignments("日志", "日志级别定为 info")[
+        "日志级别"
+    ] == ("info", "info")
+
+    # 2. End-to-end checkup: Docker image tag milestones & distinct-topic milestones -> 0 conflicts
+    import numpy as np
+
+    from hakimi_memory.vault import pack_semantic_vector
+
+    emb = SyntheticSemanticEmbedder(dim=EMBEDDING_DIM)
+    svc = _make_service(tmp_path, vault_key, embedder=emb)
+    ev = svc.owner.ingest_event(
+        event_id="ev_ms_calib",
+        dedupe_key="ms-calib",
+        user_text="记录两次 DX4600 镜像发布里程碑与配置项。",
+        assistant_text="已记录。",
+        timestamp_utc=BASE_TS - DAY,
+        embedding=emb.embed_sync("DX4600 镜像发布 里程碑"),
+    )
+
+    def _ms_blob(angle_deg: float) -> bytes:
+        rad = np.deg2rad(angle_deg)
+        v = np.zeros(EMBEDDING_DIM, dtype=np.float32)
+        v[0] = float(np.cos(rad))
+        v[1] = float(np.sin(rad))
+        return pack_semantic_vector(v.tolist())
+
+    svc.owner.record_fact(
+        fact_id="ms_img_1",
+        source="antigravity_mac",
+        topic="Goal V22 发布里程碑",
+        text="2026-12-18 在 DX4600 部署镜像 hakimi-memory:goal-v22-20261218，并发度 = 4。",
+        category="milestone",
+        entities=("hakimi-memory", "DX4600"),
+        evidence_event_ids=(ev["id"],),
+        valid_from=BASE_TS - 3 * DAY,
+        embedding=_ms_blob(0.0),
+        now=BASE_TS - 3 * DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="ms_img_2",
+        source="antigravity_mac",
+        topic="Zone K 观测台上线里程碑",
+        text=(
+            "2026-12-19 在 DX4600 部署镜像 hakimi-memory:zonek-observatory-20261219，并发度 = 16。"
+        ),
+        category="milestone",
+        entities=("hakimi-memory", "DX4600"),
+        evidence_event_ids=(ev["id"],),
+        valid_from=BASE_TS - DAY,
+        embedding=_ms_blob(23.0),  # cos(23 deg) ~= 0.9205
+        now=BASE_TS - DAY,
+    )
+
+    diag = MemoryDiagnostics(svc)
+    assert diag.detect_fact_contradictions(now=BASE_TS) == []
+    rep_clean = diag.run_checkup(now=BASE_TS)
+    assert rep_clean["contradictions"] == []
+    assert rep_clean["health_score"] == 100
+    assert rep_clean["status"] == "healthy"
+
+    # 3. Positive regressions: real spaced `: ` and `=` config contradictions + same-topic milestone
+    svc.owner.record_fact(
+        fact_id="cfg_port_old",
+        source="antigravity_mac",
+        topic="网关监听参数",
+        text="服务网关 port: 8080 用于内网转发。",
+        category="config",
+        entities=("Gateway",),
+        evidence_event_ids=(ev["id"],),
+        valid_from=BASE_TS - 4 * DAY,
+        embedding=emb.embed_sync("服务网关 port 8080 内网转发"),
+        now=BASE_TS - 4 * DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="cfg_port_new",
+        source="antigravity_mac",
+        topic="网关监听配置",
+        text="服务网关 port: 9090 用于内网转发。",
+        category="config",
+        entities=("Gateway",),
+        evidence_event_ids=(ev["id"],),
+        valid_from=BASE_TS - DAY,
+        embedding=emb.embed_sync("服务网关 port 9090 内网转发"),
+        now=BASE_TS - DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="cfg_model_old",
+        source="antigravity_mac",
+        topic="本地摘要模型",
+        text="摘要流水线 model=foo 负责日常提炼。",
+        category="config",
+        entities=("Summarizer",),
+        evidence_event_ids=(ev["id"],),
+        valid_from=BASE_TS - 4 * DAY,
+        embedding=emb.embed_sync("摘要流水线 model foo 日常提炼"),
+        now=BASE_TS - 4 * DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="cfg_model_new",
+        source="antigravity_mac",
+        topic="本地摘要模型配置",
+        text="摘要流水线 model: gemini-2.5 负责日常提炼。",
+        category="config",
+        entities=("Summarizer",),
+        evidence_event_ids=(ev["id"],),
+        valid_from=BASE_TS - DAY,
+        embedding=emb.embed_sync("摘要流水线 model gemini-2.5 日常提炼"),
+        now=BASE_TS - DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="ms_same_topic_old",
+        source="antigravity_mac",
+        topic="压测基线里程碑",
+        text="压测基线达成并发度 = 4。",
+        category="milestone",
+        entities=("BenchRunner",),
+        evidence_event_ids=(ev["id"],),
+        valid_from=BASE_TS - 5 * DAY,
+        embedding=emb.embed_sync("压测基线 并发度 4"),
+        now=BASE_TS - 5 * DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="ms_same_topic_new",
+        source="antigravity_mac",
+        topic="压测基线里程碑",
+        text="压测基线达成并发度 = 32。",
+        category="milestone",
+        entities=("BenchRunner",),
+        evidence_event_ids=(ev["id"],),
+        valid_from=BASE_TS - DAY,
+        embedding=emb.embed_sync("压测基线 并发度 32"),
+        now=BASE_TS - DAY,
+    )
+
+    contradictions = diag.detect_fact_contradictions(now=BASE_TS)
+    by_newer = {c["newer_fact"]["id"]: c for c in contradictions}
+    assert set(by_newer) == {"cfg_port_new", "cfg_model_new", "ms_same_topic_new"}
+    assert all(c["conflict_kind"] == "exclusive_value" for c in by_newer.values())
+
+
 # ---------------------------------------------------------------------------
 # 2. Inspector Workspaces Explorer, Entity Timeline, Triage Inbox & Multi-Zone Backfill
 # ---------------------------------------------------------------------------
