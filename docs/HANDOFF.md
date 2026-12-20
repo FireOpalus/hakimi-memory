@@ -2,6 +2,38 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-20 11:56 DX4600 上线星图 9 项全栈性能架构重构（双画布 `0 FPS` 待机 + Worker 布局 + 空间网格 + `tier="galaxy"` LOD + 游标纯化 Gzip/ETag 缓存，`constellation-perf-20261220`）
+
+**发布范围**　在 `checkup-calib-20261220`（`b16d6ea`）基线上合入 9 项星图全栈性能优化提交 `28a5a1b`（`28a5a1b8b28791d9e8e1c3c4792935a1809b4900`，12 文件：8 改 4 新增）及热路径实测微调提交 `7ea490a`（`7ea490a32d46a5f9cc9e26a4443eef38428a5039`，3 文件：消除热命中 `self_stats()` 重复解密并预编码伴随 `full` 载荷），仅通过轻量 Overlay 平滑重建 DX4600 `hakimi-memory` 容器（终态镜像 `hakimi-memory:constellation-perf-20261220-7ea490a`，`sha256:597df2a5b497...`），未触碰 `.env`、`compose.yaml`、`/run/secrets`、`hakimi-surf`、其余容器、`~/Documents/Antigravity`、Google Drive 与 Layer 0 `events` 不可变原话表。
+
+**9 项全栈性能架构升级**
+1. **明暗双主题 `0 FPS` 静止自动休眠（`constellation.js`）**：将 `_hasActiveFlowOrbs` 移出 `_needsHighFps()`，新增 `IDLE_SLEEP_AFTER_MS = 1800` 与全交互/镜头/滤镜/可见性/主题 `wakeAmbient()` 唤醒，静止 1.8 秒后在 Dark 与 Light 双主题下完全停帧至 `0 FPS`。
+2. **有界星云/黑洞光晕精灵 LRU 与玻璃拟态减负（`constellation.js`、`styles.css`）**：`_nebulaSpriteCache` 改用相对坐标键 + `28` 项 LRU（淘汰/销毁清零 canvas 后备存储），新增 `12` 项 `_coreGlowSpriteCache` 预烘焙双黑洞径向光晕；HUD 玻璃层优化为 `blur(12px)` + GPU 层提升（`translateZ(0); backface-visibility: hidden`），弹出层父容器零 `overflow: hidden`/`contain: paint`。
+3. **双层 `<canvas>` 静动分离架构（`index.html`、`styles.css`、`constellation.js`）**：新增 `#constellation-overlay-canvas`（`pointer-events: none; z-index: 1`），静止帧命中 `_lastBaseSceneSig` 时 Base Canvas `0` 重绘，仅刷新准星/检索线/流光/X-Ray 动态叠加层，并完整保留单画布回退路径。
+4. **帧内零重复扫描与 `O(1)` 标签占位碰撞（`spatial_index.js`、`constellation.js`）**：引入 `_visibilityRev` 缓存会话/知识统计、静止帧标签布局缓存及 `ScreenOccupancyGrid` `O(1)` 矩形/星点碰撞判定。
+5. **`O(1)` 空间网格拾取与指针零回流（`spatial_index.js`、`constellation.js`、`graph_hud.js`）**：`SpatialNodeGrid` 替换线性命中扫描（保持逆序并列与双黑洞优先级一致），非拖拽 `pointermove` 合并至 `rAF` + 缓存画布矩形，彻底移除 `document.elementFromPoint` 强制同步回流。
+6. **高分屏自适应 DPR 像素封顶（`spatial_index.js`、`constellation.js`）**：`computeAdaptiveDpr` 在 `ConstellationGraph` 与 `AmbientStarfield` 上将单画布物理像素封顶在 `4.2M`（`maxDpr=2`），降低 4K/Retina 填充率开销。
+7. **`tier="galaxy"` LOD 懒加载架构（`diagnostics.py`、`inspector_app.py`、`preview_galaxy_constellation.py`、`graph_hud.js`）**：Stage-2 默认请求 `tier="galaxy"`（剔除 `3,676` 颗原话星尘并投影去重 `fact -> conversation` 证据边 `proj_ev:*`），前端 `ensureFullEventsLoaded` 单飞按需在缩放（`zoom >= 1.22`）、点击会话/投影边、开启原话层或 Spotlight 命中 `event:*` 时无缝升舱 `tier="full"`。
+8. **零 DOM Web Worker 离主线程星系布局与严格 CSP（`galaxy_worker.js`、`galaxy_worker_client.js`、`constellation.js`、`inspector_app.py`）**：`setDataAsync` 将 `>=80` 节点星系物理布局派发至原生 ES Module Worker 并以 Transferable `Float32Array` 零拷贝回传（含单调 `_layoutSeq` 防乱序与冷加载 `indexTopics` 星云色相一致）；`CSP_HEADER` 增补 `worker-src 'self'`（零 `blob:`、零 `https://`）。
+9. **游标纯化长效缓存 + 预编码 Gzip / `ETag` `304` + 伴随 `full` 预编码（`diagnostics.py`、`inspector_app.py`）**：消除 30 秒分桶强制过期（改为 `(owner_cursor, owner_fp)` 驱动的 `_live_expiry_memo` 与 0 字节 `-wal` 归一化），新增 12 项预编码 UTF-8 JSON + `gzip(level=2)` LRU、`ETag`/`If-None-Match` → `304 Not Modified`（严格保持 `Cache-Control: no-store`）；`7ea490a` 进一步移除热命中 `self_stats()` 重复解密（`-38 ms`）并结合 fp 级只读存储签名缓存与 `tier="galaxy"` 伴随 `full` 预编码，使首次升舱 `tier="full"` 也瞬时命中预编码 Gzip。
+
+**DX4600 实库压测前后对比（2026-12-20 线上实测，`127.0.0.1:12151`）**
+
+| 观测项 | 优化前（`b0ccfd2`） | 优化后（`7ea490a`） | 收益 / 结论 |
+| --- | ---: | ---: | --- |
+| Stage-2 默认节点 / 连线 | `tier=full`：`5,253` 节点 / `6,682` 边 | `tier=galaxy`：**`1,577`** 节点 / **`2,445`** 边（`deferred_events=3,676`） | 首屏星数 **`-70.0%`**，连线 **`-63.4%`** |
+| Stage-2 传输体积（Gzip / Raw） | `2,050,092 B` / `8,921,101 B` | **`1,246,566 B`** / **`4,317,276 B`** | Gzip **`-39.2%`**，JSON **`-51.6%`** |
+| Stage-2 热命中耗时 | `309.99 ms`（每 30s 失效回落 `4,029.97 ms`） | **`9.93 ms`**（冷首建 `4,325.50 ms`，`ETag` 命中） | 提速 **`31.2×`**（远低于 `<25 ms` 目标） |
+| 条件请求 `If-None-Match` | 不支持（无 `ETag`） | **`6.60 ms`**（`HTTP 304`，`0 B`，`Cache-Control: no-store`） | 零字节复验 |
+| `galaxy` 后首次 `tier=full` | `4,029.97 ms` 冷 / `309.99 ms` 热 | **`11.12 ms`**（`5,253` 节点 / `6,682` 边，`2,050,091 B` gzip） | 提速 **`27.9×`**（远低于 `<40 ms` 目标） |
+| 静置 **32 秒** 后 `tier=galaxy` | 触发 30s 失效（`~4,030 ms`） | **`7.06 ms`**（`ETag` 仍为 `"3628cabe1691f9ad8f8c878a"`） | 彻底消除 30s 断崖（`<25 ms`） |
+| CSP 与静态 Worker 资源 | 无 `worker-src` | `worker-src 'self'`（零 `https://`/`blob:`），3 个新 `.js` 全 `200` | 原生 Worker 零外链合规 |
+| 线上全景体检 `/api/checkup` | `100 / 100 HEALTHY` | **`100 / 100 HEALTHY`**（`8/8 ok`，`total_issues=0`，`contradictions=[]`） | 零回归 |
+
+**验证**　本地全量串行回归全绿：`ruff check/format --check .`（193 文件，0 告警）、`pytest -q` **555 passed, 0 failed**、JS `node --test tests/*.test.mjs` **99 passed, 0 failed**（含新建 `tests/galaxy_perf_engine.test.mjs` 8 项）。DX4600 离线只读 UID `10001` 冒烟（`SMOKE_OK`）通过，容器 `(healthy)`，`127.0.0.1:12150/v1/healthz` 与 `127.0.0.1:12151/api/healthz` 均 `200 OK`，未鉴权 `/api/graph/constellation?tier=galaxy` 严格 `401`；`src/hakimi_memory/` 全部 **90 个**运行文件在本地 Git（`7ea490a`）、NAS `/app/src`、容器 `/app/src` 与 `site-packages/hakimi_memory` 四端 SHA-256 100% 一致（聚合指纹 `3e1eff84f70b`）。
+
+**回退**　DX4600 保留两段完整 `0700` 回退包：首段 `/volume2/docker/hakimi/memory/rollbacks/constellation-perf-20261220-28a5a1b/`（`old.id` `677be467adc5` [上线前 `b0ccfd2`]、`new.id` `60696cbe44d9`、`before/` 与 `rollback.sh`，旧镜像 `hakimi-memory:before-constellation-perf-20261220-28a5a1b`）；终段 `/volume2/docker/hakimi/memory/rollbacks/constellation-perf-20261220-7ea490a/`（`old.id` `60696cbe44d9`、`new.id` `597df2a5b497`、`before/` 与 `rollback.sh`，旧镜像 `hakimi-memory:before-constellation-perf-20261220-7ea490a`）。仅回退代码与镜像，绝不覆盖在线数据卷。
+
 ## 2026-12-20 10:51 DX4600 上线全景体检误报校准与 10 对重复事实无损合流（`100 / 100 HEALTHY`，`checkup-calib-20261220`）
 
 **发布范围**　在 `self-four-zone-20261220`（`c337908`）基线上合入两笔体检校准提交 `f867a48`（跨区 `self:` 取代指针、语音伴随豁免、镜像标签/不同日期里程碑误报过滤）与 `b0ccfd2`（常态规则 `consensus`/`rule`/`constraint` 与单次事件 `event` 切面消歧），仅通过轻量 Overlay 平滑重建 DX4600 `hakimi-memory` 容器（终态镜像 `hakimi-memory:checkup-calib-20261220-b0ccfd2`，`sha256:677be467adc5...`），未触碰 `.env`、`compose.yaml`、`/run/secrets`、`hakimi-surf`、其余容器、Google Drive 源文件与 Layer 0 `events` 不可变原话表。
