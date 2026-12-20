@@ -376,6 +376,11 @@ def _slice_galaxy_from_full_payload(full_payload: dict[str, Any]) -> dict[str, A
     event_to_conv: dict[str, str] = {}
     conv_member_events: dict[str, list[str]] = {}
     conv_member_seen: dict[str, set[str]] = {}
+    ev_idx_by_id: dict[str, int] = {}
+    event_births: list[float] = []
+    event_issue_indices: list[int] = []
+    all_ev_keys: set[str] = set()
+    qq_group_ev_keys: set[str] = set()
     full_event_count = 0
 
     def _register_conv_event(cnid: str, evnid: str) -> None:
@@ -387,6 +392,7 @@ def _slice_galaxy_from_full_payload(full_payload: dict[str, Any]) -> dict[str, A
     for node in full_nodes:
         if not isinstance(node, dict) or node.get("kind") != "event":
             continue
+        ev_idx = full_event_count
         full_event_count += 1
         evnid = str(node.get("id") or "")
         raw_id = str(
@@ -395,8 +401,22 @@ def _slice_galaxy_from_full_payload(full_payload: dict[str, Any]) -> dict[str, A
         )
         if raw_id:
             event_by_id[raw_id] = node
+            all_ev_keys.add(raw_id)
         if not evnid and raw_id:
             evnid = f"event:{raw_id}"
+        if evnid:
+            ev_idx_by_id[evnid] = ev_idx
+            all_ev_keys.add(evnid)
+        if str(node.get("source") or "").strip().lower() == "qq_group":
+            if evnid:
+                qq_group_ev_keys.add(evnid)
+            if raw_id:
+                qq_group_ev_keys.add(raw_id)
+        event_births.append(
+            round(float(node.get("valid_from") or node.get("created_at") or 0.0), 3)
+        )
+        if node.get("issues"):
+            event_issue_indices.append(ev_idx)
         meta = node.get("meta")
         if isinstance(meta, dict):
             ckey = str(meta.get("conversation_key") or "").strip()
@@ -434,6 +454,8 @@ def _slice_galaxy_from_full_payload(full_payload: dict[str, Any]) -> dict[str, A
     cited_facts_by_conv: dict[str, set[str]] = {}
     seen_projected: set[tuple[str, str]] = set()
     projected_edges: list[dict[str, Any]] = []
+    event_only_edges: list[list[int]] = []
+    kept_to_event_edges: list[list[Any]] = []
 
     for edge in full_edges:
         if not isinstance(edge, dict):
@@ -450,7 +472,21 @@ def _slice_galaxy_from_full_payload(full_payload: dict[str, Any]) -> dict[str, A
                 cited_facts_by_conv.setdefault(dst, set()).add(src)
                 seen_projected.add((src, dst))
             continue
-        if edge.get("kind") == "evidence" and src in kept_ids and src.startswith("fact:"):
+        edge_kind = str(edge.get("kind") or "")
+        if edge_kind != "episode_thread":
+            edge_meta = edge.get("meta") if isinstance(edge.get("meta"), dict) else {}
+            flags = (
+                (1 if edge_meta.get("conversation_key") else 0)
+                | (2 if edge_kind in ("knowledge_evidence", "knowledge_entity") else 0)
+                | (4 if edge.get("xray_only") else 0)
+            )
+            if src in ev_idx_by_id and dst in ev_idx_by_id:
+                event_only_edges.append([ev_idx_by_id[src], ev_idx_by_id[dst], flags])
+            elif src in kept_ids and dst in ev_idx_by_id:
+                kept_to_event_edges.append([src, ev_idx_by_id[dst], flags])
+            elif dst in kept_ids and src in ev_idx_by_id:
+                kept_to_event_edges.append([dst, ev_idx_by_id[src], flags])
+        if edge_kind == "evidence" and src in kept_ids and src.startswith("fact:"):
             cnid = event_to_conv.get(dst)
             if cnid and cnid in kept_ids:
                 cited_facts_by_conv.setdefault(cnid, set()).add(src)
@@ -497,6 +533,22 @@ def _slice_galaxy_from_full_payload(full_payload: dict[str, Any]) -> dict[str, A
                 **orig_meta,
                 "cited_fact_ids": sorted(cited_facts_by_conv.get(nid, ())),
             }
+        elif copied.get("kind") == "fact":
+            ev_ids = copied.get("evidence_event_ids") or ()
+            if ev_ids:
+                found_ev = 0
+                all_qq = True
+                for raw_eid in ev_ids:
+                    ekey = str(raw_eid)
+                    pref = ekey if ekey.startswith("event:") else f"event:{ekey}"
+                    if ekey in all_ev_keys or pref in all_ev_keys:
+                        found_ev += 1
+                        if ekey not in qq_group_ev_keys and pref not in qq_group_ev_keys:
+                            all_qq = False
+                            break
+                if found_ev > 0 and all_qq:
+                    orig_meta = copied.get("meta") if isinstance(copied.get("meta"), dict) else {}
+                    copied["meta"] = {**orig_meta, "all_qq_group_evidence": True}
         copied["degree"] = degree_counts.get(nid, 0)
         kept_nodes.append(copied)
         k = str(copied.get("kind") or "fact")
@@ -562,6 +614,12 @@ def _slice_galaxy_from_full_payload(full_payload: dict[str, Any]) -> dict[str, A
     out["nodes"] = kept_nodes
     out["edges"] = kept_edges
     out["conversations"] = enriched_conversations
+    out["deferred_telemetry"] = {
+        "event_births": event_births,
+        "event_only_edges": event_only_edges,
+        "kept_to_event_edges": kept_to_event_edges,
+        "event_issue_indices": event_issue_indices,
+    }
 
     raw_tm = full_payload.get("topic_map")
     if isinstance(raw_tm, dict):

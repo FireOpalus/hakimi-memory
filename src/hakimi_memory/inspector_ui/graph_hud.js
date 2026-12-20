@@ -762,7 +762,7 @@ export function createGraphHudController({
     const count = data.nodes?.length || 0;
     const deferredEvents = Number(data.counts?.deferred_events) || 0;
     if (data.tier === "galaxy" && deferredEvents > 0) {
-      scaleStatus.textContent = `已载入 ${count.toLocaleString()} 核心星 · ${deferredEvents.toLocaleString()} 原话星尘缩放按需唤醒`;
+      scaleStatus.textContent = `总计 ${(count + deferredEvents).toLocaleString()} 个节点（${deferredEvents.toLocaleString()} 原话星尘缩放按需渲染）`;
       return;
     }
     const limited = Object.values(data.truncated || {}).some(Boolean);
@@ -1048,6 +1048,8 @@ export function createGraphHudController({
     if (!layoutChanged && !focusChanged) {
       if (constellationData?.tier === "core" && !loadInFlight) {
         void load({ preservePositions: true, silent: true, startAtFull: true });
+      } else if (enabled && constellationData?.tier === "galaxy") {
+        void ensureFullEventsLoaded("topics");
       }
       return;
     }
@@ -1063,6 +1065,8 @@ export function createGraphHudController({
     rememberLayout();
     if (constellationData?.tier === "core" && !loadInFlight) {
       void load({ preservePositions: true, silent: true, startAtFull: true });
+    } else if (enabled && constellationData?.tier === "galaxy") {
+      void ensureFullEventsLoaded("topics");
     }
   }
 
@@ -2048,6 +2052,20 @@ export function createGraphHudController({
       if (!Number.isFinite(birth) || !(duration > 0)) continue;
       const fraction = (birth - start) / duration;
       if (fraction >= 0 && fraction <= 1) bins[Math.min(63, Math.floor(fraction * 64))]++;
+    }
+    if (
+      graph.dataTier === "galaxy" &&
+      Array.isArray(graph.deferredTelemetry?.event_births) &&
+      !graph.onlyIssues &&
+      graph.isNodeInLayer({ id: "__deferred_event__", kind: "event", zone: 2 }) &&
+      duration > 0
+    ) {
+      for (const rawBirth of graph.deferredTelemetry.event_births) {
+        const birth = Number(rawBirth);
+        if (!Number.isFinite(birth)) continue;
+        const fraction = (birth - start) / duration;
+        if (fraction >= 0 && fraction <= 1) bins[Math.min(63, Math.floor(fraction * 64))]++;
+      }
     }
     const peak = Math.max(1, ...bins);
     const bars = bins.map((count, i) => count ? `M${4 * i + 2} 24v-${22 * count / peak}` : "");

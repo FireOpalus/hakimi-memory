@@ -1573,3 +1573,80 @@ def test_warm_constellation_skips_heavy_self_stats_and_preencodes_companion_full
         assert r_after_k.status_code == 200
         assert counts["k_stats"] == 2
         assert any(n["label"] == "新增知识卡触发失效" for n in r_after_k.json()["nodes"])
+
+
+def test_galaxy_deferred_telemetry_and_qq_group_flag_exact_parity(
+    tmp_path: Path, vault_key: str
+) -> None:
+    s, svc = _seed_progressive_db(tmp_path, vault_key, episodes_enabled=False)
+    seed_ts = time.time() - 900.0
+    svc.owner.ingest_events(
+        [
+            {
+                "event_id": "ev_qq_only",
+                "dedupe_key": "qq-only-turn",
+                "source_client": "qq_group",
+                "conversation_id": "conv-qq-only",
+                "user_text": "群聊原话内容",
+                "assistant_text": "群聊回复内容",
+                "timestamp_utc": seed_ts + 12.0,
+            }
+        ]
+    )
+    svc.owner.record_fact(
+        fact_id="f_qq_ev_only",
+        source="archive",
+        topic="纯群聊证据事实",
+        text="BOISER 在群聊里提过的测试偏好",
+        category="preference",
+        tags=["dx4600"],
+        entities=["DX4600"],
+        evidence_event_ids=["ev_qq_only"],
+        now=seed_ts + 20.0,
+    )
+    svc.knowledge.upsert_document_with_chunks(
+        title="遥测测试卡",
+        summary="带原话证据的知识卡片",
+        origin="manual_note",
+        category="architecture",
+        modality="markdown",
+        tags=["dx4600"],
+        entities=["DX4600"],
+        evidence_event_ids=["ev0"],
+        chunks=[
+            {
+                "modality": "text",
+                "section_heading": "S",
+                "text": "知识正文",
+                "vector": pack_semantic_vector([1.0, 0.0, 0.0, 0.0]),
+            }
+        ],
+    )
+
+    diag = MemoryDiagnostics(svc)
+    galaxy = diag.build_constellation_graph(
+        tier="galaxy", compact_events=True, include_topics=True, include_checkup=False
+    )
+    full = diag.build_constellation_graph(
+        tier="full", compact_events=True, include_topics=True, include_checkup=False
+    )
+
+    dt = galaxy["deferred_telemetry"]
+    assert isinstance(dt, dict)
+    assert len(dt["event_births"]) == galaxy["counts"]["deferred_events"]
+    assert len(galaxy["nodes"]) + len(dt["event_births"]) == len(full["nodes"])
+
+    non_proj_galaxy_edges = [
+        e for e in galaxy["edges"] if not (e.get("meta") or {}).get("projected_conversation")
+    ]
+    assert len(non_proj_galaxy_edges) + len(dt["event_only_edges"]) + len(
+        dt["kept_to_event_edges"]
+    ) == len(full["edges"])
+    # Verify knowledge_evidence bit (flags & 2) is tagged on Zone K -> event edge
+    assert any((entry[2] & 2) != 0 for entry in dt["kept_to_event_edges"])
+    # Verify fact backed exclusively by qq_group events gets all_qq_group_evidence=True
+    qq_fact = next(n for n in galaxy["nodes"] if n["id"] == "fact:f_qq_ev_only")
+    assert qq_fact["meta"].get("all_qq_group_evidence") is True
+    # Verify full graph was not mutated in place
+    full_qq_fact = next(n for n in full["nodes"] if n["id"] == "fact:f_qq_ev_only")
+    assert "all_qq_group_evidence" not in full_qq_fact["meta"]

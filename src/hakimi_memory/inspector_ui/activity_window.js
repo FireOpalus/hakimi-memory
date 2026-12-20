@@ -49,6 +49,35 @@ export function activityWindow(graph, length = 14) {
     if (edge.kind === "evidence" && target.kind === "event") row.events.add(target.id);
     if (edge.kind === "has_entity" && target.kind === "entity") row.entities.add(target.id);
   }
+  if (
+    graph.dataTier === "galaxy" &&
+    graph.deferredTelemetry &&
+    graph.domainView !== "world" &&
+    graph.visibleKinds?.has?.("event") &&
+    !graph.onlyIssues &&
+    !graph.atlas?.focus
+  ) {
+    const births = Array.isArray(graph.deferredTelemetry.event_births)
+      ? graph.deferredTelemetry.event_births
+      : [];
+    for (let i = 0; i < births.length; i += 1) {
+      const b = Number(births[i]);
+      if (!Number.isFinite(b) || b > now) continue;
+      const day = buckets.get(midnight(new Date(b * 1000)));
+      if (day) day.events += 1;
+    }
+    const ke = Array.isArray(graph.deferredTelemetry.kept_to_event_edges)
+      ? graph.deferredTelemetry.kept_to_event_edges
+      : [];
+    for (let k = 0; k < ke.length; k += 1) {
+      const [keptId, ie, flags] = ke[k];
+      if (flags & 4) continue;
+      const row = facts.get(keptId);
+      if (!row || ie < 0 || ie >= births.length) continue;
+      const b = Number(births[ie]);
+      if (Number.isFinite(b) && b <= now) row.events.add(`deferred:${ie}`);
+    }
+  }
   const recent = [...facts.values()]
     .filter(row => row.events.size + row.entities.size > 0)
     .sort((a, b) => b.node.created_at - a.node.created_at);

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { activityWindow } from "../src/hakimi_memory/inspector_ui/activity_window.js";
+import { ConstellationGraph } from "../src/hakimi_memory/inspector_ui/constellation.js";
 import {
   applyGalaxyForces,
   seedSemanticGalaxy,
@@ -891,3 +893,311 @@ test("galaxy_worker.js module handler posts transferable Float32Array buffer", a
     else globalThis.self = prevSelf;
   }
 });
+
+test("ConstellationGraph.getVisibleCounts and activityWindow match 100% between tier=galaxy and tier=full across all filters", () => {
+  const nowTs = 1797700000;
+  const fullNodes = [
+    {
+      id: "entity:boiser",
+      raw_id: "boiser",
+      kind: "entity",
+      zone: 2,
+      label: "@BOISER",
+      entities: ["BOISER"],
+      heat: 10,
+      created_at: nowTs - 86400 * 5,
+      valid_from: nowTs - 86400 * 5,
+      meta: { entity_name: "BOISER", fact_ids: ["f1"] },
+    },
+    {
+      id: "entity:hakimi",
+      raw_id: "hakimi",
+      kind: "entity",
+      zone: 2,
+      label: "@哈基米",
+      entities: ["哈基米"],
+      heat: 10,
+      created_at: nowTs - 86400 * 5,
+      valid_from: nowTs - 86400 * 5,
+      meta: { entity_name: "哈基米", fact_ids: ["f1"] },
+    },
+    {
+      id: "fact:f1",
+      raw_id: "f1",
+      kind: "fact",
+      zone: 2,
+      label: "偏好测试事实",
+      text: "BOISER 偏好极速星图体验",
+      category: "preference",
+      source: "antigravity_mac",
+      entities: ["BOISER"],
+      heat: 6,
+      created_at: nowTs - 3600 * 4,
+      valid_from: nowTs - 3600 * 4,
+      is_active: true,
+      evidence_event_ids: ["e1", "e2"],
+      issues: [],
+      meta: {},
+    },
+    {
+      id: "fact:f_qq",
+      raw_id: "f_qq",
+      kind: "fact",
+      zone: 2,
+      label: "群聊事实",
+      text: "用户喜欢安静的星图",
+      category: "preference",
+      source: "archive",
+      entities: [],
+      heat: 4,
+      created_at: nowTs - 3600 * 3,
+      valid_from: nowTs - 3600 * 3,
+      is_active: true,
+      evidence_event_ids: ["e3"],
+      issues: [],
+      meta: {},
+    },
+    {
+      id: "conversation:c1",
+      raw_id: "c1",
+      kind: "conversation",
+      zone: 2,
+      label: "星图讨论会话",
+      source: "antigravity_mac",
+      heat: 4,
+      created_at: nowTs - 3600 * 5,
+      valid_from: nowTs - 3600 * 5,
+      issues: [],
+      meta: { turn_count: 2 },
+    },
+    {
+      id: "event:e1",
+      raw_id: "e1",
+      kind: "event",
+      zone: 2,
+      label: "第一轮原话",
+      source: "antigravity_mac",
+      heat: 3,
+      created_at: nowTs - 3600 * 5,
+      valid_from: nowTs - 3600 * 5,
+      issues: [],
+      meta: { conversation_key: "c1" },
+    },
+    {
+      id: "event:e2",
+      raw_id: "e2",
+      kind: "event",
+      zone: 2,
+      label: "第二轮原话",
+      source: "antigravity_mac",
+      heat: 3,
+      created_at: nowTs - 3600 * 2,
+      valid_from: nowTs - 3600 * 2,
+      issues: [],
+      meta: { conversation_key: "c1" },
+    },
+    {
+      id: "event:e3",
+      raw_id: "e3",
+      kind: "event",
+      zone: 2,
+      label: "群聊原话",
+      source: "qq_group",
+      heat: 2,
+      created_at: nowTs - 3600 * 1,
+      valid_from: nowTs - 3600 * 1,
+      issues: [],
+      meta: {},
+    },
+    {
+      id: "knowledge_card:kc1",
+      raw_id: "kc1",
+      kind: "knowledge_card",
+      zone: 4,
+      label: "星环架构卡",
+      heat: 5,
+      created_at: nowTs - 3600 * 6,
+      valid_from: nowTs - 3600 * 6,
+      issues: [],
+      meta: {},
+    },
+    {
+      id: "self:sf1",
+      raw_id: "sf1",
+      kind: "self_fact",
+      zone: "self",
+      label: "MC探险",
+      has_public_lens: true,
+      public_summary: "公开探险",
+      heat: 4,
+      created_at: nowTs - 3600 * 4,
+      valid_from: nowTs - 3600 * 4,
+      issues: [],
+      meta: { has_public_lens: true },
+    },
+  ];
+  const fullEdges = [
+    { id: "e_he", source: "fact:f1", target: "entity:boiser", kind: "has_entity", xray_only: false, meta: {} },
+    { id: "e_cs", source: "conversation:c1", target: "event:e1", kind: "conversation_start", xray_only: false, meta: { conversation_key: "c1" } },
+    { id: "e_nt", source: "event:e1", target: "event:e2", kind: "next_turn", xray_only: false, meta: { conversation_key: "c1" } },
+    { id: "e_fu", source: "event:e2", target: "event:e3", kind: "followup", xray_only: false, meta: {} },
+    { id: "e_ev1", source: "fact:f1", target: "event:e1", kind: "evidence", xray_only: false, meta: {} },
+    { id: "e_ev2", source: "fact:f1", target: "event:e2", kind: "evidence", xray_only: false, meta: {} },
+    { id: "e_ev3", source: "fact:f_qq", target: "event:e3", kind: "evidence", xray_only: false, meta: {} },
+    { id: "e_kev", source: "knowledge_card:kc1", target: "event:e1", kind: "knowledge_evidence", xray_only: false, meta: {} },
+  ];
+
+  // Build matching tier=galaxy payload mirroring _slice_galaxy_from_full
+  const galaxyNodes = fullNodes
+    .filter((n) => n.kind !== "event")
+    .map((n) =>
+      n.id === "fact:f_qq"
+        ? { ...n, meta: { ...n.meta, all_qq_group_evidence: true } }
+        : { ...n, meta: { ...n.meta } }
+    );
+  const galaxyEdges = [
+    fullEdges[0],
+    {
+      id: "proj_ev:f1:c1",
+      source: "fact:f1",
+      target: "conversation:c1",
+      kind: "evidence",
+      relation: "evidenced_in",
+      weight: 0.55,
+      directed: true,
+      xray_only: false,
+      meta: { projected_conversation: true },
+    },
+  ];
+  const galaxyPayload = {
+    tier: "galaxy",
+    expected_node_count: fullNodes.length,
+    time_range: { min_ts: nowTs - 86400 * 6, max_ts: nowTs, now_ts: nowTs },
+    nodes: galaxyNodes,
+    edges: galaxyEdges,
+    deferred_telemetry: {
+      event_births: [nowTs - 3600 * 5, nowTs - 3600 * 2, nowTs - 3600 * 1],
+      event_only_edges: [
+        [0, 1, 1], // e_nt (conversation_key)
+        [1, 2, 0], // e_fu (followup)
+      ],
+      kept_to_event_edges: [
+        ["conversation:c1", 0, 1], // e_cs
+        ["fact:f1", 0, 0], // e_ev1
+        ["fact:f1", 1, 0], // e_ev2
+        ["fact:f_qq", 2, 0], // e_ev3
+        ["knowledge_card:kc1", 0, 2], // e_kev (knowledge_evidence)
+      ],
+      event_issue_indices: [],
+    },
+  };
+  const fullPayload = {
+    tier: "full",
+    expected_node_count: fullNodes.length,
+    time_range: { min_ts: nowTs - 86400 * 6, max_ts: nowTs, now_ts: nowTs },
+    nodes: structuredClone(fullNodes),
+    edges: structuredClone(fullEdges),
+  };
+
+  const makeGraph = (payload) => {
+    const g = Object.assign(Object.create(ConstellationGraph.prototype), {
+      nodes: [],
+      nodeById: new Map(),
+      edges: [],
+      adjacency: new Map(),
+      coreAffinityAdjacency: new Map(),
+      duplicateNodes: new Set(),
+      visibleKinds: new Set(["fact", "entity", "conversation", "event", "knowledge_card", "self_fact"]),
+      domainView: "all",
+      showKnowledgeRing: true,
+      xrayMode: false,
+      onlyIssues: false,
+      asOfTs: null,
+      autoFit: false,
+      reducedMotion: true,
+      physicsPaused: true,
+      width: 1200,
+      height: 800,
+      dpr: 1,
+      cam: { x: 600, y: 400, scale: 1 },
+      fitScale: 1,
+      callbacks: {},
+      atlas: { enabled: false, key: "orbit", focus: null, index: null, saved: new Map(), update() {}, reveal() {} },
+      fitToView() {},
+      _requestRender() {},
+      _setHovered() {},
+      _clearNebulaSpriteCache() {},
+      _bumpVisibilityRev() {},
+      _refreshNebulaShownCounts() {},
+      wakeAmbient() {},
+    });
+    g.setData(payload, { preservePositions: false, topics: false });
+    return g;
+  };
+
+  const gGal = makeGraph(galaxyPayload);
+  const gFull = makeGraph(fullPayload);
+
+  const assertParity = (label) => {
+    assert.deepEqual(gGal.getVisibleCounts(), gFull.getVisibleCounts(), `Count mismatch for: ${label}`);
+  };
+
+  // 1. Default all visible
+  assertParity("default all visible");
+  assert.equal(gGal.getVisibleCounts().nodes, fullNodes.length);
+
+  // 2. Activity window 14-day counts parity before zoom-in
+  const actGal = activityWindow(gGal);
+  const actFull = activityWindow(gFull);
+  assert.equal(actGal.events, actFull.events);
+  assert.equal(actGal.facts, actFull.facts);
+  assert.equal(actGal.recent[0]?.events.size, actFull.recent[0]?.events.size);
+
+  // 3. Uncheck event layer
+  gGal.visibleKinds.delete("event");
+  gFull.visibleKinds.delete("event");
+  assertParity("event unchecked");
+  gGal.visibleKinds.add("event");
+  gFull.visibleKinds.add("event");
+
+  // 4. Uncheck conversation layer
+  gGal.visibleKinds.delete("conversation");
+  gFull.visibleKinds.delete("conversation");
+  assertParity("conversation unchecked");
+  gGal.visibleKinds.add("conversation");
+  gFull.visibleKinds.add("conversation");
+
+  // 5. Domain world view
+  gGal.domainView = "world";
+  gFull.domainView = "world";
+  assertParity("domainView=world");
+  gGal.domainView = "all";
+  gFull.domainView = "all";
+
+  // 6. Hide Zone K knowledge ring
+  gGal.showKnowledgeRing = false;
+  gFull.showKnowledgeRing = false;
+  assertParity("showKnowledgeRing=false");
+  gGal.showKnowledgeRing = true;
+  gFull.showKnowledgeRing = true;
+
+  // 7. Time-travel cutoff between e1 and e2
+  gGal.asOfTs = nowTs - 3600 * 3;
+  gFull.asOfTs = nowTs - 3600 * 3;
+  assertParity("asOfTs historical cutoff");
+  gGal.asOfTs = null;
+  gFull.asOfTs = null;
+
+  // 8. onlyIssues after checkup overlay marks fact:f1
+  const fakeCheckup = {
+    checks: [
+      { id: "fragmented_facts", severity: "warn", items: [{ fact_id: "f1", reasons: ["short"] }] },
+    ],
+  };
+  gGal.applyCheckupOverlay(fakeCheckup);
+  gFull.applyCheckupOverlay(fakeCheckup);
+  gGal.onlyIssues = true;
+  gFull.onlyIssues = true;
+  assertParity("onlyIssues=true after applyCheckupOverlay");
+});
+

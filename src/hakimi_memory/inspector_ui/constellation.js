@@ -3090,6 +3090,10 @@ export class ConstellationGraph {
     const prevPos = preservePositions ? this._positions() : new Map();
 
     this.dataTier = payload.tier;
+    this.deferredTelemetry =
+      payload?.tier === "galaxy" && payload?.deferred_telemetry
+        ? payload.deferred_telemetry
+        : null;
     this.timeRange = payload.time_range || { min_ts: 0, max_ts: 0, now_ts: Date.now() / 1000 };
     if (payload.truncated) {
       this.dataTruncated = { ...payload.truncated };
@@ -3178,10 +3182,13 @@ export class ConstellationGraph {
         this.duplicateNodes.add(edge.target);
       }
       // Session links are a projection, not additional springs or retrieval neighbors.
-      // Synthetic `core_affinity` edges stay OUT of `this.adjacency` so TopicAtlas and
-      // onlyIssues mode never inherit synthetic tidal links.
+      // Synthetic `core_affinity` and `projected_conversation` edges stay OUT of `this.adjacency`
+      // so TopicAtlas and onlyIssues mode never inherit synthetic/projected links.
       if (!edge.xray_only && edge.kind !== "episode_thread") {
-        const targetAdj = edge.kind === "core_affinity" ? this.coreAffinityAdjacency : this.adjacency;
+        const targetAdj =
+          edge.kind === "core_affinity" || edge.meta?.projected_conversation
+            ? this.coreAffinityAdjacency
+            : this.adjacency;
         if (!targetAdj.has(src.id)) targetAdj.set(src.id, new Set());
         if (!targetAdj.has(dst.id)) targetAdj.set(dst.id, new Set());
         targetAdj.get(src.id).add(dst.id);
@@ -3903,6 +3910,7 @@ export class ConstellationGraph {
     let edges = 0;
     let active = 0;
     let historical = 0;
+    const hasDeferred = this.dataTier === "galaxy" && Boolean(this.deferredTelemetry);
     for (const n of this.nodes) {
       if (!this.isNodeVisible(n)) continue;
       nodes += 1;
@@ -3911,7 +3919,75 @@ export class ConstellationGraph {
       if (st.historicalActive) historical += 1;
     }
     for (const e of this.edges) {
+      if (hasDeferred && e.meta?.projected_conversation) continue;
       if (this.isEdgeVisible(e)) edges += 1;
+    }
+    if (hasDeferred) {
+      const eventLayerOk =
+        this.domainView !== "world" &&
+        Boolean(this.visibleKinds?.has?.("event")) &&
+        !this.atlas?.focus;
+      if (eventLayerOk) {
+        const dt = this.deferredTelemetry;
+        const births = Array.isArray(dt.event_births) ? dt.event_births : [];
+        const eo = Array.isArray(dt.event_only_edges) ? dt.event_only_edges : [];
+        const ke = Array.isArray(dt.kept_to_event_edges) ? dt.kept_to_event_edges : [];
+        const selfIssues = Array.isArray(dt.event_issue_indices) ? dt.event_issue_indices : [];
+        const M = births.length;
+        const ts = this.asOfTs;
+        const onlyIss = Boolean(this.onlyIssues);
+        const xray = Boolean(this.xrayMode);
+        let hasIssuePeer = null;
+        if (onlyIss) {
+          hasIssuePeer = new Uint8Array(M);
+          for (let i = 0; i < selfIssues.length; i += 1) {
+            const idx = selfIssues[i];
+            if (idx >= 0 && idx < M) hasIssuePeer[idx] = 1;
+          }
+          const coreIds = this.galaxyState?.core?.coreIds || this.coreIds;
+          for (let k = 0; k < ke.length; k += 1) {
+            const [keptId, ie, flags] = ke[k];
+            if ((flags & 4) || ie < 0 || ie >= M || hasIssuePeer[ie]) continue;
+            if (coreIds?.has?.(keptId)) continue;
+            const peer = this.nodeById?.get(keptId);
+            if (peer?.issues?.length > 0) hasIssuePeer[ie] = 1;
+          }
+        }
+        const evVis = new Uint8Array(M);
+        for (let i = 0; i < M; i += 1) {
+          if (onlyIss && !hasIssuePeer[i]) continue;
+          if (ts !== null && ts !== undefined && births[i] > ts) continue;
+          evVis[i] = 1;
+          nodes += 1;
+          active += 1;
+        }
+        const convVis = Boolean(this.visibleKinds?.has?.("conversation"));
+        const zkVis = Boolean(this.showKnowledgeRing && !this.atlas?.enabled);
+        for (let k = 0; k < eo.length; k += 1) {
+          const [ia, ib, flags] = eo[k];
+          if (ia < 0 || ia >= M || ib < 0 || ib >= M) continue;
+          if (!evVis[ia] || !evVis[ib]) continue;
+          if ((flags & 1) && !convVis) continue;
+          if ((flags & 2) && !zkVis) continue;
+          if ((flags & 4) && !xray && !onlyIss) continue;
+          edges += 1;
+        }
+        const keptVisCache = new Map();
+        for (let k = 0; k < ke.length; k += 1) {
+          const [keptId, ie, flags] = ke[k];
+          if (ie < 0 || ie >= M || !evVis[ie]) continue;
+          if ((flags & 1) && !convVis) continue;
+          if ((flags & 2) && !zkVis) continue;
+          if ((flags & 4) && !xray && !onlyIss) continue;
+          let kv = keptVisCache.get(keptId);
+          if (kv === undefined) {
+            const kn = this.nodeById?.get(keptId);
+            kv = Boolean(kn && this.isNodeVisible(kn));
+            keptVisCache.set(keptId, kv);
+          }
+          if (kv) edges += 1;
+        }
+      }
     }
     return { nodes, edges, active, historical };
   }

@@ -493,6 +493,7 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
   }
 
   const isAllQqGroupEvidence = (fact) => {
+    if (fact?.meta?.all_qq_group_evidence === true) return true;
     if (String(fact?.source || "").trim().toLowerCase() === "qq_group") return true;
     const evIds = Array.isArray(fact?.evidence_event_ids) ? fact.evidence_event_ids : [];
     if (evIds.length === 0) return false;
