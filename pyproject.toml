@@ -40,6 +40,8 @@ artifacts = ["src/hakimi_memory/inspector_ui/**"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+tmp_path_retention_count = 1
+tmp_path_retention_policy = "failed"
 
 [tool.ruff]
 target-version = "py312"
