@@ -2,6 +2,14 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-20 20:12 DX4600 上线星图增量布局和整图平移（`constellation-10k-20261220`）
+
+**发布**　`81058fe` 基于 `bc6dcd6`，布局预热跳过固定节点之间的计算，平移缩放时复用可见节点列表、标签度量和静止子星团范围。从星点、标签或空白处拖动都会平移视图，开始平移时收起悬停卡片。保留单击查看、双击固定和滚轮缩放。镜像 `hakimi-memory:constellation-10k-20261220-81058fe`（`sha256:d31dfc2aabc1`）只更新 6 个前端文件及安装清单。仅重建 `hakimi-memory`，配置和数据库结构均未变动。
+
+**验证**　内存盘单并发定向测试 18 项通过。万节点模拟图中实测从星点拖动，平移后可再次悬停和单击同一节点。复测时给 `scripts/preview_galaxy_constellation.py --mode demo --density 10k` 指定空的 `--data-dir`，运行 `node scripts/benchmark_constellation.mjs bc6dcd6 18152 120 2 --large`。线上浏览器加载静态版本 `d09497df2b49cc88`，91 个运行文件的 Git、NAS、容器源码和安装包哈希一致，安装清单校验通过。双端口和公网健康检查通过，未鉴权返回 401，鉴权后三档星图可读。切换前后完整图从 5,429 个节点、7,294 条连线增至 5,434 个节点、7,316 条连线，与同期新增的 3 条事实、2 个实体、19 条实体关联和 3 条证据关联相符。
+
+**回退**　`/volume2/docker/hakimi/memory/rollbacks/constellation-10k-20261220-81058fe/rollback.sh` 核对配置、镜像和文件后恢复上一版代码和镜像（`sha256:f17d1683929c`），保留实时数据。
+
 ## 2026-12-20 19:09 DX4600 上线星图渲染优化（`constellation-perf-20261220`）
 
 **发布**　`19f7217` 在 `8e8c9dc` 上加入按端点索引的绘制列表、双核心实时拾取、特效层局部清除与合成、悬浮提示缓存。保留画布分辨率和原有动画调度。镜像 `hakimi-memory:constellation-perf-20261220-19f7217`（`sha256:f17d1683929c`）基于线上镜像构建，只更新三个前端模块及安装清单。仅重建 `hakimi-memory`，未改动配置或迁移数据库。
