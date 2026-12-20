@@ -2,6 +2,14 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-20 12:12 DX4600 修复 `tier="galaxy"` 放大前左上角节点/连线计数、时间轴与总览统计一致性（`constellation-stats-20261220`）
+
+**发布范围**　在 `constellation-perf-20261220`（`f543314`）基线上合入修复提交 `74a869f`（`74a869fe34b1c52c820d93c4f03fbc749c9c3498`，8 文件）：
+- 后端 `_slice_galaxy_from_full`（`diagnostics.py`）与预览代理 `_slice_galaxy_from_full_payload`（`scripts/preview_galaxy_constellation.py`）随 `tier="galaxy"` 附加轻量 `deferred_telemetry`（`event_births`、`event_only_edges`、`kept_to_event_edges`、`event_issue_indices`），并对纯 `qq_group` 证据事实标注 `all_qq_group_evidence: true`（由 `galaxy_layout.js` 的 `isAllQqGroupEvidence` 消费，保证双黑洞 `core_affinity` 合成连线在 `galaxy`/`full` 两档完全一致）。
+- 前端 `ConstellationGraph.getVisibleCounts()`（`constellation.js`）跳过临时占位边 `projected_conversation`（并改入 `coreAffinityAdjacency` 避免污染 `onlyIssues` 过滤）并按当前图层、分区、`showKnowledgeRing`、`onlyIssues` 与 `asOfTs` 时间游标精确累加延迟原话节点及连线；同步补齐 `graph_hud.js`（时间轴 64 柱直方图、`showScaleStatus` 总数显示、切换 `话题` 视图按需触发 `tier="full"`）与 `activity_window.js`（总览 14 天新增原话与新事实关联数）。
+
+**线上实测与验证**　本地全量串行回归全绿：`ruff check/format --check .`（193 文件）、`pytest -q` **556 passed, 0 failed**、JS `node --test tests/*.test.mjs` **100 passed, 0 failed**。DX4600 热升级镜像 `hakimi-memory:constellation-stats-20261220-74a869f`（`sha256:32fa8d098ebf...`），离线 UID `10001` 冒烟 `SMOKE_OK`，容器 `(healthy)`，`12150`/`12151` `healthz` 均 `200`，`90/90` 运行文件四方 SHA-256 100% 一致（`fe8e40573e7c...`）。线上实库校验：`tier=galaxy` 计入遥测后 **`5,260` 节点（`1,579 + 3,681`）与 `tier=full`（`5,260`）差值为 `0`**、**`6,687` 边（`1,843 + 2,169 + 2,675`）与 `tier=full`（`6,687`）差值为 `0`**；热命中 `tier=galaxy` **`7.52 ms`**（`1,295,108 B` gzip）、`tier=full` **`6.63 ms`**；`/api/checkup` 保持 **`100 / 100 HEALTHY`**（`8/8 ok`、`0` 问题、`0` 冲突）。回退包：`/volume2/docker/hakimi/memory/rollbacks/constellation-stats-20261220-74a869f/`（`rollback.sh`，旧镜像 `hakimi-memory:before-constellation-stats-20261220-74a869f`）。
+
 ## 2026-12-20 11:56 DX4600 上线星图 9 项全栈性能架构重构（双画布 `0 FPS` 待机 + Worker 布局 + 空间网格 + `tier="galaxy"` LOD + 游标纯化 Gzip/ETag 缓存，`constellation-perf-20261220`）
 
 **发布范围**　在 `checkup-calib-20261220`（`b16d6ea`）基线上合入 9 项星图全栈性能优化提交 `28a5a1b`（`28a5a1b8b28791d9e8e1c3c4792935a1809b4900`，12 文件：8 改 4 新增）及热路径实测微调提交 `7ea490a`（`7ea490a32d46a5f9cc9e26a4443eef38428a5039`，3 文件：消除热命中 `self_stats()` 重复解密并预编码伴随 `full` 载荷），仅通过轻量 Overlay 平滑重建 DX4600 `hakimi-memory` 容器（终态镜像 `hakimi-memory:constellation-perf-20261220-7ea490a`，`sha256:597df2a5b497...`），未触碰 `.env`、`compose.yaml`、`/run/secrets`、`hakimi-surf`、其余容器、`~/Documents/Antigravity`、Google Drive 与 Layer 0 `events` 不可变原话表。
