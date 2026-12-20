@@ -14,6 +14,7 @@ import {
   applyGalaxyForces,
   resolveBinaryCore,
   seedSemanticGalaxy,
+  shouldPreserveUnpinnedGalaxyPos,
   stepBinaryCoreOrbit,
   synthesizeBinaryCoreTidalEdges,
 } from "./galaxy_layout.js";
@@ -2738,20 +2739,25 @@ export class ConstellationGraph {
       this.clock += dt;
     }
 
+    const camStepped = Boolean(this.camAnim);
     this._stepCamera(now);
+    let physicsStepped = false;
     if (!this.physicsPaused && this.alpha > 0.0025) {
       if (this.reducedMotion) {
         if (this.pointer?.down) {
           this._stepPhysics();
+          physicsStepped = true;
         } else {
           this._settlePhysicsSync();
+          physicsStepped = true;
         }
       } else {
         this._stepPhysics();
+        physicsStepped = true;
       }
     }
 
-    if (this.inflowActive || this.flight) {
+    if (physicsStepped || camStepped || this.inflowActive || this.flight) {
       this._forceBaseRedraw = true;
     }
     const renderFrame = () => this._render(now, dt);
@@ -2858,21 +2864,32 @@ export class ConstellationGraph {
       if (elapsed <= 0) {
         n.x = inf.fromX;
         n.y = inf.fromY;
-        n.bloomAlpha = inf.keepVisible ? 1 : 0;
-        n._bloomScale = inf.keepVisible ? 1 : 0.58;
+        n.bloomAlpha = inf.keepVisible ? 1 : (inf.fromAlpha ?? 0);
+        n._bloomScale = inf.keepVisible ? 1 : (inf.fromScale ?? 0.58);
         n._inflowU = 0;
       } else {
         const u = elapsed / inf.durationMs;
         const ease = 1 - (1 - u) ** 2.35;
         n.x = inf.fromX + (origX - inf.fromX) * ease;
         n.y = inf.fromY + (origY - inf.fromY) * ease;
-        n.bloomAlpha = inf.keepVisible ? 1 : smoothstep(0, 0.38, u);
-        n._bloomScale = inf.keepVisible ? 1 : 0.62 + 0.38 * ease;
+        if (inf.keepVisible) {
+          n.bloomAlpha = 1;
+          n._bloomScale = 1;
+        } else {
+          const baseA = inf.fromAlpha ?? 0;
+          const baseS = inf.fromScale ?? 0.62;
+          n.bloomAlpha = baseA > 0 ? baseA + (1 - baseA) * smoothstep(0, 0.5, u) : smoothstep(0, 0.38, u);
+          n._bloomScale = baseS + (1 - baseS) * ease;
+        }
         n._inflowU = u;
       }
     }
 
     this.inflowActive = stillActive;
+    if (!stillActive) {
+      this._positionsDirty = true;
+      this._labelLayoutCache = null;
+    }
     try {
       return paint();
     } finally {
@@ -2887,12 +2904,93 @@ export class ConstellationGraph {
 
   /* ---------- Data Loading & Initial Layout ---------- */
 
+  _evalPrevVisualState(prev, clockMs) {
+    if (!prev) {
+      return { x: 0, y: 0, bloomAlpha: 1, bloomScale: 1, active: false, started: true, remainingMs: 0, keepVisible: true, raw: null };
+    }
+    const inf = prev._inflow;
+    if (!inf) {
+      return {
+        x: prev.x,
+        y: prev.y,
+        bloomAlpha: prev.bloomAlpha ?? 1,
+        bloomScale: prev._bloomScale ?? 1,
+        active: false,
+        started: true,
+        remainingMs: 0,
+        keepVisible: true,
+        raw: null,
+      };
+    }
+    if (inf.startMs === null || inf.startMs === undefined) {
+      return {
+        x: inf.fromX,
+        y: inf.fromY,
+        bloomAlpha: inf.keepVisible ? 1 : (inf.fromAlpha ?? 0),
+        bloomScale: inf.keepVisible ? 1 : (inf.fromScale ?? 0.58),
+        active: true,
+        started: false,
+        remainingMs: inf.durationMs || 420,
+        keepVisible: Boolean(inf.keepVisible),
+        raw: inf,
+      };
+    }
+    const elapsed = clockMs - inf.startMs - (inf.delayMs || 0);
+    if (elapsed >= inf.durationMs) {
+      return {
+        x: prev.x,
+        y: prev.y,
+        bloomAlpha: 1,
+        bloomScale: 1,
+        active: false,
+        started: true,
+        remainingMs: 0,
+        keepVisible: true,
+        raw: null,
+      };
+    }
+    if (elapsed <= 0) {
+      return {
+        x: inf.fromX,
+        y: inf.fromY,
+        bloomAlpha: inf.keepVisible ? 1 : (inf.fromAlpha ?? 0),
+        bloomScale: inf.keepVisible ? 1 : (inf.fromScale ?? 0.58),
+        active: true,
+        started: false,
+        remainingMs: Math.max(0, inf.durationMs - elapsed),
+        keepVisible: Boolean(inf.keepVisible),
+        raw: inf,
+      };
+    }
+    const u = elapsed / inf.durationMs;
+    const ease = 1 - (1 - u) ** 2.35;
+    const baseA = inf.fromAlpha ?? 0;
+    const baseS = inf.fromScale ?? 0.62;
+    const visAlpha = inf.keepVisible
+      ? 1
+      : baseA > 0
+        ? baseA + (1 - baseA) * smoothstep(0, 0.5, u)
+        : smoothstep(0, 0.38, u);
+    const visScale = inf.keepVisible ? 1 : baseS + (1 - baseS) * ease;
+    return {
+      x: inf.fromX + (prev.x - inf.fromX) * ease,
+      y: inf.fromY + (prev.y - inf.fromY) * ease,
+      bloomAlpha: visAlpha,
+      bloomScale: visScale,
+      active: true,
+      started: true,
+      remainingMs: Math.max(0, inf.durationMs - elapsed),
+      keepVisible: Boolean(inf.keepVisible),
+      raw: inf,
+    };
+  }
+
   _positions() {
     const result = new Map();
     for (const n of this.nodes) {
       if (this.atlas.focus && !this.atlas.focus.members.has(n.id)) continue;
-      const { x, y, homeX, homeY, topicHome, pinnedPos, fx, fy, renderAlpha, renderScale, labelAlpha, _inflow, bloomAlpha, _bloomScale } = n;
-      result.set(n.id, { x, y, homeX, homeY, topicHome, pinnedPos, fx, fy, renderAlpha, renderScale, labelAlpha, _inflow, bloomAlpha, _bloomScale });
+      const { x, y, homeX, homeY, topicHome, nebulaTopic, pinnedPos, fx, fy, renderAlpha, renderScale, labelAlpha, _inflow, bloomAlpha, _bloomScale } = n;
+      result.set(n.id, { x, y, homeX, homeY, topicHome, nebulaTopic, pinnedPos, fx, fy, renderAlpha, renderScale, labelAlpha, _inflow, bloomAlpha, _bloomScale });
     }
     return result;
   }
@@ -2916,6 +3014,7 @@ export class ConstellationGraph {
         {
           expectedNodeCount: this._expectedNodeCount || 0,
           topicHues: new Map(this.atlas.index?.groups.map(g => [g.sourceIndex, g.hue])),
+          driftAwarePreserve: true,
         }
       );
       this.chartRadius = this.galaxyState?.chartRadius || 0;
@@ -3017,6 +3116,7 @@ export class ConstellationGraph {
           y: pos.y,
           homeX: pos.homeX,
           homeY: pos.homeY,
+          nebulaTopic: pos.nebulaTopic ?? null,
           pinnedPos: Boolean(pos.pinnedPos),
           fx: pos.fx ?? null,
           fy: pos.fy ?? null,
@@ -3089,6 +3189,25 @@ export class ConstellationGraph {
   ) {
     if (_layoutSeq === null || _layoutSeq !== this._layoutSeq) {
       this._layoutSeq = (this._layoutSeq || 0) + 1;
+    }
+    const flightVisualPos = new Map();
+    if (this.flight && !this.reducedMotion && !this.physicsPaused && this.cam?.scale) {
+      const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const fStart = this.flight.start ?? nowMs;
+      const frac = clamp((nowMs - fStart) / 640, 0, 1);
+      if (frac < 1) {
+        const ease = frac * frac * (3 - 2 * frac);
+        const cam = this.cam;
+        for (const p of this.flight.points || []) {
+          const fn = p?.node;
+          if (!fn || !fn.id) continue;
+          const vx = fn.x + ((p.fromX - cam.x) / cam.scale - fn.x) * (1 - ease);
+          const vy = fn.y + ((p.fromY - cam.y) / cam.scale - fn.y) * (1 - ease);
+          if (Number.isFinite(vx) && Number.isFinite(vy)) {
+            flightVisualPos.set(fn.id, { x: vx, y: vy });
+          }
+        }
+      }
     }
     this.flight = null;
     const prevPos = preservePositions ? this._positions() : new Map();
@@ -3244,24 +3363,51 @@ export class ConstellationGraph {
     if (canUsePrecomputed) {
       this.alpha = 0;
     } else if (isProgressiveMoons) {
-      // Lock already-settled Stage-1 stars at their exact positions while settling only newly arrived moons.
-      // Exclude unpinned Zone K knowledge nodes so they keep their newly aligned Stage-2 ring coordinates.
+      // Lock stationary Stage-1 stars at their exact positions while settling newly arrived moons
+      // AND allowing any unpinned star whose semantic home/nebula shifted to settle cleanly to equilibrium.
       const tempPinned = [];
+      let existingUnpinnedCount = 0;
+      let unpinnedMovedCount = 0;
       for (const n of this.nodes) {
         if (isKnowledgeNode(n) && !n.pinnedPos) continue;
         const old = prevPos.get(n.id);
-        if (old && Number.isFinite(old.x) && Number.isFinite(old.y)) {
+        if (!old || !Number.isFinite(old.x) || !Number.isFinite(old.y)) continue;
+        if (n.pinnedPos) {
           n.x = old.x;
           n.y = old.y;
-          if (!n.pinnedPos && (n.fx === null || n.fx === undefined)) {
+          continue;
+        }
+        existingUnpinnedCount += 1;
+        const canKeepOld = isGalaxyLayout
+          ? shouldPreserveUnpinnedGalaxyPos(n, old)
+          : old.topicHome === n.topicHome &&
+            Math.hypot((Number.isFinite(n.homeX) ? n.homeX : old.x) - old.x, (Number.isFinite(n.homeY) ? n.homeY : old.y) - old.y) <= 120;
+        if (canKeepOld) {
+          n.x = old.x;
+          n.y = old.y;
+          if (n.fx === null || n.fx === undefined) {
             n.fx = old.x;
             n.fy = old.y;
             tempPinned.push(n);
           }
+        } else {
+          unpinnedMovedCount += 1;
         }
       }
-      this.alpha = 0.28;
-      const prewarmSteps = isGalaxyLayout ? 24 : Math.min(8, this._layoutSteps(12));
+      const movedRatio = existingUnpinnedCount > 0 ? unpinnedMovedCount / existingUnpinnedCount : 0;
+      this.alpha =
+        isGalaxyLayout && unpinnedMovedCount > 0
+          ? movedRatio > 0.12
+            ? 0.85
+            : 0.55
+          : 0.28;
+      const prewarmSteps = isGalaxyLayout
+        ? unpinnedMovedCount > 0
+          ? movedRatio > 0.12
+            ? 76
+            : 48
+          : 24
+        : Math.min(8, this._layoutSteps(12));
       for (let i = 0; i < prewarmSteps; i += 1) {
         this._stepPhysics();
       }
@@ -3272,9 +3418,34 @@ export class ConstellationGraph {
       this.alpha = isGalaxyLayout ? 0 : 0.14;
     } else {
       // Pre-warm physics synchronously to equilibrium so galaxy stars NEVER drift outward on screen
-      this.alpha = preservePositions && prevPos.size > 0 ? 0.35 : 0.95;
+      let unpinnedMovedCount = 0;
+      let existingUnpinnedCount = 0;
+      if (isGalaxyLayout && preservePositions && prevPos.size > 0) {
+        for (const n of this.nodes) {
+          if (n.pinnedPos || isKnowledgeNode(n)) continue;
+          const old = prevPos.get(n.id);
+          if (!old || !Number.isFinite(old.x) || !Number.isFinite(old.y)) continue;
+          existingUnpinnedCount += 1;
+          if (!shouldPreserveUnpinnedGalaxyPos(n, old)) unpinnedMovedCount += 1;
+        }
+      }
+      const movedRatio = existingUnpinnedCount > 0 ? unpinnedMovedCount / existingUnpinnedCount : 0;
+      this.alpha =
+        preservePositions && prevPos.size > 0
+          ? unpinnedMovedCount > 0
+            ? movedRatio > 0.12
+              ? 0.85
+              : 0.55
+            : 0.35
+          : 0.95;
       const prewarmSteps = isGalaxyLayout
-        ? (preservePositions && prevPos.size > 0 ? 28 : 76)
+        ? preservePositions && prevPos.size > 0
+          ? unpinnedMovedCount > 0
+            ? movedRatio > 0.12
+              ? 76
+              : 48
+            : 28
+          : 76
         : this._layoutSteps(preservePositions && prevPos.size > 0 ? 24 : 95);
       for (let i = 0; i < prewarmSteps; i += 1) {
         this._stepPhysics();
@@ -3300,18 +3471,70 @@ export class ConstellationGraph {
       maxDist
     );
 
-    if (isProgressiveMoons && progressiveStage === "moons" && !this.reducedMotion && !this.physicsPaused) {
+    const activeCoreIds = !this.atlas?.enabled ? this.galaxyState?.core?.coreIds || this.coreIds : null;
+    if (
+      (isProgressiveMoons || flightVisualPos.size > 0) &&
+      !this.reducedMotion &&
+      !this.physicsPaused
+    ) {
       const newlyArrived = [];
+      const clockMs = this._inflowClockMs || 0;
       for (const n of this.nodes) {
-        if (prevPos.has(n.id)) {
+        if (activeCoreIds?.has(n.id)) {
+          n._inflow = null;
+          n.bloomAlpha = 1;
+          n._bloomScale = 1;
+          continue;
+        }
+        const flightPos = flightVisualPos.get(n.id);
+        if (flightPos && !n.pinnedPos && Math.hypot(n.x - flightPos.x, n.y - flightPos.y) > 2) {
+          n._inflow = {
+            startMs: null,
+            delayMs: 0,
+            durationMs: 460,
+            fromX: flightPos.x,
+            fromY: flightPos.y,
+            keepVisible: true,
+          };
+          n.bloomAlpha = 1;
+          n._bloomScale = 1;
+          this.inflowActive = true;
+        } else if (prevPos.has(n.id)) {
           const prev = prevPos.get(n.id);
-          if (prev?._inflow) {
-            n._inflow = { ...prev._inflow };
-            n.bloomAlpha = prev.bloomAlpha ?? 0;
-            n._bloomScale = prev._bloomScale ?? 0.62;
-            this.inflowActive = true;
+          const vis = this._evalPrevVisualState(prev, clockMs);
+          if (vis.active) {
+            if (!vis.started && !vis.keepVisible && vis.raw) {
+              // Entrance hasn't started yet: keep outer-rim bloom smoothly targeting new `(n.x, n.y)`
+              n._inflow = { ...vis.raw };
+              n.bloomAlpha = vis.bloomAlpha;
+              n._bloomScale = vis.bloomScale;
+              this.inflowActive = true;
+            } else if (
+              !n.pinnedPos &&
+              Number.isFinite(vis.x) &&
+              Number.isFinite(vis.y) &&
+              (Math.hypot(n.x - vis.x, n.y - vis.y) > 2 || vis.bloomAlpha < 0.99)
+            ) {
+              const keepVis = vis.keepVisible || vis.bloomAlpha >= 0.94;
+              n._inflow = {
+                startMs: null,
+                delayMs: 0,
+                durationMs: Math.max(vis.remainingMs, 420),
+                fromX: vis.x,
+                fromY: vis.y,
+                keepVisible: keepVis,
+                fromAlpha: keepVis ? 1 : vis.bloomAlpha,
+                fromScale: keepVis ? 1 : vis.bloomScale,
+              };
+              n.bloomAlpha = keepVis ? 1 : vis.bloomAlpha;
+              n._bloomScale = keepVis ? 1 : vis.bloomScale;
+              this.inflowActive = true;
+            } else {
+              n._inflow = null;
+              n.bloomAlpha = 1;
+              n._bloomScale = 1;
+            }
           } else if (
-            isKnowledgeNode(n) &&
             !n.pinnedPos &&
             Number.isFinite(prev?.x) &&
             Number.isFinite(prev?.y) &&
@@ -3553,7 +3776,11 @@ export class ConstellationGraph {
     this._bumpVisibilityRev();
     this.wakeAmbient();
     if (this.searchHits?.size) this._traceSearch();
-    this.reheat(0.32);
+    if (!this.atlas?.enabled && this.galaxyState) {
+      this._requestRender();
+    } else {
+      this.reheat(0.32);
+    }
   }
 
   setDomainView(view) {
@@ -3614,7 +3841,11 @@ export class ConstellationGraph {
     this._refreshNebulaShownCounts();
     this._bumpVisibilityRev();
     this.wakeAmbient();
-    this.reheat(0.28);
+    if (!this.atlas?.enabled && this.galaxyState) {
+      this._requestRender();
+    } else {
+      this.reheat(0.28);
+    }
   }
 
   setXrayMode(flag) {

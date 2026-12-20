@@ -6412,12 +6412,19 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     if (!Number.isFinite(n.vy)) n.vy = 0;
     const prev = prevMap.get(n.id);
     if (prev) {
-      if (Number.isFinite(prev.x)) n.x = prev.x;
-      if (Number.isFinite(prev.y)) n.y = prev.y;
       if (prev.pinnedPos) {
+        if (Number.isFinite(prev.x)) n.x = prev.x;
+        if (Number.isFinite(prev.y)) n.y = prev.y;
         n.pinnedPos = true;
         n.fx = Number.isFinite(prev.fx) ? prev.fx : n.x;
         n.fy = Number.isFinite(prev.fy) ? prev.fy : n.y;
+      } else if (
+        shouldPreserveUnpinnedGalaxyPos(n, prev, {
+          requireHomeMeta: !options?.driftAwarePreserve,
+        })
+      ) {
+        n.x = prev.x;
+        n.y = prev.y;
       }
     }
   }
@@ -6443,6 +6450,41 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     knowledgeRing: null,
   };
   return applyKnowledgeRingNodes(result, knowledgeNodes, knowledgeEdges, nodes, prevMap);
+}
+
+/* ---------- 2b. Drift-Aware Progressive Position Preservation ---------- */
+
+/**
+ * Decide whether an unpinned Galaxy node may keep its prior `(prev.x, prev.y)`
+ * across progressive tier upgrades (`core -> galaxy -> full`) or refreshes.
+ *
+ * Keeps stationary Stage-1 stars rock-steady when their semantic home/nebula
+ * stayed put, while refusing stale coordinates whenever a nebula or home anchor
+ * shifted (preventing nodes from freezing hundreds/thousands of px off-target
+ * once prewarm completes with `alpha = 0`).
+ *
+ * @param {object} node
+ * @param {object} prev
+ * @returns {boolean}
+ */
+export function shouldPreserveUnpinnedGalaxyPos(node, prev, { requireHomeMeta = false } = {}) {
+  if (!node || !prev || isKnowledgeNode(node)) return false;
+  if (!Number.isFinite(prev.x) || !Number.isFinite(prev.y)) return false;
+  if (!Number.isFinite(node.homeX) || !Number.isFinite(node.homeY)) return true;
+  if (
+    prev.nebulaTopic != null &&
+    node.nebulaTopic != null &&
+    prev.nebulaTopic !== node.nebulaTopic
+  ) {
+    return false;
+  }
+  const posGap = Math.hypot(node.homeX - prev.x, node.homeY - prev.y);
+  if (Number.isFinite(prev.homeX) && Number.isFinite(prev.homeY)) {
+    const homeDrift = Math.hypot(node.homeX - prev.homeX, node.homeY - prev.homeY);
+    return homeDrift <= 18 && posGap <= 110;
+  }
+  if (requireHomeMeta) return true;
+  return posGap <= 90;
 }
 
 /* ---------- 3. Binary Core Orbital Stepping ---------- */

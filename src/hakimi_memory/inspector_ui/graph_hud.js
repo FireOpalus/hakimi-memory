@@ -1182,6 +1182,11 @@ export function createGraphHudController({
     const stage2Tier = wantImmediateFull ? "full" : "galaxy";
     const refreshTier =
       constellationData?.tier === "full" || wantImmediateFull ? "full" : "galaxy";
+    const stage1Tier = refreshing
+      ? refreshTier
+      : stage2Tier === "galaxy"
+        ? "galaxy"
+        : "core";
     const baseQuery = buildBaseQuery(scaleParams);
     loadingTopics = !isResumeFull && useTopics && !graph.atlas.enabled && !graph.atlas.index;
     orbitLoading = !isResumeFull && !useTopics && !constellationData?.topic_map;
@@ -1194,24 +1199,27 @@ export function createGraphHudController({
           : "第 2/3 层 · 核心星系已就绪，正在载入星系全貌…"
         : refreshing
           ? "同步星图中…"
-          : "正在点亮核心星系…";
+          : stage1Tier === "galaxy"
+            ? "正在点亮星系全貌…"
+            : "正在点亮核心星系…";
     }
 
     let stage1Rendered = isResumeFull;
     let coreData = constellationData;
     let coreNodeCount = Array.isArray(coreData?.nodes) ? coreData.nodes.length : 0;
     try {
-      // Stage 1: Core Galaxy (facts, entities, notebook, notes; no checkup)
+      // Stage 1: Load Galaxy LOD directly on default open (avoids redundant core -> galaxy double-layout),
+      // or Core Galaxy first when an immediate full archive with raw events was explicitly requested.
       if (!isResumeFull) {
         const coreQuery = {
           ...baseQuery,
-          tier: refreshing ? refreshTier : "core",
+          tier: stage1Tier,
           include_checkup: "false",
           ...(forceRefresh ? { refresh: "1" } : {}),
         };
         coreData = await api.get("/api/graph/constellation", coreQuery, {
           signal: req.signal,
-          timeoutMs: refreshing ? 120000 : 60000,
+          timeoutMs: refreshing ? 120000 : stage1Tier === "galaxy" ? 90000 : 60000,
         });
         if (req.isStale() || myLoadGen !== activeLoadGen) return null;
 

@@ -10,6 +10,7 @@
 import {
   applyGalaxyForces,
   seedSemanticGalaxy,
+  shouldPreserveUnpinnedGalaxyPos,
   synthesizeBinaryCoreTidalEdges,
 } from "./galaxy_layout.js";
 import { isKnowledgeNode } from "./knowledge_ring.js";
@@ -183,29 +184,26 @@ function cloneWireEdge(e) {
 
 function normalizePrevPosMap(prevPosEntries) {
   const prevMap = new Map();
+  const pack = (pos) => ({
+    x: pos.x,
+    y: pos.y,
+    homeX: pos.homeX,
+    homeY: pos.homeY,
+    nebulaTopic: pos.nebulaTopic ?? null,
+    fx: pos.fx,
+    fy: pos.fy,
+    pinnedPos: Boolean(pos.pinnedPos),
+  });
   if (prevPosEntries instanceof Map) {
     for (const [id, pos] of prevPosEntries) {
       if (id != null && pos && typeof pos === "object") {
-        prevMap.set(id, {
-          x: pos.x,
-          y: pos.y,
-          fx: pos.fx,
-          fy: pos.fy,
-          pinnedPos: Boolean(pos.pinnedPos),
-        });
+        prevMap.set(id, pack(pos));
       }
     }
   } else if (Array.isArray(prevPosEntries)) {
     for (const entry of prevPosEntries) {
       if (Array.isArray(entry) && entry.length >= 2 && entry[0] != null && entry[1]) {
-        const pos = entry[1];
-        prevMap.set(entry[0], {
-          x: pos.x,
-          y: pos.y,
-          fx: pos.fx,
-          fy: pos.fy,
-          pinnedPos: Boolean(pos.pinnedPos),
-        });
+        prevMap.set(entry[0], pack(entry[1]));
       }
     }
   }
@@ -566,7 +564,7 @@ export function computeGalaxyLayoutSnapshot({
     workEdges.push(base);
   }
 
-  const seedOptions = {};
+  const seedOptions = { driftAwarePreserve: true };
   if (Number.isFinite(Number(options?.expectedNodeCount)) && Number(options.expectedNodeCount) > 0) {
     seedOptions.expectedNodeCount = Number(options.expectedNodeCount);
   }
@@ -597,30 +595,63 @@ export function computeGalaxyLayoutSnapshot({
       : workNodes;
 
     const tempPinned = [];
-    if (isProgressiveMoons) {
+    let existingUnpinnedCount = 0;
+    let unpinnedMovedCount = 0;
+    if (prevMap.size > 0) {
       for (const n of workNodes) {
         if (isKnowledgeNode(n) && !n.pinnedPos) continue;
         const old = prevMap.get(n.id);
-        if (old && Number.isFinite(old.x) && Number.isFinite(old.y)) {
+        if (!old || !Number.isFinite(old.x) || !Number.isFinite(old.y)) continue;
+        if (n.pinnedPos) {
           n.x = old.x;
           n.y = old.y;
-          if (!n.pinnedPos && (n.fx === null || n.fx === undefined)) {
-            n.fx = old.x;
-            n.fy = old.y;
-            tempPinned.push(n);
+          continue;
+        }
+        existingUnpinnedCount += 1;
+        if (shouldPreserveUnpinnedGalaxyPos(n, old)) {
+          if (isProgressiveMoons) {
+            n.x = old.x;
+            n.y = old.y;
+            if (n.fx === null || n.fx === undefined) {
+              n.fx = old.x;
+              n.fy = old.y;
+              tempPinned.push(n);
+            }
           }
+        } else {
+          // Semantic home/nebula shifted across tiers or refresh: keep the fresh
+          // `(n.homeX, n.homeY)` seed so the star settles cleanly to equilibrium
+          // instead of freezing off-target once prewarm finishes (`alpha = 0`).
+          unpinnedMovedCount += 1;
         }
       }
     }
 
-    const defaultAlpha = isProgressiveMoons ? 0.28 : preservePositions && prevMap.size > 0 ? 0.35 : 0.95;
-    let alpha = Number.isFinite(options?.startAlpha) ? options.startAlpha : defaultAlpha;
+    const movedRatio = existingUnpinnedCount > 0 ? unpinnedMovedCount / existingUnpinnedCount : 0;
+    const baseDefaultAlpha = isProgressiveMoons ? 0.28 : preservePositions && prevMap.size > 0 ? 0.35 : 0.95;
+    const boostedAlpha =
+      unpinnedMovedCount > 0
+        ? Math.max(baseDefaultAlpha, movedRatio > 0.12 ? 0.85 : 0.55)
+        : baseDefaultAlpha;
+    const requestedAlpha = Number.isFinite(options?.startAlpha) ? options.startAlpha : baseDefaultAlpha;
+    let alpha =
+      unpinnedMovedCount > 0 && !options?.strictPrewarmSteps
+        ? Math.max(requestedAlpha, boostedAlpha)
+        : requestedAlpha;
 
-    const defaultSteps = isProgressiveMoons ? 24 : preservePositions && prevMap.size > 0 ? 28 : 76;
-    const prewarmSteps =
+    const baseDefaultSteps = isProgressiveMoons ? 24 : preservePositions && prevMap.size > 0 ? 28 : 76;
+    const boostedSteps =
+      unpinnedMovedCount > 0
+        ? Math.max(baseDefaultSteps, movedRatio > 0.12 ? 76 : 48)
+        : baseDefaultSteps;
+    const requestedSteps =
       Number.isFinite(options?.prewarmSteps) && options.prewarmSteps >= 0
         ? Math.floor(options.prewarmSteps)
-        : defaultSteps;
+        : baseDefaultSteps;
+    const prewarmSteps =
+      unpinnedMovedCount > 0 && !options?.strictPrewarmSteps
+        ? Math.max(requestedSteps, boostedSteps)
+        : requestedSteps;
 
     for (let step = 0; step < prewarmSteps && alpha > 0; step += 1) {
       stepGalaxyPhysicsIteration(activeNodes, workEdges, galaxyState, alpha);

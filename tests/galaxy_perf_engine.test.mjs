@@ -6,6 +6,7 @@ import { ConstellationGraph } from "../src/hakimi_memory/inspector_ui/constellat
 import {
   applyGalaxyForces,
   seedSemanticGalaxy,
+  shouldPreserveUnpinnedGalaxyPos,
 } from "../src/hakimi_memory/inspector_ui/galaxy_layout.js";
 import {
   computeAdaptiveDpr,
@@ -1122,7 +1123,18 @@ test("ConstellationGraph.getVisibleCounts and activityWindow match 100% between 
       cam: { x: 600, y: 400, scale: 1 },
       fitScale: 1,
       callbacks: {},
-      atlas: { enabled: false, key: "orbit", focus: null, index: null, saved: new Map(), update() {}, reveal() {} },
+      atlas: {
+      enabled: false,
+      key: "orbit",
+      data: null,
+      focus: null,
+      index: null,
+      saved: new Map(),
+      update(topicMap) {
+        this.data = topicMap || null;
+      },
+      reveal() {},
+    },
       fitToView() {},
       _requestRender() {},
       _setHovered() {},
@@ -1200,4 +1212,379 @@ test("ConstellationGraph.getVisibleCounts and activityWindow match 100% between 
   gFull.onlyIssues = true;
   assertParity("onlyIssues=true after applyCheckupOverlay");
 });
+
+test("progressive moons & refresh never freeze shifted unpinned stars, keep pins locked, and glide deterministically to exact targets", () => {
+  const stage1 = buildRichGalaxyFixture({ includeEvents: false });
+  const stage2 = buildRichGalaxyFixture({ includeEvents: true });
+
+  // Simulate a real multi-tier nebula shift (like core->galaxy or galaxy->full on live archives)
+  const shiftedTopicMap = {
+    ...stage2.topicMap,
+    topic_coords: [
+      [-0.85, -0.52],
+      [-0.75, -0.60],
+      [0.88, 0.45],
+    ],
+  };
+
+  // 1) Worker/snapshot path: shifted unpinned stars MUST settle to new Stage-2 equilibrium, NOT freeze at stale Stage-1 coords
+  const snap1 = computeGalaxyLayoutSnapshot({
+    nodes: stage1.nodes,
+    edges: stage1.edges,
+    topicMap: stage1.topicMap,
+    prevPosEntries: [],
+    options: { expectedNodeCount: stage2.nodes.length },
+  });
+  const s1Live = stage1.nodes.map((n) => ({ ...n, fx: null, fy: null, pinnedPos: false }));
+  hydrateGalaxyLayoutSnapshot(s1Live, new Map(s1Live.map((n) => [n.id, n])), snap1);
+
+  // Pin one fact at a custom user coordinate
+  const pinnedRef = s1Live.find((n) => n.id === "fact:sefa_0");
+  assert.ok(pinnedRef);
+  pinnedRef.pinnedPos = true;
+  pinnedRef.x = 1234;
+  pinnedRef.y = -987;
+  pinnedRef.fx = 1234;
+  pinnedRef.fy = -987;
+
+  const prevPosEntries = s1Live.map((n) => [
+    n.id,
+    {
+      x: n.x,
+      y: n.y,
+      homeX: n.homeX,
+      homeY: n.homeY,
+      nebulaTopic: n.nebulaTopic ?? null,
+      pinnedPos: Boolean(n.pinnedPos),
+      fx: n.fx ?? null,
+      fy: n.fy ?? null,
+    },
+  ]);
+
+  const snap2Prog = computeGalaxyLayoutSnapshot({
+    nodes: stage2.nodes,
+    edges: stage2.edges,
+    topicMap: shiftedTopicMap,
+    prevPosEntries,
+    options: { expectedNodeCount: stage2.nodes.length, isProgressiveMoons: true, prewarmSteps: 24 },
+  });
+  const snap2Fresh = computeGalaxyLayoutSnapshot({
+    nodes: stage2.nodes,
+    edges: stage2.edges,
+    topicMap: shiftedTopicMap,
+    prevPosEntries: [],
+    options: { expectedNodeCount: stage2.nodes.length },
+  });
+
+  const s2Prog = stage2.nodes.map((n) => ({ ...n, fx: null, fy: null, pinnedPos: false }));
+  const s2Fresh = stage2.nodes.map((n) => ({ ...n, fx: null, fy: null, pinnedPos: false }));
+  const s2ProgById = new Map(s2Prog.map((n) => [n.id, n]));
+  const s2FreshById = new Map(s2Fresh.map((n) => [n.id, n]));
+  hydrateGalaxyLayoutSnapshot(s2Prog, s2ProgById, snap2Prog);
+  hydrateGalaxyLayoutSnapshot(s2Fresh, s2FreshById, snap2Fresh);
+
+  // Pinned star stays locked at exact user coordinates
+  const pinnedAfter = s2ProgById.get("fact:sefa_0");
+  assert.equal(pinnedAfter.x, 1234);
+  assert.equal(pinnedAfter.y, -987);
+
+  // Shifted unpinned stars must settle close to fresh Stage-2 equilibrium (zero frozen >150px off-home!)
+  let checkedShifted = 0;
+  for (const prev of s1Live) {
+    if (prev.id === "fact:sefa_0" || prev.id === "entity:boiser" || prev.id === "entity:hakimi") continue;
+    const after = s2ProgById.get(prev.id);
+    const fresh = s2FreshById.get(prev.id);
+    assert.ok(after && fresh);
+    const homeShift = Math.hypot(after.homeX - prev.homeX, after.homeY - prev.homeY);
+    if (homeShift > 100) {
+      checkedShifted += 1;
+      assert.equal(shouldPreserveUnpinnedGalaxyPos(after, prev), false);
+      const distFromFresh = Math.hypot(after.x - fresh.x, after.y - fresh.y);
+      assert.ok(
+        distFromFresh < 120,
+        `shifted unpinned star ${prev.id} froze off-target: distFromFresh=${distFromFresh.toFixed(1)}px (homeShift=${homeShift.toFixed(1)}px)`
+      );
+    }
+  }
+  assert.ok(checkedShifted >= 6, `expected >= 6 shifted stars in test fixture, got ${checkedShifted}`);
+
+  // 2) ConstellationGraph smooth deterministic visual glide on moons & refresh (including mid-inflow handoff!)
+  const g = Object.assign(Object.create(ConstellationGraph.prototype), {
+    nodes: [],
+    nodeById: new Map(),
+    edges: [],
+    adjacency: new Map(),
+    coreAffinityAdjacency: new Map(),
+    duplicateNodes: new Set(),
+    visibleKinds: new Set(["entity", "fact", "notebook", "event", "conversation", "self_fact"]),
+    domainView: "all",
+    showKnowledgeRing: true,
+    xrayMode: false,
+    onlyIssues: false,
+    asOfTs: null,
+    autoFit: false,
+    reducedMotion: false,
+    physicsPaused: false,
+    width: 1200,
+    height: 800,
+    dpr: 1,
+    cam: { x: 600, y: 400, scale: 1 },
+    fitScale: 1,
+    callbacks: {},
+    _inflowClockMs: 0,
+    _labelLayoutCache: { sig: "stale" },
+    _positionsDirty: false,
+    atlas: {
+      enabled: false,
+      key: "orbit",
+      data: null,
+      focus: null,
+      index: null,
+      saved: new Map(),
+      update(topicMap) {
+        this.data = topicMap || null;
+      },
+      reveal() {},
+    },
+    fitToView() {},
+    _requestRender() {},
+    _setHovered() {},
+    _clearNebulaSpriteCache() {},
+    _bumpVisibilityRev() {},
+    _refreshNebulaShownCounts() {},
+    wakeAmbient() {},
+  });
+
+  // Stage 1 initial load (starts willBloom inflow)
+  g.setData(
+    { tier: "core", nodes: stage1.nodes, edges: stage1.edges, topic_map: stage1.topicMap, expected_node_count: stage2.nodes.length },
+    { preservePositions: false }
+  );
+  assert.equal(g.inflowActive, true);
+  assert.equal(g.alpha, 0);
+
+  // Advance inflow halfway so Stage-1 stars are visibly mid-flight when Stage-2 arrives
+  g._inflowClockMs = 0;
+  g._paintWithInflow(0, () => {});
+  g._inflowClockMs = 360;
+  g._paintWithInflow(360, () => {});
+  const midStage1Node = g.nodeById.get("fact:dx_0");
+  assert.ok(midStage1Node?._inflow, "expected fact:dx_0 to still be mid-inflow at t=360ms");
+  const expectedMidVis = g._evalPrevVisualState(midStage1Node, 360);
+  assert.equal(expectedMidVis.active, true);
+  assert.equal(expectedMidVis.started, true);
+
+  // Stage 2 progressive moons arrives mid-flight with shifted topic coords
+  g.setData(
+    { tier: "full", nodes: stage2.nodes, edges: stage2.edges, topic_map: shiftedTopicMap, expected_node_count: stage2.nodes.length },
+    { preservePositions: true, progressiveStage: "moons" }
+  );
+  assert.equal(g.alpha, 0);
+  assert.equal(g.inflowActive, true);
+
+  const handedOff = g.nodeById.get("fact:dx_0");
+  assert.ok(handedOff._inflow, "expected moved star to smoothly glide from mid-inflow position");
+  assert.ok(
+    Math.hypot(handedOff._inflow.fromX - expectedMidVis.x, handedOff._inflow.fromY - expectedMidVis.y) < 1e-3,
+    "mid-inflow handoff must start from exact live visual coordinate"
+  );
+  const settledTargetX = handedOff.x;
+  const settledTargetY = handedOff.y;
+
+  // Run inflow to completion: MUST reach exact target with inflowActive=false and refreshed caches
+  g._paintWithInflow(400, () => {});
+  g._labelLayoutCache = { sig: "mid" };
+  g._positionsDirty = false;
+  let paintedFinalX = null;
+  let paintedFinalY = null;
+  g._paintWithInflow(2500, () => {
+    paintedFinalX = handedOff.x;
+    paintedFinalY = handedOff.y;
+  });
+  assert.equal(g.inflowActive, false);
+  assert.equal(handedOff._inflow, null);
+  assert.equal(paintedFinalX, settledTargetX);
+  assert.equal(paintedFinalY, settledTargetY);
+  assert.equal(g._labelLayoutCache, null);
+  assert.equal(g._positionsDirty, true);
+
+  // Refresh transition also glides moved unpinned stars deterministically (keepVisible=true)
+  const settledBeforeRefresh = { x: handedOff.x, y: handedOff.y };
+  g.setData(
+    { tier: "full", nodes: stage2.nodes, edges: stage2.edges, topic_map: stage1.topicMap, expected_node_count: stage2.nodes.length },
+    { preservePositions: true, progressiveStage: "refresh" }
+  );
+  const afterRefresh = g.nodeById.get("fact:dx_0");
+  assert.ok(Math.hypot(afterRefresh.x - settledBeforeRefresh.x, afterRefresh.y - settledBeforeRefresh.y) > 50);
+  assert.equal(g.inflowActive, true);
+  assert.ok(afterRefresh._inflow && afterRefresh._inflow.keepVisible === true);
+  assert.equal(afterRefresh._inflow.fromX, settledBeforeRefresh.x);
+  assert.equal(afterRefresh._inflow.fromY, settledBeforeRefresh.y);
+});
+
+test("_tick forces Base Canvas redraw on final physics tick (alpha crossing <= 0.0025) and final camAnim tick", () => {
+  let sawForceRedraw = false;
+  let renderCalls = 0;
+  const g = Object.assign(Object.create(ConstellationGraph.prototype), {
+    running: true,
+    suspended: false,
+    _docHidden: false,
+    rafId: 1,
+    _lastFrameTime: 100,
+    _inflowClockMs: 0,
+    clock: 0,
+    reducedMotion: false,
+    physicsPaused: false,
+    alpha: 0.00252, // > 0.0025 before step, <= 0.0025 after (* 0.986 = 0.00248472)
+    inflowActive: false,
+    flight: null,
+    camAnim: null,
+    cam: { x: 0, y: 0, scale: 1 },
+    _forceBaseRedraw: false,
+    _stepPhysics() {
+      this.alpha *= 0.986;
+    },
+    _render() {
+      renderCalls += 1;
+      sawForceRedraw = this._forceBaseRedraw;
+      this._forceBaseRedraw = false;
+    },
+    _scheduleNextFrame() {},
+  });
+
+  g._tick(116);
+  assert.equal(renderCalls, 1);
+  assert.ok(g.alpha <= 0.0025, "alpha must have crossed settle threshold on this tick");
+  assert.equal(sawForceRedraw, true, "final physics tick must force Base Canvas redraw instead of skipping");
+
+  // Also verify final camAnim completion tick forces Base Canvas redraw
+  sawForceRedraw = false;
+  g.alpha = 0;
+  g.camAnim = {
+    startTime: 0,
+    duration: 100,
+    from: { x: 0, y: 0, scale: 1 },
+    to: { x: 10, y: 20, scale: 1.5 },
+  };
+  g._notifyZoomChange = () => {};
+  g._tick(132);
+  assert.equal(g.camAnim, null, "camAnim must finish on tick");
+  assert.equal(sawForceRedraw, true, "final camAnim tick must force Base Canvas redraw");
+});
+
+test("setVisibleKinds and setOnlyIssues avoid spurious reheat in settled Galaxy mode while keeping Topic Atlas reheat", () => {
+  let renderRequested = 0;
+  const g = Object.assign(Object.create(ConstellationGraph.prototype), {
+    nodes: [],
+    nodeById: new Map(),
+    edges: [],
+    visibleKinds: new Set(["fact", "entity"]),
+    onlyIssues: false,
+    xrayMode: false,
+    alpha: 0,
+    searchHits: new Set(),
+    galaxyState: { nebulae: [] },
+    atlas: { enabled: false, reveal() {} },
+    _refreshNebulaShownCounts() {},
+    _bumpVisibilityRev() {},
+    wakeAmbient() {},
+    _requestRender() {
+      renderRequested += 1;
+    },
+  });
+
+  g.setVisibleKinds(new Set(["fact"]));
+  assert.equal(g.alpha, 0, "settled Galaxy view switch must not perturb physics");
+  assert.equal(renderRequested, 1);
+
+  g.setOnlyIssues(true);
+  assert.equal(g.alpha, 0, "settled Galaxy onlyIssues toggle must not perturb physics");
+  assert.equal(renderRequested, 2);
+
+  // Topic Atlas mode still reheats as before
+  g.atlas.enabled = true;
+  g.setVisibleKinds(new Set(["fact", "entity"]));
+  assert.ok(g.alpha >= 0.32, "Topic Atlas mode should still reheat on visible kind change");
+});
+
+test("setData arriving mid-flight captures live flight coordinates for smooth handoff instead of snapping", () => {
+  const stage1 = buildRichGalaxyFixture({ includeEvents: false });
+  const stage2 = buildRichGalaxyFixture({ includeEvents: true });
+
+  const g = Object.assign(Object.create(ConstellationGraph.prototype), {
+    nodes: [],
+    nodeById: new Map(),
+    edges: [],
+    adjacency: new Map(),
+    coreAffinityAdjacency: new Map(),
+    duplicateNodes: new Set(),
+    visibleKinds: new Set(["entity", "fact", "notebook", "event", "conversation", "self_fact"]),
+    domainView: "all",
+    showKnowledgeRing: true,
+    xrayMode: false,
+    onlyIssues: false,
+    asOfTs: null,
+    autoFit: false,
+    reducedMotion: false,
+    physicsPaused: false,
+    width: 1200,
+    height: 800,
+    dpr: 1,
+    cam: { x: 600, y: 400, scale: 1 },
+    fitScale: 1,
+    callbacks: {},
+    _inflowClockMs: 0,
+    atlas: {
+      enabled: false,
+      key: "orbit",
+      data: null,
+      focus: null,
+      index: null,
+      saved: new Map(),
+      update(topicMap) {
+        this.data = topicMap || null;
+      },
+      reveal() {},
+    },
+    fitToView() {},
+    _requestRender() {},
+    _setHovered() {},
+    _clearNebulaSpriteCache() {},
+    _bumpVisibilityRev() {},
+    _refreshNebulaShownCounts() {},
+    wakeAmbient() {},
+  });
+
+  g.setData(
+    { tier: "galaxy", nodes: stage1.nodes, edges: stage1.edges, topic_map: stage1.topicMap, expected_node_count: stage2.nodes.length },
+    { preservePositions: false }
+  );
+  // Finish initial inflow
+  g._paintWithInflow(0, () => {});
+  g._paintWithInflow(5000, () => {});
+  const targetNode = g.nodeById.get("fact:dx_0");
+  assert.ok(targetNode);
+
+  // Simulate an active mid-flight transition (at t=50%, node visually halfway from screen (0,0) -> world (-600,-400))
+  const now = performance.now();
+  g.flight = {
+    start: now - 320,
+    points: [{ node: targetNode, fromX: 0, fromY: 0 }],
+  };
+  g.setData(
+    { tier: "full", nodes: stage2.nodes, edges: stage2.edges, topic_map: stage2.topicMap, expected_node_count: stage2.nodes.length },
+    { preservePositions: true, progressiveStage: "moons" }
+  );
+
+  assert.equal(g.flight, null);
+  const after = g.nodeById.get("fact:dx_0");
+  assert.equal(g.inflowActive, true);
+  assert.ok(after._inflow && after._inflow.keepVisible === true, "mid-flight node must smoothly hand off to deterministic glide");
+  const expectedFromX = targetNode.x + (-600 - targetNode.x) * 0.5;
+  assert.ok(
+    Math.abs(after._inflow.fromX - expectedFromX) < 35,
+    `expected flight handoff near midpoint ${expectedFromX.toFixed(1)}, got ${after._inflow.fromX.toFixed(1)}`
+  );
+});
+
 
