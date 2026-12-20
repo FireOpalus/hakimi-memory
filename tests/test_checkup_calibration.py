@@ -1396,3 +1396,139 @@ def test_distinct_facet_conflict_release_tags_dates_and_sibling_topics(
     assert dup["count"] == 2
     pairs = {(it["duplicate_fact_id"], it["canonical_fact_id"]) for it in dup["items"]}
     assert pairs == {("oq_shidare", "ev_shidare"), ("bili_risk_old", "bili_risk_new")}
+
+
+def test_standing_rule_vs_episodic_event_facet_disambiguation(
+    tmp_path: Path, vault_key: str
+) -> None:
+    import numpy as np
+
+    from hakimi_memory.vault import pack_semantic_vector
+
+    f_rule = {
+        "topic": "MC开启死亡不掉落",
+        "text": "用户在MC中告知助手已开启死亡不掉落,鼓励其大胆和僵尸对轰。",
+        "category": "consensus",
+    }
+    f_story = {
+        "topic": "MC死亡不掉落乌龙事件",
+        "text": (
+            "助手在MC中被蜘蛛和僵尸围殴阵亡后委屈哭诉两手空空,"
+            "用户提醒已开启死亡不掉落,助手才反应过来剑还在背包里。"
+        ),
+        "category": "event",
+    }
+
+    # Positive: standing rule (`consensus`/`rule`/`constraint`) vs episodic `event` at sim < 0.90
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_rule, f_story, 0.8766) is True
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_story, f_rule, 0.88) is True
+    assert (
+        MemoryDiagnostics._has_distinct_facet_conflict(
+            {**f_rule, "category": "rule"}, f_story, 0.88
+        )
+        is True
+    )
+    assert (
+        MemoryDiagnostics._has_distinct_facet_conflict(
+            {**f_rule, "category": "constraint"}, f_story, 0.88
+        )
+        is True
+    )
+
+    # Negative guard (a): substring topic MUST still return False (caught as duplicate)
+    f_sub = {
+        "topic": "MC开启死亡不掉落规则",
+        "text": "用户在MC服务器确认开启了死亡不掉落规则。",
+        "category": "event",
+    }
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_rule, f_sub, 0.88) is False
+
+    # Negative guard (b): high-sim (>= 0.90) consensus vs event MUST still return False
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_rule, f_story, 0.92) is False
+
+    # Negative guard (c): open_question vs event MUST still return False
+    assert (
+        MemoryDiagnostics._has_distinct_facet_conflict(
+            {
+                "topic": "约定学唱枝垂樱",
+                "text": "BOISER 与哈基米约定找时间学唱枝垂樱。",
+                "category": "open_question",
+            },
+            {
+                "topic": "学唱枝垂樱",
+                "text": "哈基米已经学会唱枝垂樱并完成验收。",
+                "category": "event",
+            },
+            0.88,
+        )
+        is False
+    )
+
+    # End-to-end checkup under gemini-embedding-2 (dup_any_topic_cos = 0.87):
+    # cos(28 deg) ~= 0.8829 -> standing consensus + later event both stay active with 0 duplicates
+    s_emb2 = Settings(
+        memory_data_dir=tmp_path / "data_rule_event",
+        memory_encryption_key=vault_key,
+        token_antigravity_mac=OWNER_TOKEN,
+        token_admin=ADMIN_TOKEN,
+        background_workers_enabled=False,
+        sqlite_durable=False,
+        embedding_model="gemini-embedding-2-exp-03-07",
+        local_export_dir=tmp_path / "exports_rule_event",
+        local_backup_dir=tmp_path / "backups_rule_event",
+    )
+    router_emb2 = LLMRouter(
+        s_emb2,
+        primary=FakeLLMProvider("hermes", model="hermes-agent"),
+        fallback=FakeLLMProvider("vertex", model="gemini-4-hydrogen"),
+    )
+    svc = MemoryService(s_emb2, embedder=FakeEmbedder(), llm_router=router_emb2)
+    svc.initialize()
+
+    def _near_blob(angle_deg: float, axis: int = 0) -> bytes:
+        rad = np.deg2rad(angle_deg)
+        v = np.zeros(EMBEDDING_DIM, dtype=np.float32)
+        v[axis] = float(np.cos(rad))
+        v[axis + 1] = float(np.sin(rad))
+        return pack_semantic_vector(v.tolist())
+
+    ev = svc.owner.ingest_event(
+        event_id="ev_mc_keepinv",
+        dedupe_key="mc-keepinv",
+        user_text="确认 MC 死亡不掉落规则与后续乌龙趣事。",
+        assistant_text="记好啦。",
+        timestamp_utc=BASE_TS - 5 * DAY,
+        embedding=_near_blob(0.0, axis=10),
+    )
+
+    svc.owner.record_fact(
+        fact_id="om_mc_rule",
+        source="qq_private",
+        topic=f_rule["topic"],
+        text=f_rule["text"],
+        category="consensus",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(0.0, axis=0),
+        valid_from=BASE_TS - 6 * DAY,
+        now=BASE_TS - 6 * DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="om_mc_story",
+        source="qq_private",
+        topic=f_story["topic"],
+        text=f_story["text"],
+        category="event",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(28.0, axis=0),  # cos(28 deg) ~= 0.8829
+        valid_from=BASE_TS - DAY,
+        now=BASE_TS - DAY,
+    )
+
+    diag = MemoryDiagnostics(svc)
+    rep = diag.run_checkup(now=BASE_TS)
+    _assert_ui_schema_contract(rep)
+    dup_chk = next(c for c in rep["checks"] if c["id"] == "duplicate_facts")
+    assert dup_chk["count"] == 0
+    assert dup_chk["status"] == "ok"
+    assert rep["health_score"] == 100
+    assert rep["status"] == "healthy"

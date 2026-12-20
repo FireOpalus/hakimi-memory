@@ -56,6 +56,8 @@ _EXPLICIT_DATE_MD_RE = re.compile(
     r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})(?:\s*(?:日|号)?\s*[–—~至-]\s*(\d{1,2}))?\s*(?:日|号)"
 )
 _FACET_EXEMPT_CATEGORIES = frozenset({"open_question", "preference"})
+_STANDING_RULE_CATEGORIES = frozenset({"consensus", "rule", "constraint"})
+_EPISODIC_STORY_CATEGORIES = frozenset({"event"})
 _ARTIFACT_ATTR_PREFIX_RE = re.compile(
     r"(?:镜像|容器|标签|分支|提交|\bimage|\btag|\bcommit)[\s`\"'‘“(\[（【]*$",
     re.IGNORECASE,
@@ -1048,6 +1050,11 @@ class MemoryDiagnostics:
                 )
             )
             if not is_substring_or_variant:
+                if sim < 0.90 and (
+                    (cat1 in _STANDING_RULE_CATEGORIES and cat2 in _EPISODIC_STORY_CATEGORIES)
+                    or (cat2 in _STANDING_RULE_CATEGORIES and cat1 in _EPISODIC_STORY_CATEGORIES)
+                ):
+                    return True
                 toks1 = tokenize_cjk_terms(t1)
                 toks2 = tokenize_cjk_terms(t2)
                 if toks1 and toks2:
