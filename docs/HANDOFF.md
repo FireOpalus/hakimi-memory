@@ -2,6 +2,14 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-20 19:09 DX4600 上线星图渲染优化（`constellation-perf-20261220`）
+
+**发布**　`19f7217` 在 `8e8c9dc` 上加入按端点索引的绘制列表、双核心实时拾取、特效层局部清除与合成、悬浮提示缓存。保留画布分辨率和原有动画调度。镜像 `hakimi-memory:constellation-perf-20261220-19f7217`（`sha256:f17d1683929c`）基于线上镜像构建，只更新三个前端模块及安装清单。仅重建 `hakimi-memory`，未改动配置或迁移数据库。
+
+**验证**　Node 123 项、Python 566 项通过。`scripts/benchmark_constellation.mjs` 可对照基线 `8e8c9dc` 复测。本地 Chrome 模拟库四轮回放每版 2,880 帧，均无超过 25 ms 的帧间隔，31 个画面检查点一致。线上静态版本 `8f4170a5439ff32b` 已在浏览器确认。91 个运行文件的 Git、NAS、容器源码及安装包哈希一致，安装清单校验通过。两端口健康，未鉴权 401，鉴权后三档星图可读，完整图发布前后均为 5,387 个节点、7,217 条连线。
+
+**回退**　`/volume2/docker/hakimi/memory/rollbacks/constellation-perf-20261220-19f7217/rollback.sh` 校验配置、现行镜像与文件后恢复上一版代码及镜像（`sha256:6cce43da725d`），保留实时数据。
+
 ## 2026-12-20 17:54 DX4600 上线星图渐进加载动效防卡死修复（`anim-freeze-20261220`）
 
 **发布范围**　在 `db20940`（`self-homing-zonek-20261220` 基线）上合入修复提交 `0f97621`（`0f976213146b0f74ff2a704b55e9a2e06bc89ca4`，5 文件：`galaxy_layout.js`、`galaxy_worker_client.js`、`constellation.js`、`graph_hud.js`、`tests/galaxy_perf_engine.test.mjs`），仅通过轻量 Overlay 平滑重建 DX4600 `hakimi-memory` 容器（镜像 `hakimi-memory:anim-freeze-20261220-0f97621`，`sha256:6cce43da725d...`），未触碰 `.env`、`compose.yaml`、`/run/secrets`、在线 SQLite 数据卷与其余容器：
