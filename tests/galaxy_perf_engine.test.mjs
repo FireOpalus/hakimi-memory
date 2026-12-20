@@ -723,6 +723,45 @@ test("computeGalaxyLayoutSnapshot matches direct seedSemanticGalaxy + Constellat
   }
 });
 
+test("incremental worker preserves full-sweep velocities with fixed anchors and filtered endpoints", () => {
+  const { nodes, edges, topicMap } = buildRichGalaxyFixture();
+  const visible = new Set(nodes.filter((_, i) => i % 9 !== 6).map(n => n.id));
+  const prev = new Map();
+  for (const [i, n] of nodes.entries()) {
+    if (n.kind !== "event" || i % 3 === 0) continue;
+    // Coincident x positions and anchors on both sides of a band boundary.
+    const x = 363;
+    const y = i % 2 ? 143 : 145;
+    prev.set(n.id, {x, y, fx: x, fy: y, pinnedPos: true});
+  }
+  const steps = 8;
+  const snapshot = computeGalaxyLayoutSnapshot({
+    nodes, edges, topicMap, prevPosEntries: prev,
+    options: {isProgressiveMoons: true, visibleNodeIds: visible, prewarmSteps: steps, strictPrewarmSteps: true},
+  });
+  // The interactive solver retains the original full x sweep. Compare at
+  // worker wire precision, including the velocities used after handoff.
+  const live = nodes.map(n => ({
+    ...n, idSeed: hashString(n.id), x: 0, y: 0, vx: 0, vy: 0, fx: null, fy: null, pinnedPos: false,
+  }));
+  const byId = new Map(live.map(n => [n.id, n]));
+  const links = edges.map(e => ({...e, srcNode: byId.get(e.source), dstNode: byId.get(e.target)}));
+  const state = seedSemanticGalaxy(live, links, topicMap, prev, {driftAwarePreserve: true});
+  const graph = Object.assign(Object.create(ConstellationGraph.prototype), {
+    nodes: live, edges: links, galaxyState: state, alpha: 0.28, isNodeVisible: n => visible.has(n.id),
+  });
+  for (let step = 0; step < steps; step++) graph._stepPhysics();
+  for (const [i, n] of live.entries()) {
+    const offset = i * NODE_COORD_STRIDE;
+    const coords = snapshot.coords;
+    assert.deepEqual(
+      [coords[offset], coords[offset + 1], coords[offset + 4], coords[offset + 5]],
+      [n.x, n.y, n.vx, n.vy].map(Math.fround),
+      n.id
+    );
+  }
+});
+
 test("isProgressiveMoons locks settled Stage-1 stars at exact prevPos while settling new moons", () => {
   const stage1 = buildRichGalaxyFixture({ includeEvents: false });
   const stage2 = buildRichGalaxyFixture({ includeEvents: true });

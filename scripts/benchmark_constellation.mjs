@@ -2,7 +2,9 @@
  * Compare the inspector JS at a Git revision with the working tree.
  * Run scripts/preview_galaxy_constellation.py --mode demo --density realistic
  * with a fresh --data-dir, then (Playwright and Chrome required):
- *   node scripts/benchmark_constellation.mjs <revision> [demo port] [frames] [rounds]
+ *   node scripts/benchmark_constellation.mjs <revision> [demo port] [frames] [rounds] [--large]
+ * For the 10k layout + camera benchmark, start the demo with --density 10k
+ * and append --large after the positional arguments.
  * An optional zero rounds runs just the deterministic frame comparison.
  * The benchmark uses the same loopback demo server and graph responses for
  * both versions. It never switches branches or instruments the production app.
@@ -13,7 +15,9 @@ import { createRequire } from "node:module";
 import { basename } from "node:path";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
-const [, , ref = "HEAD", port = "18152", frames = "120", rounds = "2"] = process.argv;
+const large = process.argv.includes("--large");
+const [, , ref = "HEAD", port = "18152", frames = "120", rounds = "2"] =
+  process.argv.filter(arg => arg !== "--large");
 assert.ok(Number.isInteger(+frames) && +frames > 0 && Number.isInteger(+rounds) && +rounds >= 0);
 const revision = execFileSync("git", ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], {encoding: "utf8"}).trim();
 const base = "http://127.0.0.1:" + Number(port);
@@ -36,7 +40,8 @@ async function openGraph(browser, version) {
     }
     await route.fulfill({body: snapshots.get(url), contentType: "application/json"});
   });
-  await page.route(base + "/static/**/*.js", async route => {
+  // Intercept the module worker imports as well as the page's ES modules.
+  await page.context().route(base + "/static/**/*.js", async route => {
     const name = basename(new URL(route.request().url()).pathname);
     let body;
     if (version === "before") {
@@ -48,21 +53,71 @@ async function openGraph(browser, version) {
       body = await (await route.fetch()).text();
     }
     if (name === "app.js") body += "\nwindow.benchGraph = graph;\n";
+    if (name === "galaxy_worker_client.js") body += `\nglobalThis.benchVersion = "${version}";\n`;
     await route.fulfill({body, contentType: "text/javascript"});
   });
   await page.goto(base);
   const settled = tier => window.benchGraph?.dataTier === tier && !benchGraph.inflowActive &&
     !benchGraph._needsHighFps() && benchGraph.rafId === null && benchGraph._ambientTimer === null;
   await page.waitForFunction(settled, "galaxy", {timeout: 90000});
-  await page.evaluate(() => benchGraph.zoomBy(1.3));
+  let transition;
+  if (large) {
+    const workers = await Promise.all(page.workers().map(w => w.evaluate(() => globalThis.benchVersion)));
+    assert.ok(workers.includes(version), "Layout worker revision not verified");
+    const galaxyUrl = [...snapshots.keys()].find(url => new URL(url).searchParams.get("tier") === "galaxy");
+    const fullUrl = new URL(galaxyUrl);
+    fullUrl.searchParams.set("tier", "full");
+    if (!snapshots.has(fullUrl.href)) {
+      const response = await page.request.get(fullUrl.href, {timeout: 90000});
+      assert.equal(response.status(), 200);
+      snapshots.set(fullUrl.href, await response.body());
+    }
+    transition = await page.evaluate(measureUpgrade);
+    assert.equal(transition.initialNodes, 3074);
+    assert.equal(transition.fullNodes, 10000);
+  } else {
+    await page.evaluate(() => benchGraph.zoomBy(1.3));
+  }
   await page.waitForFunction(settled, "full", {timeout: 90000});
   assert.deepEqual(errors, []);
-  return {page, errors};
+  return {page, errors, transition};
+}
+
+// Native animation scheduling, cached identical API bodies. Time the client
+// call separately from the zoom-to-full interval (which includes transport,
+// JSON parsing, installation, HUD work and the next animation callback).
+async function measureUpgrade() {
+  const g = window.benchGraph;
+  const initialNodes = g.nodes.length;
+  const client = g._getLayoutWorker();
+  const compute = client.compute;
+  let workerMs, workerOK;
+  client._worker.addEventListener("message", e => { workerOK = e.data.ok; }, {once: true});
+  client.compute = async function (params) {
+    const start = performance.now();
+    const result = await compute.call(this, params);
+    workerMs = performance.now() - start;
+    return result;
+  };
+  const raf = () => new Promise(requestAnimationFrame);
+  let stamp = await raf();
+  const start = performance.now();
+  g.zoomBy(1.3);
+  let maxGap = 0;
+  while (g.dataTier !== "full") {
+    const next = await raf();
+    maxGap = Math.max(maxGap, next - stamp);
+    stamp = next;
+    if (performance.now() - start > 60000) throw Error("Full graph timeout");
+  }
+  delete client.compute;
+  if (!workerOK || !workerMs) throw Error("Unexpected synchronous layout fallback");
+  return {initialNodes, fullNodes: g.nodes.length, workerMs, fullMs: performance.now() - start, maxGap};
 }
 
 // Pass the same camera trajectory, pointer events and animation timestamps
 // to both engines. Only replace the scheduler; time the real tick / handlers.
-async function exercise({ count, check }) {
+async function exercise({ count, check, large }) {
   const g = window.benchGraph;
   const frame = () => new Promise(requestAnimationFrame);
   const tip = document.getElementById("graph-tooltip");
@@ -77,6 +132,12 @@ async function exercise({ count, check }) {
   // Refresh orbit and label hit boxes at a common time before picking points.
   advance();
   const camera = {...g.cam};
+  // Compare all final positions at the same orbit time, not just hit targets.
+  const coordinates = large ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
+    new TextEncoder().encode(JSON.stringify(g.nodes.map(n => [
+      n.id, n.x, n.y, n.homeX, n.homeY, n.galaxyRole, n.nebulaTopic, n.nebulaSubTopic,
+    ])))
+  ))).map(b => b.toString(16).padStart(2, "0")).join("") : undefined;
   const facts = g.nodes.filter(n => n.kind === "fact" && g.isNodeVisible(n));
   const targets = [];
   for (const n of facts) {
@@ -165,6 +226,19 @@ async function exercise({ count, check }) {
     g.cam.x = camera.x + Math.sin(phase) * 92;
     g.cam.scale = camera.scale * (1.15 - .15 * Math.cos(phase));
   }, n);
+  if (large) {
+    // Cover plain panning, the star-dust crossfade, dense labels and deep
+    // zoom. Keep the same painter, camera paths and frame counts in both.
+    for (const [name, factor, span] of [
+      ["pan", 1, 0], ["blend", 1.38, .16], ["detail", 1.84, .20], ["deep", 3.4, .30],
+    ]) {
+      await scenario(name, i => {
+        const phase = (i + 1) / n * 2 * Math.PI;
+        g.cam.x = camera.x + Math.sin(phase) * 92;
+        g.cam.scale = camera.scale * factor * (1 + span * .5 * (1 - Math.cos(phase)));
+      }, n);
+    }
+  }
   Object.assign(g.cam, camera);
   const results = targets.slice(0, 5).map(({n}, i) => ({layer: "facts", id: n.raw_id, rank: i + 1}));
   g.setSearchOverlay({ results }, {fly: false});
@@ -199,25 +273,26 @@ async function exercise({ count, check }) {
   }
   g.stop();
   const targetsUsed = targets.map(({n, x, y}) => [n.id, x, y]);
-  return {nodes: g.nodes.length, edges: g.edges.length, dpr: g.dpr, camera, metrics, hashes, targetsUsed, hits};
+  return {nodes: g.nodes.length, edges: g.edges.length, dpr: g.dpr, camera, coordinates, metrics, hashes, targetsUsed, hits};
 }
 
-const browser = await chromium.launch({channel: "chrome", headless: true});
+let browser = await chromium.launch({channel: "chrome", headless: true});
 const runs = [];
 let trajectory;
 try {
   const run = async (version, check = false) => {
     console.error(version, check ? "pixels" : "timings");
-    const {page, errors} = await openGraph(browser, version);
-    const {targetsUsed, hits, ...data} = await page.evaluate(exercise, {count: Number(frames), check});
+    const {page, errors, transition} = await openGraph(browser, version);
+    const {targetsUsed, hits, ...data} = await page.evaluate(exercise, {count: Number(frames), check, large});
     assert.deepEqual(errors, []);
     await page.close();
     if (!check) {
-      const input = {targetsUsed, hits, camera: data.camera, nodes: data.nodes, edges: data.edges, dpr: data.dpr};
+      const input = {targetsUsed, hits, camera: data.camera, coordinates: data.coordinates,
+        nodes: data.nodes, edges: data.edges, dpr: data.dpr};
       trajectory ??= input;
       assert.deepEqual(input, trajectory, "Graph, pointer path or hover results changed between runs");
     }
-    return data;
+    return {...data, transition, ...(check ? {targetsUsed, hits} : {})};
   };
   for (let i = 0; i < Number(rounds); i++) {
     for (const version of i % 2 ? ["after", "before"] : ["before", "after"]) {
@@ -225,8 +300,17 @@ try {
       runs.push({version, ...data});
     }
   }
+  if (large) {
+    // GPU readback can vary by a single color level on identical runs.
+    // Only the exact RGBA comparisons use software Canvas. Never time it.
+    await browser.close();
+    browser = await chromium.launch({channel: "chrome", headless: true, args: ["--disable-accelerated-2d-canvas"]});
+  }
   const before = await run("before", true);
   const after = await run("after", true);
+  assert.equal(after.coordinates, before.coordinates, "Layout coordinates or roles changed");
+  assert.deepEqual(after.targetsUsed, before.targetsUsed, "Pointer targets changed");
+  assert.deepEqual(after.hits, before.hits, "Pointer hit results changed");
   const mismatches = Object.keys(before.hashes).filter(k => {
     const a = before.hashes[k], b = after.hashes[k];
     if (a.base !== b.base || a.overlay !== b.overlay || a.tooltip?.text !== b.tooltip?.text) return true;
@@ -234,6 +318,7 @@ try {
     return a.tooltip && ["x", "y", "width", "height"].some(dim => Math.abs(a.tooltip[dim] - b.tooltip[dim]) > .5);
   });
   console.log(JSON.stringify({revision, browser: browser.version(), viewport, runs, trajectory,
+    layout: before.coordinates, pixelCanvas: large ? "software" : "default",
     comparisons: Object.keys(before.hashes).length, mismatches, reference: before.hashes, candidate: after.hashes}, null, 2));
   assert.deepEqual(mismatches, [], "canvas / tooltip mismatch");
 } finally {

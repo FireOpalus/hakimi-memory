@@ -8,8 +8,8 @@ Modes (STRICTLY bound to 127.0.0.1):
   --mode demo  : Seeds an isolated, 100% synthetic multi-nebula SQLite database under
                  --data-dir (only if empty or --reset) and launches the official
                  create_inspector_app(settings) on 127.0.0.1:<port>.
-                 Supports --density realistic (~3,200 nodes / ~4,200 edges, default)
-                 and --density compact (~250 nodes).
+                 Available densities include realistic (~3,200 nodes, default),
+                 compact (~250 nodes) and 10k (10,000 nodes).
 """
 
 from __future__ import annotations
@@ -5070,8 +5070,11 @@ def _make_realistic_vectors(rng: np.random.Generator) -> tuple[np.ndarray, dict[
     return base, dirs
 
 
-def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) -> dict[str, int]:
-    """Seed an isolated synthetic ~3,200-node / ~4,200-edge multi-nebula DB fast (<3s)."""
+def _seed_realistic_demo_database(
+    settings: Settings, *, reset: bool = False, large: bool = False
+) -> dict[str, int]:
+    """Seed an isolated multi-nebula DB, optionally at the 10k benchmark scale."""
+    density = "10k" if large else "realistic"
     t0 = time.perf_counter()
     if reset:
         _wipe_demo_storage(settings.memory_data_dir)
@@ -5079,7 +5082,7 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
     service = MemoryService(settings)
     service.initialize()
     if not reset and _is_owner_db_populated(service):
-        log.info("event=demo_db_reused density=realistic data_dir=%s", settings.memory_data_dir)
+        log.info("event=demo_db_reused density=%s data_dir=%s", density, settings.memory_data_dir)
         return {"seeded": 0}
 
     rng = np.random.default_rng(20261219)
@@ -5216,7 +5219,8 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
             event_noise_scales.append(0.28)
             bond_event_ids.append(ev_id)
 
-    # 1b. 148 single-topic conversations across the 9 topics (~1,515 events)
+    # 1b. At 10k the single-topic portion adds 415 conversations and 6,390
+    # turns. With the fixed scenarios this yields 6,926 deferred events.
     topic_event_ids: dict[int, list[str]] = {i: [] for i in range(len(topics))}
     facet_event_ids: dict[str, list[str]] = {k: [] for k in cluster_meta}
     single_conv_counts = (17, 16, 17, 16, 16, 17, 16, 17, 16)  # sum = 148
@@ -5225,6 +5229,8 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
 
     for t_idx, spec in enumerate(topics):
         n_convs = single_conv_counts[t_idx]
+        if large:
+            n_convs = 415 // len(topics) + int(t_idx < 415 % len(topics))
         ents = spec["entities"]
         seeds = spec["utterance_seeds"]
         is_split = len(spec["cluster_keys"]) == 2
@@ -5232,6 +5238,8 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
 
         for c_idx in range(n_convs):
             n_turns = turn_length_cycle[(t_idx * 3 + c_idx) % len(turn_length_cycle)]
+            if large:
+                n_turns = 6390 // 415 + int(c_idx * len(topics) + t_idx < 6390 % 415)
             conv_id = f"demo_r_conv_{spec['slug']}_{c_idx:02d}"
             c_ts = start_ts + ((t_idx * 11.2) + (c_idx * 5.8) + 2.0) * 86400.0
             c_ts = min(c_ts, now_ts - 86400.0)
@@ -5522,9 +5530,14 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
             )
             fact_noise_scales.append(0.46)
 
-        # 50 active domain facts per topic
-        for f_idx in range(50):
-            fid = f"demo_r_f_{spec['slug']}_{f_idx:02d}"
+        # Repeat the existing 50-fact motif at 10k, with independent IDs,
+        # evidence and links. Keep the original motif unchanged in normal demos.
+        fact_count_for_topic = 50
+        if large:
+            fact_count_for_topic = 1410 // len(topics) + int(t_idx < 1410 % len(topics))
+        for serial in range(fact_count_for_topic):
+            f_idx = serial % 50
+            fid = f"demo_r_f_{spec['slug']}_{serial:02d}"
             extra_domain_ent: str | None = None
             if is_split:
                 in_b = f_idx >= 25
@@ -5569,6 +5582,9 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
 
             e_primary = ents[p_idx]
             e_secondary = ents[s_idx_ent]
+            # 656 additional peripheral entities maintain realistic edge density.
+            if large and serial >= 50 and (serial - 50) * len(topics) + t_idx < 656:
+                e_secondary = f"aux_{t_idx}_{serial}"
             f_entities: list[str] = [e_primary]
             if e_secondary != e_primary:
                 f_entities.append(e_secondary)
@@ -5589,12 +5605,12 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
             facet_title, facet_body, fcat = _REALISTIC_FACT_FACETS[
                 (t_idx * 3 + f_idx) % len(_REALISTIC_FACT_FACETS)
             ]
-            ftopic = f"{e_primary} · {facet_title} #{f_idx + 1:02d}"
+            ftopic = f"{e_primary} · {facet_title} #{serial + 1:02d}"
             leaf_clause = f"（关联标识 {leaf_ent}）" if leaf_ent else ""
             ftext = (
                 f"[{spec['title']}] "
                 + facet_body.format(e0=e_primary, e1=e_secondary)
-                + f" 记录编号 {spec['slug']}-{f_idx + 1:02d}{leaf_clause}。"
+                + f" 记录编号 {spec['slug']}-{serial + 1:02d}{leaf_clause}。"
             )
 
             links: list[dict[str, Any]] = []
@@ -5603,7 +5619,7 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
                 if f_idx in (5, 10, 15, 20, 30, 35, 40, 45) and prev_fids:
                     links.append(
                         {
-                            "dst_id": prev_fids[f_idx - 5],
+                            "dst_id": prev_fids[serial - 5],
                             "relation": "extends",
                             "weight": 0.88,
                         }
@@ -5611,7 +5627,7 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
             elif f_idx > 0 and f_idx % 5 == 0:
                 links.append(
                     {
-                        "dst_id": prev_fids[f_idx - 5],
+                        "dst_id": prev_fids[serial - 5],
                         "relation": "extends",
                         "weight": 0.88,
                     }
@@ -5654,14 +5670,14 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
             ev_pool = facet_event_ids[ckey]
             evidence: list[str] = []
             if ev_pool:
-                e1_id = ev_pool[(f_idx * 3) % len(ev_pool)]
+                e1_id = ev_pool[(serial * 3) % len(ev_pool)]
                 evidence.append(e1_id)
                 if f_idx % 4 == 0 and len(ev_pool) > 1:
-                    e2_id = ev_pool[(f_idx * 3 + 7) % len(ev_pool)]
+                    e2_id = ev_pool[(serial * 3 + 7) % len(ev_pool)]
                     if e2_id != e1_id:
                         evidence.append(e2_id)
 
-            fts = start_ts + ((t_idx * 10.4) + (f_idx * 0.52) + 4.0) * 86400.0
+            fts = start_ts + ((t_idx * 10.4) + serial * (0.29 if large else 0.52) + 4.0) * 86400.0
             fts = min(fts, now_ts - 1800.0)
             heat = 8 if fcat == "milestone" else (6 if attach_core else 3 + (f_idx % 4))
 
@@ -5676,7 +5692,7 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
                     "entities": f_entities,
                     "links": links,
                     "evidence_event_ids": evidence,
-                    "supersede_id": sup_map.get(f_idx),
+                    "supersede_id": sup_map.get(serial),
                     "valid_from": fts,
                     "created_at_override": fts,
                     "now": fts,
@@ -6046,8 +6062,9 @@ def _seed_realistic_demo_database(settings: Settings, *, reset: bool = False) ->
 
     elapsed = time.perf_counter() - t0
     log.info(
-        "event=demo_db_seeded density=realistic elapsed_s=%.3f facts=%d events=%d "
+        "event=demo_db_seeded density=%s elapsed_s=%.3f facts=%d events=%d "
         "notebooks=%d notes=%d sessions=%d knowledge=%d data_dir=%s",
+        density,
         elapsed,
         fact_count,
         event_count,
@@ -8533,13 +8550,15 @@ def seed_demo_database(
     reset: bool = False,
     density: str = "realistic",
 ) -> dict[str, int]:
-    """Seed an isolated synthetic multi-nebula DB ('realistic' ~3,200 nodes or 'compact' ~250)."""
+    """Seed an isolated synthetic multi-nebula DB for interactive or benchmark use."""
     clean_density = str(density or "realistic").strip().lower()
     if clean_density == "compact":
         return _seed_compact_demo_database(settings, reset=reset)
-    if clean_density == "realistic":
-        return _seed_realistic_demo_database(settings, reset=reset)
-    raise ValueError(f"Unsupported demo density: {density!r} (expected 'compact' or 'realistic').")
+    if clean_density in {"realistic", "10k"}:
+        return _seed_realistic_demo_database(settings, reset=reset, large=clean_density == "10k")
+    raise ValueError(
+        f"Unsupported demo density: {density!r} (expected 'compact', 'realistic' or '10k')."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -8560,11 +8579,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--density",
-        choices=("compact", "realistic"),
+        choices=("compact", "realistic", "10k"),
         default="realistic",
         help=(
-            "Synthetic galaxy scale for --mode demo: 'realistic' (~3,200 nodes, default) "
-            "or 'compact' (~250 nodes)."
+            "Synthetic galaxy scale for --mode demo: 'realistic' (~3,200 nodes, default), "
+            "'compact' (~250 nodes) or '10k' (10,000 nodes)."
         ),
     )
     parser.add_argument(

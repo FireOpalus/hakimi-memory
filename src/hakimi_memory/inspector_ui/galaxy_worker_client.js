@@ -224,84 +224,50 @@ function normalizeTopicHues(rawHues) {
   return null;
 }
 
-function stepGalaxyPhysicsIteration(activeNodes, workEdges, galaxyState, alpha) {
-  const nLen = activeNodes.length;
-  if (nLen === 0) return;
-
-  const a = alpha;
-  const repulseBase = 3900;
-  const coreIds = galaxyState?.core?.coreIds || null;
-
-  // Sweep a shallow copy along x so original node indexing stays intact.
-  const sweep = activeNodes.slice();
-  sweep.sort((na, nb) => na.x - nb.x);
-  const range = 132;
-  const rangeSq = range * range;
-
-  for (let i = 0; i < nLen; i += 1) {
-    const ni = sweep[i];
-    const ci = ni.chargeScale ?? 1;
-    if (ci === 0) continue;
-    const iMoon = ni.galaxyRole === "moon";
-    const iSun = ni.galaxyRole === "sun";
-    const rI = Number.isFinite(ni.radius) ? ni.radius : 10;
-
-    for (let j = i + 1; j < nLen; j += 1) {
-      const nj = sweep[j];
-      let dx = nj.x - ni.x;
-      if (dx > range) break;
-      let dy = nj.y - ni.y;
-      if (Math.abs(dy) > range) continue;
-      const cj = nj.chargeScale ?? 1;
-      if (cj === 0) continue;
-      const jMoon = nj.galaxyRole === "moon";
-      if (iMoon && jMoon && (dx > 38 || Math.abs(dy) > 38)) continue;
-      let d2 = dx * dx + dy * dy;
-      if (d2 > rangeSq) continue;
-      if (d2 < 1) {
-        dx = (hashString(`${ni.id}${nj.id}`) - 0.5) * 2;
-        dy = (hashString(`${nj.id}${ni.id}`) - 0.5) * 2;
-        d2 = dx * dx + dy * dy + 1;
-      }
-      const dist = Math.sqrt(d2);
-      const ux = dx / dist;
-      const uy = dy / dist;
-
-      const chargeFactor = ci * cj;
-      const force = (repulseBase / Math.max(520, d2)) * a * chargeFactor;
-      ni.vx -= ux * force;
-      ni.vy -= uy * force;
-      nj.vx += ux * force;
-      nj.vy += uy * force;
-
-      const jSun = nj.galaxyRole === "sun";
-      const pad = iMoon && jMoon ? 10 : iMoon || jMoon ? 14 : iSun && jSun ? 48 : 22;
-      const minSep = rI + (Number.isFinite(nj.radius) ? nj.radius : 10) + pad;
-      if (dist < minSep) {
-        const push = (minSep - dist) * 0.16 * a * chargeFactor;
-        ni.vx -= ux * push;
-        ni.vy -= uy * push;
-        nj.vx += ux * push;
-        nj.vy += uy * push;
-      }
+// Stage membership is constant throughout one solve. Settled stars still exert
+// forces on newcomers, but neither fixed/fixed pairs nor springs between two
+// fixed endpoints can affect any final coordinate.
+function prewarmGalaxy(activeNodes, edges, galaxyState, alpha, steps) {
+  if (!activeNodes.length || !steps || !(alpha > 0)) return;
+  const coreIds = galaxyState?.core?.coreIds;
+  const activeIndex = new Map();
+  const moving = [];
+  const fixed = [];
+  const sweep = [];
+  for (const n of activeNodes) {
+    activeIndex.set(n.id, n);
+    const locked = (Number.isFinite(n.fx) && Number.isFinite(n.fy)) || coreIds?.has(n.id);
+    (locked ? fixed : moving).push(n);
+    const charge = n.chargeScale ?? 1;
+    if (charge !== 0) {
+      sweep.push({
+        node: n, index: sweep.length, locked, charge,
+        moon: n.galaxyRole === "moon", sun: n.galaxyRole === "sun",
+        radius: Number.isFinite(n.radius) ? n.radius : 10,
+      });
     }
   }
-
-  // Semantic Galaxy forces (horizon barrier, asymmetric springs, semantic home gravity)
-  applyGalaxyForces(sweep, workEdges, galaxyState, a);
-
-  // Velocity integration: pinned fx/fy, core exclusion, 0.84 damping, speed cap 18, finite clamp
-  for (let i = 0; i < nLen; i += 1) {
-    const n = sweep[i];
-    if (n.fx !== null && n.fx !== undefined && Number.isFinite(n.fx) && Number.isFinite(n.fy)) {
-      n.x = n.fx;
-      n.y = n.fy;
+  const dynamic = new Set(moving);
+  const springs = edges.filter(e =>
+    activeIndex.has(e.source) && activeIndex.has(e.target) &&
+    (dynamic.has(e.srcNode) || dynamic.has(e.dstNode))
+  );
+  const rows = new Map();
+  for (let step = 0; step < steps && alpha > 0; step += 1) {
+    if (moving.length) {
+      repelNearby(sweep, rows, alpha);
+      applyGalaxyForces(moving, springs, galaxyState, alpha, activeIndex);
+    }
+    for (const n of fixed) {
+      if (Number.isFinite(n.fx) && Number.isFinite(n.fy)) {
+        n.x = n.fx;
+        n.y = n.fy;
+      }
       n.vx = 0;
       n.vy = 0;
-    } else if (coreIds?.has(n.id)) {
-      n.vx = 0;
-      n.vy = 0;
-    } else {
+    }
+    if (!moving.length) break;
+    for (const n of moving) {
       let vx = Number.isFinite(n.vx) ? n.vx * 0.84 : 0;
       let vy = Number.isFinite(n.vy) ? n.vy * 0.84 : 0;
       const speed = Math.hypot(vx, vy);
@@ -315,6 +281,74 @@ function stepGalaxyPhysicsIteration(activeNodes, workEdges, galaxyState, alpha) 
       const nextY = n.y + vy;
       n.x = Number.isFinite(nextX) ? nextX : Number.isFinite(n.homeX) ? n.homeX : 0;
       n.y = Number.isFinite(nextY) ? nextY : Number.isFinite(n.homeY) ? n.homeY : 0;
+    }
+    alpha *= 0.986;
+  }
+}
+
+// Keep the original stable x-order, including the input-order tie break after
+// stars cross. Each row holds prior stars in that same order. Visiting pairs by
+// right endpoint preserves the sequence of additions to *each* velocity.
+function repelNearby(sweep, rows, a) {
+  const range = 132;
+  const rangeSq = range * range;
+  const rowHeight = 144; // > range, so only the two adjacent rows can overlap.
+  sweep.sort((u, v) => u.node.x - v.node.x || u.index - v.index);
+  for (const row of rows.values()) {
+    row.items.length = 0;
+    row.first = 0;
+  }
+  for (const right of sweep) {
+    const nj = right.node;
+    const band = Math.floor(nj.y / rowHeight);
+    const row = rows.get(band);
+    if (row) {
+      const items = row.items;
+      while (row.first < items.length && nj.x - items[row.first].node.x > range) row.first++;
+      for (let i = row.first; i < items.length; i++) {
+        const left = items[i];
+        if (left.locked && right.locked) continue;
+        const ni = left.node;
+        let dx = nj.x - ni.x;
+        let dy = nj.y - ni.y;
+        const moons = left.moon && right.moon;
+        if (moons ? dx > 38 || Math.abs(dy) > 38 : Math.abs(dy) > range) continue;
+        let d2 = dx * dx + dy * dy;
+        if (d2 > rangeSq) continue;
+        if (d2 < 1) {
+          dx = (hashString(`${ni.id}${nj.id}`) - 0.5) * 2;
+          dy = (hashString(`${nj.id}${ni.id}`) - 0.5) * 2;
+          d2 = dx * dx + dy * dy + 1;
+        }
+        const dist = Math.sqrt(d2);
+        const ux = dx / dist;
+        const uy = dy / dist;
+
+        const chargeFactor = left.charge * right.charge;
+        const force = (3900 / Math.max(520, d2)) * a * chargeFactor;
+        ni.vx -= ux * force;
+        ni.vy -= uy * force;
+        nj.vx += ux * force;
+        nj.vy += uy * force;
+
+        const pad = moons ? 10 : left.moon || right.moon ? 14 : left.sun && right.sun ? 48 : 22;
+        const minSep = left.radius + right.radius + pad;
+        if (dist < minSep) {
+          const push = (minSep - dist) * 0.16 * a * chargeFactor;
+          ni.vx -= ux * push;
+          ni.vy -= uy * push;
+          nj.vx += ux * push;
+          nj.vy += uy * push;
+        }
+      }
+    }
+    // Append to all rows a future partner could query. No per-pair grid
+    // lookups, duplicate pairs or neighbor sorting inside the inner loop.
+    for (let offset = -1; offset <= 1; offset++) {
+      const key = band + offset;
+      let dest = rows.get(key);
+      if (!dest) rows.set(key, dest = { items: [], first: 0 });
+      dest.items.push(right);
     }
   }
 }
@@ -634,7 +668,7 @@ export function computeGalaxyLayoutSnapshot({
         ? Math.max(baseDefaultAlpha, movedRatio > 0.12 ? 0.85 : 0.55)
         : baseDefaultAlpha;
     const requestedAlpha = Number.isFinite(options?.startAlpha) ? options.startAlpha : baseDefaultAlpha;
-    let alpha =
+    const alpha =
       unpinnedMovedCount > 0 && !options?.strictPrewarmSteps
         ? Math.max(requestedAlpha, boostedAlpha)
         : requestedAlpha;
@@ -653,10 +687,7 @@ export function computeGalaxyLayoutSnapshot({
         ? Math.max(requestedSteps, boostedSteps)
         : requestedSteps;
 
-    for (let step = 0; step < prewarmSteps && alpha > 0; step += 1) {
-      stepGalaxyPhysicsIteration(activeNodes, workEdges, galaxyState, alpha);
-      alpha *= 0.986;
-    }
+    prewarmGalaxy(activeNodes, workEdges, galaxyState, alpha, prewarmSteps);
 
     for (const n of tempPinned) {
       n.fx = null;

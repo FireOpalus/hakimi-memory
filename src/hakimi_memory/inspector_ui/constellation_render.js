@@ -2,6 +2,35 @@
 // not belong to the graph's retrieval/physics adjacency. Keep painter order.
 const NO_EDGES = [];
 
+// A pan changes label bounds on every frame, but rarely their priority.
+// Keep the most recent scores in the visible layer. Never cache screen
+// coordinates, accepted slots, or the order in which labels are drawn.
+export function labelsByPriority(candidates, layers) {
+  if (!layers || candidates.length < 128) {
+    return candidates.slice().sort((a, b) => b.placeScore - a.placeScore);
+  }
+  let dirty = !layers.labelOrder;
+  for (const item of candidates) {
+    const star = item.star;
+    if (star.score !== item.placeScore) {
+      star.score = item.placeScore;
+      dirty = true;
+    }
+    star.candidate = item;
+  }
+  if (dirty) {
+    layers.labelOrder ??= layers.stars.slice();
+    layers.labelOrder.sort((a, b) => b.score - a.score || a.index - b.index);
+  }
+  const ordered = [];
+  for (const star of layers.labelOrder) {
+    if (!star.candidate) continue;
+    ordered.push(star.candidate);
+    star.candidate = null;
+  }
+  return ordered;
+}
+
 export class GalaxyEdgeIndex {
   constructor(edges) {
     this.edges = edges;

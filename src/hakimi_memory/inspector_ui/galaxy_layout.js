@@ -6546,8 +6546,10 @@ export function stepBinaryCoreOrbit(galaxyState, clockSeconds, reducedMotion = f
  * @param {Array<object>} edges
  * @param {object} galaxyState
  * @param {number} alpha
+ * @param {Map<string,object>} [activeIndex] Stable endpoints during worker pre-warm,
+ *   including fixed anchors which need no gravity of their own.
  */
-export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
+export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha, activeIndex) {
   if (!Array.isArray(activeNodes) || activeNodes.length === 0) return;
   if (!Number.isFinite(alpha) || alpha <= 0) return;
 
@@ -6556,11 +6558,11 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
   const exclusionRadius = Number.isFinite(core?.exclusionRadius) ? core.exclusionRadius : 220;
   const nodeNebula = galaxyState?.nodeNebula;
 
-  const activeById = new Map();
+  const activeById = activeIndex ?? new Map();
   for (const n of activeNodes) {
     if (!Number.isFinite(n.vx)) n.vx = 0;
     if (!Number.isFinite(n.vy)) n.vy = 0;
-    activeById.set(n.id, n);
+    if (!activeIndex) activeById.set(n.id, n);
   }
 
   // 1) Event Horizon Exclusion Barrier & Soft Outer Galactic Containment

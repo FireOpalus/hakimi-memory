@@ -6,7 +6,7 @@
  * diffraction spikes (dark) and knockout archival ink discs (light), desaturated constellation
  * lines with star gaps, plain star-name typography, planetarium target reticles, staggered
  * entrance bloom, adaptive 60fps / 24fps ambient / 0fps reduced-motion scheduling,
- * drag with elastic physics, smooth pan & cursor-centered zoom, Spotlight Search path
+ * drag-to-pan & cursor-centered zoom, Spotlight Search path
  * ignition with meteor streaks, Checkup X-Ray duplicate arcs, and bi-temporal playback.
  */
 
@@ -24,7 +24,7 @@ import { fitName, sideLabels } from "./nebula_labels.js";
 import { activityLift, paintFlight, searchTrace, startFlight } from "./sky_motion.js";
 import { SpatialNodeGrid, ScreenOccupancyGrid, computeAdaptiveDpr } from "./spatial_index.js";
 import { GalaxyLayoutWorkerClient, hydrateGalaxyLayoutSnapshot } from "./galaxy_worker_client.js";
-import { GalaxyEdgeIndex, OverlayDamage } from "./constellation_render.js";
+import { GalaxyEdgeIndex, labelsByPriority, OverlayDamage } from "./constellation_render.js";
 
 const KIND_ORDER = [
   "entity",
@@ -2198,12 +2198,11 @@ export class ConstellationGraph {
     // Pointer interaction
     this.pointer = {
       down: false,
-      mode: null, // "pan" | "drag" | "label" | "edge_pill"
-      dragNode: null,
+      pointerId: null,
+      mode: null, // "pan" | "node" | "label" | "edge_pill"
+      clickedNode: null,
       clickedEdge: null,
       clickedNebula: null,
-      startX: 0,
-      startY: 0,
       lastX: 0,
       lastY: 0,
       moved: false,
@@ -2317,6 +2316,7 @@ export class ConstellationGraph {
     c.addEventListener("pointerdown", this._onCanvasPointerDown);
     window.addEventListener("pointermove", this._onWindowPointerMove);
     window.addEventListener("pointerup", this._onWindowPointerUp);
+    window.addEventListener("pointercancel", this._onWindowPointerUp);
     window.addEventListener("scroll", this._onWindowScroll, { passive: true, capture: true });
     c.addEventListener("wheel", this._onCanvasWheel, { passive: false });
     c.addEventListener("pointerleave", this._onCanvasPointerLeave);
@@ -2386,6 +2386,7 @@ export class ConstellationGraph {
 
   invalidateScene() {
     this._lastBaseSceneSig = null;
+    this._visibleLayerCache = null;
     this._labelLayoutCache = null;
   }
 
@@ -2490,6 +2491,7 @@ export class ConstellationGraph {
     this._clearCoreGlowSpriteCache();
     this._textWidthCache?.clear();
     this._lastBaseSceneSig = null;
+    this._visibleLayerCache = null;
     this._labelLayoutCache = null;
     this.wakeAmbient();
   }
@@ -2638,6 +2640,7 @@ export class ConstellationGraph {
     if (typeof window !== "undefined") {
       window.removeEventListener("pointermove", this._onWindowPointerMove);
       window.removeEventListener("pointerup", this._onWindowPointerUp);
+      window.removeEventListener("pointercancel", this._onWindowPointerUp);
       if (this._onWindowScroll) {
         window.removeEventListener("scroll", this._onWindowScroll, { capture: true });
       }
@@ -3609,20 +3612,8 @@ export class ConstellationGraph {
         if (e?.id) edgeById.set(e.id, e);
       }
       if (this.pointer) {
-        if (this.pointer.dragNode) {
-          const rebound = this.nodeById.get(this.pointer.dragNode.id) || null;
-          if (rebound) {
-            if (this.pointer.mode === "drag" && this.pointer.down) {
-              rebound.fx = this.pointer.dragNode.fx ?? rebound.x;
-              rebound.fy = this.pointer.dragNode.fy ?? rebound.y;
-            }
-            this.pointer.dragNode = rebound;
-          } else {
-            this.pointer.dragNode = null;
-            if (this.pointer.mode === "drag" || this.pointer.mode === "label") {
-              this.pointer.mode = null;
-            }
-          }
+        if (this.pointer.clickedNode) {
+          this.pointer.clickedNode = this.nodeById.get(this.pointer.clickedNode.id) || null;
         }
         if (this.pointer.clickedEdge) {
           this.pointer.clickedEdge = this.pointer.clickedEdge.id
@@ -3717,6 +3708,34 @@ export class ConstellationGraph {
 
   isNodeVisible(node) {
     return this.isNodeInLayer(node) && this.getNodeTemporalState(node).visible;
+  }
+
+  // A camera change affects projection, never membership or the time cutoff.
+  // Keep live node references in painter order so inflow, physics and the
+  // binary orbit still use this frame's coordinates, scales and opacity.
+  _galaxyLayers() {
+    const cached = this._visibleLayerCache;
+    if (cached && cached.focus === this.atlas?.focus) return cached;
+    const stars = [];
+    const sessions = [];
+    const coreIds = this.galaxyState?.core?.coreIds;
+    let knowledgeCount = 0;
+    for (const node of this.nodes) {
+      const temporal = this.isNodeInLayer(node) && this.getNodeTemporalState(node);
+      if (!temporal?.visible) {
+        node.labelAlpha = 0;
+        continue;
+      }
+      stars.push({
+        node, temporal, core: Boolean(coreIds?.has(node.id)),
+        sprite: null, labelText: null, labelWidth: 0,
+        index: stars.length, score: -Infinity, candidate: null,
+      });
+      if (node.kind === "session" || node.galaxyRole === "satellite_session") sessions.push(node);
+      else if (isKnowledgeNode(node)) knowledgeCount++;
+    }
+    this._visibleLayerCache = { stars, sessions, knowledgeCount, focus: this.atlas?.focus };
+    return this._visibleLayerCache;
   }
 
   isNodeInLayer(node) {
@@ -3852,6 +3871,7 @@ export class ConstellationGraph {
       if (this.atlas?.enabled) this.setTopicView(false);
       if (!this.visibleKinds.has(node.kind)) this.visibleKinds.add(node.kind);
       if (this.onlyIssues) this.onlyIssues = false;
+      this._bumpVisibilityRev();
     }
     this.selectNode(nodeId, { fly });
     return true;
@@ -4811,6 +4831,7 @@ export class ConstellationGraph {
     }
 
     this._positionsDirty = true;
+    if (this._visibleLayerCache) this._visibleLayerCache.clusters = null;
     this.alpha *= 0.986;
   }
 
@@ -4929,52 +4950,38 @@ export class ConstellationGraph {
   }
 
   _onPointerDown(ev) {
-    if (ev.button !== 0) return;
+    const pointer = this.pointer;
+    if (ev.button !== 0 || pointer.down) return;
     this._cancelHoverMoveRaf();
     this.flight = null;
+    this.camAnim = null;
     this.wakeAmbient();
     const rect = this._getCanvasRect();
     const sx = ev.clientX - rect.left;
     const sy = ev.clientY - rect.top;
 
-    this.camAnim = null;
-    this.pointer.down = true;
-    this.pointer.startX = sx;
-    this.pointer.startY = sy;
-    this.pointer.lastX = sx;
-    this.pointer.lastY = sy;
-    this.pointer.moved = false;
+    pointer.down = true;
+    pointer.pointerId = ev.pointerId;
+    pointer.lastX = sx;
+    pointer.lastY = sy;
+    pointer.moved = false;
 
+    // Remember the click target without moving or temporarily pinning any star.
     const pillEdge = this._hitTestEdgePill(sx, sy);
     if (pillEdge) {
-      this.pointer.mode = "edge_pill";
-      this.pointer.dragNode = null;
-      this.pointer.clickedEdge = pillEdge;
-      this._requestRender();
-      return;
-    }
-
-    const label = this._hitTestLabel(sx, sy);
-    const hit = label || this._hitTestNode(sx, sy);
-    if (hit) {
-      // A label can be tapped without dragging its star onto the text.
-      this.pointer.mode = label ? "label" : "drag";
-      this.pointer.dragNode = hit;
-      this.pointer.clickedNebula = null;
-      if (!label) {
-        hit.fx = hit.x;
-        hit.fy = hit.y;
+      pointer.mode = "edge_pill";
+      pointer.clickedEdge = pillEdge;
+    } else {
+      const label = this._hitTestLabel(sx, sy);
+      pointer.clickedNode = label || this._hitTestNode(sx, sy);
+      pointer.mode = label ? "label" : pointer.clickedNode ? "node" : "pan";
+      if (!pointer.clickedNode) {
+        pointer.clickedNebula = this._hitTestNebula(sx, sy);
+        pointer.clickedEdge = pointer.clickedNebula ? null : this._hitTestThread(sx, sy);
       }
       this.canvas.style.cursor = "grabbing";
-      this._requestRender();
-    } else {
-      this.pointer.mode = "pan";
-      this.pointer.dragNode = null;
-      this.pointer.clickedNebula = this._hitTestNebula(sx, sy);
-      this.pointer.clickedEdge = this.pointer.clickedNebula ? null : this._hitTestThread(sx, sy);
-      this.canvas.style.cursor = "grabbing";
-      this._requestRender();
     }
+    this._requestRender();
   }
 
   _processHoverPointerMove(ev) {
@@ -5068,101 +5075,76 @@ export class ConstellationGraph {
       return;
     }
 
+    if (ev.pointerId === this.pointer.pointerId) this._panToPointer(ev);
+  }
+
+  _panToPointer(ev) {
+    const pointer = this.pointer;
     const rect = this._getCanvasRect();
     const sx = ev.clientX - rect.left;
     const sy = ev.clientY - rect.top;
-    const dx = sx - this.pointer.lastX;
-    const dy = sy - this.pointer.lastY;
-    if (Math.hypot(sx - this.pointer.startX, sy - this.pointer.startY) > 4) {
-      this.pointer.moved = true;
-    }
-    this.pointer.lastX = sx;
-    this.pointer.lastY = sy;
-
-    if (this.pointer.mode === "pan") {
-      if (this.pointer.moved) {
+    const dx = sx - pointer.lastX;
+    const dy = sy - pointer.lastY;
+    if (!pointer.moved) {
+      // Keep the camera still for a tap, then pan by the full displacement.
+      if (Math.hypot(dx, dy) <= 4) return;
+      pointer.moved = true;
+      if (pointer.mode !== "edge_pill") {
         this.autoFit = false;
         this.returnView = null;
+        this.hoveredNebula = null;
+        if (this.hoveredId || this.hoveredEdge) this._setHovered(null, null, 0, 0);
       }
-      this.cam.x += dx;
-      this.cam.y += dy;
-      this.wakeAmbient();
-      this._requestRender();
-    } else if (this.pointer.mode === "drag" && this.pointer.dragNode) {
-      const world = this.screenToWorld(sx, sy);
-      this.pointer.dragNode.fx = world.x;
-      this.pointer.dragNode.fy = world.y;
-      this.pointer.dragNode.x = world.x;
-      this.pointer.dragNode.y = world.y;
-      this._positionsDirty = true;
-      this._lastBaseSceneSig = null;
-      this._labelLayoutCache = null;
-      this.reheat(0.28);
     }
+    if (pointer.mode === "edge_pill" || (!dx && !dy)) return;
+    this.cam.x += dx;
+    this.cam.y += dy;
+    pointer.lastX = sx;
+    pointer.lastY = sy;
+    this.wakeAmbient();
+    this._requestRender();
   }
 
-  _onPointerUp() {
-    if (!this.pointer.down) return;
-    const mode = this.pointer.mode;
-    const dragNode = this.pointer.dragNode;
-    const moved = this.pointer.moved;
-    const clickedEdge = this.pointer.clickedEdge;
-    const clickedNebula = this.pointer.clickedNebula;
-
-    this.pointer.down = false;
-    this.pointer.mode = null;
-    this.pointer.dragNode = null;
-    this.pointer.clickedEdge = null;
-    this.pointer.clickedNebula = null;
+  _onPointerUp(ev) {
+    const pointer = this.pointer;
+    if (!pointer.down || (ev && ev.pointerId !== pointer.pointerId)) return;
+    const cancelled = ev?.type === "pointercancel";
+    if (!cancelled && ev) this._panToPointer(ev);
+    const { mode, moved, clickedNode, clickedEdge, clickedNebula } = pointer;
+    pointer.down = false;
+    pointer.pointerId = null;
+    pointer.mode = null;
+    pointer.clickedNode = null;
+    pointer.clickedEdge = null;
+    pointer.clickedNebula = null;
     this.canvas.style.cursor = this.hoveredId || this.hoveredEdge || this.hoveredNebula ? "pointer" : "grab";
     this.wakeAmbient();
 
-    if ((mode === "edge_pill" || mode === "pan") && !moved && clickedEdge) {
-      if (typeof this.callbacks.onEdgeClick === "function") {
-        this.callbacks.onEdgeClick(clickedEdge);
-      }
-      this._requestRender();
-      return;
-    }
-
-    if (mode === "pan" && !moved && clickedNebula) {
+    if (cancelled || moved) {
+      pointer.lastClickNodeId = null;
+    } else if (clickedEdge) {
+      this.callbacks.onEdgeClick?.(clickedEdge);
+    } else if (clickedNebula) {
       this.flyToNebula(clickedNebula);
-      this._requestRender();
-      return;
-    }
-
-    if (mode === "label" && dragNode && !moved) {
-      this.selectNode(dragNode.id);
-    } else if (mode === "drag" && dragNode) {
-      if (!dragNode.pinnedPos) {
-        dragNode.fx = null;
-        dragNode.fy = null;
-      }
-      if (!moved) {
+    } else if (clickedNode) {
+      if (mode === "node") {
         const now = performance.now();
-        const isDbl =
-          this.pointer.lastClickNodeId === dragNode.id && now - this.pointer.lastClickTime < 340;
-        this.pointer.lastClickTime = now;
-        this.pointer.lastClickNodeId = dragNode.id;
+        const isDbl = pointer.lastClickNodeId === clickedNode.id && now - pointer.lastClickTime < 340;
+        pointer.lastClickTime = now;
+        pointer.lastClickNodeId = clickedNode.id;
 
         if (isDbl) {
-          dragNode.pinnedPos = !dragNode.pinnedPos;
-          dragNode.fx = dragNode.pinnedPos ? dragNode.x : null;
-          dragNode.fy = dragNode.pinnedPos ? dragNode.y : null;
+          clickedNode.pinnedPos = !clickedNode.pinnedPos;
+          clickedNode.fx = clickedNode.pinnedPos ? clickedNode.x : null;
+          clickedNode.fy = clickedNode.pinnedPos ? clickedNode.y : null;
           this.invalidateScene();
-          if (typeof this.callbacks.onNodePinToggle === "function") {
-            this.callbacks.onNodePinToggle(dragNode);
-          }
-        }
-        this.selectNode(dragNode.id);
-      }
-    } else if (mode === "pan" && !moved) {
-      if (this.selectedId !== null) {
-        this.clearSelection();
-        if (typeof this.callbacks.onCanvasClick === "function") {
-          this.callbacks.onCanvasClick();
+          this.callbacks.onNodePinToggle?.(clickedNode);
         }
       }
+      this.selectNode(clickedNode.id);
+    } else if (mode === "pan" && this.selectedId !== null) {
+      this.clearSelection();
+      this.callbacks.onCanvasClick?.();
     }
 
     this._requestRender();
@@ -5261,7 +5243,7 @@ export class ConstellationGraph {
 
   /* ---------- World-Locked Celestial RA/Dec Graticule ---------- */
 
-  _drawCelestialGraticule(ctx, pal, theme, w, h) {
+  _drawCelestialGraticule(ctx, pal, theme, w, h, layers) {
     const scale = this.cam.scale;
     const poleRadius = Math.max(200, this.chartRadius * 1.06);
     const rim = poleRadius * scale;
@@ -5512,9 +5494,9 @@ export class ConstellationGraph {
       const starPadMaxX = mRight + 42;
       const starPadMinY = mTop - 42;
       const starPadMaxY = mBottom + 42;
-      for (let ni = 0; ni < this.nodes.length; ni += 1) {
-        const nd = this.nodes[ni];
-        if (!this.isNodeVisible(nd)) continue;
+      for (const star of layers?.stars ?? this.nodes) {
+        const nd = layers ? star.node : star;
+        if (!layers && !this.isNodeVisible(nd)) continue;
         const sx = nd.x * camScale + camX;
         const sy = nd.y * camScale + camY;
         if (sx >= starPadMinX && sx <= starPadMaxX && sy >= starPadMinY && sy <= starPadMaxY) {
@@ -7055,6 +7037,16 @@ export class ConstellationGraph {
   }
 
   _collectVisibleSubClusters(nebulaHeaders) {
+    // Medians and extents are in world space. Reproject them as the camera
+    // moves, recomputing only for a different set of parents or new positions.
+    const layers = this._visibleLayerCache;
+    const stable = !this.inflowActive && !this.flight && (this.physicsPaused || this.alpha <= 0.0025);
+    const cached = layers?.clusters;
+    if (stable && cached && cached.parents.length === nebulaHeaders.length &&
+        nebulaHeaders.every((item, i) => item.nebula === cached.parents[i])) {
+      return cached.result;
+    }
+    if (layers) layers.clusters = null;
     const parentBuckets = new Map();
     const globalById = new Map();
     for (const item of nebulaHeaders) {
@@ -7162,6 +7154,9 @@ export class ConstellationGraph {
         entry.bottomWy = wy + botSpan + 12;
       }
       result.set(neb, visibleSubs);
+    }
+    if (stable && layers) {
+      layers.clusters = { parents: nebulaHeaders.map(item => item.nebula), result };
     }
     return result;
   }
@@ -7483,9 +7478,7 @@ export class ConstellationGraph {
     for (const sp of starplates) {
       const sc = this.worldToScreen(sp.node.x, sp.node.y);
       const rScreen = sp.rH * this.cam.scale;
-      if (starBounds) {
-        starBounds.push({ x: sc.x, y: sc.y, r: rScreen + 10 });
-      }
+      if (starBounds) starBounds.push(sc.x, sc.y, rScreen + 10);
       const tw = this._measureTextWidth(ctx, font, sp.label, spacing);
       const pw = tw + 18;
       const ph = 22;
@@ -7841,8 +7834,9 @@ export class ConstellationGraph {
     drawParallaxStars(ctx, this._parallaxStars, theme, w, h, this.cam.x, this.cam.y, t, reduced);
 
     // 3. World-locked RA/Dec celestial graticule
+    const layers = isGalaxy ? this._galaxyLayers() : null;
     if (this.atlas.overview) this.atlas.draw(ctx, this, isDark);
-    else this._drawCelestialGraticule(ctx, pal, theme, w, h);
+    else this._drawCelestialGraticule(ctx, pal, theme, w, h, layers);
 
     // Determine focus set (hover takes preview precedence; otherwise selected; otherwise search)
     const focusNode = focusId ? this.nodeById.get(focusId) : null;
@@ -7903,45 +7897,8 @@ export class ConstellationGraph {
     // Keep even the smallest evidence dots legible in a phone-sized overview.
     const opticalScale = Math.max(Math.sqrt(clamp(0.51 / this.cam.scale, 1, 3)), 0.165 / this.cam.scale);
 
-    // Cache visible session / Zone K knowledge visibility across frames per (_visibilityRev, _dataRev)
-    const visRev = this._visibilityRev || 0;
-    const dataRev = this._dataRev || 0;
-    const atlasFocusKey = this.atlas?.focus?.key || "";
-    let frameVisibleSessions;
-    let frameVisibleKnowledgeCount = 0;
-    if (
-      isGalaxy &&
-      this._visibleLayerCache &&
-      this._visibleLayerCache.visRev === visRev &&
-      this._visibleLayerCache.dataRev === dataRev &&
-      this._visibleLayerCache.atlasFocusKey === atlasFocusKey
-    ) {
-      frameVisibleSessions = this._visibleLayerCache.sessions;
-      frameVisibleKnowledgeCount = this._visibleLayerCache.knowledgeCount;
-    } else {
-      frameVisibleSessions = [];
-      if (isGalaxy) {
-        const wantSessions = this.visibleKinds.has("session");
-        const wantKnowledge = this.showKnowledgeRing && Boolean(this.galaxyState?.knowledgeRing);
-        if (wantSessions || wantKnowledge) {
-          for (let i = 0; i < this.nodes.length; i += 1) {
-            const n = this.nodes[i];
-            if (wantSessions && (n.kind === "session" || n.galaxyRole === "satellite_session")) {
-              if (this.isNodeVisible(n)) frameVisibleSessions.push(n);
-            } else if (wantKnowledge && isKnowledgeNode(n)) {
-              if (this.isNodeVisible(n)) frameVisibleKnowledgeCount += 1;
-            }
-          }
-        }
-        this._visibleLayerCache = {
-          visRev,
-          dataRev,
-          atlasFocusKey,
-          sessions: frameVisibleSessions,
-          knowledgeCount: frameVisibleKnowledgeCount,
-        };
-      }
-    }
+    const frameVisibleSessions = layers?.sessions ?? [];
+    const frameVisibleKnowledgeCount = layers?.knowledgeCount ?? 0;
     this._frameVisibleSessions = frameVisibleSessions;
     this._frameHasVisibleSession = frameVisibleSessions.length > 0;
     this._frameVisibleKnowledgeCount = frameVisibleKnowledgeCount;
@@ -8416,26 +8373,31 @@ export class ConstellationGraph {
     const scaleLerpK = 1 - Math.exp(-14 * dt);
     const labelLerpK = 1 - Math.exp(-12 * dt);
     const labelCandidates = [];
+    // Flat triples avoid allocating a point and a circle per visible star.
     const starBounds = [];
+    const quietGalaxy = layers && overview && !paths && !trace;
     const cullPad = 110 / Math.max(0.08, this.cam.scale);
     const wMinX = -this.cam.x / this.cam.scale - cullPad;
     const wMaxX = (w - this.cam.x) / this.cam.scale + cullPad;
     const wMinY = -this.cam.y / this.cam.scale - cullPad;
     const wMaxY = (h - this.cam.y) / this.cam.scale + cullPad;
+    const ringLw = 1.35 / Math.sqrt(clamp(this.cam.scale, 0.6, 1.6));
+    const sunBoost = 1 + 0.22 * (1 - smoothstep(1.0, 1.9, zoom));
 
-    for (const n of this.nodes) {
-      if (!this.isNodeVisible(n)) {
+    for (const star of layers?.stars ?? this.nodes) {
+      const n = layers ? star.node : star;
+      const temporal = layers ? star.temporal : this.isNodeInLayer(n) && this.getNodeTemporalState(n);
+      if (!temporal?.visible) {
         n.labelAlpha = 0;
         continue;
       }
 
-      const isCoreNode = Boolean(coreIds?.has(n.id));
-      const temporal = this.getNodeTemporalState(n);
-      const searchHit = this.searchHits.get(n.id);
+      const isCoreNode = layers && star.core;
+      const searchHit = hasSearch ? this.searchHits.get(n.id) : undefined;
       const litAt = illumination?.nodes.get(n.id);
       const isHovered = this.hoveredId === n.id;
       const isSelected = this.selectedId === n.id || paths?.current === n.id;
-      const isNeighbor = Boolean(
+      const isNeighbor = !quietGalaxy && Boolean(
         focusNeighbors?.has(n.id) ||
           focusCoreNeighbors?.has(n.id) ||
           trace?.has(n.id) ||
@@ -8521,21 +8483,16 @@ export class ConstellationGraph {
           : n.kind;
       const style = pal.kinds[spriteKind] || pal.kinds[n.kind] || pal.kinds.fact;
       const emphasis = !isGalaxy && n.orbit === 0 && n.isHub && n.magBucket === 0 ? 1 + 0.48 * (1 - detail) : 1;
-      const sunMacroBoost =
-        isGalaxy && n.galaxyRole === "sun"
-          ? 1.0 + 0.22 * (1 - smoothstep(1.0, 1.9, zoom))
-          : 1;
+      const sunMacroBoost = isGalaxy && n.galaxyRole === "sun" ? sunBoost : 1;
       const moonSizeLod = isGalaxy && n.galaxyRole === "moon" ? 0.84 + 0.16 * moonLod : 1;
       const lift = isGalaxy && overview ? 1 + .17 * n.activity : 1;
       const vr = (n.visualRadius || 4.5) * n.renderScale * bloomS * opticalScale * emphasis * sunMacroBoost * moonSizeLod * lift;
-      const ringLw = 1.35 / Math.sqrt(clamp(this.cam.scale, 0.6, 1.6));
       const useMoonDust = isUnfocusedGalaxyMoon && zoom < 2.25;
       const canScintillate = isDark && !reduced && !temporal.supersededGhost;
 
       if (alpha > 0.005) {
-        ctx.save();
-        ctx.globalAlpha = alpha;
-
+        // The enclosing world transform already saves the canvas state. Each
+        // body writes its own alpha / fill; only special markers need a stack.
         // Soft optical lift halo under selected or hovered star in dark planetarium mode ONLY
         if (isDark && (isSelected || isHovered)) {
           const halo = this._getHaloSprite(theme, spriteKind);
@@ -8548,6 +8505,7 @@ export class ConstellationGraph {
 
         // Main star body, pinpoint star-dust LOD moon, or Superseded Ghost
         if (temporal.supersededGhost) {
+          ctx.globalAlpha = alpha;
           this._drawGhostNode(ctx, n, Math.max(vr, 4.8), pal, isDark);
         } else if (useMoonDust) {
           const inflowBoost =
@@ -8591,7 +8549,7 @@ export class ConstellationGraph {
             }
             const spriteA = alpha * moonDustBlend;
             if (spriteA > 0.005) {
-              const sprite = this._getNodeSprite(theme, n.kind, n.magBucket ?? 2, "normal");
+              const sprite = star.sprite ??= this._getNodeSprite(theme, n.kind, n.magBucket ?? 2, "normal");
               const drawHalf = vr * SPRITE_DRAW_RATIO;
               let tw = 0.5;
               if (canScintillate) {
@@ -8614,7 +8572,6 @@ export class ConstellationGraph {
               }
             }
           }
-          ctx.globalAlpha = alpha;
         } else {
           const variant = searchHit
             ? "search"
@@ -8622,7 +8579,9 @@ export class ConstellationGraph {
               ? "xray"
               : "normal";
           const magBucket = n.magBucket ?? 2;
-          const sprite = this._getNodeSprite(theme, spriteKind, magBucket, variant);
+          const sprite = layers && variant === "normal"
+            ? (star.sprite ??= this._getNodeSprite(theme, spriteKind, magBucket, variant))
+            : this._getNodeSprite(theme, spriteKind, magBucket, variant);
           const isSunOrBright = n.galaxyRole === "sun" || magBucket <= 1;
           const isPlanetOrCorona =
             n.kind === "fact" ||
@@ -8653,13 +8612,12 @@ export class ConstellationGraph {
 
           ctx.globalAlpha = spriteAlpha;
           ctx.drawImage(sprite, n.x - drawHalf, n.y - drawHalf, drawHalf * 2, drawHalf * 2);
-          ctx.globalAlpha = alpha;
-
           // Atlas-standard secondary markers (distinguish kind even in monochrome!)
           if (n.kind === "episode") {
             // Variable star symbol: fine concentric outer ring
             const varR = vr * 1.95 + 2.2;
             ctx.save();
+            ctx.globalAlpha = alpha;
             ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.72) : hexToRgba(style.fill, 0.74);
             ctx.lineWidth = 0.95 / scaleSqrt;
             ctx.beginPath();
@@ -8673,6 +8631,7 @@ export class ConstellationGraph {
             const ca = Math.cos(ang);
             const sa = Math.sin(ang);
             ctx.save();
+            ctx.globalAlpha = alpha;
             ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.85) : hexToRgba(style.fill, 0.85);
             ctx.lineWidth = 1.15 / scaleSqrt;
             ctx.lineCap = "round";
@@ -8685,6 +8644,7 @@ export class ConstellationGraph {
             // Isolated Zone 1 open-cluster symbol: faint fine dashed circle
             const sesR = vr * 2.05 + 2.6;
             ctx.save();
+            ctx.globalAlpha = alpha;
             ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.64) : hexToRgba(style.fill, 0.66);
             ctx.lineWidth = 0.95 / scaleSqrt;
             ctx.setLineDash([2.8, 2.8]);
@@ -8696,6 +8656,7 @@ export class ConstellationGraph {
             // Whisper-delicate concentric astrolabe halo ring around literature/figure guide stars
             const kRingR = vr * 1.88 + 2.0;
             ctx.save();
+            ctx.globalAlpha = alpha;
             ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.44) : hexToRgba(style.fill, 0.48);
             ctx.lineWidth = 0.85 / scaleSqrt;
             ctx.beginPath();
@@ -8707,6 +8668,7 @@ export class ConstellationGraph {
             const pubStyle = pal.kinds.public_experience;
             const pubRingR = vr * 1.78 + 2.1;
             ctx.save();
+            ctx.globalAlpha = alpha;
             ctx.strokeStyle = isDark ? hexToRgba(pubStyle.ring, 0.72) : hexToRgba(pubStyle.fill, 0.72);
             ctx.lineWidth = 0.92 / scaleSqrt;
             ctx.beginPath();
@@ -8729,7 +8691,6 @@ export class ConstellationGraph {
           // Restrained Observatory Micro-Scintillation glints (dark mode only; off under reduced motion & light theme)
           if (canScintillate) {
             if (isSunOrBright) {
-              ctx.save();
               if (n.isNebulaLandmark || magBucket === 0) {
                 const arm = vr * (1.85 + 0.55 * tw);
                 const halfW = Math.max(0.38 / scaleSqrt, vr * 0.11);
@@ -8754,16 +8715,13 @@ export class ConstellationGraph {
               ctx.beginPath();
               ctx.arc(n.x, n.y, pinR, 0, Math.PI * 2);
               ctx.fill();
-              ctx.restore();
             } else if (magBucket <= 2) {
               const pinR = Math.max(0.85, vr * (0.31 + tw * 0.13));
-              ctx.save();
               ctx.fillStyle = "#ffffff";
               ctx.globalAlpha = alpha * (0.20 + tw * 0.40);
               ctx.beginPath();
               ctx.arc(n.x, n.y, pinR, 0, Math.PI * 2);
               ctx.fill();
-              ctx.restore();
             }
           }
         }
@@ -8794,6 +8752,7 @@ export class ConstellationGraph {
           });
         } else if (temporal.historicalActive) {
           ctx.save();
+          ctx.globalAlpha = alpha;
           ctx.strokeStyle = pal.historicalRing;
           ctx.lineWidth = 1.65 / scaleSqrt;
           ctx.beginPath();
@@ -8832,6 +8791,7 @@ export class ConstellationGraph {
           const py = n.y - vr - 4.5;
           const d = 2.6;
           ctx.save();
+          ctx.globalAlpha = alpha;
           ctx.fillStyle = isDark ? "#fb7185" : "#be123c";
           ctx.beginPath();
           ctx.moveTo(px, py - d);
@@ -8842,18 +8802,21 @@ export class ConstellationGraph {
           ctx.fill();
           ctx.restore();
         }
-
-        ctx.restore();
       }
 
       // Reserve the bright points before deciding which names fit around them.
       const sr = vr * this.cam.scale;
       const effectiveVisualAlpha = useMoonDust ? alpha * moonDustBlend : alpha;
       if (effectiveVisualAlpha > 0.5 && labelBudget > 0 && (!focusLabels || (n.isHub && n.magBucket <= 1))) {
-        const pos = this.worldToScreen(n.x, n.y);
-        if (pos.x >= 0 && pos.x <= w && pos.y >= 0 && pos.y <= h) {
-          starBounds.push({ x: pos.x, y: pos.y, r: sr + 3 });
-        }
+        const sx = n.x * this.cam.scale + this.cam.x;
+        const sy = n.y * this.cam.scale + this.cam.y;
+        if (sx >= 0 && sx <= w && sy >= 0 && sy <= h) starBounds.push(sx, sy, sr + 3);
+      }
+      // Idle event dust never requests a label below 2.45x. A fading label
+      // must still reach the regular placement/animation pass.
+      if (useMoonDust && n.kind === "event" && n.labelAlpha <= 0.015) {
+        n.labelAlpha = 0;
+        continue;
       }
       const isKnowledge = isKnowledgeNode(n);
       const isImportant =
@@ -8924,6 +8887,7 @@ export class ConstellationGraph {
 
       const sc = this.worldToScreen(n.x, n.y);
       const onScreen = sc.x >= -140 && sc.x <= w + 140 && sc.y >= -70 && sc.y <= h + 70;
+      if (!onScreen && n.labelAlpha === 0) continue;
       const segment = paths?.numbers.get(n.id);
       const worldLensSummary = isWorldLensSelfStar ? nodePublicSummary(n) : "";
       const displayName = segment
@@ -8948,7 +8912,19 @@ export class ConstellationGraph {
         const room = Math.max(bounds.right - sc.x, sc.x - bounds.left) - gapX - 4;
         labelTxt = fitName(labelTxt, Math.max(56, room), s => this._measureTextWidth(ctx, font, s, letterSpacing));
       }
-      const tw = this._measureTextWidth(ctx, font, labelTxt, letterSpacing);
+      // Normal names use a single font. Remember the width alongside each
+      // visible star so a dense view cannot thrash the shared text cache.
+      // Selected names depend on the free space at this particular zoom.
+      let tw;
+      if (layers && !priority && star.labelText === labelTxt) {
+        tw = star.labelWidth;
+      } else {
+        tw = this._measureTextWidth(ctx, font, labelTxt, letterSpacing);
+        if (layers && !priority) {
+          star.labelText = labelTxt;
+          star.labelWidth = tw;
+        }
+      }
       const bh = fontSize + 3;
       const bw = tw + 4;
 
@@ -8966,6 +8942,10 @@ export class ConstellationGraph {
       const ly = sc.y - gapY;
       const bx = textAlign === "left" ? lx - 2 : lx - tw - 2;
       const by = ly - bh;
+      if (!priority && n.labelAlpha === 0 &&
+          (bx < bounds.left || bx + bw > bounds.right || by < bounds.top || by + bh > bounds.bottom)) {
+        continue;
+      }
 
       const placeScore =
         (isHovered ? 1000 : 0) +
@@ -8985,6 +8965,7 @@ export class ConstellationGraph {
         (n.idSeed || 0) * 0.1;
 
       labelCandidates.push({
+        star,
         node: n,
         style,
         sc,
@@ -9085,7 +9066,7 @@ export class ConstellationGraph {
 
     // 7. Screen-space Star-Name Labels & Monospace Search Rank Tags
     // Reserve overlap slots in descending priority order using O(1) ScreenOccupancyGrid + stationary cache
-    const byPlacePriority = labelCandidates.slice().sort((a, b) => b.placeScore - a.placeScore);
+    const byPlacePriority = labelsByPriority(labelCandidates, overview ? layers : null);
     const isStationaryForLabels =
       !this.inflowActive && !this.flight && (this.physicsPaused || this.alpha <= 0.0025);
     const labelCacheSig = [
@@ -9130,9 +9111,8 @@ export class ConstellationGraph {
         const r = placedLabelRects[i];
         screenGrid.insertRect(r.x, r.y, r.w, r.h);
       }
-      for (let i = 0; i < starBounds.length; i += 1) {
-        const p = starBounds[i];
-        screenGrid.insertCircle(p.x, p.y, p.r);
+      for (let i = 0; i < starBounds.length; i += 3) {
+        screenGrid.insertCircle(starBounds[i], starBounds[i + 1], starBounds[i + 2]);
       }
 
       const allowedIds = new Set();
@@ -9152,9 +9132,8 @@ export class ConstellationGraph {
             item.by >= bounds.top &&
             item.by + item.bh <= bounds.bottom
           ) {
-            const overlaps = screenGrid.overlapsRect(item.bx, item.by, item.bw, item.bh, 8, 5);
-            const coversStar = !overlaps && screenGrid.coversCircle(item.bx, item.by, item.bw, item.bh);
-            if (!overlaps && !coversStar) {
+            if (!screenGrid.coversCircle(item.bx, item.by, item.bw, item.bh) &&
+                !screenGrid.overlapsRect(item.bx, item.by, item.bw, item.bh, 8, 5)) {
               item.slotAllowed = true;
               allowedIds.add(item.node.id);
               starLabelSlots += 1;

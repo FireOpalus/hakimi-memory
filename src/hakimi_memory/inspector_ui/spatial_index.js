@@ -195,6 +195,15 @@ export class SpatialNodeGrid {
   }
 }
 
+// Screen buckets are typically a few dozen cells from the origin. Keep
+// their hot Map keys as small integers, even for negative edge cells.
+function screenCellKey(x, y) {
+  if (x >= -16384 && x < 16384 && y >= -16384 && y < 16384) {
+    return x * 32768 + y;
+  }
+  return `${x},${y}`;
+}
+
 /**
  * Uniform screen-space occupancy grid accelerating label-vs-label AABB collision
  * and label-vs-star-circle coverage checks from O(N^2) to O(1) expected time.
@@ -250,7 +259,7 @@ export class ScreenOccupancyGrid {
 
     for (let cx = minCx; cx <= maxCx; cx += 1) {
       for (let cy = minCy; cy <= maxCy; cy += 1) {
-        const key = cellKey(cx, cy);
+        const key = screenCellKey(cx, cy);
         let bucket = this.rectCells.get(key);
         if (!bucket) {
           bucket = [];
@@ -278,7 +287,7 @@ export class ScreenOccupancyGrid {
 
     for (let gx = minCx; gx <= maxCx; gx += 1) {
       for (let gy = minCy; gy <= maxCy; gy += 1) {
-        const key = cellKey(gx, gy);
+        const key = screenCellKey(gx, gy);
         let bucket = this.circleCells.get(key);
         if (!bucket) {
           bucket = [];
@@ -319,7 +328,7 @@ export class ScreenOccupancyGrid {
 
     for (let cx = minCx; cx <= maxCx; cx += 1) {
       for (let cy = minCy; cy <= maxCy; cy += 1) {
-        const bucket = this.rectCells.get(cellKey(cx, cy));
+        const bucket = this.rectCells.get(screenCellKey(cx, cy));
         if (!bucket) continue;
         for (let i = 0; i < bucket.length; i += 1) {
           const r = bucket[i];
@@ -363,7 +372,7 @@ export class ScreenOccupancyGrid {
 
     for (let cx = minCx; cx <= maxCx; cx += 1) {
       for (let cy = minCy; cy <= maxCy; cy += 1) {
-        const bucket = this.circleCells.get(cellKey(cx, cy));
+        const bucket = this.circleCells.get(screenCellKey(cx, cy));
         if (!bucket) continue;
         for (let i = 0; i < bucket.length; i += 1) {
           const p = bucket[i];

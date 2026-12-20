@@ -894,7 +894,7 @@ test("qq_group Stage-1 guard, superseded fact_count exclusion, core_affinity adj
     selectedId: null,
     hoveredId: null,
     hoveredEdge: null,
-    pointer: { down: false, mode: null, dragNode: null, clickedEdge: null },
+    pointer: { down: false, mode: null, clickedNode: null, clickedEdge: null },
     searchHits: new Map(),
     searchPathEdges: new Set(),
     width: 1200,
@@ -936,7 +936,7 @@ test("qq_group Stage-1 guard, superseded fact_count exclusion, core_affinity adj
   // Pointer & hover rebinding on subsequent setData({ preservePositions: true })
   const oldNode = graph.nodeById.get("fact:f_active");
   const oldEdge = graph.edges.find((e) => e.id === "e_ex_b");
-  graph.pointer.dragNode = oldNode;
+  Object.assign(graph.pointer, { down: true, mode: "node", clickedNode: oldNode });
   graph.pointer.clickedEdge = oldEdge;
   graph.hoveredEdge = oldEdge;
   graph.setData(
@@ -949,12 +949,15 @@ test("qq_group Stage-1 guard, superseded fact_count exclusion, core_affinity adj
     },
     { preservePositions: true }
   );
-  assert.notEqual(graph.pointer.dragNode, oldNode);
-  assert.equal(graph.pointer.dragNode?.id, "fact:f_active");
+  assert.equal(graph.pointer.clickedNode, graph.nodeById.get("fact:f_active"));
+  assert.notEqual(graph.pointer.clickedNode, oldNode);
+  assert.equal(graph.pointer.clickedNode.fx, null);
+  assert.equal(graph.pointer.clickedNode.fy, null);
   assert.notEqual(graph.pointer.clickedEdge, oldEdge);
   assert.equal(graph.pointer.clickedEdge?.id, "e_ex_b");
   assert.notEqual(graph.hoveredEdge, oldEdge);
   assert.equal(graph.hoveredEdge?.id, "e_ex_b");
+  Object.assign(graph.pointer, { down: false, mode: null, clickedNode: null, clickedEdge: null });
 
   // relayout() preserves dataTier and dataTruncated
   graph.relayout();
