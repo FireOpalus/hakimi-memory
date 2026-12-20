@@ -207,7 +207,9 @@ def test_zone1_prune_preserves_cold_slices_by_default(
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("UPDATE memory_slice_jobs SET status='done' WHERE id=?", (sl["slice_id"],))
         conn.execute(
-            "INSERT INTO member_profiles VALUES (?,?,?,?,0,0,?,?)",
+            "INSERT INTO member_profiles("
+            "member_id, slot, payload, expires, locked, deleted, updated, source_id"
+            ") VALUES (?,?,?,?,0,0,?,?)",
             (
                 "2001",
                 "state",

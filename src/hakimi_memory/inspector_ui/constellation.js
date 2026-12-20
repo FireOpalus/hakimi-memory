@@ -25,15 +25,25 @@ import { activityLift, paintFlight, searchTrace, startFlight } from "./sky_motio
 const KIND_ORDER = [
   "entity",
   "fact",
+  "self_fact",
   "conversation",
   "episode",
   "notebook",
   "note",
   "event",
   "session",
+  "public_experience",
   "knowledge_card",
   "knowledge_doc",
 ];
+
+function nodeHasPublicLens(node) {
+  return Boolean(node && (node.has_public_lens || node.meta?.has_public_lens));
+}
+
+function nodePublicSummary(node) {
+  return String(node?.public_summary || node?.meta?.public_summary || "").trim();
+}
 
 const FONT_SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif';
 const FONT_SERIF = '"Songti SC", "STSong", Georgia, "Times New Roman", serif';
@@ -61,6 +71,7 @@ const PALETTES = {
     edgeTag: "rgba(130, 156, 198, 0.14)",
     edgeFocus: "rgba(196, 218, 248, 0.80)",
     edgeSupersedes: "rgba(251, 113, 133, 0.66)",
+    edgeProjection: "rgba(94, 234, 212, 0.72)",
     edgeDuplicate: "#fb923c",
     edgeSearchPath: "#38bdf8",
     edgeLabelText: "#a9bddb",
@@ -88,6 +99,8 @@ const PALETTES = {
       notebook: { fill: "#d1e5cc", core: "#fffde8", rim: "#9e9028", glow: "rgba(244, 236, 138, 0.44)", ring: "#faf4b8" },
       note: { fill: "#efa69f", core: "#fff0ec", rim: "#a83824", glow: "rgba(255, 126, 102, 0.46)", ring: "#ffab99" },
       session: { fill: "#b3aaf2", core: "#f4f1ff", rim: "#5644b5", glow: "rgba(167, 150, 255, 0.44)", ring: "#c7bcff" },
+      self_fact: { fill: "#e49cff", core: "#fff7fe", rim: "#9333ea", glow: "rgba(232, 121, 249, 0.50)", ring: "#f5d0fe" },
+      public_experience: { fill: "#34d399", core: "#ecfdf5", rim: "#059669", glow: "rgba(52, 211, 153, 0.46)", ring: "#6ee7b7" },
       knowledge_card: { fill: "#fcd34d", core: "#fffef0", rim: "#d97706", glow: "rgba(252, 211, 77, 0.46)", ring: "#fef08a" },
       knowledge_doc: { fill: "#7dd3fc", core: "#f8fdff", rim: "#0284c7", glow: "rgba(125, 211, 252, 0.46)", ring: "#bae6fd" },
       knowledge_media: { fill: "#d8b4fe", core: "#fdf4ff", rim: "#9333ea", glow: "rgba(216, 180, 254, 0.46)", ring: "#f3e8ff" },
@@ -114,6 +127,7 @@ const PALETTES = {
     edgeTag: "rgba(92, 110, 136, 0.17)",
     edgeFocus: "rgba(28, 50, 84, 0.84)",
     edgeSupersedes: "rgba(190, 28, 66, 0.64)",
+    edgeProjection: "rgba(15, 118, 110, 0.74)",
     edgeDuplicate: "#d4500e",
     edgeSearchPath: "#0284c7",
     edgeLabelText: "#3f536e",
@@ -141,6 +155,8 @@ const PALETTES = {
       notebook: { fill: "#4e7037", core: "#f6f1e4", rim: "#2f471f", glow: "rgba(78, 112, 55, 0)", ring: "#4e7037" },
       note: { fill: "#96342c", core: "#f6f1e4", rim: "#5e1c17", glow: "rgba(150, 52, 44, 0)", ring: "#96342c" },
       session: { fill: "#58488a", core: "#f6f1e4", rim: "#362a5c", glow: "rgba(88, 72, 138, 0)", ring: "#58488a" },
+      self_fact: { fill: "#86198f", core: "#f6f1e4", rim: "#581c87", glow: "rgba(134, 25, 143, 0)", ring: "#86198f" },
+      public_experience: { fill: "#047857", core: "#f6f1e4", rim: "#065f46", glow: "rgba(4, 120, 87, 0)", ring: "#047857" },
       knowledge_card: { fill: "#b45309", core: "#f6f1e4", rim: "#78350f", glow: "rgba(180, 83, 9, 0)", ring: "#b45309" },
       knowledge_doc: { fill: "#0369a1", core: "#f6f1e4", rim: "#0c4a6e", glow: "rgba(3, 105, 161, 0)", ring: "#0369a1" },
       knowledge_media: { fill: "#6d28d9", core: "#f6f1e4", rim: "#4c1d95", glow: "rgba(109, 40, 217, 0)", ring: "#6d28d9" },
@@ -541,6 +557,14 @@ function computeStarProfile(node) {
     case "session": {
       return { magBucket: 2, visualRadius: 4.6, isHub: false };
     }
+    case "self_fact": {
+      const magBucket = node.visibility_tier === "self_personal" ? 1 : 2;
+      const visualRadius = clamp(4.2 + Math.min(heat, 8) * 0.22, 4.2, 5.8);
+      return { magBucket, visualRadius, isHub: false };
+    }
+    case "public_experience": {
+      return { magBucket: 2, visualRadius: 4.5, isHub: false };
+    }
     case "knowledge_card": {
       const isPin = Boolean(pinned || node.meta?.pinned);
       return { magBucket: 1, visualRadius: isPin ? 5.8 : 5.0, isHub: false };
@@ -602,7 +626,7 @@ function placeConversations(layer, previous, outer) {
 // the circle to the aspect ratio of the screen.
 function seedStarChart(nodes, previous, adjacency, nodeById) {
   const radiusAt = count => 44 * Math.sqrt(count);
-  const order = ["entity", "fact", "event", "notebook", "note", "episode", "session"];
+  const order = ["entity", "fact", "self_fact", "event", "notebook", "note", "episode", "session", "public_experience"];
   const goldenAngle = Math.PI * (3 - Math.sqrt(5));
   const layers = new Map(order.map(kind => [kind, []]));
   for (const n of nodes) {
@@ -1421,9 +1445,19 @@ function resolveNebulaLobes(neb) {
   });
 }
 
-function buildNebulaSprite(theme, neb) {
+function buildNebulaSprite(theme, neb, domainView = "all") {
   const isDark = theme === "dark";
-  const hue = Number.isFinite(neb.hue) ? neb.hue : 210;
+  const isSelfNeb = Boolean(neb?.isSelfNebula);
+  const isSelfWorldLens = isSelfNeb && domainView === "world";
+  const hue = isSelfWorldLens
+    ? Number.isFinite(neb.worldHue)
+      ? neb.worldHue
+      : 162
+    : Number.isFinite(neb.hue)
+      ? neb.hue
+      : isSelfNeb
+        ? 296
+        : 210;
   const lobes = resolveNebulaLobes(neb);
   const puffScale = isDark ? 1.70 : 1.60;
   const envScale = 0.92;
@@ -1543,13 +1577,18 @@ function buildNebulaSprite(theme, neb) {
     ctx.rotate(l.rot);
 
     if (isDark) {
-      const peak = 0.198 * weight * NEBULA_HOVER_BOOST;
+      const basePeak = isSelfNeb ? (isSelfWorldLens ? 0.194 : 0.184) : 0.198;
+      const peak = basePeak * weight * NEBULA_HOVER_BOOST;
+      const mainSat = isSelfNeb ? (isSelfWorldLens ? 74 : 74) : 76;
+      const mainLight = isSelfNeb ? (isSelfWorldLens ? 54 : 58) : 57;
+      const midLight = isSelfNeb ? (isSelfWorldLens ? 48 : 53) : 52;
+      const tailHueShift = isSelfNeb ? (isSelfWorldLens ? 14 : 18) : 8;
       ctx.save();
       ctx.scale(l.rx * puffScale, l.ry * puffScale);
       const gMain = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-      gMain.addColorStop(0, `hsla(${lHue}, 76%, 57%, ${peak.toFixed(4)})`);
-      gMain.addColorStop(0.38, `hsla(${lHue}, 74%, 52%, ${(peak * 0.58).toFixed(4)})`);
-      gMain.addColorStop(0.70, `hsla(${(lHue + 8) % 360}, 68%, 46%, ${(peak * 0.19).toFixed(4)})`);
+      gMain.addColorStop(0, `hsla(${lHue}, ${mainSat}%, ${mainLight}%, ${peak.toFixed(4)})`);
+      gMain.addColorStop(0.38, `hsla(${lHue}, ${mainSat - 2}%, ${midLight}%, ${(peak * 0.58).toFixed(4)})`);
+      gMain.addColorStop(0.70, `hsla(${(lHue + tailHueShift) % 360}, 68%, 46%, ${(peak * 0.19).toFixed(4)})`);
       gMain.addColorStop(1, `hsla(${lHue}, 62%, 40%, 0)`);
       ctx.fillStyle = gMain;
       ctx.beginPath();
@@ -1559,13 +1598,17 @@ function buildNebulaSprite(theme, neb) {
 
       if (weight >= 0.60) {
         const sign = i % 2 === 0 ? 1 : -1;
-        const wHue = (lHue + 16 * sign + 360) % 360;
-        const wPeak = peak * 0.40;
+        const wHue = isSelfNeb
+          ? isSelfWorldLens
+            ? (lHue + 18 * sign + 360) % 360
+            : (lHue + (sign > 0 ? 22 : -14) + 360) % 360
+          : (lHue + 16 * sign + 360) % 360;
+        const wPeak = peak * (isSelfNeb ? 0.44 : 0.40);
         ctx.save();
         ctx.translate(l.rx * 0.15 * sign, -l.ry * 0.12 * sign);
         ctx.scale(l.rx * 0.66, l.ry * 0.50);
         const gWisp = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-        gWisp.addColorStop(0, `hsla(${wHue}, 72%, 55%, ${wPeak.toFixed(4)})`);
+        gWisp.addColorStop(0, `hsla(${wHue}, ${isSelfNeb ? 76 : 72}%, ${isSelfNeb ? 59 : 55}%, ${wPeak.toFixed(4)})`);
         gWisp.addColorStop(0.54, `hsla(${wHue}, 68%, 47%, ${(wPeak * 0.36).toFixed(4)})`);
         gWisp.addColorStop(1, `hsla(${wHue}, 62%, 41%, 0)`);
         ctx.fillStyle = gWisp;
@@ -1576,13 +1619,15 @@ function buildNebulaSprite(theme, neb) {
       }
     } else {
       // Light Printed Star Atlas: irregular multi-lobe archival watercolor washes (zero ring outlines)
-      const peak = 0.128 * weight * NEBULA_HOVER_BOOST;
+      const peak = (isSelfNeb ? 0.132 : 0.128) * weight * NEBULA_HOVER_BOOST;
+      const washSat = isSelfNeb ? (isSelfWorldLens ? 48 : 46) : 44;
+      const washLight = isSelfNeb ? (isSelfWorldLens ? 39 : 44) : 46;
       ctx.save();
       ctx.scale(l.rx * puffScale, l.ry * puffScale);
       const gWash = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-      gWash.addColorStop(0, `hsla(${lHue}, 44%, 46%, ${peak.toFixed(4)})`);
-      gWash.addColorStop(0.48, `hsla(${lHue}, 40%, 49%, ${(peak * 0.54).toFixed(4)})`);
-      gWash.addColorStop(0.80, `hsla(${(lHue + 6) % 360}, 36%, 52%, ${(peak * 0.16).toFixed(4)})`);
+      gWash.addColorStop(0, `hsla(${lHue}, ${washSat}%, ${washLight}%, ${peak.toFixed(4)})`);
+      gWash.addColorStop(0.48, `hsla(${lHue}, ${washSat - 4}%, ${washLight + 3}%, ${(peak * 0.54).toFixed(4)})`);
+      gWash.addColorStop(0.80, `hsla(${(lHue + (isSelfNeb ? 12 : 6)) % 360}, 36%, 52%, ${(peak * 0.16).toFixed(4)})`);
       gWash.addColorStop(1, `hsla(${lHue}, 34%, 54%, 0)`);
       ctx.fillStyle = gWash;
       ctx.beginPath();
@@ -1592,13 +1637,13 @@ function buildNebulaSprite(theme, neb) {
 
       if (weight >= 0.62) {
         const sign = i % 2 === 0 ? 1 : -1;
-        const wHue = (lHue + 12 * sign + 360) % 360;
+        const wHue = (lHue + (isSelfNeb ? 16 : 12) * sign + 360) % 360;
         const wPeak = peak * 0.34;
         ctx.save();
         ctx.translate(-l.rx * 0.14 * sign, l.ry * 0.11 * sign);
         ctx.scale(l.rx * 0.68, l.ry * 0.54);
         const gTint = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-        gTint.addColorStop(0, `hsla(${wHue}, 40%, 47%, ${wPeak.toFixed(4)})`);
+        gTint.addColorStop(0, `hsla(${wHue}, ${washSat - 2}%, ${washLight + 1}%, ${wPeak.toFixed(4)})`);
         gTint.addColorStop(0.58, `hsla(${wHue}, 36%, 50%, ${(wPeak * 0.34).toFixed(4)})`);
         gTint.addColorStop(1, `hsla(${wHue}, 34%, 54%, 0)`);
         ctx.fillStyle = gTint;
@@ -2093,6 +2138,7 @@ export class ConstellationGraph {
 
     // View state
     this.visibleKinds = new Set(KIND_ORDER);
+    this.domainView = "all";
     this.showKnowledgeRing = true;
     this.onlyIssues = false;
     this.xrayMode = false;
@@ -2634,6 +2680,37 @@ export class ConstellationGraph {
         }
       );
       this.chartRadius = this.galaxyState?.chartRadius || 0;
+      this._syncSelfNebulaPalette();
+      this._refreshNebulaShownCounts();
+    }
+  }
+
+  _syncSelfNebulaPalette() {
+    const nebulae = this.galaxyState?.nebulae;
+    if (!Array.isArray(nebulae)) return;
+    const isWorldLens = this.domainView === "world";
+    for (const neb of nebulae) {
+      if (!neb?.isSelfNebula) continue;
+      const baseHue = Number.isFinite(neb.baseHue)
+        ? neb.baseHue
+        : Number.isFinite(neb.hue)
+          ? neb.hue
+          : 296;
+      const worldHue = Number.isFinite(neb.worldHue) ? neb.worldHue : 162;
+      neb.hue = isWorldLens ? worldHue : baseHue;
+    }
+  }
+
+  _refreshNebulaShownCounts() {
+    const nebulae = this.galaxyState?.nebulae;
+    if (!Array.isArray(nebulae) || !nebulae.length) return;
+    const counts = new Map();
+    for (const n of this.nodes) {
+      if (!n.nebulaTopic || !this.isNodeVisible(n)) continue;
+      counts.set(n.nebulaTopic, (counts.get(n.nebulaTopic) || 0) + 1);
+    }
+    for (const neb of nebulae) {
+      neb.shownCount = counts.get(neb.key) || 0;
     }
   }
 
@@ -2991,6 +3068,10 @@ export class ConstellationGraph {
       case "conversation":
       case "session":
         return 12;
+      case "self_fact":
+        return clamp(10 + Math.sqrt(Math.max(1, heat)) * 1.4, 10, 15.5);
+      case "public_experience":
+        return 11.5;
       case "knowledge_card":
         return node.pinned || node.meta?.pinned ? 14.5 : 12.5;
       case "knowledge_doc":
@@ -3004,7 +3085,7 @@ export class ConstellationGraph {
 
   getNodeTemporalState(node, ts = this.asOfTs) {
     if (ts === null || ts === undefined) {
-      const isSup = node.kind === "fact" && Boolean(node.superseded_by);
+      const isSup = (node.kind === "fact" || node.kind === "self_fact") && Boolean(node.superseded_by);
       return {
         visible: true,
         activeAtTime: !isSup && node.is_active !== false,
@@ -3018,7 +3099,7 @@ export class ConstellationGraph {
     if (birth > (node.kind === "event" || node.kind === "episode" || node.kind === "conversation" ? t : t + 1)) {
       return { visible: false, activeAtTime: false, historicalActive: false, supersededGhost: false };
     }
-    if (node.kind === "fact") {
+    if (node.kind === "fact" || node.kind === "self_fact") {
       const vUntil = node.valid_until !== null && node.valid_until !== undefined ? Number(node.valid_until) : null;
       const activeAtT = vUntil === null || vUntil > t;
       return {
@@ -3044,7 +3125,15 @@ export class ConstellationGraph {
     if (isKnowledgeNode(node)) {
       if (!this.showKnowledgeRing || this.atlas?.enabled) return false;
     }
-    if (!this.visibleKinds.has(node.kind)) return false;
+    if (this.domainView === "world") {
+      const isPublicStar =
+        node.kind === "public_experience" ||
+        node.zone === 0 ||
+        (node.kind === "self_fact" && nodeHasPublicLens(node));
+      if (!isPublicStar) return false;
+    } else if (!this.visibleKinds.has(node.kind)) {
+      return false;
+    }
     if (this.onlyIssues) {
       if (node.issues && node.issues.length > 0) return true;
       const coreIds = this.galaxyState?.core?.coreIds || this.coreIds;
@@ -3090,9 +3179,26 @@ export class ConstellationGraph {
 
   setVisibleKinds(kindsSet) {
     this.visibleKinds = new Set(kindsSet);
+    this._refreshNebulaShownCounts();
     this.atlas?.reveal(this);
     if (this.searchHits?.size) this._traceSearch();
     this.reheat(0.32);
+  }
+
+  setDomainView(view) {
+    const next = typeof view === "string" && view ? view : "all";
+    if (this.domainView === next) {
+      this._syncSelfNebulaPalette();
+      this._refreshNebulaShownCounts();
+      return;
+    }
+    this.domainView = next;
+    this._syncSelfNebulaPalette();
+    this._nebulaSpriteCache?.clear();
+    this._refreshNebulaShownCounts();
+    this.atlas?.reveal(this);
+    if (this.searchHits?.size) this._traceSearch();
+    this._requestRender();
   }
 
   setShowKnowledgeRing(flag) {
@@ -3130,6 +3236,7 @@ export class ConstellationGraph {
   setOnlyIssues(flag) {
     this.onlyIssues = Boolean(flag);
     if (this.onlyIssues) this.xrayMode = true;
+    this._refreshNebulaShownCounts();
     this.reheat(0.28);
   }
 
@@ -3669,7 +3776,13 @@ export class ConstellationGraph {
         for (const n of visible) {
           if (isKnowledgeNode(n)) {
             kNodes.push(n);
-          } else if (n.kind === "session" || n.galaxyRole === "satellite_session" || n.zone === 1) {
+          } else if (
+            n.kind === "session" ||
+            n.galaxyRole === "satellite_session" ||
+            n.zone === 1 ||
+            n.kind === "public_experience" ||
+            n.zone === 0
+          ) {
             z1Sessions.push(n);
           } else {
             z2Nodes.push(n);
@@ -3714,8 +3827,14 @@ export class ConstellationGraph {
             gMaxY = Math.max(gMaxY, n.y + pad);
           }
 
-          if (this.galaxyState.core?.coreIds?.size) {
-            const corePad = (this.galaxyState.core.exclusionRadius || 220) * 1.05;
+          const core = this.galaxyState.core;
+          const hasVisibleCore = Boolean(
+            core?.coreIds?.size &&
+              ((core.boiserNode && this.isNodeVisible(core.boiserNode)) ||
+                (core.hakimiNode && this.isNodeVisible(core.hakimiNode)))
+          );
+          if (hasVisibleCore) {
+            const corePad = (core.exclusionRadius || 220) * 1.05;
             gMinX = Math.min(gMinX, -corePad);
             gMaxX = Math.max(gMaxX, corePad);
             gMinY = Math.min(gMinY, -corePad);
@@ -4329,10 +4448,11 @@ export class ConstellationGraph {
   _getNebulaSprite(theme, neb) {
     const idPart = neb.key ?? neb.name ?? neb.index ?? "";
     const lobeSig = Array.isArray(neb.lobes) ? neb.lobes.length : 0;
-    const key = `${theme}:${idPart}:${Math.round(neb.x || 0)}:${Math.round(neb.y || 0)}:${Math.round(neb.rx || 0)}:${Math.round(neb.ry || 0)}:${lobeSig}`;
+    const lensTag = neb.isSelfNebula && this.domainView === "world" ? "world" : "std";
+    const key = `${theme}:${lensTag}:${idPart}:${Math.round(neb.x || 0)}:${Math.round(neb.y || 0)}:${Math.round(neb.rx || 0)}:${Math.round(neb.ry || 0)}:${lobeSig}`;
     let entry = this._nebulaSpriteCache.get(key);
     if (!entry) {
-      entry = buildNebulaSprite(theme, neb);
+      entry = buildNebulaSprite(theme, neb, this.domainView);
       this._nebulaSpriteCache.set(key, entry);
     }
     return entry;
@@ -4703,7 +4823,14 @@ export class ConstellationGraph {
 
       for (const neb of nebulae) {
         if (neb.shownCount === 0) continue;
-        const hue = Number.isFinite(neb.hue) ? neb.hue : 210;
+        const hue =
+          neb.isSelfNebula && this.domainView === "world"
+            ? Number.isFinite(neb.worldHue)
+              ? neb.worldHue
+              : 162
+            : Number.isFinite(neb.hue)
+              ? neb.hue
+              : 210;
         const entry = this._getNebulaSprite(theme, neb);
         const tl = this.worldToScreen(neb.x + entry.offsetX, neb.y + entry.offsetY);
         const br = this.worldToScreen(
@@ -4838,40 +4965,63 @@ export class ConstellationGraph {
       }
     }
 
-    // Subtle "群聊卫星星团" faint arc around visible Zone 1 sessions
-    if (!this.atlas?.enabled && this.galaxyState && this._frameHasVisibleSession !== false) {
-      const visibleSessions = Array.isArray(this._frameVisibleSessions)
-        ? this._frameVisibleSessions
-        : this.nodes.filter(
-            (n) => (n.kind === "session" || n.galaxyRole === "satellite_session") && this.isNodeVisible(n)
-          );
-      if (visibleSessions.length > 0) {
-        let sumX = 0;
-        let sumY = 0;
-        for (const s of visibleSessions) {
-          sumX += s.x;
-          sumY += s.y;
-        }
-        const cx = sumX / visibleSessions.length;
-        const cy = sumY / visibleSessions.length;
-        let spread = 42;
-        for (const s of visibleSessions) {
-          spread = Math.max(spread, Math.hypot(s.x - cx, s.y - cy) + 34);
-        }
-        const arcR = clamp(spread, 68, 240);
-        const satAlpha = (1 - smoothstep(1.85, 2.75, zoomRatio)) * (focusId || hasSearch ? 0.30 : 0.86);
-        if (satAlpha > 0.04) {
-          ctx.save();
-          ctx.globalAlpha = satAlpha;
-          ctx.strokeStyle = isDark ? "rgba(179, 170, 242, 0.24)" : "rgba(88, 72, 138, 0.28)";
-          ctx.lineWidth = 0.9 / scaleSqrt;
-          ctx.setLineDash([4 / scaleSqrt, 5 / scaleSqrt]);
-          ctx.beginPath();
-          ctx.arc(cx, cy, arcR, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.restore();
-          sessionCaption = { wx: cx, wy: cy - arcR - 10, alpha: satAlpha };
-        }
+    // Subtle "社交会话星团" faint arc around visible Zone 1 session cluster
+    const orbitCaptions = [];
+    const drawClusterArc = (clusterNodes, darkStroke, lightStroke, darkFill, lightFill, text, minR = 68, maxR = 240) => {
+      if (!clusterNodes.length) return;
+      let sumX = 0;
+      let sumY = 0;
+      for (const s of clusterNodes) {
+        sumX += s.x;
+        sumY += s.y;
+      }
+      const cx = sumX / clusterNodes.length;
+      const cy = sumY / clusterNodes.length;
+      let spread = 42;
+      for (const s of clusterNodes) {
+        spread = Math.max(spread, Math.hypot(s.x - cx, s.y - cy) + 34);
+      }
+      const arcR = clamp(spread, minR, maxR);
+      const satAlpha = (1 - smoothstep(1.85, 2.75, zoomRatio)) * (focusId || hasSearch ? 0.30 : 0.86);
+      if (satAlpha > 0.04) {
+        ctx.save();
+        ctx.globalAlpha = satAlpha;
+        ctx.strokeStyle = isDark ? darkStroke : lightStroke;
+        ctx.lineWidth = 0.9 / scaleSqrt;
+        ctx.setLineDash([4 / scaleSqrt, 5 / scaleSqrt]);
+        ctx.beginPath();
+        ctx.arc(cx, cy, arcR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+        orbitCaptions.push({
+          wx: cx,
+          wy: cy - arcR - 10,
+          alpha: satAlpha,
+          text,
+          darkFill,
+          lightFill,
+        });
+      }
+    };
+
+    if (!this.atlas?.enabled && this.galaxyState) {
+      if (this._frameHasVisibleSession !== false) {
+        const visibleSessions = Array.isArray(this._frameVisibleSessions)
+          ? this._frameVisibleSessions
+          : this.nodes.filter(
+              (n) => (n.kind === "session" || n.galaxyRole === "satellite_session") && this.isNodeVisible(n)
+            );
+        drawClusterArc(
+          visibleSessions,
+          "rgba(179, 170, 242, 0.24)",
+          "rgba(88, 72, 138, 0.28)",
+          "rgba(199, 188, 255, 0.82)",
+          "rgba(88, 72, 138, 0.84)",
+          "社交会话星团"
+        );
+      }
+      if (orbitCaptions.length > 0) {
+        sessionCaption = { ...orbitCaptions[0], list: orbitCaptions };
       }
     }
 
@@ -6309,21 +6459,29 @@ export class ConstellationGraph {
       }
     }
 
-    if (sessionCaption && sessionCaption.alpha > 0.04) {
-      const sc = this.worldToScreen(sessionCaption.wx, sessionCaption.wy);
-      if (sc.x >= bounds.left && sc.x <= bounds.right && sc.y >= bounds.top && sc.y <= bounds.bottom) {
-        const capFont = isDark ? `500 10.5px ${FONT_SANS}` : `500 10.5px ${FONT_SERIF}`;
+    if (sessionCaption) {
+      const captionItems = Array.isArray(sessionCaption.list) ? sessionCaption.list : [sessionCaption];
+      const capFont = isDark ? `500 10.5px ${FONT_SANS}` : `500 10.5px ${FONT_SERIF}`;
+      for (const cap of captionItems) {
+        if (!cap || cap.alpha <= 0.04) continue;
+        const sc = this.worldToScreen(cap.wx, cap.wy);
+        if (sc.x < bounds.left || sc.x > bounds.right || sc.y < bounds.top || sc.y > bounds.bottom) {
+          continue;
+        }
+        const capText = cap.text || "社交会话星团";
         ctx.save();
-        ctx.globalAlpha = sessionCaption.alpha * 0.82;
+        ctx.globalAlpha = cap.alpha * 0.82;
         ctx.font = capFont;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.lineJoin = "round";
         ctx.lineWidth = 2.8;
         ctx.strokeStyle = pal.labelHalo;
-        ctx.strokeText("群聊卫星星团", sc.x, sc.y);
-        ctx.fillStyle = isDark ? "rgba(199, 188, 255, 0.80)" : "rgba(88, 72, 138, 0.82)";
-        ctx.fillText("群聊卫星星团", sc.x, sc.y);
+        ctx.strokeText(capText, sc.x, sc.y);
+        ctx.fillStyle = isDark
+          ? cap.darkFill || "rgba(199, 188, 255, 0.80)"
+          : cap.lightFill || "rgba(88, 72, 138, 0.82)";
+        ctx.fillText(capText, sc.x, sc.y);
         ctx.restore();
       }
     }
@@ -6647,6 +6805,7 @@ export class ConstellationGraph {
       const isTurn = e.kind === "next_turn" || e.kind === "conversation_start" || isVersion;
       const isDup = e.kind === "duplicate";
       const isSupersede = e.kind === "supersedes";
+      const isProjection = e.kind === "projection";
       const isFollowup = e.kind === "followup";
       const isConvOrThread = isTurn || isFollowup || isThread;
       const isHoveredEdge = e.id === this.hoveredEdge?.id;
@@ -6751,9 +6910,11 @@ export class ConstellationGraph {
       } else {
         bend = isThread && !e.directed ? Math.min(24, dist * 0.14) : isDup
           ? Math.min(68, dist * 0.24)
-          : isSupersede
-            ? Math.min(18, dist * 0.08)
-            : 0;
+          : isProjection
+            ? Math.min(44, dist * 0.16)
+            : isSupersede
+              ? Math.min(18, dist * 0.08)
+              : 0;
       }
       const nx = (-dy / dist) * bend * curveDir;
       const ny = (dx / dist) * bend * curveDir;
@@ -6839,6 +7000,11 @@ export class ConstellationGraph {
         arrowColor = pal.edgeDuplicate;
         lw = 1.95;
         dash = [6, 4];
+      } else if (isProjection) {
+        stroke = pal.edgeProjection;
+        arrowColor = pal.edgeProjection;
+        lw = isFocusEdge ? 1.7 : 1.3;
+        dash = [5, 4];
       } else if (isSupersede) {
         stroke = pal.edgeSupersedes;
         arrowColor = pal.edgeSupersedes;
@@ -7088,8 +7254,11 @@ export class ConstellationGraph {
       const bloomA = n.bloomAlpha ?? 1;
       const bloomS = n._bloomScale ?? 1;
       const alpha = n.renderAlpha * bloomA;
-      const spriteKind =
-        n.kind === "knowledge_doc" && String(n.meta?.modality || "").toLowerCase() === "image"
+      const isSelfPublicLens = n.kind === "self_fact" && nodeHasPublicLens(n);
+      const isWorldLensSelfStar = isSelfPublicLens && this.domainView === "world";
+      const spriteKind = isWorldLensSelfStar
+        ? "public_experience"
+        : n.kind === "knowledge_doc" && String(n.meta?.modality || "").toLowerCase() === "image"
           ? "knowledge_media"
           : n.kind;
       const style = pal.kinds[spriteKind] || pal.kinds[n.kind] || pal.kinds.fact;
@@ -7271,6 +7440,28 @@ export class ConstellationGraph {
             ctx.arc(n.x, n.y, kRingR, 0, Math.PI * 2);
             ctx.stroke();
             ctx.restore();
+          } else if (isSelfPublicLens && !isWorldLensSelfStar) {
+            // Subtle emerald halo ring + pinpoint accent distinguishing public-shareable Self stars
+            const pubStyle = pal.kinds.public_experience;
+            const pubRingR = vr * 1.78 + 2.1;
+            ctx.save();
+            ctx.strokeStyle = isDark ? hexToRgba(pubStyle.ring, 0.72) : hexToRgba(pubStyle.fill, 0.72);
+            ctx.lineWidth = 0.92 / scaleSqrt;
+            ctx.beginPath();
+            ctx.arc(n.x, n.y, pubRingR, 0, Math.PI * 2);
+            ctx.stroke();
+            const dotAng = -Math.PI * 0.25;
+            ctx.fillStyle = pubStyle.fill;
+            ctx.beginPath();
+            ctx.arc(
+              n.x + Math.cos(dotAng) * pubRingR,
+              n.y + Math.sin(dotAng) * pubRingR,
+              Math.max(1.4, 2.0 / scaleSqrt),
+              0,
+              Math.PI * 2
+            );
+            ctx.fill();
+            ctx.restore();
           }
 
           // Restrained Observatory Micro-Scintillation glints (dark mode only; off under reduced motion & light theme)
@@ -7447,8 +7638,14 @@ export class ConstellationGraph {
       const sc = this.worldToScreen(n.x, n.y);
       const onScreen = sc.x >= -140 && sc.x <= w + 140 && sc.y >= -70 && sc.y <= h + 70;
       const segment = paths?.numbers.get(n.id);
-      const displayName = segment ? `第 ${segment} ${paths.raw ? "轮" : "段"}` :
-        n.kind === "entity" ? String(n.label || "").replace(/^@/, "") : n.label;
+      const worldLensSummary = isWorldLensSelfStar ? nodePublicSummary(n) : "";
+      const displayName = segment
+        ? `第 ${segment} ${paths.raw ? "轮" : "段"}`
+        : worldLensSummary
+          ? worldLensSummary
+          : n.kind === "entity"
+            ? String(n.label || "").replace(/^@/, "")
+            : n.label;
       let labelTxt = shortLabel(displayName, priority ? 24 : 15);
       const fontSize = priority ? 13 : 12;
       const font = `${priority ? 500 : 400} ${fontSize}px ${FONT_SANS}`;

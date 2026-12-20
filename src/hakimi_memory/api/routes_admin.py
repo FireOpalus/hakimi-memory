@@ -61,6 +61,9 @@ async def status(
     }
     if p.zone == "session":
         return base
+    if p.zone == "self":
+        base["self"] = svc.self_store.stats(now=now)
+        return base
     if p.zone == "world":
         base["world"] = svc.world.stats(now=now)
         return base
@@ -104,6 +107,7 @@ async def admin_stats(
         "version": __version__,
         "server_time_utc": _iso_utc(now),
         "owner": svc.owner.stats(now=now),
+        "self": svc.self_store.stats(now=now),
         "client_activity": svc.owner.client_activity(),
         "world": svc.world.stats(now=now),
         "sessions": {
@@ -144,6 +148,10 @@ async def admin_backfill(
         updated += await svc.workers.run_workspace_backfill_pass(limit=opts.limit)
     if opts.zone in {"knowledge", "all"} and hasattr(svc.workers, "run_knowledge_backfill_pass"):
         updated += await svc.workers.run_knowledge_backfill_pass(limit=opts.limit)
+    if opts.zone in {"self", "all"} and hasattr(svc.workers, "run_self_backfill_pass"):
+        updated += await svc.workers.run_self_backfill_pass(limit=opts.limit)
+    if opts.zone in {"world", "all"} and hasattr(svc.workers, "run_world_backfill_pass"):
+        updated += await svc.workers.run_world_backfill_pass(limit=opts.limit)
     return {"zone": opts.zone, "updated": updated}
 
 

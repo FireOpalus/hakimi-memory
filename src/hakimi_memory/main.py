@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+import sys
 from contextlib import suppress
 
 import uvicorn
@@ -101,7 +102,13 @@ async def serve_dual_servers(
                 loop.remove_signal_handler(sig)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "migrate-self-v2":
+        from .migrate_self_v2 import run_cli
+
+        raise SystemExit(run_cli(args[1:]))
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",

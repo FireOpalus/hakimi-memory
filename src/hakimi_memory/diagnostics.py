@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import math
 import os
 import re
@@ -67,6 +68,18 @@ _CONVO_TECH_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{2,}")
 _CONVO_CLAUSE_BREAK_RE = re.compile(r"[，,；;。：:]|(?:\s*(?:且|并|以及)\s*)")
 _CONVO_CORE_ENTITIES = frozenset({"boiser", "哈基米", "hakimi", "geminy", "owner", "主人", "助手"})
 _CONVO_GENERIC_TAGS = frozenset({"", "dialogue", "日常交流", "general", "chat", "default"})
+
+
+def _sql_var_chunk_size(conn: sqlite3.Connection, default: int = 500) -> int:
+    """Return a safe `IN (...)` batch size bounded by SQLite's variable limit."""
+    fallback = max(1, int(default))
+    try:
+        limit = int(conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+    except Exception:
+        return fallback
+    if limit <= 0:
+        return fallback
+    return max(1, min(fallback, limit))
 
 
 def _trim_unmatched_parens(s: str) -> str:
@@ -527,6 +540,90 @@ def _quick_check_sqlite(db_path: Path, *, root: Path, durable: bool) -> tuple[bo
             conn.close()
 
 
+def _parse_zone1_session_scope(
+    scope: str, *, archived_owner_legacy: bool = False
+) -> dict[str, Any]:
+    """Parse canonical Zone 1 scope (`ns:platform:bot_id:kind:conv_id`) into display metadata."""
+    raw = str(scope or "").strip()
+    parts = raw.split(":")
+    raw_platform = ""
+    raw_kind = ""
+    conv_id = raw
+    if len(parts) >= 5:
+        raw_platform = parts[1].strip()
+        raw_kind = parts[3].strip().lower()
+        conv_id = ":".join(parts[4:]).strip() or parts[-1].strip()
+    elif len(parts) >= 3 and parts[0].strip().lower() in {"group", "private"}:
+        raw_kind = parts[0].strip().lower()
+        raw_platform = parts[1].strip()
+        conv_id = ":".join(parts[2:]).strip()
+    elif len(parts) >= 2:
+        raw_platform = parts[1].strip()
+        lowered = [p.strip().lower() for p in parts]
+        raw_kind = "private" if "private" in lowered else "group"
+        conv_id = parts[-1].strip()
+    else:
+        raw_platform = "session"
+        raw_kind = "group"
+
+    plat_low = raw_platform.lower()
+    if plat_low in {"onebot", "qq"}:
+        platform_label = "QQ"
+    elif plat_low in {"telegram", "tg"}:
+        platform_label = "Telegram"
+    else:
+        platform_label = raw_platform or "Session"
+
+    session_kind: Literal["group", "private"] = "private" if raw_kind == "private" else "group"
+    kind_label = "私聊" if session_kind == "private" else "群"
+    label = f"{platform_label} {kind_label} {conv_id}".strip()
+    if archived_owner_legacy:
+        label = f"{label} · 归档"
+    return {
+        "platform": raw_platform or "session",
+        "platform_label": platform_label,
+        "session_kind": session_kind,
+        "kind_label": kind_label,
+        "conv_id": conv_id,
+        "label": label,
+        "archived_owner_legacy": bool(archived_owner_legacy),
+        "tags": ["archived_owner_legacy"] if archived_owner_legacy else [],
+    }
+
+
+def _call_store_method(fn: Any, **kwargs: Any) -> Any:
+    """Invoke a store method passing only the keyword arguments it declares (or **kwargs)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(**kwargs)
+    accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if accepts_varkw:
+        return fn(**kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    return fn(**filtered)
+
+
+def _extract_lineage_id(item: dict[str, Any]) -> str:
+    lid = str(item.get("lineage_id") or "").strip()
+    if lid:
+        return lid
+    meta = item.get("meta")
+    if isinstance(meta, dict):
+        lid = str(meta.get("lineage_id") or "").strip()
+        if lid:
+            return lid
+    for tg in item.get("tags") or ():
+        s = str(tg or "").strip()
+        s_low = s.lower()
+        for prefix in ("lineage:", "lin:"):
+            if s_low.startswith(prefix) and len(s) > len(prefix):
+                val = s[len(prefix) :].strip()
+                if val:
+                    return val
+    return ""
+
+
 class MemoryDiagnostics:
     """Comprehensive read-only diagnostics + single safe bi-temporal supersede action."""
 
@@ -566,6 +663,10 @@ class MemoryDiagnostics:
         owner_sz = {**_db_file_sizes(self.owner.db_path), "encrypted": True}
         world_sz = {**_db_file_sizes(self.world.db_path), "encrypted": True}
         knowledge_sz = {**_db_file_sizes(self.s.knowledge_db_path), "encrypted": True}
+        self_db_path = getattr(self.s, "self_db_path", None) or (
+            self.s.memory_data_dir / "self.sqlite3"
+        )
+        self_sz = {**_db_file_sizes(self_db_path), "encrypted": True}
 
         sess_count = 0
         sess_db = 0
@@ -606,6 +707,9 @@ class MemoryDiagnostics:
             + knowledge_sz["db_bytes"]
             + knowledge_sz["wal_bytes"]
             + knowledge_sz["shm_bytes"]
+            + self_sz["db_bytes"]
+            + self_sz["wal_bytes"]
+            + self_sz["shm_bytes"]
             + sess_db
             + sess_wal
             + sess_shm
@@ -616,6 +720,7 @@ class MemoryDiagnostics:
         return {
             "data_dir": str(self.s.memory_data_dir),
             "owner": owner_sz,
+            "self": self_sz,
             "world": world_sz,
             "knowledge": knowledge_sz,
             "sessions": {
@@ -3337,8 +3442,9 @@ class MemoryDiagnostics:
             # Batch-preload amendments for the returned page only (eliminates N+1 queries).
             page_ids = [ev["id"] for ev in page_items]
             amd_by_ev: dict[str, list[dict[str, Any]]] = {}
-            for start_i in range(0, len(page_ids), 500):
-                chunk = page_ids[start_i : start_i + 500]
+            amd_chunk_size = _sql_var_chunk_size(conn)
+            for start_i in range(0, len(page_ids), amd_chunk_size):
+                chunk = page_ids[start_i : start_i + amd_chunk_size]
                 ph = ",".join("?" for _ in chunk)
                 arows = conn.execute(
                     f"SELECT id, event_id, kind, author, content_blob, created_at "
@@ -3614,11 +3720,18 @@ class MemoryDiagnostics:
 
             # Decode all neighbor facts
             if neighbor_fact_ids:
-                ph = ",".join("?" for _ in neighbor_fact_ids)
-                nrows = conn.execute(
-                    f"SELECT * FROM semantic_facts WHERE id IN ({ph})",
-                    tuple(neighbor_fact_ids),
-                ).fetchall()
+                neighbor_list = list(neighbor_fact_ids)
+                neighbor_chunk_size = _sql_var_chunk_size(conn)
+                nrows: list[sqlite3.Row] = []
+                for start_i in range(0, len(neighbor_list), neighbor_chunk_size):
+                    chunk = neighbor_list[start_i : start_i + neighbor_chunk_size]
+                    ph = ",".join("?" for _ in chunk)
+                    nrows.extend(
+                        conn.execute(
+                            f"SELECT * FROM semantic_facts WHERE id IN ({ph})",
+                            tuple(chunk),
+                        ).fetchall()
+                    )
                 found_neighbors: set[str] = set()
                 for nr in nrows:
                     nf, _ = self.owner._decode_fact_row(conn, nr, ts=ts)
@@ -3764,21 +3877,267 @@ class MemoryDiagnostics:
         items = [{**d, "chars": len(d["content"])} for d in docs]
         return {"items": items, "total": len(items), "categories": categories}
 
+    def _public_experiences_by_lineage(self) -> dict[str, dict[str, Any]]:
+        """Return latest Zone 0 public_experience per non-empty lineage_id."""
+        if not hasattr(self.world, "list_public_experiences"):
+            return {}
+        try:
+            pub_items = _call_store_method(self.world.list_public_experiences, limit=500) or ()
+        except Exception:
+            return {}
+        by_lid: dict[str, dict[str, Any]] = {}
+        for pitem in pub_items:
+            if not isinstance(pitem, dict) or not pitem.get("id"):
+                continue
+            lid = str(pitem.get("lineage_id") or "").strip()
+            if not lid:
+                continue
+            prev = by_lid.get(lid)
+            cur_ts = float(pitem.get("updated_at") or pitem.get("created_at") or 0.0)
+            prev_ts = (
+                float(prev.get("updated_at") or prev.get("created_at") or 0.0)
+                if prev is not None
+                else -1.0
+            )
+            if prev is None or cur_ts >= prev_ts:
+                by_lid[lid] = pitem
+        return by_lid
+
+    def self_stats(self, *, now: float | None = None) -> dict[str, Any]:
+        default = {
+            "available": False,
+            "self_events_count": 0,
+            "self_facts_count": 0,
+            "self_personal_count": 0,
+            "self_social_count": 0,
+            "self_with_public_lens": 0,
+        }
+        self_store = getattr(self.svc, "self_store", None)
+        if self_store is None or not hasattr(self_store, "stats"):
+            return default
+        try:
+            raw = _call_store_method(self_store.stats, now=now)
+        except Exception:
+            return default
+        if not isinstance(raw, dict):
+            return default
+        ev_cnt = int(raw.get("self_events_count", raw.get("events_count", 0)) or 0)
+        fact_cnt = int(
+            raw.get(
+                "self_facts_count",
+                raw.get("facts_count", raw.get("active_facts_count", 0)),
+            )
+            or 0
+        )
+        pers_cnt = int(raw.get("self_personal_count", raw.get("personal_count", 0)) or 0)
+        soc_cnt = int(raw.get("self_social_count", raw.get("social_count", 0)) or 0)
+        pub_lens_cnt = 0
+        if fact_cnt > 0 and hasattr(self_store, "list_facts"):
+            pub_by_lid = self._public_experiences_by_lineage()
+            if pub_by_lid:
+                try:
+                    raw_self = _call_store_method(
+                        self_store.list_facts,
+                        include_all_domains=True,
+                        include_superseded=False,
+                        limit=500,
+                        now=now,
+                    )
+                    self_rows = (
+                        raw_self.get("items", ())
+                        if isinstance(raw_self, dict)
+                        else (raw_self or ())
+                    )
+                    for sf in self_rows or ():
+                        if isinstance(sf, dict):
+                            lid = str(sf.get("lineage_id") or "").strip()
+                            if lid and lid in pub_by_lid:
+                                pub_lens_cnt += 1
+                except Exception:
+                    pub_lens_cnt = 0
+        return {
+            **raw,
+            "available": True,
+            "self_events_count": ev_cnt,
+            "self_facts_count": fact_cnt,
+            "self_personal_count": pers_cnt,
+            "self_social_count": soc_cnt,
+            "self_with_public_lens": pub_lens_cnt,
+        }
+
+    def world_stats(self, *, now: float | None = None) -> dict[str, Any]:
+        self.world.initialize()
+        raw = dict(_call_store_method(self.world.stats, now=now) or {})
+        if "public_experiences_count" not in raw:
+            if hasattr(self.world, "list_public_experiences"):
+                try:
+                    raw["public_experiences_count"] = len(
+                        _call_store_method(self.world.list_public_experiences, limit=500) or ()
+                    )
+                except Exception:
+                    raw["public_experiences_count"] = 0
+            else:
+                raw["public_experiences_count"] = 0
+        else:
+            raw["public_experiences_count"] = int(raw.get("public_experiences_count") or 0)
+        return raw
+
+    def overview(self, *, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        sessions = self.sessions.list_sessions()
+        return {
+            "owner": self.owner.stats(now=ts),
+            "self": self.self_stats(now=ts),
+            "client_activity": self.client_activity_detailed(),
+            "sessions": {
+                "count": len(sessions),
+                "total_dual_entries": sum(int(s["dual_entries_count"]) for s in sessions),
+                "total_dual_chars": sum(int(s["dual_chars"]) for s in sessions),
+                "total_failed_slices": sum(int(s["archive_failed_slices"]) for s in sessions),
+                "total_unconfirmed_slices": sum(
+                    int(s["archive_unconfirmed_slices"]) for s in sessions
+                ),
+            },
+            "world": self.world_stats(now=ts),
+            "knowledge": (
+                self.svc.knowledge.stats()
+                if (self.s.knowledge_enabled and getattr(self.svc, "knowledge", None) is not None)
+                else {}
+            ),
+            "storage": self.storage_summary(),
+        }
+
+    def explore_self_facts(
+        self,
+        *,
+        tier: str | None = None,
+        domain_scope: str | None = None,
+        source: str | None = None,
+        include_superseded: bool = False,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        bounded = max(1, min(int(limit), 500))
+        stats = self.self_stats()
+        self_store = getattr(self.svc, "self_store", None)
+        if self_store is None or not hasattr(self_store, "list_facts"):
+            return {"available": False, "stats": stats, "items": [], "total": 0}
+        clean_tier = str(tier or "").strip() or None
+        clean_domain = str(domain_scope or "").strip() or None
+        clean_source = str(source or "").strip() or None
+        has_filter = bool(clean_tier or clean_domain or clean_source)
+        try:
+            raw_res = _call_store_method(
+                self_store.list_facts,
+                include_all_domains=True,
+                caller_domain=clean_domain or "",
+                domain_scope=clean_domain,
+                visibility_tier=clean_tier,
+                tier=clean_tier,
+                source=clean_source,
+                sources=[clean_source] if clean_source else None,
+                include_superseded=include_superseded,
+                limit=max(bounded, 500) if has_filter else bounded,
+            )
+        except Exception:
+            return {"available": False, "stats": stats, "items": [], "total": 0}
+        pub_by_lid = self._public_experiences_by_lineage()
+        raw_items = raw_res.get("items", ()) if isinstance(raw_res, dict) else (raw_res or ())
+        items: list[dict[str, Any]] = []
+        for row in raw_items or ():
+            if not isinstance(row, dict):
+                continue
+            row_tier = str(row.get("visibility_tier") or "self_personal")
+            row_domain = str(row.get("domain_scope") or "")
+            row_source = str(row.get("source") or "")
+            if clean_tier and row_tier != clean_tier:
+                continue
+            if clean_domain and row_domain != clean_domain:
+                continue
+            if clean_source and row_source.casefold() != clean_source.casefold():
+                continue
+            lid = str(row.get("lineage_id") or "").strip()
+            matched_pub = pub_by_lid.get(lid) if lid else None
+            enriched = dict(row)
+            if matched_pub is not None:
+                enriched["has_public_lens"] = True
+                enriched["public_summary"] = str(
+                    matched_pub.get("summary") or matched_pub.get("text") or ""
+                )
+                enriched["public_experience_id"] = str(matched_pub["id"])
+            else:
+                enriched["has_public_lens"] = False
+                enriched["public_summary"] = ""
+                enriched["public_experience_id"] = None
+            items.append(enriched)
+            if len(items) >= bounded:
+                break
+        return {"available": True, "stats": stats, "items": items, "total": len(items)}
+
+    def explore_world_experiences(
+        self,
+        *,
+        source: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        self.world.initialize()
+        bounded = max(1, min(int(limit), 500))
+        stats = self.world_stats()
+        if not hasattr(self.world, "list_public_experiences"):
+            return {"available": False, "stats": stats, "items": [], "total": 0}
+        clean_source = str(source or "").strip() or None
+        try:
+            raw_items = _call_store_method(
+                self.world.list_public_experiences,
+                limit=bounded,
+                source=clean_source,
+            )
+        except Exception:
+            return {"available": False, "stats": stats, "items": [], "total": 0}
+        items: list[dict[str, Any]] = []
+        for row in raw_items or ():
+            if not isinstance(row, dict):
+                continue
+            if clean_source and str(row.get("source") or "").casefold() != clean_source.casefold():
+                continue
+            items.append(dict(row))
+            if len(items) >= bounded:
+                break
+        return {"available": True, "stats": stats, "items": items, "total": len(items)}
+
     def explore_sessions(self, *, q: str | None = None) -> dict[str, Any]:
         all_sessions = self.sessions.list_sessions()
+        enriched: list[dict[str, Any]] = []
+        for s in all_sessions:
+            parsed = _parse_zone1_session_scope(
+                str(s.get("scope") or ""),
+                archived_owner_legacy=bool(s.get("archived_owner_legacy")),
+            )
+            enriched.append(
+                {
+                    **s,
+                    "display_label": parsed["label"],
+                    "platform": parsed["platform"],
+                    "platform_label": parsed["platform_label"],
+                    "session_kind": parsed["session_kind"],
+                    "archived_owner_legacy": parsed["archived_owner_legacy"],
+                }
+            )
         summary = {
-            "count": len(all_sessions),
-            "total_dual_entries": sum(int(s["dual_entries_count"]) for s in all_sessions),
-            "total_dual_chars": sum(int(s["dual_chars"]) for s in all_sessions),
-            "total_failed_slices": sum(int(s["archive_failed_slices"]) for s in all_sessions),
-            "total_unconfirmed_slices": sum(
-                int(s["archive_unconfirmed_slices"]) for s in all_sessions
-            ),
+            "count": len(enriched),
+            "total_dual_entries": sum(int(s["dual_entries_count"]) for s in enriched),
+            "total_dual_chars": sum(int(s["dual_chars"]) for s in enriched),
+            "total_failed_slices": sum(int(s["archive_failed_slices"]) for s in enriched),
+            "total_unconfirmed_slices": sum(int(s["archive_unconfirmed_slices"]) for s in enriched),
         }
-        items = all_sessions
+        items = enriched
         if q and q.strip():
             needle = q.strip().casefold()
-            items = [s for s in all_sessions if needle in str(s["scope"]).casefold()]
+            items = [
+                s
+                for s in enriched
+                if needle in str(s["scope"]).casefold()
+                or needle in str(s.get("display_label") or "").casefold()
+            ]
         return {"items": items, "total": len(items), "summary": summary}
 
     def explore_world(self, *, include_settled: bool = True, limit: int = 50) -> dict[str, Any]:
@@ -3786,8 +4145,14 @@ class MemoryDiagnostics:
         now = self.world._now()
         bounded = max(1, min(int(limit), 100))
         interaction_max_age = max(now, 43200.0) if include_settled else 43200.0
+        pub_exps = (
+            list(_call_store_method(self.world.list_public_experiences, limit=bounded) or ())
+            if hasattr(self.world, "list_public_experiences")
+            else []
+        )
         return {
-            "stats": self.world.stats(now=now),
+            "stats": self.world_stats(now=now),
+            "public_experiences": pub_exps,
             "ledger": self.world.read_ledger(
                 include_settled=include_settled, limit=bounded, now=now
             ),
@@ -4140,6 +4505,26 @@ class MemoryDiagnostics:
             k_fp = self._safe_db_fp(self.s.knowledge_db_path)
             k_cursor = int(self.svc.knowledge.stats().get("cursor", 0)) if k_fp is not None else 0
             k_sig = (k_fp, k_cursor)
+        self_sig: Any = None
+        self_store_ref = getattr(self.svc, "self_store", None)
+        if self_store_ref is not None:
+            self_db_p = getattr(self_store_ref, "db_path", None) or getattr(
+                self.s, "self_db_path", None
+            )
+            self_fp = self._safe_db_fp(self_db_p)
+            self_st = self.self_stats(now=ts)
+            self_sig = (
+                self_fp,
+                self_st.get("self_events_count", 0),
+                self_st.get("self_facts_count", 0),
+            )
+        world_fp = self._safe_db_fp(getattr(self.world, "db_path", None))
+        world_sig: Any = (
+            world_fp,
+            self.world_stats(now=ts).get("public_experiences_count", 0)
+            if hasattr(self.world, "list_public_experiences")
+            else 0,
+        )
         sessions_sig: Any = None
         if tier == "full" or include_checkup:
             s_dir = self.sessions.sessions_dir
@@ -4151,7 +4536,7 @@ class MemoryDiagnostics:
                 )
         checkup_sig: Any = None
         if include_checkup:
-            w_fp = self._safe_db_fp(getattr(self.world, "db_path", None))
+            w_fp = world_fp
             ws_sig: tuple[Any, ...] = ()
             ws_dir = self.s.workspaces_dir
             if ws_dir.exists() and not ws_dir.is_symlink():
@@ -4191,6 +4576,8 @@ class MemoryDiagnostics:
             bool(self.s.episodes_enabled),
             bool(self.s.knowledge_enabled),
             k_sig,
+            self_sig,
+            world_sig,
             sessions_sig,
             checkup_sig,
         )
@@ -4362,6 +4749,7 @@ class MemoryDiagnostics:
         entity_fact_ids: dict[str, list[str]] = {}
         fact_tag_index: dict[str, list[tuple[int, str]]] = {}
         entity_name_to_node: dict[str, str] = {}
+        fact_by_lineage: dict[str, list[str]] = {}
         referenced_event_ids: set[str] = set()
         episode_threads: list[dict[str, Any]] = []
         conversations: list[dict[str, Any]] = []
@@ -4403,6 +4791,9 @@ class MemoryDiagnostics:
                     tkey = str(tg).strip().casefold()
                     if tkey:
                         fact_tag_index.setdefault(tkey, []).append((int(fact["heat"]), nid))
+                fact_lineage = _extract_lineage_id(fact)
+                if fact_lineage:
+                    fact_by_lineage.setdefault(fact_lineage, []).append(nid)
                 nodes_map[nid] = {
                     "id": nid,
                     "raw_id": fid,
@@ -4428,7 +4819,8 @@ class MemoryDiagnostics:
                     "is_active": bool(fact["is_active"]),
                     "evidence_event_ids": ev_ids,
                     "issues": issues_by_node.get(nid, []),
-                    "meta": {},
+                    **({"lineage_id": fact_lineage} if fact_lineage else {}),
+                    "meta": {"lineage_id": fact_lineage} if fact_lineage else {},
                 }
 
             # 2. Entities connected to kept facts
@@ -4607,8 +4999,9 @@ class MemoryDiagnostics:
                     ]
                     ids.sort(key=lambda eid: eid not in referenced_event_ids)
                     selected_ids = list(window("events", ids))
-                    for start_i in range(0, len(selected_ids), 500):
-                        chunk = selected_ids[start_i : start_i + 500]
+                    ev_chunk_size = _sql_var_chunk_size(conn)
+                    for start_i in range(0, len(selected_ids), ev_chunk_size):
+                        chunk = selected_ids[start_i : start_i + ev_chunk_size]
                         ph = ",".join("?" for _ in chunk)
                         row_map = {
                             str(row["id"]): row
@@ -5055,8 +5448,10 @@ class MemoryDiagnostics:
                 scope = str(sess["scope"])
                 shash = str(sess.get("scope_hash") or scope)
                 sid = f"session:{shash[:16]}"
-                parts = scope.split(":")
-                short_scope = f"{parts[1]}:{parts[-1]}" if len(parts) >= 2 else scope
+                archived_legacy = bool(sess.get("archived_owner_legacy"))
+                parsed_scope = _parse_zone1_session_scope(
+                    scope, archived_owner_legacy=archived_legacy
+                )
                 s_issues: list[dict[str, Any]] = []
                 f_cnt = int(sess.get("archive_failed_slices") or 0)
                 u_cnt = int(sess.get("archive_unconfirmed_slices") or 0)
@@ -5092,22 +5487,29 @@ class MemoryDiagnostics:
                             ),
                         }
                     )
+                subtitle_suffix = " · 归档" if archived_legacy else ""
                 nodes_map[sid] = {
                     "id": sid,
                     "raw_id": scope,
                     "kind": "session",
                     "zone": 1,
-                    "label": f"群 {short_scope}",
-                    "subtitle": f"Zone 1 独立会话 · {sess['dual_entries_count']} 条 DualMemory",
+                    "label": parsed_scope["label"],
+                    "subtitle": (
+                        f"Zone 1 {parsed_scope['platform_label']}{parsed_scope['kind_label']}会话"
+                        f" · {sess['dual_entries_count']} 条 DualMemory{subtitle_suffix}"
+                    ),
                     "preview": (
                         f"物理隔离会话库 {scope} (E{sess['epoch']}/V{sess['version']}，"
                         f"failed={f_cnt}，unconfirmed={u_cnt})"
                     ),
                     "text": scope,
                     "category": "zone1_session",
-                    "source": parts[1] if len(parts) >= 2 else "session",
+                    "source": parsed_scope["platform"],
                     "source_badge": "[Z1]",
-                    "tags": [],
+                    "session_kind": parsed_scope["session_kind"],
+                    "platform": parsed_scope["platform"],
+                    "archived_owner_legacy": archived_legacy,
+                    "tags": list(parsed_scope["tags"]),
                     "entities": [],
                     "heat": 4,
                     "pinned": False,
@@ -5120,7 +5522,14 @@ class MemoryDiagnostics:
                     "is_active": True,
                     "evidence_event_ids": [],
                     "issues": s_issues,
-                    "meta": dict(sess),
+                    "meta": {
+                        **dict(sess),
+                        "display_label": parsed_scope["label"],
+                        "session_kind": parsed_scope["session_kind"],
+                        "platform": parsed_scope["platform"],
+                        "platform_label": parsed_scope["platform_label"],
+                        "archived_owner_legacy": archived_legacy,
+                    },
                 }
 
         # 7. Checkup X-Ray Duplicate Arcs
@@ -5158,6 +5567,222 @@ class MemoryDiagnostics:
                     while len(self._topic_model_cache) > self._topic_model_cache_max:
                         self._topic_model_cache.popitem(last=False)
             topic_map_out = build_topic_map(nodes_map, edges, topic_vectors, fitted=cached_fitted)
+
+        # 7b. Self Memory Zone (`self.sqlite3`) & Zone 0 Public Experiences (`world.sqlite3`)
+        # Appended strictly post-topic_layout so Zone 2 Spherical K-means stays isolated.
+        # Single-Star Dual-Lens Folding: public_experiences matching a self_fact lineage_id fold
+        # directly onto self:<id> (`has_public_lens`, `public_summary`, `public_experience_id`)
+        # instead of emitting a duplicate pubexp:<id> node + self->pubexp edge.
+        self_by_lineage: dict[str, list[str]] = {}
+        valid_pub_items: list[dict[str, Any]] = []
+        pub_item_by_lineage: dict[str, dict[str, Any]] = {}
+        pub_ids_by_lineage: dict[str, list[str]] = {}
+
+        if hasattr(self.world, "list_public_experiences"):
+            try:
+                raw_pub_items = (
+                    _call_store_method(self.world.list_public_experiences, limit=500) or ()
+                )
+            except Exception:
+                raw_pub_items = ()
+            for pitem in raw_pub_items:
+                if not isinstance(pitem, dict) or not pitem.get("id"):
+                    continue
+                p_created = float(pitem.get("created_at") or ts)
+                if now is not None and p_created > ts:
+                    continue
+                valid_pub_items.append(pitem)
+                p_id = str(pitem["id"])
+                p_lid = str(pitem.get("lineage_id") or "").strip()
+                if p_lid:
+                    pub_ids_by_lineage.setdefault(p_lid, []).append(p_id)
+                    prev_p = pub_item_by_lineage.get(p_lid)
+                    cur_upd = float(pitem.get("updated_at") or p_created)
+                    prev_upd = (
+                        float(prev_p.get("updated_at") or prev_p.get("created_at") or 0.0)
+                        if prev_p is not None
+                        else -1.0
+                    )
+                    if prev_p is None or cur_upd >= prev_upd:
+                        pub_item_by_lineage[p_lid] = pitem
+
+        folded_pub_ids: set[str] = set()
+        self_with_public_lens = 0
+
+        if self_store_ref is not None and hasattr(self_store_ref, "list_facts"):
+            try:
+                raw_self = _call_store_method(
+                    self_store_ref.list_facts,
+                    include_all_domains=True,
+                    include_superseded=include_superseded,
+                    limit=500,
+                )
+                self_facts = (
+                    raw_self.get("items", ()) if isinstance(raw_self, dict) else (raw_self or ())
+                )
+            except Exception:
+                self_facts = ()
+            for sf in self_facts:
+                if not isinstance(sf, dict) or not sf.get("id"):
+                    continue
+                sf_created = float(sf.get("created_at") or ts)
+                if now is not None and sf_created > ts:
+                    continue
+                sf_id = str(sf["id"])
+                sf_nid = f"self:{sf_id}"
+                sf_updated = float(sf.get("updated_at") or sf_created)
+                sf_vfrom = float(sf.get("valid_from") or sf_created)
+                sf_vuntil = float(sf["valid_until"]) if sf.get("valid_until") is not None else None
+                _track_ts(sf_created)
+                if now is None or sf_updated <= ts:
+                    _track_ts(sf_updated)
+                _track_ts(sf_vfrom)
+                vtier = str(sf.get("visibility_tier") or "self_personal")
+                dscope = str(sf.get("domain_scope") or "")
+                lid = str(sf.get("lineage_id") or "").strip()
+                tier_label = "场域社交" if vtier == "self_social" else "个人经历"
+                sub_parts = ["自身记忆", tier_label]
+                if dscope:
+                    sub_parts.append(dscope)
+                sf_text = str(sf.get("text") or "")
+                sf_topic = str(sf.get("topic") or sf_id)
+                sf_sup = str(sf["superseded_by"]) if sf.get("superseded_by") is not None else None
+                sf_active = bool(sf.get("is_active", sf_sup is None))
+
+                matched_pub = pub_item_by_lineage.get(lid) if lid else None
+                if matched_pub is not None:
+                    has_public_lens = True
+                    public_summary = str(
+                        matched_pub.get("summary") or matched_pub.get("text") or ""
+                    )
+                    public_experience_id: str | None = str(matched_pub["id"])
+                    folded_pub_ids.update(pub_ids_by_lineage.get(lid, ()))
+                    p_cr = float(matched_pub.get("created_at") or sf_created)
+                    p_up = float(matched_pub.get("updated_at") or p_cr)
+                    _track_ts(p_cr)
+                    if now is None or p_up <= ts:
+                        _track_ts(p_up)
+                    self_with_public_lens += 1
+                else:
+                    has_public_lens = False
+                    public_summary = ""
+                    public_experience_id = None
+
+                nodes_map[sf_nid] = {
+                    "id": sf_nid,
+                    "raw_id": sf_id,
+                    "kind": "self_fact",
+                    "zone": "self",
+                    "label": sf_topic,
+                    "subtitle": " · ".join(sub_parts),
+                    "preview": sf_text[:260],
+                    "text": sf_text,
+                    "category": str(sf.get("category") or "experience"),
+                    "source": str(sf.get("source") or "self"),
+                    "source_badge": "[Self]",
+                    "visibility_tier": vtier,
+                    "domain_scope": dscope,
+                    "lineage_id": lid,
+                    "has_public_lens": has_public_lens,
+                    "public_summary": public_summary,
+                    "public_experience_id": public_experience_id,
+                    "tags": list(sf.get("tags") or ()),
+                    "entities": list(sf.get("entities") or ()),
+                    "heat": int(sf.get("heat") or 1),
+                    "pinned": False,
+                    "vector_kind": str(sf.get("vector_kind") or "none"),
+                    "created_at": sf_created,
+                    "updated_at": sf_updated,
+                    "valid_from": sf_vfrom,
+                    "valid_until": sf_vuntil,
+                    "superseded_by": sf_sup,
+                    "is_active": sf_active,
+                    "evidence_event_ids": list(sf.get("evidence_event_ids") or ()),
+                    "issues": [],
+                    "meta": {
+                        "visibility_tier": vtier,
+                        "domain_scope": dscope,
+                        "lineage_id": lid,
+                        "has_public_lens": has_public_lens,
+                        "public_summary": public_summary,
+                        "public_experience_id": public_experience_id,
+                        "tainted_by_owner": bool(sf.get("tainted_by_owner")),
+                        "participants": list(sf.get("participants") or ()),
+                        "chat_highlights": list(sf.get("chat_highlights") or ()),
+                        "raw_summary": str(sf.get("raw_summary") or ""),
+                    },
+                }
+                if lid:
+                    self_by_lineage.setdefault(lid, []).append(sf_nid)
+
+        for pitem in valid_pub_items:
+            p_id = str(pitem["id"])
+            if p_id in folded_pub_ids:
+                continue
+            p_created = float(pitem.get("created_at") or ts)
+            p_nid = f"pubexp:{p_id}"
+            p_updated = float(pitem.get("updated_at") or p_created)
+            _track_ts(p_created)
+            if now is None or p_updated <= ts:
+                _track_ts(p_updated)
+            p_source = str(pitem.get("source") or "world")
+            p_lid = str(pitem.get("lineage_id") or "").strip()
+            p_text = str(pitem.get("summary") or pitem.get("text") or "")
+            p_topic = str(pitem.get("topic") or p_id)
+            nodes_map[p_nid] = {
+                "id": p_nid,
+                "raw_id": p_id,
+                "kind": "public_experience",
+                "zone": 0,
+                "label": p_topic,
+                "subtitle": f"Zone 0 公共经历 · {p_source}",
+                "preview": p_text[:260],
+                "text": p_text,
+                "category": "public_experience",
+                "source": p_source,
+                "source_badge": "[Z0]",
+                "lineage_id": p_lid,
+                "tags": list(pitem.get("tags") or ()),
+                "entities": [],
+                "heat": int(pitem.get("heat") or 1),
+                "pinned": False,
+                "vector_kind": str(pitem.get("vector_kind") or "none"),
+                "created_at": p_created,
+                "updated_at": p_updated,
+                "valid_from": p_created,
+                "valid_until": None,
+                "superseded_by": None,
+                "is_active": True,
+                "evidence_event_ids": [],
+                "issues": [],
+                "meta": {
+                    "lineage_id": p_lid,
+                    "source": p_source,
+                },
+            }
+
+        for lid, self_nids in self_by_lineage.items():
+            for snid in self_nids:
+                snode = nodes_map.get(snid)
+                if snode is None or not bool(snode.get("is_active")):
+                    continue
+                for fnid in fact_by_lineage.get(lid, ()):
+                    fnode = nodes_map.get(fnid)
+                    if (
+                        fnode is None
+                        or not bool(fnode.get("is_active"))
+                        or fnode.get("superseded_by") is not None
+                    ):
+                        continue
+                    _add_edge(
+                        fnid,
+                        snid,
+                        "projection",
+                        "跨区投影",
+                        0.78,
+                        directed=True,
+                        meta={"lineage_id": lid},
+                    )
 
         # 8. Zone K Outer Knowledge Ring (zone=4, strictly post-topic_layout projection)
         if (
@@ -5410,6 +6035,12 @@ class MemoryDiagnostics:
                 "by_kind": by_kind,
                 "issue_nodes": issue_nodes,
                 "duplicate_pairs": len(duplicate_pairs),
+                "self_with_public_lens": self_with_public_lens,
+            },
+            "stats": {
+                "self_with_public_lens": self_with_public_lens,
+                "self_facts": by_kind.get("self_fact", 0),
+                "standalone_public_experiences": by_kind.get("public_experience", 0),
             },
             "nodes": list(nodes_map.values()),
             "edges": edges,

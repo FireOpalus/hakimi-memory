@@ -14,14 +14,22 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from ..auth import ApiError, sanitize_text
 from ..config import Settings
-from ..vault import Vault
-from .sqlite_util import ensure_private_db_file, open_sqlite
+from ..pipeline.embedder import build_titled_doc_text
+from ..vault import (
+    Vault,
+    hash_vector_192,
+    is_semantic_blob,
+    seal_vector_blob,
+    try_open_vector_blob,
+)
+from .fact_index_core import FactIndexDoc, HybridFactIndex, scrub_public_projection
+from .sqlite_util import db_fingerprint, ensure_private_db_file, open_sqlite
 
 MAX_PENDING_PUBLIC_LEDGER = 100
 PUBLIC_INTERACTIONS_TTL = 43200.0
@@ -106,6 +114,25 @@ WORLD_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_world_events_created ON world_events(created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS public_experiences (
+        id TEXT PRIMARY KEY,
+        dedupe_key TEXT UNIQUE,
+        lineage_id TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL,
+        topic_digest TEXT NOT NULL,
+        payload_blob BLOB NOT NULL,
+        vector_blob BLOB NOT NULL,
+        vector_kind TEXT NOT NULL DEFAULT 'legacy_hash',
+        heat INTEGER NOT NULL DEFAULT 1,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_world_pubexp_updated ON public_experiences(updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_world_pubexp_vkind "
+    "ON public_experiences(vector_kind, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_world_pubexp_lineage ON public_experiences(lineage_id)",
 )
 
 
@@ -152,6 +179,8 @@ class WorldStore:
         self._clock = clock
         self._lock = threading.RLock()
         self._initialized = False
+        self._pubexp_index_fp: tuple[int, ...] | None = None
+        self._pubexp_index: HybridFactIndex | None = None
 
     def _now(self) -> float:
         return float(self._clock())
@@ -1016,6 +1045,356 @@ class WorldStore:
         finally:
             conn.close()
 
+    # ------------------------------------------------------------------
+    # Long-Term Public Experiences (Fail-Closed Scrubbed Projections)
+    # ------------------------------------------------------------------
+
+    def _decode_public_experience_row(
+        self, row: sqlite3.Row
+    ) -> tuple[dict[str, Any], bytes | None]:
+        eid = str(row["id"])
+        data = self.vault.open(f"world:pubexp:{eid}", row["payload_blob"])
+        if not isinstance(data, dict):
+            data = {}
+        raw_vec = try_open_vector_blob(self.vault, f"world:pubvec:{eid}", row["vector_blob"])
+        item = {
+            "id": eid,
+            "lineage_id": str(row["lineage_id"] or ""),
+            "source": str(row["source"]),
+            "topic": str(data.get("topic") or ""),
+            "summary": str(data.get("summary") or ""),
+            "tags": list(data.get("tags") or []),
+            "heat": int(row["heat"]),
+            "vector_kind": "semantic" if is_semantic_blob(raw_vec) else "legacy_hash",
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+        return item, raw_vec
+
+    def upsert_public_experience(
+        self,
+        *,
+        source: str,
+        topic: str,
+        summary: str,
+        tags: Sequence[str] = (),
+        lineage_id: str = "",
+        dedupe_key: str | None = None,
+        forbidden_names: Sequence[str] = (),
+        tainted_by_owner: bool = False,
+        embedding: bytes | None = None,
+        created_at: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Scrub and upsert a long-term public experience into Zone 0 (fail-closed)."""
+        self.initialize()
+        ts = float(self._now() if now is None else now)
+        eff_created_at = float(ts if created_at is None else created_at)
+        secrets = self._secrets()
+
+        clean_summary, rej_reason = scrub_public_projection(
+            summary,
+            forbidden_names=forbidden_names,
+            tainted_by_owner=tainted_by_owner,
+            secrets=secrets,
+            max_chars=360,
+        )
+        if clean_summary is None:
+            return {"recorded": False, "id": None, "reject_reason": rej_reason}
+
+        clean_topic, topic_rej = scrub_public_projection(
+            topic,
+            forbidden_names=forbidden_names,
+            tainted_by_owner=tainted_by_owner,
+            secrets=secrets,
+            max_chars=120,
+        )
+        if clean_topic is None:
+            return {"recorded": False, "id": None, "reject_reason": topic_rej}
+
+        try:
+            clean_src = sanitize_text(source, secrets, max_chars=64, reject_on_secret=True)
+        except ApiError:
+            return {"recorded": False, "id": None, "reject_reason": "secret_detected"}
+        if not clean_src:
+            return {"recorded": False, "id": None, "reject_reason": "empty_source"}
+
+        clean_tags: list[str] = []
+        seen_tags: set[str] = set()
+        for raw_t in list(tags)[:16]:
+            ct, t_rej = scrub_public_projection(
+                str(raw_t or ""),
+                forbidden_names=forbidden_names,
+                tainted_by_owner=False,
+                secrets=secrets,
+                max_chars=32,
+            )
+            if ct and t_rej is None and ct.casefold() not in seen_tags:
+                seen_tags.add(ct.casefold())
+                clean_tags.append(ct)
+
+        clean_lineage = sanitize_text(lineage_id, secrets, max_chars=128)
+        dk_raw = sanitize_text(dedupe_key or "", secrets, max_chars=256)
+        dk_digest = self.vault.digest("world-pubexp-dedupe", dk_raw) if dk_raw else None
+        topic_digest = self.vault.digest("world-pubexp-topic", clean_topic.casefold())
+
+        search_vec_text = " ".join(
+            p for p in (clean_topic, clean_summary, " ".join(clean_tags)) if p
+        )
+        if is_semantic_blob(embedding) and embedding is not None:
+            raw_vec = bytes(embedding)
+            vkind = "semantic"
+        else:
+            raw_vec = hash_vector_192(search_vec_text)
+            vkind = "legacy_hash"
+
+        with self._lock:
+            conn = self._connect(readonly=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = (
+                    conn.execute(
+                        "SELECT id, lineage_id, heat FROM public_experiences WHERE dedupe_key=?",
+                        (dk_digest,),
+                    ).fetchone()
+                    if dk_digest
+                    else None
+                )
+                if existing is not None:
+                    eid = str(existing["id"])
+                    eff_lineage = clean_lineage or str(existing["lineage_id"] or "")
+                    eff_heat = min(100, int(existing["heat"]) + 1)
+                    created = False
+                else:
+                    eid = f"pe_{uuid.uuid4().hex[:20]}"
+                    eff_lineage = clean_lineage
+                    eff_heat = 1
+                    created = True
+
+                payload_blob = self.vault.seal(
+                    f"world:pubexp:{eid}",
+                    {
+                        "topic": clean_topic,
+                        "summary": clean_summary,
+                        "tags": clean_tags,
+                    },
+                )
+                vector_blob = seal_vector_blob(self.vault, f"world:pubvec:{eid}", raw_vec)
+
+                if existing is not None:
+                    conn.execute(
+                        "UPDATE public_experiences SET lineage_id=?, source=?, topic_digest=?, "
+                        "payload_blob=?, vector_blob=?, vector_kind=?, heat=?, updated_at=? "
+                        "WHERE id=?",
+                        (
+                            eff_lineage,
+                            clean_src,
+                            topic_digest,
+                            payload_blob,
+                            vector_blob,
+                            vkind,
+                            eff_heat,
+                            ts,
+                            eid,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO public_experiences("
+                        "id, dedupe_key, lineage_id, source, topic_digest, payload_blob, "
+                        "vector_blob, vector_kind, heat, created_at, updated_at"
+                        ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            eid,
+                            dk_digest,
+                            eff_lineage,
+                            clean_src,
+                            topic_digest,
+                            payload_blob,
+                            vector_blob,
+                            vkind,
+                            eff_heat,
+                            eff_created_at,
+                            ts,
+                        ),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            self._pubexp_index = None
+            self._pubexp_index_fp = None
+
+        return {
+            "recorded": True,
+            "id": eid,
+            "lineage_id": eff_lineage,
+            "created": created,
+            "heat": eff_heat,
+            "vector_kind": vkind,
+            "reject_reason": None,
+        }
+
+    def _get_or_build_pubexp_index(self) -> HybridFactIndex:
+        self.initialize()
+        fp = db_fingerprint(self.db_path)
+        with self._lock:
+            if self._pubexp_index is not None and self._pubexp_index_fp == fp:
+                return self._pubexp_index
+        conn = self._connect(readonly=True)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM public_experiences ORDER BY updated_at DESC"
+            ).fetchall()
+            docs: list[FactIndexDoc] = []
+            for r in rows:
+                try:
+                    item, raw_vec = self._decode_public_experience_row(r)
+                except Exception:
+                    continue
+                docs.append(
+                    FactIndexDoc(
+                        doc_id=item["id"],
+                        topic=item["topic"],
+                        text=item["summary"],
+                        tags=tuple(item["tags"]),
+                        heat=int(item["heat"]),
+                        updated_at=float(item["updated_at"]),
+                        vector=raw_vec,
+                        payload=item,
+                    )
+                )
+        finally:
+            conn.close()
+        idx = HybridFactIndex.build(docs, embedding_model=self.s.embedding_model)
+        with self._lock:
+            self._pubexp_index = idx
+            self._pubexp_index_fp = fp
+        return idx
+
+    def recall_public_experiences(
+        self,
+        *,
+        query: str = "",
+        sources: Sequence[str] | None = None,
+        limit: int = 4,
+        query_vector: bytes | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Hybrid FTS5 + vector + recency + MMR recall over Zone 0 `public_experiences`."""
+        ts = float(self._now() if now is None else now)
+        idx = self._get_or_build_pubexp_index()
+        if sources:
+            src_set = {str(s).strip() for s in sources if str(s).strip()}
+            eligible = {did for did, doc in idx.docs.items() if doc.payload["source"] in src_set}
+        else:
+            eligible = None
+        return idx.search(
+            query=query,
+            eligible_ids=eligible,
+            query_vector=query_vector,
+            limit=limit,
+            expand_hops=0,
+            now=ts,
+        )
+
+    def list_public_experiences(
+        self,
+        limit: int = 50,
+        source: str | None = None,
+    ) -> list[dict[str, Any]]:
+        self.initialize()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if source:
+            clauses.append("source=?")
+            params.append(str(source).strip())
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        conn = self._connect(readonly=True)
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM public_experiences {where} ORDER BY updated_at DESC LIMIT ?",
+                (*params, max(1, min(int(limit), 200))),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                try:
+                    item, _ = self._decode_public_experience_row(r)
+                    out.append(item)
+                except Exception:
+                    continue
+            return out
+        finally:
+            conn.close()
+
+    def list_backfill_public_experiences(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        self.initialize()
+        bounded = max(1, min(int(limit), 500))
+        conn = self._connect(readonly=True)
+        try:
+            rows = conn.execute(
+                "SELECT id, payload_blob FROM public_experiences "
+                "WHERE vector_kind != 'semantic' ORDER BY updated_at DESC LIMIT ?",
+                (bounded,),
+            ).fetchall()
+            jobs: list[dict[str, Any]] = []
+            for r in rows:
+                eid = str(r["id"])
+                try:
+                    data = self.vault.open(f"world:pubexp:{eid}", r["payload_blob"])
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                topic = str(data.get("topic") or "")
+                summary = str(data.get("summary") or "")
+                tags = list(data.get("tags") or [])
+                body = " ".join(p for p in (summary, " ".join(tags)) if p).strip()
+                embed_text = build_titled_doc_text(
+                    self.s.embedding_model, topic, body, max_chars=4000
+                )
+                if embed_text:
+                    jobs.append({"experience_id": eid, "topic": topic, "text": embed_text})
+            return jobs
+        finally:
+            conn.close()
+
+    def apply_backfill_public_experiences(self, updates: Sequence[tuple[str, bytes | None]]) -> int:
+        valid = [
+            (str(eid), bytes(blob))
+            for eid, blob in updates
+            if eid and is_semantic_blob(blob) and blob is not None
+        ]
+        if not valid:
+            return 0
+        self.initialize()
+        updated = 0
+        with self._lock:
+            conn = self._connect(readonly=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for eid, raw_vec in valid:
+                    vblob = seal_vector_blob(self.vault, f"world:pubvec:{eid}", raw_vec)
+                    cur = conn.execute(
+                        "UPDATE public_experiences SET vector_blob=?, vector_kind='semantic' "
+                        "WHERE id=?",
+                        (vblob, eid),
+                    )
+                    if cur.rowcount:
+                        updated += 1
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            if updated:
+                self._pubexp_index = None
+                self._pubexp_index_fp = None
+        return updated
+
     def stats(self, *, now: float | None = None) -> dict[str, Any]:
         self.initialize()
         ts = float(self._now() if now is None else now)
@@ -1041,6 +1420,7 @@ class WorldStore:
                     "SELECT COUNT(*) FROM world_events WHERE expires_at>?", (ts,)
                 ).fetchone()[0]
             )
+            pub_exp_cnt = int(conn.execute("SELECT COUNT(*) FROM public_experiences").fetchone()[0])
         finally:
             conn.close()
         return {
@@ -1048,6 +1428,7 @@ class WorldStore:
             "public_interactions_count": pub_interactions,
             "group_pending_shares": grp_shares,
             "world_events_count": we_cnt,
+            "public_experiences_count": pub_exp_cnt,
         }
 
     @staticmethod

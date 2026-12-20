@@ -87,8 +87,200 @@ function cleanDisplayName(raw) {
     .trim();
 }
 
+function isSelfNode(node) {
+  return Boolean(node) && (node.kind === "self_fact" || node.zone === "self");
+}
+
+function isPublicExperienceNode(node) {
+  return Boolean(node) && (node.kind === "public_experience" || node.zone === 0);
+}
+
+function hasPublicLensFlag(node) {
+  return Boolean(node && (node.has_public_lens || node.meta?.has_public_lens));
+}
+
+function selfNodeBrightness(node) {
+  const heat = Number(node?.heat) || 1;
+  const deg = Number(node?.degree) || 0;
+  const pubBonus = hasPublicLensFlag(node) ? 2.5 : 0;
+  const tierBonus =
+    (node?.visibility_tier || node?.meta?.visibility_tier) === "self_personal" ? 0.35 : 0;
+  return heat * 1.6 + deg * 1.1 + pubBonus + tierBonus;
+}
+
+const SELF_CLUSTER_PRIORITY = [
+  "minecraft",
+  "social",
+  "bilibili",
+  "song_studio",
+  "patrol_diary",
+  "general",
+];
+
+function classifySelfBucket(node) {
+  const tier = String(node?.visibility_tier || node?.meta?.visibility_tier || "")
+    .trim()
+    .toLowerCase();
+  const src = String(node?.source || node?.meta?.source || "")
+    .trim()
+    .toLowerCase();
+  const cat = String(node?.category || node?.meta?.category || "")
+    .trim()
+    .toLowerCase();
+  if (tier === "self_social") {
+    return { id: "social", name: "服友社交与约定", terms: ["场域社交", "同服伙伴"] };
+  }
+  if (src === "minecraft" || src === "mc" || src.startsWith("plugin:minecraft")) {
+    return { id: "minecraft", name: "MC 探险与成长", terms: ["Minecraft", "自主探险"] };
+  }
+  if (src.startsWith("bili")) {
+    return { id: "bilibili", name: "B站冲浪与见闻", terms: ["Bilibili", "冲浪见闻"] };
+  }
+  if (src === "song_studio" || cat === "creative") {
+    return { id: "song_studio", name: "唱见工坊与学歌", terms: ["翻唱", "音乐工坊"] };
+  }
+  if (src === "patrol_diary") {
+    return { id: "patrol_diary", name: "漫游日记", terms: ["巡游", "日记随笔"] };
+  }
+  return { id: "general", name: "哈基米自身记忆", terms: ["个人阅历", "独立记忆"] };
+}
+
+function groupSelfNodesIntoClusters(selfNodes) {
+  if (!Array.isArray(selfNodes) || selfNodes.length === 0) return [];
+  const buckets = new Map();
+  for (const sf of selfNodes) {
+    const spec = classifySelfBucket(sf);
+    let b = buckets.get(spec.id);
+    if (!b) {
+      b = { id: spec.id, name: spec.name, terms: spec.terms.slice(), members: [] };
+      buckets.set(spec.id, b);
+    }
+    b.members.push(sf);
+  }
+
+  const sortBucketList = (list) =>
+    list.sort((a, b) => {
+      const sz = b.members.length - a.members.length;
+      if (sz !== 0) return sz;
+      const pa = SELF_CLUSTER_PRIORITY.indexOf(a.id);
+      const pb = SELF_CLUSTER_PRIORITY.indexOf(b.id);
+      return (pa === -1 ? 99 : pa) - (pb === -1 ? 99 : pb) || compareId(a.id, b.id);
+    });
+
+  let list = sortBucketList([...buckets.values()]);
+
+  // Avoid fragmenting a tiny 2-3 star Self set into singletons
+  if (selfNodes.length <= 3 && list.length > 1 && list.every((b) => b.members.length === 1)) {
+    list = [
+      {
+        id: "general",
+        name: "哈基米自身记忆",
+        terms: ["个人阅历", "独立记忆"],
+        members: selfNodes.slice(),
+      },
+    ];
+  }
+
+  // Merge excess (>4) buckets or tiny 1-node leftover buckets sensibly into "哈基米自身记忆"
+  const mergeIntoGeneral = (keepList, absorbList) => {
+    if (!absorbList.length) return keepList;
+    let gen = keepList.find((b) => b.id === "general");
+    if (!gen) {
+      gen = { id: "general", name: "哈基米自身记忆", terms: ["个人阅历", "独立记忆"], members: [] };
+      keepList.push(gen);
+    }
+    for (const b of absorbList) {
+      for (const m of b.members) gen.members.push(m);
+    }
+    return keepList;
+  };
+
+  if (list.length > 4) {
+    const kept = list.slice(0, 3);
+    const overflow = list.slice(3);
+    list = mergeIntoGeneral(kept, overflow);
+  } else if (list.length >= 3) {
+    const singletons = list.filter((b) => b.members.length === 1 && b.id !== "minecraft" && b.id !== "social");
+    if (singletons.length >= 2) {
+      const singleSet = new Set(singletons.map((b) => b.id));
+      const kept = list.filter((b) => !singleSet.has(b.id));
+      list = mergeIntoGeneral(kept, singletons);
+    }
+  }
+
+  list = sortBucketList(list);
+  for (const c of list) {
+    c.members.sort((a, b) => selfNodeBrightness(b) - selfNodeBrightness(a) || compareId(a.id, b.id));
+  }
+  return list;
+}
+
+function wrapAngleDiff(a, b) {
+  let d = a - b;
+  while (d > Math.PI) d -= TAU;
+  while (d < -Math.PI) d += TAU;
+  return d;
+}
+
+function buildSelfNebulaSpineGeom(cx, cy, estRadius, key) {
+  const seedKey = String(key ?? "self:general");
+  const seedA = hashString(`${seedKey}:slen`);
+  const seedB = hashString(`${seedKey}:swid`);
+  const seedC = hashString(`${seedKey}:sbend`);
+  const seedP = hashString(`${seedKey}:spitch`);
+  const seedJ = hashString(`${seedKey}:sjit`);
+
+  const spineHalfLen = clamp(estRadius * (1.08 + 0.24 * seedA), 108, 255);
+  const aspectTarget = 1.85 + 0.55 * seedB;
+  const crossWidth = clamp(spineHalfLen / aspectTarget, 54, 126);
+  const bend = (0.15 + 0.15 * seedC) * spineHalfLen;
+
+  const radialAng = Math.atan2(cy || 0, cx || 1);
+  const pitch = 0.18 + 0.22 * seedP;
+  const inclJitter = (seedJ - 0.5) * 0.44;
+  const rot = radialAng + Math.PI * 0.5 - pitch + inclJitter;
+
+  const tx = Math.cos(rot);
+  const ty = Math.sin(rot);
+  let nx = -ty;
+  let ny = tx;
+  if (nx * -cx + ny * -cy < 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+
+  const twoThirdsBend = (2 / 3) * bend;
+  const fourThirdsBend = (4 / 3) * bend;
+  const p0 = [cx - spineHalfLen * tx + twoThirdsBend * nx, cy - spineHalfLen * ty + twoThirdsBend * ny];
+  const p1 = [cx - fourThirdsBend * nx, cy - fourThirdsBend * ny];
+  const p2 = [cx + spineHalfLen * tx + twoThirdsBend * nx, cy + spineHalfLen * ty + twoThirdsBend * ny];
+
+  return {
+    cx,
+    cy,
+    rot,
+    spineHalfLen,
+    crossWidth,
+    bend,
+    tx,
+    ty,
+    nx,
+    ny,
+    p0,
+    p1,
+    p2,
+    spur: null,
+  };
+}
+
 function isZone2(node) {
-  return Boolean(node) && node.kind !== "session" && (node.zone === undefined || node.zone === 2);
+  return (
+    Boolean(node) &&
+    node.kind !== "session" &&
+    !isSelfNode(node) &&
+    !isPublicExperienceNode(node) &&
+    (node.zone === undefined || node.zone === 2)
+  );
 }
 
 function resolveEdgeEndpointIds(edge) {
@@ -398,6 +590,23 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
         boiserConnected.add(n.id);
         boiserAddedNotebooks += 1;
         pushCoreEdge(n.id, boiserNode, n.pinned ? "常青契约" : "手工备忘", "primary", 0.8);
+      }
+    }
+  }
+
+  // Synthesize gentle core_affinity tidal edges from top 1-2 brightest stars of each Self cluster to @Hakimi
+  if (hakimiNode) {
+    const selfNodes = nodes.filter((n) => n && n.id && isSelfNode(n));
+    if (selfNodes.length > 0) {
+      const selfClusters = groupSelfNodesIntoClusters(selfNodes);
+      for (const cluster of selfClusters) {
+        const topStars = cluster.members.slice(0, 2);
+        for (const sf of topStars) {
+          if (!hakimiConnected.has(sf.id)) {
+            hakimiConnected.add(sf.id);
+            pushCoreEdge(sf.id, hakimiNode, "自身经历", "secondary", 0.55);
+          }
+        }
       }
     }
   }
@@ -3623,7 +3832,9 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
 
   const effDegree = (n) => Math.max(Number(n?.degree) || 0, allAdj.get(n?.id)?.size || 0);
 
-  // Step 3: Partition into Zones A, B, C, D
+  // Step 3: Partition into Zones A, B, C, Self, World (Z0), and Sessions (Z1)
+  const selfNodes = [];
+  const worldNodes = [];
   const sessionNodes = [];
   const coronaSet = new Set();
   const coronaNodes = [];
@@ -3632,6 +3843,14 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
   // Pass 1 for Zone B: notebooks without domain entity + facts connecting ONLY to coreIds
   for (const n of nodes) {
     if (coreIds.has(n.id)) continue;
+    if (isSelfNode(n)) {
+      selfNodes.push(n);
+      continue;
+    }
+    if (isPublicExperienceNode(n)) {
+      worldNodes.push(n);
+      continue;
+    }
     if (!isZone2(n)) {
       sessionNodes.push(n);
       continue;
@@ -5085,7 +5304,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     }
   }
 
-  // Compute main galactic chartRadius before placing Zone D outer sessions
+  // Compute main galactic chartRadius before placing Self nebulae & outer clusters
   let maxZoneR = 0;
   for (const n of nodes) {
     if (coreIds.has(n.id) || !isZone2(n)) continue;
@@ -5096,9 +5315,397 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     const r = Math.hypot(neb.x, neb.y) + Math.max(neb.rx, neb.ry) * 0.65;
     if (r > maxZoneR) maxZoneR = r;
   }
+
+  // ---------- Zone S: Organic Curved Self Nebulae in @Hakimi's Hemisphere ----------
+  const hakimiAngle =
+    hakimiNode && Math.hypot(hakimiNode.homeX || 0, hakimiNode.homeY || 0) > 1
+      ? Math.atan2(hakimiNode.homeY, hakimiNode.homeX)
+      : baseAngle;
+  const minSelfNebR = Math.max(
+    Math.round(435 * coreScale),
+    coronaOuter + Math.round(92 * coreScale),
+    exclusionRadius + Math.round(160 * coreScale)
+  );
+  const selfClusters = groupSelfNodesIntoClusters(selfNodes);
+
+  if (selfClusters.length > 0) {
+    // Collect obstacle capsules from all already-placed Zone 2 nebulae so Self nebulae fit into open pockets
+    const fixedObstacles = [];
+    let z2RadiusSum = 0;
+    for (const zNeb of nebulae) {
+      z2RadiusSum += Math.hypot(zNeb.x || 0, zNeb.y || 0);
+      const zCross = Math.max(72, Number(zNeb.crossWidth || zNeb.ry || 96));
+      if (
+        zNeb.spine &&
+        Array.isArray(zNeb.spine.p0) &&
+        Array.isArray(zNeb.spine.p1) &&
+        Array.isArray(zNeb.spine.p2)
+      ) {
+        const [x0, y0] = zNeb.spine.p0;
+        const [x1, y1] = zNeb.spine.p1;
+        const [x2, y2] = zNeb.spine.p2;
+        for (const tVal of [0.06, 0.28, 0.5, 0.72, 0.94]) {
+          const om = 1 - tVal;
+          const bx = om * om * x0 + 2 * om * tVal * x1 + tVal * tVal * x2;
+          const by = om * om * y0 + 2 * om * tVal * y1 + tVal * tVal * y2;
+          const taper = 1 - 0.34 * Math.pow((tVal - 0.5) * 2, 2);
+          fixedObstacles.push({ x: bx, y: by, r: zCross * taper * 0.96 });
+        }
+      } else {
+        fixedObstacles.push({
+          x: zNeb.x || 0,
+          y: zNeb.y || 0,
+          r: Math.max(zNeb.rx || 140, zNeb.ry || 100) * 0.88,
+        });
+      }
+    }
+
+    const z2AvgR = nebulae.length > 0 ? z2RadiusSum / nebulae.length : minSelfNebR + Math.round(70 * coreScale);
+    const baseSelfR =
+      nebulae.length > 0
+        ? clamp(z2AvgR * 0.92, minSelfNebR + 36, minSelfNebR + Math.round(280 * coreScale))
+        : minSelfNebR + Math.round(64 * coreScale);
+    const selfDustLane = Math.round(88 * coreScale);
+    const sectorHalfSpan = 0.95;
+    const radialCandidates = [
+      baseSelfR,
+      baseSelfR + Math.round(115 * coreScale),
+      baseSelfR + Math.round(230 * coreScale),
+      baseSelfR + Math.round(355 * coreScale),
+      Math.max(maxZoneR + Math.round(130 * coreScale), baseSelfR + Math.round(470 * coreScale)),
+    ];
+
+    const placedSelfSpecs = [];
+    const selfEstRadii = selfClusters.map((c) => clamp(96 + Math.sqrt(c.members.length) * 28, 108, 220));
+    const evalMaxOverlap = (caps, otherCapsList, lanePad) => {
+      let worst = 0;
+      for (const ca of caps) {
+        for (const ob of otherCapsList) {
+          const d = Math.hypot(ob.x - ca.x, ob.y - ca.y);
+          const pen = ca.r + ob.r + lanePad - d;
+          if (pen > worst) worst = pen;
+        }
+      }
+      return worst;
+    };
+
+    for (let idx = 0; idx < selfClusters.length; idx += 1) {
+      const cluster = selfClusters[idx];
+      const estR = selfEstRadii[idx];
+      const nebKey = `self:${cluster.id}`;
+      const existingSelfObs = placedSelfSpecs.flatMap((s) => s.caps);
+      const allObs = fixedObstacles.concat(existingSelfObs);
+
+      let bestCand = null;
+      const angleSteps = 37;
+      for (const rCand of radialCandidates) {
+        for (let ai = 0; ai < angleSteps; ai += 1) {
+          const frac = angleSteps > 1 ? ai / (angleSteps - 1) : 0.5;
+          const ang = hakimiAngle - sectorHalfSpan + frac * (sectorHalfSpan * 2);
+          const cx = Math.cos(ang) * rCand;
+          const cy = Math.sin(ang) * rCand;
+          const geom = buildSelfNebulaSpineGeom(cx, cy, estR, nebKey);
+          const caps = sampleSpineCapsules(geom);
+
+          const pen = evalMaxOverlap(caps, allObs, selfDustLane);
+          let tipInwardPen = 0;
+          const minTipR = Math.max(coronaOuter + Math.round(42 * coreScale), exclusionRadius + Math.round(88 * coreScale));
+          for (const cap of caps) {
+            const cr = Math.hypot(cap.x, cap.y) - cap.r * 0.55;
+            if (cr < minTipR) tipInwardPen = Math.max(tipInwardPen, minTipR - cr);
+          }
+
+          let angularCrowdCost = 0;
+          for (const prev of placedSelfSpecs) {
+            const dAng = Math.abs(wrapAngleDiff(ang, prev.ang));
+            if (dAng < 0.42) angularCrowdCost += (0.42 - dAng) * 240;
+          }
+
+          const score =
+            pen * 24 +
+            tipInwardPen * 18 +
+            Math.abs(wrapAngleDiff(ang, hakimiAngle)) * 150 +
+            Math.max(0, rCand - baseSelfR) * 0.58 +
+            angularCrowdCost;
+
+          if (!bestCand || score < bestCand.score) {
+            bestCand = { ang, r: rCand, cx, cy, geom, caps, pen, score };
+          }
+        }
+      }
+
+      placedSelfSpecs.push({
+        cluster,
+        nebKey,
+        estR,
+        cx: bestCand.cx,
+        cy: bestCand.cy,
+        ang: bestCand.ang,
+        geom: bestCand.geom,
+        caps: bestCand.caps,
+      });
+    }
+
+    // Gentle spine-capsule clearance relaxation against fixed Zone 2 obstacles & sibling Self nebulae
+    const minTipSelfR = Math.max(coronaOuter + Math.round(44 * coreScale), exclusionRadius + Math.round(90 * coreScale));
+    for (let iter = 0; iter < 30; iter += 1) {
+      if (iter > 0 && iter % 3 === 0) {
+        for (const spec of placedSelfSpecs) {
+          spec.geom = buildSelfNebulaSpineGeom(spec.cx, spec.cy, spec.estR, spec.nebKey);
+          spec.caps = sampleSpineCapsules(spec.geom);
+        }
+      }
+      for (let i = 0; i < placedSelfSpecs.length; i += 1) {
+        const si = placedSelfSpecs[i];
+        let fx = 0;
+        let fy = 0;
+        // Push away from fixed Zone 2 obstacles
+        for (const ca of si.caps) {
+          for (const ob of fixedObstacles) {
+            let dx = ca.x - ob.x;
+            let dy = ca.y - ob.y;
+            let d = Math.hypot(dx, dy);
+            const req = ca.r + ob.r + selfDustLane;
+            if (d < req) {
+              if (d < 1e-4) {
+                const a = Math.atan2(si.cy || 1, si.cx || 1);
+                dx = Math.cos(a);
+                dy = Math.sin(a);
+                d = 1;
+              }
+              const push = ((req - d) * 0.32) / d;
+              fx += dx * push;
+              fy += dy * push;
+            }
+          }
+        }
+        // Push away from sibling Self nebulae
+        for (let j = 0; j < placedSelfSpecs.length; j += 1) {
+          if (i === j) continue;
+          const sj = placedSelfSpecs[j];
+          for (const ca of si.caps) {
+            for (const cb of sj.caps) {
+              let dx = ca.x - cb.x;
+              let dy = ca.y - cb.y;
+              let d = Math.hypot(dx, dy);
+              const req = ca.r + cb.r + Math.round(64 * coreScale);
+              if (d < req) {
+                if (d < 1e-4) {
+                  const a = hakimiAngle + (i - j) * 0.45;
+                  dx = Math.cos(a);
+                  dy = Math.sin(a);
+                  d = 1;
+                }
+                const push = ((req - d) * 0.24) / d;
+                fx += dx * push;
+                fy += dy * push;
+              }
+            }
+          }
+        }
+        si.cx += clamp(fx, -60, 60);
+        si.cy += clamp(fy, -60, 60);
+        // Keep within @Hakimi's hemisphere and outside inner corona
+        const curAng = Math.atan2(si.cy || 0, si.cx || 1);
+        const dAng = wrapAngleDiff(curAng, hakimiAngle);
+        const clampedAng = hakimiAngle + clamp(dAng, -1.08, 1.08);
+        const curR = Math.max(minSelfNebR, Math.hypot(si.cx, si.cy));
+        si.cx = Math.cos(clampedAng) * curR;
+        si.cy = Math.sin(clampedAng) * curR;
+      }
+    }
+
+    // Final guarantee: step radially outward if any capsule still overlaps Zone 2 or dips into inner corona
+    for (let i = 0; i < placedSelfSpecs.length; i += 1) {
+      const spec = placedSelfSpecs[i];
+      const prevObs = fixedObstacles.concat(placedSelfSpecs.slice(0, i).flatMap((p) => p.caps));
+      for (let step = 0; step < 18; step += 1) {
+        spec.geom = buildSelfNebulaSpineGeom(spec.cx, spec.cy, spec.estR, spec.nebKey);
+        spec.caps = sampleSpineCapsules(spec.geom);
+        const pen = evalMaxOverlap(spec.caps, prevObs, Math.round(68 * coreScale));
+        let tipPen = 0;
+        for (const cap of spec.caps) {
+          const cr = Math.hypot(cap.x, cap.y) - cap.r * 0.5;
+          if (cr < minTipSelfR) tipPen = Math.max(tipPen, minTipSelfR - cr);
+        }
+        if (pen <= 0 && tipPen <= 0) break;
+        const curR = Math.hypot(spec.cx, spec.cy) || minSelfNebR;
+        const nextR = curR + Math.max(44, Math.min(95, Math.max(pen, tipPen) * 0.65));
+        const ang = Math.atan2(spec.cy || 0, spec.cx || 1);
+        spec.cx = Math.cos(ang) * nextR;
+        spec.cy = Math.sin(ang) * nextR;
+      }
+      spec.geom = buildSelfNebulaSpineGeom(spec.cx, spec.cy, spec.estR, spec.nebKey);
+      spec.caps = sampleSpineCapsules(spec.geom);
+    }
+
+    const SELF_BASE_HUES = [296, 314, 280, 330];
+    const SELF_WORLD_HUES = [160, 174, 148, 186];
+    const SELF_MIN_R = Math.max(coronaOuter + Math.round(34 * coreScale), exclusionRadius + Math.round(68 * coreScale));
+    const round1 = (v) => Math.round(v * 10) / 10;
+
+    for (let ci = 0; ci < placedSelfSpecs.length; ci += 1) {
+      const spec = placedSelfSpecs[ci];
+      const { cluster, nebKey, geom } = spec;
+      const members = cluster.members;
+      const baseHue = SELF_BASE_HUES[ci % SELF_BASE_HUES.length];
+      const worldHue = SELF_WORLD_HUES[ci % SELF_WORLD_HUES.length];
+
+      const neb = {
+        key: nebKey,
+        index: nebulae.length,
+        name: cluster.name,
+        terms: cluster.terms.slice(),
+        hue: baseHue,
+        baseHue,
+        worldHue,
+        isSelfNebula: true,
+        zone: "self",
+        x: spec.cx,
+        y: spec.cy,
+        rx: Math.round(geom.spineHalfLen),
+        ry: Math.round(geom.crossWidth),
+        rot: Math.round(geom.rot * 10000) / 10000,
+        spineLen: Math.round(geom.spineHalfLen * 2),
+        crossWidth: Math.round(geom.crossWidth),
+        primaryEntities: [],
+        count: members.length,
+        subClusters: [],
+        _geom: geom,
+      };
+
+      // Place top 1-2 brightest Self stars as Pleiades sun knots along the inner curved spine
+      const sunCount = Math.min(2, members.length);
+      const selfSuns = [];
+      for (let mIdx = 0; mIdx < members.length; mIdx += 1) {
+        const sf = members[mIdx];
+        const isSun = mIdx < sunCount;
+        let px;
+        let py;
+        if (isSun) {
+          const sBase = sunCount === 1 ? 0 : mIdx === 0 ? -0.26 : 0.26;
+          const sJit = (hashString(`${sf.id}:ss`) - 0.5) * 0.16;
+          const pt = evalSpinePoint(geom, clamp(sBase + sJit, -0.58, 0.58));
+          const perp = (hashString(`${sf.id}:sp`) - 0.5) * pt.width * 0.44;
+          px = pt.x + pt.nx * perp;
+          py = pt.y + pt.ny * perp;
+          [px, py] = pushOutsideRadius(px, py, SELF_MIN_R, Math.atan2(neb.y || 1, neb.x || 1));
+          selfSuns.push({ x: px, y: py, deg: Math.max(2, selfNodeBrightness(sf)) });
+        } else {
+          // Organic curved-spine + Gaussian-like perpendicular scatter blended with Pleiades knot feathering
+          const usePleiadesKnot = hashString(`${sf.id}:smode`) < 0.46;
+          if (usePleiadesKnot && selfSuns.length > 0) {
+            [px, py] = samplePleiadesPoint(neb, sf.id, selfSuns, SELF_MIN_R);
+          } else {
+            const relIdx = mIdx - sunCount;
+            const remCount = Math.max(1, members.length - sunCount);
+            const frac = remCount > 1 ? relIdx / (remCount - 1) : 0.5;
+            const sAlong = clamp(
+              -0.86 + frac * 1.72 + (hashString(`${sf.id}:sa`) - 0.5) * 0.34,
+              -1.08,
+              1.08
+            );
+            const pt = evalSpinePoint(geom, sAlong);
+            // Approximate Gaussian perpendicular dispersion via Irwin-Hall (sum of 3 uniform hashes)
+            const gPerp =
+              (hashString(`${sf.id}:g1`) + hashString(`${sf.id}:g2`) + hashString(`${sf.id}:g3`) - 1.5) /
+              0.78;
+            const crossOff = gPerp * pt.width * 0.68;
+            px = pt.x + pt.nx * crossOff;
+            py = pt.y + pt.ny * crossOff;
+            [px, py] = softDampToSpine(px, py, neb, false);
+            [px, py] = pushOutsideRadius(px, py, SELF_MIN_R, Math.atan2(neb.y || 1, neb.x || 1));
+          }
+        }
+        sf.homeX = px;
+        sf.homeY = py;
+        sf.x = px;
+        sf.y = py;
+        sf.galaxyRole = isSun ? "sun" : "planet";
+        sf.nebulaTopic = neb.key;
+        sf.nebulaSubTopic = null;
+        sf.anchorStrength = isSun ? 0.14 : 0.10;
+        sf.chargeScale = 0.78;
+        sf.radialStrength = 0;
+        nodeNebula.set(sf.id, neb.key);
+      }
+
+      // Gentle deterministic separation pass inside each Self cloud so stars form airy 2D Pleiades clouds (zero piling)
+      const minStarSep = 38;
+      for (let pass = 0; pass < 14 && members.length > 1; pass += 1) {
+        for (let a = 0; a < members.length; a += 1) {
+          for (let b = a + 1; b < members.length; b += 1) {
+            const na = members[a];
+            const nb = members[b];
+            let dx = nb.homeX - na.homeX;
+            let dy = nb.homeY - na.homeY;
+            let d = Math.hypot(dx, dy);
+            if (d < minStarSep) {
+              if (d < 1e-4) {
+                const ang = hashString(`${na.id}:${nb.id}`) * TAU;
+                dx = Math.cos(ang);
+                dy = Math.sin(ang);
+                d = 1;
+              }
+              const push = ((minStarSep - d) * 0.42) / d;
+              na.homeX -= dx * push;
+              na.homeY -= dy * push;
+              nb.homeX += dx * push;
+              nb.homeY += dy * push;
+            }
+          }
+        }
+        for (const sf of members) {
+          [sf.homeX, sf.homeY] = softDampToSpine(sf.homeX, sf.homeY, neb, false);
+          [sf.homeX, sf.homeY] = pushOutsideRadius(
+            sf.homeX,
+            sf.homeY,
+            SELF_MIN_R,
+            Math.atan2(neb.y || 1, neb.x || 1)
+          );
+          sf.x = sf.homeX;
+          sf.y = sf.homeY;
+          sf.orbit = Math.hypot(sf.homeX, sf.homeY);
+        }
+      }
+
+      // Finalize Self nebula bounding envelope, curved spine, and volumetric lobes
+      const tx = Math.cos(geom.rot);
+      const ty = Math.sin(geom.rot);
+      const nx = -ty;
+      const ny = tx;
+      let maxAlong = 0;
+      let maxCross = 0;
+      for (const sf of members) {
+        sf.orbit = Math.hypot(sf.homeX, sf.homeY);
+        const dx = sf.homeX - neb.x;
+        const dy = sf.homeY - neb.y;
+        maxAlong = Math.max(maxAlong, Math.abs(dx * tx + dy * ty));
+        maxCross = Math.max(maxCross, Math.abs(dx * nx + dy * ny));
+      }
+      neb.rx = Math.round(clamp(Math.max(geom.spineHalfLen * 1.06, maxAlong + 42), 112, 310));
+      neb.ry = Math.round(clamp(Math.max(geom.crossWidth * 0.92, maxCross + 32), 62, 168));
+      neb.spine = {
+        p0: [round1(geom.p0[0]), round1(geom.p0[1])],
+        p1: [round1(geom.p1[0]), round1(geom.p1[1])],
+        p2: [round1(geom.p2[0]), round1(geom.p2[1])],
+      };
+      neb.spur = null;
+      neb.lobes = fitNebulaLobes(neb, members, geom);
+      delete neb._geom;
+
+      nebulae.push(neb);
+      const nebOuter = Math.hypot(neb.x, neb.y) + Math.max(neb.rx, neb.ry) * 0.65;
+      if (nebOuter > maxZoneR) maxZoneR = nebOuter;
+      for (const sf of members) {
+        if (sf.orbit > maxZoneR) maxZoneR = sf.orbit;
+      }
+    }
+  }
+
   const chartRadius = Math.max(620, Math.round(maxZoneR + 75));
 
-  // ---------- Zone D: Zone 1 Group Sessions (`galaxyRole = "satellite_session"`) ----------
+  // ---------- Zone D: Zone 1 Social Sessions (`galaxyRole = "satellite_session"`) ----------
   sessionNodes.sort((a, b) => compareId(a.id, b.id));
   const kSess = sessionNodes.length;
   const sessArcStep = Math.min(0.11, 1.1 / Math.max(1, kSess));
@@ -5117,6 +5724,73 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     s.anchorStrength = 0.16;
     s.chargeScale = 0.8;
     s.radialStrength = 0;
+  }
+
+  // ---------- Zone W: Standalone Unfolded Zone 0 Public Experiences (Organic Outer Cloud) ----------
+  worldNodes.sort((a, b) => compareId(a.id, b.id));
+  const kWorld = worldNodes.length;
+  if (kWorld > 0) {
+    const worldCenterAng = hakimiAngle - 0.58;
+    const worldBaseR = chartRadius + 125;
+    const wcx = Math.cos(worldCenterAng) * worldBaseR;
+    const wcy = Math.sin(worldCenterAng) * worldBaseR;
+    const wRot = worldCenterAng + Math.PI * 0.5 - 0.16;
+    const wtx = Math.cos(wRot);
+    const wty = Math.sin(wRot);
+    const wnx = -wty;
+    const wny = wtx;
+    const cloudSpan = clamp(42 + Math.sqrt(kWorld) * 32, 48, 150);
+
+    for (let i = 0; i < kWorld; i += 1) {
+      const wn = worldNodes[i];
+      const uR = hashString(`${wn.id}:wr`);
+      const ang = i * GOLDEN_ANGLE + hashString(`${wn.id}:wa`) * 0.9;
+      const rad = kWorld === 1 ? 0 : 18 + cloudSpan * Math.pow(uR, 0.78);
+      const along = Math.cos(ang) * rad * 1.28;
+      const cross = Math.sin(ang) * rad * 0.64;
+      wn.homeX = wcx + wtx * along + wnx * cross;
+      wn.homeY = wcy + wty * along + wny * cross;
+      wn.x = wn.homeX;
+      wn.y = wn.homeY;
+      wn.galaxyRole = "planet";
+      wn.nebulaTopic = null;
+      wn.nebulaSubTopic = null;
+      wn.anchorStrength = 0.15;
+      wn.chargeScale = 0.78;
+      wn.radialStrength = 0;
+    }
+
+    // Gentle separation so standalone public stars form a natural feathered cluster (never overlapping or linear)
+    const minWorldSep = 36;
+    for (let pass = 0; pass < 12 && kWorld > 1; pass += 1) {
+      for (let a = 0; a < kWorld; a += 1) {
+        for (let b = a + 1; b < kWorld; b += 1) {
+          const na = worldNodes[a];
+          const nb = worldNodes[b];
+          let dx = nb.homeX - na.homeX;
+          let dy = nb.homeY - na.homeY;
+          let d = Math.hypot(dx, dy);
+          if (d < minWorldSep) {
+            if (d < 1e-4) {
+              const ang = hashString(`${na.id}:${nb.id}`) * TAU;
+              dx = Math.cos(ang);
+              dy = Math.sin(ang);
+              d = 1;
+            }
+            const push = ((minWorldSep - d) * 0.4) / d;
+            na.homeX -= dx * push;
+            na.homeY -= dy * push;
+            nb.homeX += dx * push;
+            nb.homeY += dy * push;
+          }
+        }
+      }
+    }
+    for (const wn of worldNodes) {
+      wn.x = wn.homeX;
+      wn.y = wn.homeY;
+      wn.orbit = Math.hypot(wn.homeX, wn.homeY);
+    }
   }
 
   // ---------- Preserve Previous Positions & Pins + Enforce radialStrength = 0 ----------
@@ -5260,7 +5934,7 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
       const push = (exclusionRadius - r) * 0.24 * alpha;
       n.vx += ux * push;
       n.vy += uy * push;
-    } else if (outerLimit > 0 && n.galaxyRole !== "satellite_session" && isZone2(n)) {
+    } else if (outerLimit > 0 && n.galaxyRole !== "satellite_session" && (isZone2(n) || isSelfNode(n))) {
       const homeR =
         Number.isFinite(n.homeX) && Number.isFinite(n.homeY) ? Math.hypot(n.homeX, n.homeY) : 0;
       const nodeOuterLimit = Math.max(outerLimit, homeR);
@@ -5275,7 +5949,7 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
   // 2) Springs on non-xray_only, non-episode_thread edges (SKIPPING ALL binary core & cross-nebula turn edges!)
   if (Array.isArray(edges)) {
     for (const e of edges) {
-      if (!e || e.xray_only || e.kind === "episode_thread" || isKnowledgeEdge(e)) continue;
+      if (!e || e.xray_only || e.kind === "episode_thread" || e.kind === "projection" || isKnowledgeEdge(e)) continue;
       const [srcId, dstId] = resolveEdgeEndpointIds(e);
       if (!srcId || !dstId || srcId === dstId) continue;
       if (coreIds.has(srcId) || coreIds.has(dstId)) continue;

@@ -142,7 +142,7 @@ class BenchmarkRunRequest(BaseModel):
 
 
 class InspectorBackfillRequest(BaseModel):
-    zone: Literal["owner", "sessions", "workspaces", "knowledge", "all"] = "all"
+    zone: Literal["owner", "self", "world", "sessions", "workspaces", "knowledge", "all"] = "all"
     limit: int = Field(default=32, ge=1, le=200)
 
 
@@ -627,6 +627,7 @@ def create_inspector_app(
                     "standalone": is_standalone,
                 },
                 "owner": svc.owner.stats(now=now),
+                "self": diag.self_stats(now=now),
                 "client_activity": diag.client_activity_detailed(),
                 "sessions": {
                     "count": len(sessions),
@@ -637,7 +638,7 @@ def create_inspector_app(
                         int(s["archive_unconfirmed_slices"]) for s in sessions
                     ),
                 },
-                "world": svc.world.stats(now=now),
+                "world": diag.world_stats(now=now),
                 "knowledge": (
                     svc.knowledge.stats()
                     if (cfg.knowledge_enabled and getattr(svc, "knowledge", None) is not None)
@@ -663,6 +664,7 @@ def create_inspector_app(
         return await asyncio.to_thread(diag.run_checkup)
 
     @app.get("/api/graph/constellation")
+    @app.get("/api/constellation")
     async def api_graph_constellation(
         request: Request,
         _auth: str = Depends(require_inspector_auth),
@@ -884,6 +886,36 @@ def create_inspector_app(
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             diag.explore_world, include_settled=include_settled, limit=limit
+        )
+
+    @app.get("/api/self/facts")
+    async def api_self_facts(
+        _auth: str = Depends(require_inspector_auth),
+        tier: str | None = Query(default=None),
+        domain_scope: str | None = Query(default=None),
+        source: str | None = Query(default=None),
+        include_superseded: bool = Query(default=False),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            diag.explore_self_facts,
+            tier=tier,
+            domain_scope=domain_scope,
+            source=source,
+            include_superseded=include_superseded,
+            limit=limit,
+        )
+
+    @app.get("/api/world/experiences")
+    async def api_world_experiences(
+        _auth: str = Depends(require_inspector_auth),
+        source: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            diag.explore_world_experiences,
+            source=source,
+            limit=limit,
         )
 
     @app.get("/api/explore/workspaces")
@@ -1295,6 +1327,12 @@ def create_inspector_app(
         owner_updated = (
             int(await svc.workers.run_backfill_pass(limit=limit)) if zone in {"owner", "all"} else 0
         )
+        self_updated = 0
+        if zone in {"self", "all"} and hasattr(svc.workers, "run_self_backfill_pass"):
+            self_updated = int(await svc.workers.run_self_backfill_pass(limit=limit))
+        world_updated = 0
+        if zone in {"world", "all"} and hasattr(svc.workers, "run_world_backfill_pass"):
+            world_updated = int(await svc.workers.run_world_backfill_pass(limit=limit))
         sessions_updated = 0
         if zone in {"sessions", "all"} and hasattr(svc.workers, "run_session_backfill_pass"):
             sessions_updated = int(await svc.workers.run_session_backfill_pass(limit=limit))
@@ -1308,11 +1346,22 @@ def create_inspector_app(
         if owner_updated > 0:
             svc.retriever.invalidate()
             diag.invalidate_caches()
-        elif knowledge_updated > 0:
+        elif knowledge_updated > 0 or self_updated > 0 or world_updated > 0:
             diag.invalidate_caches()
 
-        def _count_remaining() -> tuple[int, int, int, int]:
+        def _count_remaining() -> tuple[int, int, int, int, int, int]:
             o_rem = len(svc.owner.select_backfill_candidates(limit=100))
+            self_store_ref = getattr(svc, "self_store", None)
+            sf_rem = (
+                len(self_store_ref.list_backfill_facts(limit=100))
+                if (self_store_ref is not None and hasattr(self_store_ref, "list_backfill_facts"))
+                else 0
+            )
+            wd_rem = (
+                len(svc.world.list_backfill_public_experiences(limit=100))
+                if hasattr(svc.world, "list_backfill_public_experiences")
+                else 0
+            )
             s_rem = (
                 len(svc.sessions.list_backfill_chronicles(limit=100))
                 if hasattr(svc.sessions, "list_backfill_chronicles")
@@ -1328,17 +1377,31 @@ def create_inspector_app(
                 if (cfg.knowledge_enabled and getattr(svc, "knowledge", None) is not None)
                 else 0
             )
-            return o_rem, s_rem, w_rem, k_rem
+            return o_rem, sf_rem, wd_rem, s_rem, w_rem, k_rem
 
         (
             owner_remaining,
+            self_remaining,
+            world_remaining,
             sessions_remaining,
             workspaces_remaining,
             knowledge_remaining,
         ) = await asyncio.to_thread(_count_remaining)
-        total_updated = owner_updated + sessions_updated + workspaces_updated + knowledge_updated
+        total_updated = (
+            owner_updated
+            + self_updated
+            + world_updated
+            + sessions_updated
+            + workspaces_updated
+            + knowledge_updated
+        )
         total_remaining = (
-            owner_remaining + sessions_remaining + workspaces_remaining + knowledge_remaining
+            owner_remaining
+            + self_remaining
+            + world_remaining
+            + sessions_remaining
+            + workspaces_remaining
+            + knowledge_remaining
         )
         return {
             "action": "backfill",
@@ -1346,17 +1409,23 @@ def create_inspector_app(
             "updated": total_updated,
             "by_zone": {
                 "owner": owner_updated,
+                "self": self_updated,
+                "world": world_updated,
                 "sessions": sessions_updated,
                 "workspaces": workspaces_updated,
                 "knowledge": knowledge_updated,
             },
             "owner_updated": owner_updated,
+            "self_updated": self_updated,
+            "world_updated": world_updated,
             "sessions_updated": sessions_updated,
             "workspaces_updated": workspaces_updated,
             "knowledge_updated": knowledge_updated,
             "remaining": total_remaining,
             "remaining_by_zone": {
                 "owner": owner_remaining,
+                "self": self_remaining,
+                "world": world_remaining,
                 "sessions": sessions_remaining,
                 "workspaces": workspaces_remaining,
                 "knowledge": knowledge_remaining,

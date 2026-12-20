@@ -21,8 +21,10 @@ Tokens are **never** accepted in URL query strings or request bodies. All token 
 | Zone | Physical SQLite File(s) | Encryption at Rest | Contents |
 | :--- | :--- | :--- | :--- |
 | **Zone 2 (`owner`)** | `data/owner.sqlite3` | Vault Fernet (context-bound, wire-compatible with `hakimi-surf` `Vault`) | Layer 0 immutable `events` + `event_amendments`, Layer 1 `notebook_entries` + `notebook_revisions` + `notes_docs`, Layer 2 `episodes` + `episode_evidence` + bi-temporal `semantic_facts` + `fact_entities` + `fact_links` + `fact_evidence` + `conversation_titles`, `owner_ledger` (`visibility="owner_private"`), `owner_pending_shares` (`is_owner=1`), `owner_share_engagement`, Layer 3 `:memory:` FTS5 + E1 `float16` vectors |
-| **Zone 1 (`session`)** | `data/sessions/<sha256(scope)>.sqlite3` | Vault Fernet (context-bound to `scope`) | Per-conversation isolated `session_meta`, `rolling_state`, `member_profiles`, `chronicle_events`, immutable `cold_history_slices` (`BEFORE UPDATE` SQLite trigger), `memory_slice_jobs`, `memory_covered`, `memory_control` |
-| **Zone 0 (`world`)** | `data/world.sqlite3` | Vault Fernet (context-bound) | Public `event_ledger` (`visibility="public"` ONLY), `public_interactions` + `public_session_epochs`, group `pending_shares` (`is_owner=0` ONLY), group-only `share_engagement`, `world_events` |
+| **Self (`self`)** | `data/self.sqlite3` | Vault Fernet (context-bound to `self:event:*` / `self:fact:<tier>:<domain_scope>:*`) | Hakimi's independent autonomous experience store (`self_events` with SQLite `BEFORE UPDATE`/`BEFORE DELETE` immutability triggers, bi-temporal `self_facts` with `visibility_tier` ∈ `{"self_personal", "self_social"}` and `domain_scope`, `self_fact_entities`, `self_fact_links`, `self_fact_evidence`; zero `episodes`); lazy DB init, encrypted cold backup only (never exported to plaintext Drive) |
+| **Zone 1 (`session`)** | `data/sessions/<sha256(scope)>.sqlite3` | Vault Fernet (context-bound to `scope`) | Per-conversation isolated `session_meta` (incl. `archived_owner_legacy`), `rolling_state`, `member_profiles` (`archived` + `profile_revisions`), `chronicle_events` (`archived` + `chronicle_revisions`), immutable `cold_history_slices` (`BEFORE UPDATE` SQLite trigger), `memory_slice_jobs`, `memory_covered`, `memory_control` |
+| **Zone 0 (`world`)** | `data/world.sqlite3` | Vault Fernet (context-bound) | Public `event_ledger` (`visibility="public"` ONLY), `public_interactions` + `public_session_epochs`, group `pending_shares` (`is_owner=0` ONLY), group-only `share_engagement`, `world_events`, and fail-closed scrubbed long-term `public_experiences` (`lineage_id` linked) |
+| **Zone K (`knowledge`)** | `data/knowledge.sqlite3` | Vault Fernet (context-bound) | Independent multimodal Knowledge Vault (`knowledge_docs`, `knowledge_chunks`, `knowledge_assets`); excluded from `SessionStart` pre-recall |
 
 > **Hard Physical Isolation Invariant**:
 > - `owner_private` ledger entries, `is_owner=true` pending shares, and owner `share_engagement` are physically stored in `owner.sqlite3` (Zone 2), **never** in `world.sqlite3`.
@@ -43,9 +45,10 @@ Tokens are **never** accepted in URL query strings or request bodies. All token 
 | `HAKIMI_TOKEN_ANTIGRAVITY_MAC` (`antigravity_mac`) | `owner` | Zone 2 RW, `/v1/session-context`, `/v1/sync/hot-cache`, `/v1/status`, `/mcp`, Zone 0 read + owner ledger/shares + sanitized public ledger/world events | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
 | `HAKIMI_TOKEN_ANTIGRAVITY_CLOUD` (`antigravity_cloud`) | `owner` | Same as `antigravity_mac` | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
 | `HAKIMI_TOKEN_HERMES_OWNER` (`hermes_owner`) | `owner` | Same as `antigravity_mac` | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
-| `HAKIMI_TOKEN_SURF_OWNER` (`hakimi_surf_owner`) | `owner` | Same as `antigravity_mac` + `GET /v1/world/public-interactions` | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
-| `HAKIMI_TOKEN_SURF_WORLD` (`hakimi_surf_world`) | `world` | Zone 0 ONLY (`public` ledger, `public-interactions`, `is_owner=false` pending-shares, group `share_engagement`, `world/events`), `GET /v1/status` (world-only summary) | **ALL Zone 2**, **ALL Zone 1**, `/mcp`, `owner_private` ledger, `is_owner=true` shares, owner engagement, `/v1/admin/*` |
-| `HAKIMI_TOKEN_SURF_SESSION` (`hakimi_surf_session`) | `session` | Zone 1 `/v1/sessions/{scope}/*` ONLY (optionally pinned via `allowed_scopes` in `HAKIMI_MEMORY_TOKENS_JSON`), `GET /v1/status` (minimal session-only summary) | **ALL Zone 2**, **ALL Zone 0**, `/mcp`, `/v1/admin/*` |
+| `HAKIMI_TOKEN_SURF_OWNER` (`hakimi_surf_owner`) | `owner` | Same as `antigravity_mac` + `GET /v1/world/public-interactions` + `/v1/self/*` (all domains) | Zone 1 `/v1/sessions/*`, `/v1/admin/*` |
+| `HAKIMI_TOKEN_SURF_SELF` (`hakimi_surf_self`) | `self` | `/v1/self/*` (domain-isolated: `self_personal` + matching `caller_domain` `self_social` only; `include_all_domains` forced `false`), read-only `/v1/world/experiences*`, `GET /v1/status` (self-only summary) | **ALL Zone 2**, **ALL Zone 1**, `/mcp`, `/v1/admin/*`, cross-domain `self_social` |
+| `HAKIMI_TOKEN_SURF_WORLD` (`hakimi_surf_world`) | `world` | Zone 0 ONLY (`public` ledger, `public-interactions`, `public_experiences` read/recall, `is_owner=false` pending-shares, group `share_engagement`, `world/events`), `GET /v1/status` (world-only summary) | **ALL Zone 2**, **ALL Self (`/v1/self/*` → 403)**, **ALL Zone 1**, `/mcp`, `owner_private` ledger, `is_owner=true` shares, owner engagement, `/v1/admin/*` |
+| `HAKIMI_TOKEN_SURF_SESSION` (`hakimi_surf_session`) | `session` | Zone 1 `/v1/sessions/{scope}/*` ONLY (optionally pinned via `allowed_scopes` in `HAKIMI_MEMORY_TOKENS_JSON`), `GET /v1/status` (minimal session-only summary) | **ALL Zone 2**, **ALL Self (`/v1/self/*` → 403)**, **ALL Zone 0**, `/mcp`, `/v1/admin/*` |
 | `HAKIMI_TOKEN_ADMIN` (`admin`) | `admin` | `/v1/admin/*` + read/manage across Zones 0/1/2 (still subject to Layer 0 immutability!) | Mutating/deleting Layer 0 `events.payload_blob` |
 
 ### 1.3 Canonical Zone 1 `{scope}` Format & Production Hardening
@@ -618,8 +621,9 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
   - Request: `{query_text: str, query_vector_b64?: str, limit?: 2, now?: float}`
   - Response `200`: `{items: [{id, source: "dual_memory", topic, text, score, entities}]}`
 - `POST /v1/sessions/{scope}/chronicles`
-  - Request: `{topic, text, category: "event"|"slang"|"consensus"|"open_question", tags?: [], source_id?: "", created_at?: float, embedding_b64?: str}`
-  - Respects locked entries, deleted-locked similarity tombstones (`>= 0.78`), and `MAX_ENTRIES=512`.
+  - Request: `{topic, text, category: "event"|"milestone"|"slang"|"habit"|"consensus"|"open_question", tags?: [], source_id?: "", created_at?: float, embedding_b64?: str}`
+  - Member profile slots support `{"alias", "preferences", "boundaries", "state", "relationship"}`.
+  - Respects locked entries and deleted-locked similarity tombstones (`>= 0.78`). Active capacity counts ONLY `WHERE deleted=0 AND archived=0`; when active chronicles reach `MAX_ENTRIES=512`, lowest-heat unlocked entries are auto-demoted to `archived=1` instead of silently dropping slices. Compatible near-duplicate chronicles semantically merge in place and archive prior snapshots in `chronicle_revisions` (member updates snapshot into `profile_revisions`).
   - Response `200`: `{recorded: bool, id?: "e:..."}`
 - `POST /v1/sessions/{scope}/slices`
   - Request: `{id?: str, epoch: int, first_seq: int, last_seq: int, kind: str, messages: [{seq, role, user_id?, speaker?, text, created_at?}], created_at?: float}`
@@ -631,12 +635,12 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
   - If supplied, `messages` are appended first. With `retry_failed`, `failed` slices are requeued (and `unconfirmed` slices when `include_unconfirmed=true`). Claims bounded batches (`<=60` msgs / `<=18,000` chars), splits large batches into `<=40` msg / `<=12,000` char secret-masked chunks with `known_profiles`, `known_chronicles`, and up to 3 read-only `previous_context` messages, and routes strictly through `zone="session"` from §8. Transient provider errors defer with exponential backoff (`provider_backoff`) and are auto-retried by the background worker rather than failing permanently on first error.
   - Response `200`: `{status: "compressed"|"not_due"|"queued"|"failed"|"provider_backoff", compressed_messages: int, profiles_written: int, chronicles_written: int, requeued_failed: int, batches_processed: int, remaining_pending: int}`
 - `GET /v1/sessions/{scope}/view`
-  - Query: `query` (optional filter)
+  - Query: `query` (optional filter), `include_archived` (bool, default `false`)
   - Response `200`: `{epoch, version, ready, enabled, entries: [...], jobs: {pending, attempted, done, failed, unconfirmed}, flex_retry, mirror_enabled, mirror}`
 - `GET /v1/sessions/{scope}/stats`
-  - Response `200`: `{enabled, epoch, version, ready, dual_entries_count, dual_chars, archive_failed_slices, archive_unconfirmed_slices, flex_retry}`
+  - Response `200`: `{enabled, epoch, version, ready, dual_entries_count, dual_chars, archived_entries_count, archived_owner_legacy, archive_failed_slices, archive_unconfirmed_slices, flex_retry}`
 - `PUT /v1/sessions/{scope}/entries`
-  - Request: `{version: int, edits: [{id, action: "edit"|"delete"|"unlock", text?: "", expires?: 0}]}`
+  - Request: `{version: int, edits: [{id, action: "edit"|"delete"|"unlock"|"archive"|"unarchive", text?: "", expires?: 0}]}`
   - Editing a chronicle re-embeds its text+tags into an E1 semantic vector (`use_owner_cache=False`) instead of degrading to legacy 192-dim hash.
   - Returns `200` `{status: "saved", version: new_version}`, or `409` `session_changed` on version mismatch.
 - `POST /v1/sessions/{scope}/enable`
@@ -645,7 +649,7 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
   - Request: `{epoch?: int}` — resets session entries/slices/jobs and bumps `epoch` (`>= requested epoch`).
   - Response `200`: `{status: "reset", epoch: int, version: int}`
 - `POST /v1/sessions/{scope}/prune`
-  - Request: `{cold_slice_days?: null, soft_delete_days?: 30, locked_tombstone_days?: 90, now?: float}` (`cold_slice_days` defaults to `HAKIMI_SESSION_COLD_SLICE_RETENTION_DAYS=0`, preserving cold slices for raw recall & evidence traceability unless a positive retention window is explicitly supplied).
+  - Request: `{cold_slice_days?: null, soft_delete_days?: 30, locked_tombstone_days?: 90, now?: float}` (`cold_slice_days` defaults to `HAKIMI_SESSION_COLD_SLICE_RETENTION_DAYS=0`, preserving cold slices for raw recall & evidence traceability; even with a positive retention window, cold slices whose `[first_seq, last_seq]` overlaps any active/archived chronicle `evidence_seqs` are protected from pruning).
   - Response `200`: `{cold_history_slices: int, member_profiles: int, chronicle_events: int}`
 
 ---
@@ -720,13 +724,59 @@ Physically backed ONLY by `data/sessions/<sha256(scope)>.sqlite3`.
   - Query: `source`, `event_type`, `since`, `limit` (default `20`).
   - Response `200`: `{items: [...]}`
 
+### 5.5 Public Experiences (`/v1/world/experiences*`)
+
+Long-term, deterministically scrubbed public experience projection stored in `world.sqlite3` (`public_experiences`). All writes pass through the Fail-Closed `scrub_public_projection` gate (rejecting `tainted_by_owner=true`, participant/owner names, 3D coordinates, IPv4/ports, URLs, credentials, and raw MC peer markers `同服:` / `聊了「`).
+
+- `POST /v1/world/experiences/recall` (`zone in {"world", "self", "owner", "admin"}`)
+  - Request: `{query?: "", sources?: null, limit?: 4, query_vector_b64?: null, now?: null}`
+  - Hybrid `:memory:` CJK FTS5 + E1 `float16` NumPy + recency + MMR recall (`use_owner_cache=False`).
+  - Response `200`: `{items: [{id, lineage_id, source, topic, summary, tags, heat, score, created_at, updated_at}]}`
+- `GET /v1/world/experiences` (`zone in {"world", "self", "owner", "admin"}`)
+  - Query: `source?`, `limit` (default `50`).
+  - Response `200`: `{items: [...]}`
+
+---
+
+## 5B. Self Memory Zone (`/v1/self/*`, `self.sqlite3`)
+
+Physically isolated from `owner.sqlite3` and `world.sqlite3`. Authorized ONLY for `zone in {"self", "owner", "admin"}` (`session`, `world`, and `workspace` tokens ALWAYS receive `403 zone_forbidden`).
+
+- **Write-Time Provenance Clamp**: if `participants` or `chat_highlights` is non-empty, or `contains_coordinate_hint(topic + text + raw_summary)` matches, `effective_tier` is mechanically clamped to `"self_social"` (defaulting empty `domain_scope` to `"{source}:default"`).
+- **SQL Cross-Domain Isolation**: for `zone == "self"` (`token_surf_self`), `include_all_domains` is forced `false`; recall/list strictly enforces `visibility_tier = 'self_personal' OR (visibility_tier = 'self_social' AND domain_scope = caller_domain)` (empty `caller_domain` returns `self_personal` only).
+- **Immutable Event Ledger**: `self_events` enforces SQLite `BEFORE UPDATE` and `BEFORE DELETE` `immutable_self_event` triggers.
+
+Endpoints:
+- `POST /v1/self/experiences` (`zone in {"self", "owner", "admin"}`)
+  - Request: `{source, event_type?: "experience", domain_scope?: "", visibility_tier?: "self_personal"|"self_social", topic, text, raw_summary?: "", category?: "experience", tags?: [], entities?: [], participants?: [], chat_highlights?: [], public_summary?: null, project_to_public?: true, tainted_by_owner?: false, lineage_id?: null, dedupe_key?: null, supersedes_topic?: null, valid_from?: null, valid_until?: null, embedding_b64?: null, public_embedding_b64?: null, now?: null}`
+  - Computes E1 embeddings with `use_owner_cache=False`, writes to `self.sqlite3`, and optionally projects `public_summary` into Zone 0 `public_experiences` via `scrub_public_projection` sharing `lineage_id`.
+  - Response `200`: `{event_id, fact_id, lineage_id, effective_tier, domain_scope, public_projected, public_experience_id, public_reject_reason}`
+- `POST /v1/self/recall` (`zone in {"self", "owner", "admin"}`)
+  - Request: `{query?: "", caller_domain?: "", include_all_domains?: false, categories?: null, sources?: null, limit?: 6, query_vector_b64?: null, include_superseded?: false, now?: null}`
+  - Response `200`: `{items: [...]}`
+- `GET /v1/self/facts` (`zone in {"self", "owner", "admin"}`) — domain-guarded fact listing (`caller_domain`, `include_all_domains`, `visibility_tier`, `domain_scope`, `source`, `limit`).
+- `GET /v1/self/status` (`zone in {"self", "owner", "admin"}`) — `SelfStore.stats()` (`self_events_count`, `self_facts_count`, `self_personal_count`, `self_social_count`).
+
+### Reversible Migration CLI (`migrate-self-v2`)
+
+```bash
+hakimi-memory migrate-self-v2 --data-dir <dir> --owner-scope <scope> [--owner-scope ...] [--mc-domain-scope minecraft:server:main]
+hakimi-memory migrate-self-v2 --apply --manifest <path> --data-dir <dir> --owner-scope <scope> ...
+hakimi-memory migrate-self-v2 --rollback <manifest_path>
+```
+
+- Defaults to `--dry-run` (zero mutations).
+- Step A deduplicates historical MC chronicles/facts across Zone 1/Zone 2 into canonical `self.sqlite3` entries (with `self_social`/`self_personal` classification) and scrubbed Zone 0 `public_experiences`.
+- Step B reconciles pre-cutoff Owner private Zone 1 `cold_history_slices` & non-MC chronicles into `owner.sqlite3` preserving original timestamps and evidence links.
+- Step C verifies recall before marking migrated legacy owner Zone 1 DBs `enabled=0, archived_owner_legacy=1` (preserving all rows intact) and writes a `0600` rollback manifest; `--rollback` losslessly restores pre-migration state.
+
 ---
 
 ## 6. Admin Endpoints (`/v1/admin/*`, `zone == "admin"`)
 
 - `GET  /v1/admin/stats` — Full cross-zone observability (Zone 2 + Zone 0 + Zone 1 aggregates, vector coverage, queue depths, LLM router failover stats, last export/backup timestamps).
 - `GET  /v1/admin/sessions` — List all Zone 1 session DB summaries (`scope`, `scope_hash`, `enabled`, `ready`, `epoch`, `version`, `dual_entries_count`, `dual_chars`, `archive_failed_slices`, `archive_unconfirmed_slices`).
-- `POST /v1/admin/backfill` — `{zone: "owner"|"sessions"|"workspaces"|"knowledge"|"all", limit: 50}` → `{zone, updated: int}` (Workspace V2 backfill strictly uses `use_owner_cache=False` and 4-part AAD `workspace:<sha256>:workspace_entries:vector:<entry_id>`).
+- `POST /v1/admin/backfill` — `{zone: "owner"|"self"|"world"|"sessions"|"workspaces"|"knowledge"|"all", limit: 50}` → `{zone, updated: int}` (non-owner backfills strictly use `use_owner_cache=False`; Workspace V2 uses 4-part AAD `workspace:<sha256>:workspace_entries:vector:<entry_id>`).
 - `POST /v1/admin/export` — Trigger one-way Google Drive readable Markdown export to `Antigravity_Memory_Export/` (strictly never touches `Antigravity_Memory/`).
 - `POST /v1/admin/backup` — Create and verify an encrypted SQLite snapshot. `verified` describes local integrity. `drive_status` is `disabled`, `missing_oauth`, `failed` or `uploaded`. Only `uploaded` includes a confirmed `drive_file_id`. A verified local snapshot can return HTTP 200 with a failed upload.
 - Scheduled exports and backups run independently when enabled. Drive retries use the newest verified encrypted snapshot and recheck its SHA-256 before upload. The pending retry lives in memory. Pipeline status reports local verification time, the last successful upload, errors and the next retry time separately.
@@ -831,10 +881,14 @@ Only adjacent visible segments produce `episode_thread` edges. A directed edge i
 
 In addition to `GET /api/overview` and `GET /api/checkup` (which includes `contradictions` and `metrics.contradiction_candidates` alongside the 8 health checks), port `12151` exposes:
 
+- `GET /api/self/facts` — Read-only Inspector listing of `self.sqlite3` facts (`tier?`, `domain_scope?`, `source?`, `include_superseded=false`, `limit=100`).
+- `GET /api/world/experiences` — Read-only Inspector listing of Zone 0 `public_experiences` (`source?`, `limit=100`).
+- `GET /api/graph/constellation` (alias `GET /api/constellation`) — Includes `self_fact` (`zone="self"`, `visibility_tier`, `domain_scope`, `lineage_id`, `[Self]`), `public_experience` (`zone=0`, `lineage_id`, `[Z0]`), cross-zone `"projection"` edges by shared `lineage_id`, and accurate Zone 1 session labels (`QQ 群 ...`, `Telegram 私聊 ...`, `session_kind`, `platform`, `archived_owner_legacy`).
+- `GET /api/overview` — Includes `self` stats (`self_events_count`, `self_facts_count`, `self_personal_count`, `self_social_count`) and `world.public_experiences_count`.
 - `GET /api/explore/workspaces` — Workspace V2 summary cards and decrypted entry browsing (`workspace_id?`, `kind?`, `harness?`, `q?`, `include_superseded=false`, `limit=50`, `offset=0`).
 - `GET /api/explore/entities/timeline?entity=<name>` — Entity bi-temporal evolution timeline and supersession chains (`include_evidence=true`, `limit=100`).
 - `GET /api/triage/candidates`, `POST /api/triage/candidates/{candidate_id}/decide`, `POST /api/triage/candidates/batch-decide` — Protected Fact Triage Inbox listing, single approve/skip/reset (with optional `supersede_id`), and batch decisions.
-- `POST /api/actions/backfill` — Multi-zone vector backfill (`zone: "owner"|"sessions"|"workspaces"|"knowledge"|"all"`, `limit: 32`, max `200`).
+- `POST /api/actions/backfill` — Multi-zone vector backfill (`zone: "owner"|"self"|"world"|"sessions"|"workspaces"|"knowledge"|"all"`, `limit: 32`, max `200`).
 
 ---
 

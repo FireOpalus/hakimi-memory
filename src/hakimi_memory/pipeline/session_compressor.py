@@ -16,7 +16,7 @@ from typing import Any
 
 from ..agy_context import masked
 from ..auth import contains_secret, redact_secrets
-from ..storage.session_store import SessionStoreManager
+from ..storage.session_store import VALID_CATEGORIES, VALID_SLOTS, SessionStoreManager
 from .embedder import EmbeddingService, build_titled_doc_text
 from .llm_router import LLMProviderError, LLMRouter
 
@@ -33,13 +33,17 @@ EXTRACTION_INSTRUCTION = """你是隔离会话的双轨事实提炼器。
 evidence_seq / evidence_seqs 必须来自 recent_messages。
 profiles 只记录数字账号本人的客观自述，附其原话 quote 和 evidence_seq。
 不能把他人称呼、戏谑、反讽、猜测、群友贴标签当成事实画像；这些只能进入 chronicles 的 slang 类。
-更新 known_profiles 中已有的长期槽位（alias/preferences/boundaries）时，
+更新 known_profiles 中已有的长期槽位（alias/preferences/boundaries/relationship）时，
 将新自述与仍有效的旧内容合并（300字内），不要无故丢弃旧偏好；
 仅本人明确纠错（basis=self_correction）时覆写旧说法，普通自述为 self_report。
+relationship 槽位记录该成员与哈基米或群友之间基于本人真实言行互动形成的长期关系轨迹与默契
+（valid_days=0）。
 短期情绪、行程只可用 state 槽位，valid_days 为1至14天；
-长期 alias/preferences/boundaries 槽位 valid_days=0。
+长期 alias/preferences/boundaries/relationship 槽位 valid_days=0。
 没有可靠证据就留空。chronicles 优先提炼立下的 Flag／赌约、踩坑翻车名场面（event）、
-群聊或私聊高频黑话口癖与老梗（slang）、共识（consensus）或未完待续的坑点与约定（open_question），
+群聊共同里程碑／达成约定／珍贵纪念时刻（milestone）、
+群聊或私聊高频黑话口癖与老梗（slang）、群聊长期习惯与固定仪式／文化惯例（habit）、
+共识（consensus）或未完待续的坑点与约定（open_question），
 给出稳定简短 topic、客观 text、最多8个短主题 tags 和真实 evidence_seqs；
 同一话题沿用 known_chronicles 已有 topic。
 助手发言不能证明用户的个人事实。只保留本会话的资料，不补全未知身份或私密信息。"""
@@ -65,7 +69,7 @@ EXTRACTION_JSON_SCHEMA: dict[str, Any] = {
                     "member_id": {"type": "string"},
                     "slot": {
                         "type": "string",
-                        "enum": ["alias", "preferences", "boundaries", "state"],
+                        "enum": ["alias", "preferences", "boundaries", "state", "relationship"],
                     },
                     "text": {"type": "string"},
                     "evidence_seq": {"type": "integer"},
@@ -84,7 +88,14 @@ EXTRACTION_JSON_SCHEMA: dict[str, Any] = {
                     "topic": {"type": "string"},
                     "category": {
                         "type": "string",
-                        "enum": ["event", "slang", "consensus", "open_question"],
+                        "enum": [
+                            "event",
+                            "milestone",
+                            "slang",
+                            "habit",
+                            "consensus",
+                            "open_question",
+                        ],
                     },
                     "text": {"type": "string"},
                     "tags": {"type": "array", "items": {"type": "string"}},
@@ -191,7 +202,7 @@ class SessionCompressor:
                 "text": redact_secrets(masked(str(e.get("text", ""))[:250], secrets), secrets),
             }
             for e in known_view["entries"]
-            if e.get("kind") == "chronicle" and not e.get("deleted")
+            if e.get("kind") == "chronicle" and not e.get("deleted") and not e.get("archived")
         ][-24:]
         member_ids = [
             str(m.get("user_id") or "")
@@ -260,13 +271,16 @@ class SessionCompressor:
                         continue
                     if seq not in valid_seqs:
                         continue
+                    slot = str(p.get("slot") or "").strip()
+                    if slot not in VALID_SLOTS:
+                        continue
                     p_text = str(p.get("text") or "").strip()
                     p_quote = str(p.get("quote") or "").strip()
                     if _has_sensitive_output(p_text, secrets) or _has_sensitive_output(
                         p_quote, secrets
                     ):
                         continue
-                    key = (str(p.get("member_id") or ""), str(p.get("slot") or ""))
+                    key = (str(p.get("member_id") or ""), slot)
                     prev = merged_profiles.get(key)
                     if prev is None or seq >= int(prev.get("evidence_seq", 0)):
                         merged_profiles[key] = p
@@ -291,7 +305,8 @@ class SessionCompressor:
                     text = str(ch.get("text") or "").strip()[:500]
                     cat = str(ch.get("category") or "event").strip()
                     if (
-                        not topic
+                        cat not in VALID_CATEGORIES
+                        or not topic
                         or not text
                         or _has_sensitive_output(topic, secrets)
                         or _has_sensitive_output(text, secrets)

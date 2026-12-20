@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from ..auth import ApiError, Principal, require_world_or_owner_zone, require_world_write_zone
+from ..auth import (
+    ApiError,
+    Principal,
+    require_world_experience_read_zone,
+    require_world_or_owner_zone,
+    require_world_write_zone,
+    sanitize_text,
+)
 from ..storage.world_store import WorldStore
+from ..vault import decode_b64_vector
 from .schemas import (
     EngagementUpdateRequest,
     LedgerConsumeRequest,
     LedgerPostRequest,
     PendingShareCreateRequest,
     PendingSharePatchRequest,
+    PublicExperienceRecallRequest,
     PublicInteractionRequest,
     WorldEventCreateRequest,
 )
@@ -407,5 +417,50 @@ async def list_world_events(
         event_type=event_type,
         since=since,
         limit=limit,
+    )
+    return {"items": items}
+
+
+# ---- Long-Term Public Experiences (Read-Only Recall & Listing) ----
+
+
+@router.post("/experiences/recall")
+async def recall_public_experiences(
+    request: Request,
+    body: PublicExperienceRecallRequest,
+    _p: Principal = Depends(require_world_experience_read_zone),
+) -> dict[str, Any]:
+    svc = _svc(request)
+    qvec = decode_b64_vector(body.query_vector_b64)
+    if qvec is None and body.query.strip() and svc.embedder is not None:
+        clean_q = sanitize_text(body.query, svc.s.configured_secrets(), max_chars=2000)
+        if clean_q:
+            qvec = await svc.embedder.embed_one(
+                clean_q,
+                task_type="RETRIEVAL_QUERY",
+                use_owner_cache=False,
+            )
+    items = await asyncio.to_thread(
+        svc.world.recall_public_experiences,
+        query=body.query,
+        sources=body.sources,
+        limit=body.limit,
+        query_vector=qvec,
+        now=body.now,
+    )
+    return {"items": items}
+
+
+@router.get("/experiences")
+async def list_public_experiences(
+    request: Request,
+    _p: Principal = Depends(require_world_experience_read_zone),
+    source: str | None = Query(default=None, max_length=64),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    items = await asyncio.to_thread(
+        _svc(request).world.list_public_experiences,
+        limit=limit,
+        source=source,
     )
     return {"items": items}

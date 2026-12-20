@@ -37,6 +37,7 @@ from .config import (
     Settings,
 )
 from .storage.owner_store import OwnerStore
+from .storage.self_store import SelfStore
 from .storage.sqlite_util import check_not_symlink, open_sqlite
 from .storage.world_store import WorldStore
 from .vault import Vault
@@ -47,7 +48,7 @@ DRIVE_FILES_API = "https://www.googleapis.com/drive/v3/files"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 _BACKUP_MEMBER_RE = re.compile(
-    r"^(?:owner\.sqlite3|world\.sqlite3|knowledge\.sqlite3|(?:sessions|workspaces)/[A-Za-z0-9._-]+\.sqlite3)\Z"
+    r"^(?:owner\.sqlite3|self\.sqlite3|world\.sqlite3|knowledge\.sqlite3|(?:sessions|workspaces)/[A-Za-z0-9._-]+\.sqlite3)\Z"
 )
 _FACT_CATEGORY_ORDER: tuple[str, ...] = (
     "preference",
@@ -305,11 +306,14 @@ class MemoryExporter:
         vault: Vault,
         owner_store: OwnerStore,
         world_store: WorldStore,
+        *,
+        self_store: SelfStore | None = None,
     ) -> None:
         self.s = settings
         self.vault = vault
         self.owner = owner_store
         self.world = world_store
+        self.self_store = self_store
 
     def _load_all_facts(self) -> list[dict[str, Any]]:
         facts: list[dict[str, Any]] = []
@@ -636,6 +640,12 @@ class MemoryExporter:
             sources: list[tuple[Path, str]] = []
             if self.owner.db_path.exists():
                 sources.append((self.owner.db_path, "owner.sqlite3"))
+            self_db = (
+                self.self_store.db_path if self.self_store is not None else self.s.self_db_path
+            )
+            if self_db.exists() and not self_db.is_symlink():
+                check_not_symlink(self_db, root=self.s.memory_data_dir)
+                sources.append((self_db, "self.sqlite3"))
             if self.world.db_path.exists():
                 sources.append((self.world.db_path, "world.sqlite3"))
             if self.s.knowledge_db_path.exists() and not self.s.knowledge_db_path.is_symlink():

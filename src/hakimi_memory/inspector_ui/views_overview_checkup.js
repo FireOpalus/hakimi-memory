@@ -197,6 +197,7 @@ export function createOverviewController({ api, graph, onJumpToFact, onMetadataU
   function render(data) {
     clear(container);
     const owner = data.owner || {};
+    const selfStats = data.self || {};
     const sessions = data.sessions || {};
     const world = data.world || {};
     const snapshot = data.snapshot || {};
@@ -204,10 +205,10 @@ export function createOverviewController({ api, graph, onJumpToFact, onMetadataU
     const pipeline = data.pipeline || {};
     const router = pipeline.llm_router || {};
 
-    // 1. KPI Summary Grid (Zone 2 / Zone 1 / Zone 0)
+    // 1. KPI Summary Grid (Zone 2 / Self / Zone 1 / Zone 0)
     const kpiGrid = el(
       "div",
-      { className: "grid-4 mb-4" },
+      { className: "grid-5 mb-4" },
       kpiCard({
         zoneClass: "zone-2",
         label: "对话原文",
@@ -246,8 +247,22 @@ export function createOverviewController({ api, graph, onJumpToFact, onMetadataU
         ],
       }),
       kpiCard({
+        zoneClass: "zone-self",
+        label: "自身记忆",
+        tag: "Self",
+        value: formatInt(selfStats.self_facts_count),
+        meta: [
+          `自身记忆 ${formatInt(selfStats.self_facts_count)} 条 · 其中 ${formatInt(
+            selfStats.self_with_public_lens ??
+              Math.min(Number(selfStats.self_facts_count) || 0, Number(world.public_experiences_count) || 0)
+          )} 条具备公开切面`,
+          `个人经历 ${formatInt(selfStats.self_personal_count)} · 场域社交 ${formatInt(selfStats.self_social_count)}`,
+          `原事件 ${formatInt(selfStats.self_events_count)}`,
+        ],
+      }),
+      kpiCard({
         zoneClass: "zone-1",
-        label: "群聊记忆",
+        label: "会话记忆",
         tag: `${formatInt(sessions.count)} 库`,
         value: formatInt(sessions.total_dual_entries),
         meta: [
@@ -269,11 +284,12 @@ export function createOverviewController({ api, graph, onJumpToFact, onMetadataU
         "div",
         { className: "flex items-center gap-2 flex-wrap" },
         badge("公共世界", "badge-ok"),
-        el("span", { className: "text-sm secondary", text: "与私人区独立存储" })
+        el("span", { className: "text-sm secondary", text: "与私人区及 Self 区物理隔离存储" })
       ),
       el(
         "div",
         { className: "flex items-center gap-2 flex-wrap" },
+        badge(`公开经历 ${formatInt(world.public_experiences_count)}`, "badge-ok badge-mono"),
         badge(`待处理 ${formatInt(world.public_ledger_pending)}`, "badge-mono"),
         badge(`公共交互 ${formatInt(world.public_interactions_count)}`, "badge-mono"),
         badge(`群组待分享 ${formatInt(world.group_pending_shares)}`, "badge-mono"),
@@ -394,6 +410,7 @@ export function createOverviewController({ api, graph, onJumpToFact, onMetadataU
     );
 
     const ownerDb = storage.owner || {};
+    const selfDb = storage.self && typeof storage.self === "object" ? storage.self : null;
     const worldDb = storage.world || {};
     const sessDb = storage.sessions || {};
     const wsDb =
@@ -433,6 +450,7 @@ export function createOverviewController({ api, graph, onJumpToFact, onMetadataU
             "tbody",
             null,
             storageRow("Zone 2 · owner.sqlite3", ownerDb),
+            selfDb ? storageRow("Self · self.sqlite3", selfDb) : null,
             storageRow("Zone 0 · world.sqlite3", worldDb),
             el(
               "tr",
@@ -498,10 +516,10 @@ export function createOverviewController({ api, graph, onJumpToFact, onMetadataU
         "div",
         { className: "flex flex-wrap items-center gap-3 text-xs secondary mb-3" },
         el("span", { text: `私人区备用 ${router.fallback_backend || "Vertex"}` }),
-        el("span", { text: `群聊备用 ${router.zone1_fallback_backend || "Vertex"} · ${formatInt(router.session_fallback_calls || 0)} 次` }),
+        el("span", { text: `会话备用 ${router.zone1_fallback_backend || "Vertex"} · ${formatInt(router.session_fallback_calls || 0)} 次` }),
         el("span", { text: router.zone1_isolated_hermes
-          ? `群聊隔离主路由 ${router.zone1_isolated_model} · ${router.zone1_isolated_healthy ? "可用" : "冷却中"}`
-          : "群聊使用备用路由" }),
+          ? `会话隔离主路由 ${router.zone1_isolated_model} · ${router.zone1_isolated_healthy ? "可用" : "冷却中"}`
+          : "会话使用备用路由" }),
         router.last_primary_error ? el("span", { text: router.last_primary_error === "hermes_monthly_allowance"
           ? "上次私人区主路由错误 · 第三方应用月度额度已用尽"
           : `上次私人区主路由错误 · ${router.last_primary_error}` }) : null,
@@ -542,7 +560,7 @@ export function createOverviewController({ api, graph, onJumpToFact, onMetadataU
     const makeBackfillAction = () => ({
       id: "backfill",
       label: "触发向量 Backfill",
-      desc: `批量补全各区（Zone 2 Owner / Zone 1 Sessions / Workspaces V2）每区最多 ${backfillLimit} 条未完成 768d 语义向量的记忆卡片（只补向量，不修改文本，严格物理隔离缓存）。`,
+      desc: `批量补全各区（Zone 2 Owner / Self / Zone 0 World / Zone 1 Sessions / Workspaces V2）每区最多 ${backfillLimit} 条未完成 768d 语义向量的记忆卡片（只补向量，不修改文本，严格物理隔离缓存）。`,
       endpoint: "/api/actions/backfill",
       payload: { limit: backfillLimit },
     });
@@ -716,7 +734,7 @@ function summarizeActionResult(actionId, res) {
   if (actionId === "backfill") {
     const bz = res.by_zone && typeof res.by_zone === "object" ? res.by_zone : null;
     const zoneInfo = bz
-      ? `（Owner ${bz.owner ?? 0} / Sessions ${bz.sessions ?? 0} / Workspaces ${bz.workspaces ?? 0}）`
+      ? `（Owner ${bz.owner ?? 0} / Self ${bz.self ?? 0} / World ${bz.world ?? 0} / Sessions ${bz.sessions ?? 0} / Workspaces ${bz.workspaces ?? 0}）`
       : "";
     return `已补全 ${res.updated ?? 0} 条${zoneInfo}，剩余 ${res.remaining ?? 0} 条`;
   }

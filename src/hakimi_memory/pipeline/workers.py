@@ -15,7 +15,9 @@ from ..exporter import MemoryExporter
 from ..storage.agy_index import AgyIndex
 from ..storage.knowledge_store import KnowledgeStore
 from ..storage.owner_store import OwnerStore
+from ..storage.self_store import SelfStore
 from ..storage.workspace_store import WorkspaceStoreManager
+from ..storage.world_store import WorldStore
 from .archiver import EpisodeArchiver
 from .embedder import EmbeddingService
 from .fact_extractor import FactExtractor
@@ -40,6 +42,8 @@ class BackgroundSupervisor:
         session_compressor: SessionCompressor | None = None,
         workspaces: WorkspaceStoreManager | None = None,
         knowledge: KnowledgeStore | None = None,
+        self_store: SelfStore | None = None,
+        world_store: WorldStore | None = None,
     ) -> None:
         self.s = settings
         self.owner = owner_store
@@ -51,6 +55,8 @@ class BackgroundSupervisor:
         self.session_compressor = session_compressor
         self.workspaces = workspaces
         self.knowledge = knowledge
+        self.self_store = self_store
+        self.world_store = world_store
         self._tasks: list[asyncio.Task[None]] = []
         self._stop = asyncio.Event()
         self._embed_wakeup = asyncio.Event()
@@ -153,6 +159,36 @@ class BackgroundSupervisor:
         updates = [(job["chunk_id"], blob) for job, blob in zip(jobs, blobs, strict=True)]
         return self.knowledge.apply_backfill_chunks(updates)
 
+    async def run_self_backfill_pass(self, *, limit: int = 32) -> int:
+        if self.self_store is None:
+            return 0
+        jobs = self.self_store.list_backfill_facts(limit=limit)
+        if not jobs:
+            return 0
+        # STRICT ZONE ISOLATION: Self texts MUST NEVER populate Zone 2 owner cache.
+        blobs = await self.embedder.embed_texts(
+            [job["text"] for job in jobs],
+            task_type="RETRIEVAL_DOCUMENT",
+            use_owner_cache=False,
+        )
+        updates = [(job["fact_id"], blob) for job, blob in zip(jobs, blobs, strict=True)]
+        return self.self_store.apply_backfill_facts(updates)
+
+    async def run_world_backfill_pass(self, *, limit: int = 32) -> int:
+        if self.world_store is None:
+            return 0
+        jobs = self.world_store.list_backfill_public_experiences(limit=limit)
+        if not jobs:
+            return 0
+        # STRICT ZONE ISOLATION: Zone 0 public texts MUST NEVER populate Zone 2 owner cache.
+        blobs = await self.embedder.embed_texts(
+            [job["text"] for job in jobs],
+            task_type="RETRIEVAL_DOCUMENT",
+            use_owner_cache=False,
+        )
+        updates = [(job["experience_id"], blob) for job, blob in zip(jobs, blobs, strict=True)]
+        return self.world_store.apply_backfill_public_experiences(updates)
+
     async def run_session_compress_pass(self, *, max_scopes: int = 4) -> int:
         if self.session_compressor is None:
             return 0
@@ -218,6 +254,18 @@ class BackgroundSupervisor:
                 raise
             except Exception as exc:
                 log.debug("event=knowledge_embed_loop_error exc=%s", type(exc).__name__)
+            try:
+                await self.run_self_backfill_pass(limit=16)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("event=self_embed_loop_error exc=%s", type(exc).__name__)
+            try:
+                await self.run_world_backfill_pass(limit=16)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("event=world_embed_loop_error exc=%s", type(exc).__name__)
             if self.agy is not None:
                 try:
                     await self.agy.backfill(self.embedder, limit=12)
@@ -347,6 +395,16 @@ class BackgroundSupervisor:
             "knowledge_embed_queue_depth": (
                 len(self.knowledge.list_backfill_chunks(limit=100))
                 if (self.knowledge is not None and self.s.knowledge_enabled)
+                else 0
+            ),
+            "self_embed_queue_depth": (
+                len(self.self_store.list_backfill_facts(limit=100))
+                if self.self_store is not None
+                else 0
+            ),
+            "world_embed_queue_depth": (
+                len(self.world_store.list_backfill_public_experiences(limit=100))
+                if self.world_store is not None
                 else 0
             ),
             **(

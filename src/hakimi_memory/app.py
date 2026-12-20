@@ -18,6 +18,7 @@ from .api import (
     routes_admin,
     routes_knowledge,
     routes_owner,
+    routes_self,
     routes_sessions,
     routes_workspaces,
     routes_world,
@@ -37,6 +38,7 @@ from .retrieval import HybridRetriever
 from .storage.agy_index import AgyIndex
 from .storage.knowledge_store import KnowledgeStore
 from .storage.owner_store import OwnerStore
+from .storage.self_store import SelfStore
 from .storage.session_store import SessionStoreManager
 from .storage.sqlite_util import check_not_symlink
 from .storage.workspace_store import WorkspaceStoreManager
@@ -69,6 +71,7 @@ class MemoryService:
             )
 
         self.owner = OwnerStore(settings, self.vault)
+        self.self_store = SelfStore(settings, self.vault)
         self.world = WorldStore(settings, self.vault)
         self.sessions = SessionStoreManager(settings, self.vault)
         self.workspaces = WorkspaceStoreManager(settings, self.vault)
@@ -93,7 +96,9 @@ class MemoryService:
         )
         self.fact_extractor = FactExtractor(self.owner, self.llm_router, self.embedder)
         self.session_compressor = SessionCompressor(self.sessions, self.llm_router, self.embedder)
-        self.exporter = MemoryExporter(settings, self.vault, self.owner, self.world)
+        self.exporter = MemoryExporter(
+            settings, self.vault, self.owner, self.world, self_store=self.self_store
+        )
         self.workers = BackgroundSupervisor(
             settings,
             self.owner,
@@ -105,11 +110,15 @@ class MemoryService:
             session_compressor=self.session_compressor,
             workspaces=self.workspaces,
             knowledge=self.knowledge,
+            self_store=self.self_store,
+            world_store=self.world,
         )
 
     def initialize(self) -> None:
         self.owner.initialize()
         self.world.initialize()
+        if self.s.self_db_path.exists() or self.s.self_db_path.is_symlink():
+            self.self_store.initialize()
         if self.s.knowledge_enabled and (
             self.s.knowledge_db_path.exists() or self.s.knowledge_db_path.is_symlink()
         ):
@@ -252,6 +261,7 @@ def create_app(
 
     app.include_router(routes_admin.router)
     app.include_router(routes_owner.router)
+    app.include_router(routes_self.router)
     app.include_router(routes_world.router)
     app.include_router(routes_sessions.router)
     app.include_router(routes_workspaces.router)

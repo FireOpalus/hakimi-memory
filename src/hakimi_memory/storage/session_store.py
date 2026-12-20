@@ -15,6 +15,7 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
@@ -52,8 +53,34 @@ from .sqlite_util import (
 )
 
 MAX_ENTRIES = 512
-VALID_SLOTS = frozenset({"alias", "preferences", "boundaries", "state"})
-VALID_CATEGORIES = frozenset({"event", "slang", "consensus", "open_question"})
+VALID_SLOTS = frozenset({"alias", "preferences", "boundaries", "state", "relationship"})
+VALID_CATEGORIES = frozenset({"event", "milestone", "slang", "habit", "consensus", "open_question"})
+_ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+_COMPATIBLE_CATEGORY_PAIRS = frozenset(
+    {
+        frozenset(("event", "milestone")),
+        frozenset(("slang", "habit")),
+    }
+)
+
+
+def _categories_compatible(cat_a: str, cat_b: str) -> bool:
+    if cat_a == cat_b:
+        return True
+    return frozenset((cat_a, cat_b)) in _COMPATIBLE_CATEGORY_PAIRS
+
+
+def _merged_category(old_cat: str, new_cat: str) -> str:
+    if old_cat == new_cat:
+        return new_cat
+    pair = {old_cat, new_cat}
+    if "milestone" in pair:
+        return "milestone"
+    if "habit" in pair:
+        return "habit"
+    return new_cat
+
+
 FLEX_CAPACITY_DELAYS = (60, 120)
 RECENT_SLICE_WINDOW_DAYS = 7
 RECENT_SLICE_WINDOW_SECONDS = RECENT_SLICE_WINDOW_DAYS * 86400.0
@@ -190,7 +217,8 @@ SESSION_SCHEMA_STATEMENTS: tuple[str, ...] = (
         singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
         identity BLOB NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
-        migrated INTEGER NOT NULL DEFAULT 0
+        migrated INTEGER NOT NULL DEFAULT 0,
+        archived_owner_legacy INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
@@ -213,6 +241,7 @@ SESSION_SCHEMA_STATEMENTS: tuple[str, ...] = (
         deleted INTEGER NOT NULL DEFAULT 0,
         updated REAL NOT NULL,
         source_id TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(member_id, slot)
     )
     """,
@@ -226,9 +255,31 @@ SESSION_SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated REAL NOT NULL,
         locked INTEGER NOT NULL DEFAULT 0,
         deleted INTEGER NOT NULL DEFAULT 0,
-        source_id TEXT NOT NULL
+        source_id TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS chronicle_revisions (
+        id TEXT PRIMARY KEY,
+        chronicle_id TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        created REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_chronicle_revisions_cid "
+    "ON chronicle_revisions(chronicle_id, created DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS profile_revisions (
+        id TEXT PRIMARY KEY,
+        member_id TEXT NOT NULL,
+        slot TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        created REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_profile_revisions_ms "
+    "ON profile_revisions(member_id, slot, created DESC)",
     """
     CREATE TABLE IF NOT EXISTS cold_history_slices (
         id TEXT PRIMARY KEY,
@@ -297,6 +348,69 @@ class SessionStoreManager:
         self._index_cache: OrderedDict[str, _SessionIndexSnapshot] = OrderedDict()
         self._index_guard = threading.Lock()
 
+    @staticmethod
+    def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+        return any(
+            str(r["name"]) == column for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        )
+
+    @staticmethod
+    def _has_table(conn: sqlite3.Connection, table: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        return row is not None
+
+    @classmethod
+    def _migrate_session_schema(cls, conn: sqlite3.Connection) -> None:
+        """Idempotently upgrade pre-existing Zone 1 SQLite DBs in place."""
+        need_meta_col = not cls._has_column(conn, "session_meta", "archived_owner_legacy")
+        need_prof_col = not cls._has_column(conn, "member_profiles", "archived")
+        need_chron_col = not cls._has_column(conn, "chronicle_events", "archived")
+        need_crev = not cls._has_table(conn, "chronicle_revisions")
+        need_prev = not cls._has_table(conn, "profile_revisions")
+        if not (need_meta_col or need_prof_col or need_chron_col or need_crev or need_prev):
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if need_meta_col and not cls._has_column(conn, "session_meta", "archived_owner_legacy"):
+                conn.execute(
+                    "ALTER TABLE session_meta "
+                    "ADD COLUMN archived_owner_legacy INTEGER NOT NULL DEFAULT 0"
+                )
+            if need_prof_col and not cls._has_column(conn, "member_profiles", "archived"):
+                conn.execute(
+                    "ALTER TABLE member_profiles ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+                )
+            if need_chron_col and not cls._has_column(conn, "chronicle_events", "archived"):
+                conn.execute(
+                    "ALTER TABLE chronicle_events ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+                )
+            if need_crev:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS chronicle_revisions ("
+                    "id TEXT PRIMARY KEY, chronicle_id TEXT NOT NULL, "
+                    "payload BLOB NOT NULL, created REAL NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_chronicle_revisions_cid "
+                    "ON chronicle_revisions(chronicle_id, created DESC)"
+                )
+            if need_prev:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS profile_revisions ("
+                    "id TEXT PRIMARY KEY, member_id TEXT NOT NULL, "
+                    "slot TEXT NOT NULL, payload BLOB NOT NULL, created REAL NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_profile_revisions_ms "
+                    "ON profile_revisions(member_id, slot, created DESC)"
+                )
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
     def _invalidate_index(self, shash: str) -> None:
         with self._index_guard:
             self._index_cache.pop(shash, None)
@@ -330,10 +444,14 @@ class SessionStoreManager:
         sem_rows: list[tuple[str, np.ndarray]] = []
         chron_fts_batch: list[tuple[str, str]] = []
 
+        chron_where = (
+            "WHERE deleted=0 AND archived=0"
+            if self._has_column(conn, "chronicle_events", "archived")
+            else "WHERE deleted=0"
+        )
         crows = conn.execute(
-            "SELECT id, payload, vector, heat, updated FROM chronicle_events "
-            "WHERE deleted=0 ORDER BY updated DESC LIMIT ?",
-            (MAX_ENTRIES,),
+            f"SELECT id, payload, vector, heat, updated FROM chronicle_events "
+            f"{chron_where} ORDER BY updated DESC"
         ).fetchall()
         for r in crows:
             cid = str(r["id"])
@@ -502,6 +620,8 @@ class SessionStoreManager:
                 stored_scope = self.vault.open(f"session:{shash}", row["identity"])
                 if stored_scope != clean:
                     raise ApiError(403, "scope_mismatch", "Session DB identity mismatch.")
+            if not readonly:
+                self._migrate_session_schema(conn)
         except BaseException:
             conn.close()
             raise
@@ -706,9 +826,13 @@ class SessionStoreManager:
         ts = float(self._now() if now is None else now)
         try:
             ph = ",".join("?" for _ in clean_ids)
+            prof_arch_clause = (
+                "AND archived=0 " if self._has_column(conn, "member_profiles", "archived") else ""
+            )
             rows = conn.execute(
                 f"SELECT member_id, slot, payload FROM member_profiles "
-                f"WHERE member_id IN ({ph}) AND deleted=0 AND (expires=0 OR expires>?) "
+                f"WHERE member_id IN ({ph}) AND deleted=0 {prof_arch_clause}"
+                "AND (expires=0 OR expires>?) "
                 "ORDER BY updated DESC LIMIT ?",
                 (*clean_ids, ts, max(1, int(limit))),
             ).fetchall()
@@ -765,9 +889,15 @@ class SessionStoreManager:
             speaker_profile: dict[str, str] = {}
             mentioned_profiles: dict[str, dict[str, str]] = {}
             if allow_dual_profile:
+                prof_arch_clause = (
+                    "AND archived=0 "
+                    if self._has_column(conn, "member_profiles", "archived")
+                    else ""
+                )
                 rows = conn.execute(
-                    "SELECT slot, payload FROM member_profiles "
-                    "WHERE member_id=? AND deleted=0 AND (expires=0 OR expires>?)",
+                    f"SELECT slot, payload FROM member_profiles "
+                    f"WHERE member_id=? AND deleted=0 {prof_arch_clause}"
+                    "AND (expires=0 OR expires>?)",
                     (str(user_id), now),
                 ).fetchall()
                 for r in rows:
@@ -787,7 +917,7 @@ class SessionStoreManager:
                     prows = conn.execute(
                         f"SELECT member_id, slot, payload FROM member_profiles "
                         f"WHERE member_id IN ({ph}) AND slot IN ('alias','preferences') "
-                        "AND deleted=0 AND (expires=0 OR expires>?)",
+                        f"AND deleted=0 {prof_arch_clause}AND (expires=0 OR expires>?)",
                         (*peers, now),
                     ).fetchall()
                     raw_peers: dict[str, dict[str, str]] = {}
@@ -889,6 +1019,378 @@ class SessionStoreManager:
     # Direct Chronicle Write, Cold Slices & Extraction Commits
     # ------------------------------------------------------------------
 
+    def _save_chronicle_revision(
+        self,
+        conn: sqlite3.Connection,
+        shash: str,
+        chronicle_id: str,
+        old_data: dict[str, Any],
+        *,
+        heat: int,
+        updated: float,
+        source_id: str,
+        created_at: float,
+    ) -> str:
+        rev_id = f"crev_{uuid.uuid4().hex[:20]}"
+        rev_payload = {
+            **old_data,
+            "heat": int(heat),
+            "updated": float(updated),
+            "source_id": str(source_id),
+        }
+        conn.execute(
+            "INSERT INTO chronicle_revisions(id, chronicle_id, payload, created) VALUES (?,?,?,?)",
+            (
+                rev_id,
+                chronicle_id,
+                self.vault.seal(self._ctx(shash, f"cr:{rev_id}"), rev_payload),
+                float(created_at),
+            ),
+        )
+        return rev_id
+
+    def _save_profile_revision(
+        self,
+        conn: sqlite3.Connection,
+        shash: str,
+        member_id: str,
+        slot: str,
+        old_data: dict[str, Any],
+        *,
+        expires: float,
+        updated: float,
+        source_id: str,
+        created_at: float,
+    ) -> str:
+        rev_id = f"prev_{uuid.uuid4().hex[:20]}"
+        rev_payload = {
+            **old_data,
+            "expires": float(expires),
+            "updated": float(updated),
+            "source_id": str(source_id),
+        }
+        conn.execute(
+            "INSERT INTO profile_revisions(id, member_id, slot, payload, created) "
+            "VALUES (?,?,?,?,?)",
+            (
+                rev_id,
+                member_id,
+                slot,
+                self.vault.seal(self._ctx(shash, f"pr:{rev_id}"), rev_payload),
+                float(created_at),
+            ),
+        )
+        return rev_id
+
+    def _load_chronicle_rows(self, conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT id, payload, vector, heat, created, updated, locked, deleted, "
+            "source_id, archived FROM chronicle_events"
+        ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            cid = str(r["id"])
+            out[cid] = {
+                "id": cid,
+                "payload_blob": r["payload"],
+                "vector_blob": r["vector"],
+                "heat": int(r["heat"]),
+                "created": float(r["created"]),
+                "updated": float(r["updated"]),
+                "locked": int(r["locked"]),
+                "deleted": int(r["deleted"]),
+                "source_id": str(r["source_id"]),
+                "archived": int(r["archived"]),
+                "_vec_loaded": False,
+                "_vec": None,
+                "_data_loaded": False,
+                "_data": None,
+            }
+        return out
+
+    def _row_vec(self, shash: str, entry: dict[str, Any]) -> bytes | None:
+        if not entry["_vec_loaded"]:
+            entry["_vec"] = try_open_vector_blob(
+                self.vault, self._ctx(shash, f"v:{entry['id']}"), entry["vector_blob"]
+            )
+            entry["_vec_loaded"] = True
+        return entry["_vec"]
+
+    def _row_data(self, shash: str, entry: dict[str, Any]) -> dict[str, Any] | None:
+        if not entry["_data_loaded"]:
+            try:
+                opened = self.vault.open(
+                    self._ctx(shash, f"e:{entry['id']}"), entry["payload_blob"]
+                )
+                entry["_data"] = opened if isinstance(opened, dict) else None
+            except Exception:
+                entry["_data"] = None
+            entry["_data_loaded"] = True
+        return entry["_data"]
+
+    @staticmethod
+    def _demote_for_capacity(
+        conn: sqlite3.Connection,
+        existing_by_id: dict[str, dict[str, Any]],
+        *,
+        exclude_id: str,
+    ) -> list[str]:
+        """Auto-archive lowest-utility unlocked active chronicle(s) when active count >= cap."""
+        active_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM chronicle_events WHERE deleted=0 AND archived=0"
+            ).fetchone()[0]
+        )
+        if active_count < MAX_ENTRIES:
+            return []
+        need = active_count - MAX_ENTRIES + 1
+        demote_rows = conn.execute(
+            "SELECT id FROM chronicle_events "
+            "WHERE deleted=0 AND archived=0 AND locked=0 AND id!=? "
+            "ORDER BY heat ASC, updated ASC, created ASC, id ASC LIMIT ?",
+            (exclude_id, need),
+        ).fetchall()
+        demoted: list[str] = []
+        for dr in demote_rows:
+            did = str(dr["id"])
+            conn.execute("UPDATE chronicle_events SET archived=1 WHERE id=?", (did,))
+            if did in existing_by_id:
+                existing_by_id[did]["archived"] = 1
+            demoted.append(did)
+        return demoted
+
+    def _upsert_or_evolve_chronicle(
+        self,
+        conn: sqlite3.Connection,
+        shash: str,
+        existing_by_id: dict[str, dict[str, Any]],
+        *,
+        topic: str,
+        text: str,
+        category: str,
+        tags: list[str],
+        evidence_seqs: list[int],
+        source_id: str,
+        ts: float,
+        sem_vec: bytes | None,
+    ) -> tuple[bool, str | None, bool]:
+        """Commit one chronicle with tombstone guard, semantic merge, and soft-cap archive."""
+        ident = self.vault.digest("chronicle-topic", shash, category, topic.lower())[:24]
+        text_vec = hash_vector_192(text)
+        legacy_cand_vec = hash_vector_192(f"{text} {' '.join(tags)}")
+
+        # 1. Locked exact-ID & locked-deleted tombstone similarity guard
+        for row in existing_by_id.values():
+            if not row["locked"]:
+                continue
+            if row["id"] == ident:
+                return False, None, False
+            if row["deleted"]:
+                old_vec = self._row_vec(shash, row)
+                if old_vec is not None:
+                    if is_semantic_blob(old_vec):
+                        sim = cosine_similarity_blobs(old_vec, sem_vec) if sem_vec else None
+                        tomb_thresh = doc_doc_cos_threshold(0.78, self.s.embedding_model)
+                    else:
+                        sim = cosine_similarity_blobs(old_vec, text_vec)
+                        tomb_thresh = 0.78
+                    if sim is not None and sim >= tomb_thresh:
+                        return False, None, False
+
+        # 2. Exact ID match (in-place update / reactivation of unlocked chronicle)
+        if ident in existing_by_id:
+            old = existing_by_id[ident]
+            if float(old["updated"]) > ts:
+                return True, ident, False
+            was_inactive = bool(old["deleted"] or old["archived"])
+            if was_inactive:
+                self._demote_for_capacity(conn, existing_by_id, exclude_id=ident)
+            old_data = self._row_data(shash, old) if not old["deleted"] else None
+            if old_data is not None and (
+                str(old_data.get("text") or "") != text or str(old_data.get("topic") or "") != topic
+            ):
+                self._save_chronicle_revision(
+                    conn,
+                    shash,
+                    ident,
+                    old_data,
+                    heat=int(old["heat"]),
+                    updated=float(old["updated"]),
+                    source_id=str(old["source_id"]),
+                    created_at=ts,
+                )
+            merged_tags = (
+                list(dict.fromkeys([*(old_data.get("tags") or []), *tags]))[:8]
+                if old_data is not None
+                else list(tags)[:8]
+            )
+            merged_seqs = (
+                list(dict.fromkeys([*(old_data.get("evidence_seqs") or []), *evidence_seqs]))[:64]
+                if old_data is not None
+                else list(evidence_seqs)[:64]
+            )
+            new_data = {
+                "topic": topic,
+                "category": category,
+                "text": text,
+                "tags": merged_tags,
+                "evidence_seqs": merged_seqs,
+            }
+            packed = (
+                sem_vec
+                if sem_vec is not None
+                else hash_vector_192(f"{text} {' '.join(merged_tags)}")
+            )
+            sealed_payload = self.vault.seal(self._ctx(shash, f"e:{ident}"), new_data)
+            sealed_vec = seal_vector_blob(self.vault, self._ctx(shash, f"v:{ident}"), packed)
+            new_heat = 1 if old["deleted"] else min(int(old["heat"]) + 1, 100)
+            conn.execute(
+                "UPDATE chronicle_events SET payload=?, vector=?, heat=?, updated=?, "
+                "deleted=0, archived=0, source_id=? WHERE id=? AND locked=0",
+                (sealed_payload, sealed_vec, new_heat, ts, source_id[:80], ident),
+            )
+            old.update(
+                payload_blob=sealed_payload,
+                vector_blob=sealed_vec,
+                heat=new_heat,
+                updated=ts,
+                deleted=0,
+                archived=0,
+                source_id=source_id[:80],
+                _vec_loaded=True,
+                _vec=packed,
+                _data_loaded=True,
+                _data=new_data,
+            )
+            return True, ident, False
+
+        # 3. Semantic evolution merge into an active unlocked chronicle of compatible category
+        sem_merge_thresh = doc_doc_cos_threshold(0.84, self.s.embedding_model)
+        new_dates = frozenset(_ISO_DATE_RE.findall(f"{topic} {text}"))
+        best_match: tuple[float, dict[str, Any], dict[str, Any], str] | None = None
+        for row in existing_by_id.values():
+            if row["deleted"] or row["archived"] or row["locked"]:
+                continue
+            old_data = self._row_data(shash, row)
+            if old_data is None:
+                continue
+            old_cat = str(old_data.get("category") or "event")
+            if not _categories_compatible(category, old_cat):
+                continue
+            if new_dates:
+                old_dates = frozenset(
+                    _ISO_DATE_RE.findall(
+                        f"{old_data.get('topic') or ''} {old_data.get('text') or ''}"
+                    )
+                )
+                if old_dates and old_dates != new_dates:
+                    continue
+            old_vec = self._row_vec(shash, row)
+            if old_vec is None:
+                continue
+            if is_semantic_blob(old_vec):
+                if sem_vec is None:
+                    continue
+                sim = cosine_similarity_blobs(old_vec, sem_vec)
+                thresh = sem_merge_thresh
+            else:
+                sim_a = cosine_similarity_blobs(old_vec, legacy_cand_vec)
+                sim_b = cosine_similarity_blobs(old_vec, text_vec)
+                cands = [v for v in (sim_a, sim_b) if v is not None]
+                sim = max(cands) if cands else None
+                thresh = 0.88
+            if sim is not None and sim >= thresh:
+                if best_match is None or sim > best_match[0]:
+                    best_match = (sim, row, old_data, old_cat)
+
+        if best_match is not None:
+            _sim, target, old_data, old_cat = best_match
+            target_id = str(target["id"])
+            self._save_chronicle_revision(
+                conn,
+                shash,
+                target_id,
+                old_data,
+                heat=int(target["heat"]),
+                updated=float(target["updated"]),
+                source_id=str(target["source_id"]),
+                created_at=ts,
+            )
+            merged_tags = list(dict.fromkeys([*(old_data.get("tags") or []), *tags]))[:8]
+            merged_seqs = list(
+                dict.fromkeys([*(old_data.get("evidence_seqs") or []), *evidence_seqs])
+            )[:64]
+            eff_cat = _merged_category(old_cat, category)
+            eff_updated = max(float(target["updated"]), ts)
+            new_heat = min(int(target["heat"]) + 1, 100)
+            new_data = {
+                "topic": topic,
+                "category": eff_cat,
+                "text": text,
+                "tags": merged_tags,
+                "evidence_seqs": merged_seqs,
+            }
+            packed = (
+                sem_vec
+                if sem_vec is not None
+                else hash_vector_192(f"{text} {' '.join(merged_tags)}")
+            )
+            sealed_payload = self.vault.seal(self._ctx(shash, f"e:{target_id}"), new_data)
+            sealed_vec = seal_vector_blob(self.vault, self._ctx(shash, f"v:{target_id}"), packed)
+            conn.execute(
+                "UPDATE chronicle_events SET payload=?, vector=?, heat=?, updated=?, source_id=? "
+                "WHERE id=? AND locked=0",
+                (sealed_payload, sealed_vec, new_heat, eff_updated, source_id[:80], target_id),
+            )
+            target.update(
+                payload_blob=sealed_payload,
+                vector_blob=sealed_vec,
+                heat=new_heat,
+                updated=eff_updated,
+                source_id=source_id[:80],
+                _vec_loaded=True,
+                _vec=packed,
+                _data_loaded=True,
+                _data=new_data,
+            )
+            return True, target_id, True
+
+        # 4. Genuine new chronicle: auto-archive lowest-heat unlocked active if at/over soft cap
+        self._demote_for_capacity(conn, existing_by_id, exclude_id=ident)
+        new_data = {
+            "topic": topic,
+            "category": category,
+            "text": text,
+            "tags": list(tags)[:8],
+            "evidence_seqs": list(evidence_seqs)[:64],
+        }
+        packed = sem_vec if sem_vec is not None else hash_vector_192(f"{text} {' '.join(tags[:8])}")
+        sealed_payload = self.vault.seal(self._ctx(shash, f"e:{ident}"), new_data)
+        sealed_vec = seal_vector_blob(self.vault, self._ctx(shash, f"v:{ident}"), packed)
+        conn.execute(
+            "INSERT INTO chronicle_events("
+            "id, payload, vector, heat, created, updated, locked, deleted, source_id, archived"
+            ") VALUES (?,?,?,1,?,?,0,0,?,0)",
+            (ident, sealed_payload, sealed_vec, ts, ts, source_id[:80]),
+        )
+        existing_by_id[ident] = {
+            "id": ident,
+            "payload_blob": sealed_payload,
+            "vector_blob": sealed_vec,
+            "heat": 1,
+            "created": ts,
+            "updated": ts,
+            "locked": 0,
+            "deleted": 0,
+            "source_id": source_id[:80],
+            "archived": 0,
+            "_vec_loaded": True,
+            "_vec": packed,
+            "_data_loaded": True,
+            "_data": new_data,
+        }
+        return True, ident, False
+
     def record_chronicle(
         self,
         scope: str,
@@ -900,6 +1402,7 @@ class SessionStoreManager:
         source_id: str = "",
         created_at: float | None = None,
         embedding: bytes | None = None,
+        evidence_seqs: Sequence[int] = (),
     ) -> dict[str, Any]:
         clean_topic = str(topic or "").strip()
         clean_text = str(text or "").strip()
@@ -914,6 +1417,7 @@ class SessionStoreManager:
         clean_tags = list(
             dict.fromkeys(str(t).strip()[:40] for t in list(tags)[:8] if str(t).strip())
         )
+        clean_seqs = list(dict.fromkeys(int(s) for s in evidence_seqs))[:64]
         ts = float(self._now() if created_at is None else created_at)
         clean, shash, _ = self.db_path(scope)
 
@@ -927,71 +1431,29 @@ class SessionStoreManager:
                 if not meta or not meta["enabled"]:
                     conn.execute("COMMIT")
                     return {"recorded": False, "id": None}
-                ident = self.vault.digest("chronicle-topic", shash, category, clean_topic.lower())[
-                    :24
-                ]
-                existing = conn.execute(
-                    "SELECT id, locked, deleted, vector FROM chronicle_events"
-                ).fetchall()
-                existing_ids = {str(r["id"]) for r in existing}
+                existing_by_id = self._load_chronicle_rows(conn)
                 sem_vec = bytes(embedding) if is_semantic_blob(embedding) else None
-                text_vec = hash_vector_192(clean_text)
-                for row in existing:
-                    if not row["locked"]:
-                        continue
-                    old_id = str(row["id"])
-                    if old_id == ident:
-                        conn.execute("COMMIT")
-                        return {"recorded": False, "id": None}
-                    if row["deleted"]:
-                        old_vec = try_open_vector_blob(
-                            self.vault, self._ctx(shash, f"v:{old_id}"), row["vector"]
-                        )
-                        if old_vec is not None:
-                            if is_semantic_blob(old_vec):
-                                sim = cosine_similarity_blobs(old_vec, sem_vec) if sem_vec else None
-                                tomb_thresh = doc_doc_cos_threshold(0.78, self.s.embedding_model)
-                            else:
-                                sim = cosine_similarity_blobs(old_vec, text_vec)
-                                tomb_thresh = 0.78
-                            if sim is not None and sim >= tomb_thresh:
-                                conn.execute("COMMIT")
-                                return {"recorded": False, "id": None}
-                if len(existing) >= MAX_ENTRIES and ident not in existing_ids:
+                recorded, cid, merged = self._upsert_or_evolve_chronicle(
+                    conn,
+                    shash,
+                    existing_by_id,
+                    topic=clean_topic,
+                    text=clean_text,
+                    category=category,
+                    tags=clean_tags,
+                    evidence_seqs=clean_seqs,
+                    source_id=source_id,
+                    ts=ts,
+                    sem_vec=sem_vec,
+                )
+                if not recorded or cid is None:
                     conn.execute("COMMIT")
                     return {"recorded": False, "id": None}
-                data = {
-                    "topic": clean_topic,
-                    "category": category,
-                    "text": clean_text,
-                    "tags": clean_tags,
-                    "evidence_seqs": [],
-                }
-                packed = (
-                    sem_vec
-                    if sem_vec is not None
-                    else hash_vector_192(f"{clean_text} {' '.join(clean_tags)}")
-                )
-                conn.execute(
-                    "INSERT INTO chronicle_events VALUES (?,?,?,1,?,?,0,0,?) "
-                    "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, "
-                    "vector=excluded.vector, "
-                    "heat=MIN(heat+1, 100), updated=excluded.updated, source_id=excluded.source_id "
-                    "WHERE locked=0 AND updated<=excluded.updated",
-                    (
-                        ident,
-                        self.vault.seal(self._ctx(shash, f"e:{ident}"), data),
-                        seal_vector_blob(self.vault, self._ctx(shash, f"v:{ident}"), packed),
-                        ts,
-                        ts,
-                        source_id[:80],
-                    ),
-                )
                 conn.execute("UPDATE memory_control SET ready=1 WHERE singleton=1")
                 conn.execute("UPDATE rolling_state SET version=version+1 WHERE singleton=1")
                 conn.execute("COMMIT")
                 self._invalidate_index(shash)
-                return {"recorded": True, "id": f"e:{ident}"}
+                return {"recorded": True, "id": f"e:{cid}", "merged": merged}
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
@@ -1297,16 +1759,43 @@ class SessionStoreManager:
                         continue
                     fact_time = float(src.get("created_at") or snapshot["created"])
                     old = conn.execute(
-                        "SELECT locked, updated FROM member_profiles WHERE member_id=? AND slot=?",
+                        "SELECT payload, expires, locked, deleted, updated, source_id "
+                        "FROM member_profiles WHERE member_id=? AND slot=?",
                         (uid, slot),
                     ).fetchone()
                     if old and (old["locked"] or float(old["updated"]) > fact_time):
                         continue
+                    if old and not old["deleted"]:
+                        try:
+                            old_pdata = self.vault.open(
+                                self._ctx(shash, f"p:{uid}:{slot}"), old["payload"]
+                            )
+                        except Exception:
+                            old_pdata = None
+                        if (
+                            isinstance(old_pdata, dict)
+                            and str(old_pdata.get("text") or "") != p_text
+                        ):
+                            self._save_profile_revision(
+                                conn,
+                                shash,
+                                uid,
+                                slot,
+                                old_pdata,
+                                expires=float(old["expires"]),
+                                updated=float(old["updated"]),
+                                source_id=str(old["source_id"]),
+                                created_at=fact_time,
+                            )
                     expires = fact_time + valid_days * 86400.0 if valid_days > 0 else 0.0
                     conn.execute(
-                        "INSERT INTO member_profiles VALUES (?,?,?,?,0,0,?,?) "
+                        "INSERT INTO member_profiles("
+                        "member_id, slot, payload, expires, locked, deleted, updated, "
+                        "source_id, archived"
+                        ") VALUES (?,?,?,?,0,0,?,?,0) "
                         "ON CONFLICT(member_id, slot) DO UPDATE SET "
-                        "payload=excluded.payload, expires=excluded.expires, deleted=0, "
+                        "payload=excluded.payload, expires=excluded.expires, "
+                        "deleted=0, archived=0, "
                         "updated=excluded.updated, source_id=excluded.source_id "
                         "WHERE locked=0 AND updated<=excluded.updated",
                         (
@@ -1323,10 +1812,7 @@ class SessionStoreManager:
                     )
                     profiles_written += 1
 
-                existing = conn.execute(
-                    "SELECT id, locked, deleted, vector FROM chronicle_events"
-                ).fetchall()
-                existing_ids = {str(r["id"]) for r in existing}
+                existing_by_id = self._load_chronicle_rows(conn)
                 for idx, ch in enumerate(chronicles):
                     ev_seqs = [int(s) for s in (ch.get("evidence_seqs") or [])]
                     if not ev_seqs or any(s not in rows_by_seq for s in ev_seqs):
@@ -1347,74 +1833,27 @@ class SessionStoreManager:
                         or contains_secret(text, secrets)
                     ):
                         continue
-                    ident = self.vault.digest("chronicle-topic", shash, cat, topic.lower())[:24]
                     sem_vec = (
-                        chronicle_embeddings[idx]
+                        bytes(chronicle_embeddings[idx])
                         if idx < len(chronicle_embeddings)
                         and is_semantic_blob(chronicle_embeddings[idx])
                         else None
                     )
-                    blocked = False
-                    text_vec = hash_vector_192(text)
-                    for row in existing:
-                        if not row["locked"]:
-                            continue
-                        if str(row["id"]) == ident:
-                            blocked = True
-                            break
-                        if row["deleted"]:
-                            old_vec = try_open_vector_blob(
-                                self.vault, self._ctx(shash, f"v:{row['id']}"), row["vector"]
-                            )
-                            if old_vec is not None:
-                                if is_semantic_blob(old_vec):
-                                    sim = (
-                                        cosine_similarity_blobs(old_vec, sem_vec)
-                                        if sem_vec
-                                        else None
-                                    )
-                                    tomb_thresh = doc_doc_cos_threshold(
-                                        0.78, self.s.embedding_model
-                                    )
-                                else:
-                                    sim = cosine_similarity_blobs(old_vec, text_vec)
-                                    tomb_thresh = 0.78
-                                if sim is not None and sim >= tomb_thresh:
-                                    blocked = True
-                                    break
-                    if blocked or (len(existing) >= MAX_ENTRIES and ident not in existing_ids):
-                        continue
-                    packed = (
-                        sem_vec
-                        if sem_vec is not None
-                        else hash_vector_192(f"{text} {' '.join(tags)}")
+                    recorded, _cid, _merged = self._upsert_or_evolve_chronicle(
+                        conn,
+                        shash,
+                        existing_by_id,
+                        topic=topic,
+                        text=text,
+                        category=cat,
+                        tags=tags,
+                        evidence_seqs=ev_seqs,
+                        source_id=str(snapshot["id"]),
+                        ts=float(snapshot["created"]),
+                        sem_vec=sem_vec,
                     )
-                    conn.execute(
-                        "INSERT INTO chronicle_events VALUES (?,?,?,1,?,?,0,0,?) "
-                        "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, "
-                        "vector=excluded.vector, "
-                        "heat=MIN(heat+1, 100), updated=excluded.updated, "
-                        "source_id=excluded.source_id "
-                        "WHERE locked=0 AND updated<=excluded.updated",
-                        (
-                            ident,
-                            self.vault.seal(
-                                self._ctx(shash, f"e:{ident}"),
-                                {
-                                    "topic": topic,
-                                    "category": cat,
-                                    "text": text,
-                                    "tags": tags,
-                                    "evidence_seqs": ev_seqs,
-                                },
-                            ),
-                            seal_vector_blob(self.vault, self._ctx(shash, f"v:{ident}"), packed),
-                            snapshot["created"],
-                            snapshot["created"],
-                            snapshot["id"],
-                        ),
-                    )
-                    chronicles_written += 1
+                    if recorded:
+                        chronicles_written += 1
 
                 conn.execute("UPDATE memory_control SET ready=1 WHERE singleton=1")
                 conn.execute("UPDATE rolling_state SET version=version+1 WHERE singleton=1")
@@ -1623,12 +2062,18 @@ class SessionStoreManager:
     # Admin View, Stats, Edit, Enable, Clear, Prune, List
     # ------------------------------------------------------------------
 
-    def _read_entries(self, conn: sqlite3.Connection, shash: str) -> list[dict[str, Any]]:
+    def _read_entries(
+        self, conn: sqlite3.Connection, shash: str, *, include_archived: bool = False
+    ) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
+        prof_has_arch = self._has_column(conn, "member_profiles", "archived")
+        chron_has_arch = self._has_column(conn, "chronicle_events", "archived")
+
+        prof_arch_sel = "archived" if prof_has_arch else "0 AS archived"
+        prof_where = "" if (include_archived or not prof_has_arch) else "WHERE archived=0 "
         for r in conn.execute(
-            "SELECT member_id, slot, payload, expires, locked, deleted "
-            "FROM member_profiles LIMIT ?",
-            (MAX_ENTRIES,),
+            f"SELECT member_id, slot, payload, expires, locked, deleted, {prof_arch_sel} "
+            f"FROM member_profiles {prof_where}ORDER BY deleted ASC, updated DESC"
         ).fetchall():
             ident = f"p:{r['member_id']}:{r['slot']}"
             data = self.vault.open(self._ctx(shash, ident), r["payload"])
@@ -1642,11 +2087,15 @@ class SessionStoreManager:
                     "expires": float(r["expires"]),
                     "locked": bool(r["locked"]),
                     "deleted": bool(r["deleted"]),
+                    "archived": bool(r["archived"]),
                 }
             )
+
+        chron_arch_sel = "archived" if chron_has_arch else "0 AS archived"
+        chron_where = "" if (include_archived or not chron_has_arch) else "WHERE archived=0 "
         for r in conn.execute(
-            "SELECT id, payload, heat, locked, deleted FROM chronicle_events LIMIT ?",
-            (MAX_ENTRIES,),
+            f"SELECT id, payload, heat, locked, deleted, {chron_arch_sel} "
+            f"FROM chronicle_events {chron_where}ORDER BY deleted ASC, updated DESC"
         ).fetchall():
             cid = str(r["id"])
             data = self.vault.open(self._ctx(shash, f"e:{cid}"), r["payload"])
@@ -1659,11 +2108,14 @@ class SessionStoreManager:
                     "expires": 0.0,
                     "locked": bool(r["locked"]),
                     "deleted": bool(r["deleted"]),
+                    "archived": bool(r["archived"]),
                 }
             )
         return result
 
-    def view(self, scope: str, *, query: str = "") -> dict[str, Any]:
+    def view(
+        self, scope: str, *, query: str = "", include_archived: bool = False
+    ) -> dict[str, Any]:
         opened = self._open_or_init(scope, create=False, readonly=True)
         if opened is None:
             return {
@@ -1671,6 +2123,7 @@ class SessionStoreManager:
                 "version": 0,
                 "ready": False,
                 "enabled": True,
+                "archived_owner_legacy": False,
                 "entries": [],
                 "jobs": {},
                 "flex_retry": None,
@@ -1679,14 +2132,21 @@ class SessionStoreManager:
             }
         conn, _clean, shash = opened
         try:
-            meta = conn.execute("SELECT enabled FROM session_meta WHERE singleton=1").fetchone()
+            meta_arch_sel = (
+                "archived_owner_legacy"
+                if self._has_column(conn, "session_meta", "archived_owner_legacy")
+                else "0 AS archived_owner_legacy"
+            )
+            meta = conn.execute(
+                f"SELECT enabled, {meta_arch_sel} FROM session_meta WHERE singleton=1"
+            ).fetchone()
             rrow = conn.execute(
                 "SELECT epoch, version FROM rolling_state WHERE singleton=1"
             ).fetchone()
             crow = conn.execute(
                 "SELECT ready, mirror_enabled, mirror_payload FROM memory_control WHERE singleton=1"
             ).fetchone()
-            entries = self._read_entries(conn, shash)
+            entries = self._read_entries(conn, shash, include_archived=include_archived)
             jobs = dict(
                 conn.execute(
                     "SELECT CASE WHEN status='attempted' "
@@ -1705,13 +2165,16 @@ class SessionStoreManager:
             conn.close()
         q = query.strip().casefold()
         filtered = [
-            e for e in entries if not q or q in (e["id"] + str(e.get("text", ""))).casefold()
+            e
+            for e in entries
+            if not q or q in f"{e['id']} {e.get('topic', '')} {e.get('text', '')}".casefold()
         ]
         return {
             "epoch": int(rrow["epoch"]),
             "version": int(rrow["version"]),
             "ready": bool(crow["ready"]),
             "enabled": bool(meta["enabled"]) if meta else True,
+            "archived_owner_legacy": bool(meta["archived_owner_legacy"]) if meta else False,
             "entries": filtered,
             "jobs": jobs,
             "flex_retry": None,
@@ -1732,10 +2195,12 @@ class SessionStoreManager:
         if opened is None:
             return {
                 "enabled": True,
+                "archived_owner_legacy": False,
                 "epoch": 0,
                 "version": 0,
                 "ready": False,
                 "dual_entries_count": 0,
+                "archived_entries_count": 0,
                 "dual_chars": 0,
                 "archive_failed_slices": 0,
                 "archive_unconfirmed_slices": 0,
@@ -1749,15 +2214,27 @@ class SessionStoreManager:
         ts = float(self._now() if now is None else now)
         recent_cutoff = ts - max(0.0, float(recent_window_seconds))
         try:
-            meta = conn.execute("SELECT enabled FROM session_meta WHERE singleton=1").fetchone()
+            meta_arch_sel = (
+                "archived_owner_legacy"
+                if self._has_column(conn, "session_meta", "archived_owner_legacy")
+                else "0 AS archived_owner_legacy"
+            )
+            meta = conn.execute(
+                f"SELECT enabled, {meta_arch_sel} FROM session_meta WHERE singleton=1"
+            ).fetchone()
             rrow = conn.execute(
                 "SELECT epoch, version FROM rolling_state WHERE singleton=1"
             ).fetchone()
             crow = conn.execute("SELECT ready FROM memory_control WHERE singleton=1").fetchone()
-            entries = self._read_entries(conn, shash)
+            entries = self._read_entries(conn, shash, include_archived=True)
             active = [
-                e for e in entries if not e["deleted"] and (e["expires"] == 0 or e["expires"] > ts)
+                e
+                for e in entries
+                if not e["deleted"]
+                and not e.get("archived")
+                and (e["expires"] == 0 or e["expires"] > ts)
             ]
+            archived_entries = [e for e in entries if not e["deleted"] and e.get("archived")]
             recent_failed = 0
             legacy_failed = 0
             recent_unconfirmed = 0
@@ -1793,10 +2270,12 @@ class SessionStoreManager:
             conn.close()
         return {
             "enabled": bool(meta["enabled"]) if meta else True,
+            "archived_owner_legacy": bool(meta["archived_owner_legacy"]) if meta else False,
             "epoch": int(rrow["epoch"]),
             "version": int(rrow["version"]),
             "ready": bool(crow["ready"]) if crow else False,
             "dual_entries_count": len(active),
+            "archived_entries_count": len(archived_entries),
             "dual_chars": sum(len(str(e.get("text", ""))) for e in active),
             "archive_failed_slices": recent_failed + legacy_failed,
             "archive_unconfirmed_slices": recent_unconfirmed + legacy_unconfirmed,
@@ -1831,11 +2310,19 @@ class SessionStoreManager:
                 )
                 if cur_ver != int(version):
                     raise ApiError(409, "session_changed", "Session version mismatch.")
-                entries = {e["id"]: e for e in self._read_entries(conn, shash)}
+                entries = {
+                    e["id"]: e for e in self._read_entries(conn, shash, include_archived=True)
+                }
                 for edit in edits:
                     ident = str(edit.get("id") or "")
                     action = str(edit.get("action") or "")
-                    if ident not in entries or action not in {"edit", "delete", "unlock"}:
+                    if ident not in entries or action not in {
+                        "edit",
+                        "delete",
+                        "unlock",
+                        "archive",
+                        "unarchive",
+                    }:
                         raise ApiError(422, "validation_error", f"Invalid edit for '{ident}'.")
                     entry = entries[ident]
                     data = {
@@ -1850,9 +2337,11 @@ class SessionStoreManager:
                             "expires",
                             "locked",
                             "deleted",
+                            "archived",
                             "heat",
                         }
                     }
+                    prev_text = str(data.get("text") or "")
                     if action == "edit":
                         txt = str(edit.get("text") or "")
                         max_len = 300 if entry["kind"] == "profile" else 500
@@ -1863,8 +2352,28 @@ class SessionStoreManager:
                         data["text"] = txt
                     elif action == "delete":
                         data["text"] = ""
-                    locked = int(action != "unlock")
-                    deleted = int(action == "delete" or (action == "unlock" and entry["deleted"]))
+
+                    if action == "archive":
+                        locked = int(entry["locked"])
+                        deleted = int(entry["deleted"])
+                        archived = 1
+                    elif action == "unarchive":
+                        locked = int(entry["locked"])
+                        deleted = int(entry["deleted"])
+                        archived = 0
+                    elif action == "unlock":
+                        locked = 0
+                        deleted = int(entry["deleted"])
+                        archived = int(entry.get("archived", False))
+                    elif action == "delete":
+                        locked = 1
+                        deleted = 1
+                        archived = 0
+                    else:  # edit
+                        locked = 1
+                        deleted = 0
+                        archived = int(entry.get("archived", False))
+
                     payload = self.vault.seal(self._ctx(shash, ident), data)
                     if ident.startswith("p:"):
                         _, uid, slot = ident.split(":", 2)
@@ -1883,15 +2392,50 @@ class SessionStoreManager:
                                 "validation_error",
                                 "State slot requires expiry within 14 days.",
                             )
+                        if action == "edit" and not entry["deleted"] and prev_text != data["text"]:
+                            old_meta = conn.execute(
+                                "SELECT expires, updated, source_id FROM member_profiles "
+                                "WHERE member_id=? AND slot=?",
+                                (uid, slot),
+                            ).fetchone()
+                            if old_meta is not None:
+                                self._save_profile_revision(
+                                    conn,
+                                    shash,
+                                    uid,
+                                    slot,
+                                    {**data, "text": prev_text},
+                                    expires=float(old_meta["expires"]),
+                                    updated=float(old_meta["updated"]),
+                                    source_id=str(old_meta["source_id"]),
+                                    created_at=now,
+                                )
                         conn.execute(
                             "UPDATE member_profiles SET payload=?, expires=?, "
-                            "locked=?, deleted=?, updated=? "
+                            "locked=?, deleted=?, archived=?, updated=? "
                             "WHERE member_id=? AND slot=?",
-                            (payload, expiry, locked, deleted, now, uid, slot),
+                            (payload, expiry, locked, deleted, archived, now, uid, slot),
                         )
                     else:
                         cid = ident[2:]
                         if action == "edit":
+                            if not entry["deleted"] and prev_text != data["text"]:
+                                old_meta = conn.execute(
+                                    "SELECT heat, updated, source_id FROM chronicle_events "
+                                    "WHERE id=?",
+                                    (cid,),
+                                ).fetchone()
+                                if old_meta is not None:
+                                    self._save_chronicle_revision(
+                                        conn,
+                                        shash,
+                                        cid,
+                                        {**data, "text": prev_text},
+                                        heat=int(old_meta["heat"]),
+                                        updated=float(old_meta["updated"]),
+                                        source_id=str(old_meta["source_id"]),
+                                        created_at=now,
+                                    )
                             sem_vec = (
                                 chronicle_embeddings.get(ident)
                                 if chronicle_embeddings is not None
@@ -1914,9 +2458,14 @@ class SessionStoreManager:
                             ).fetchone()["vector"]
                         conn.execute(
                             "UPDATE chronicle_events SET payload=?, vector=?, "
-                            "locked=?, deleted=?, updated=? WHERE id=?",
-                            (payload, vec, locked, deleted, now, cid),
+                            "locked=?, deleted=?, archived=?, updated=? WHERE id=?",
+                            (payload, vec, locked, deleted, archived, now, cid),
                         )
+                    entry["locked"] = bool(locked)
+                    entry["deleted"] = bool(deleted)
+                    entry["archived"] = bool(archived)
+                    if action in {"edit", "delete"}:
+                        entry["text"] = data["text"]
                 conn.execute("UPDATE rolling_state SET version=version+1 WHERE singleton=1")
                 conn.execute("COMMIT")
                 self._invalidate_index(shash)
@@ -1939,12 +2488,105 @@ class SessionStoreManager:
                     "UPDATE session_meta SET enabled=? WHERE singleton=1", (int(bool(enabled)),)
                 )
                 conn.execute("COMMIT")
+                self._invalidate_index(shash)
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
         return {"enabled": bool(enabled)}
+
+    def set_archived_owner_legacy(
+        self, scope: str, archived: bool, *, enabled: bool | None = None
+    ) -> dict[str, Any]:
+        """Toggle legacy owner-private Zone 1 archive flag and enabled state for migration."""
+        clean, shash, _ = self.db_path(scope)
+        eff_archived = bool(archived)
+        eff_enabled = (not eff_archived) if enabled is None else bool(enabled)
+        with self._scope_lock(shash):
+            opened = self._open_or_init(clean, create=True, readonly=False)
+            assert opened is not None
+            conn, _, _ = opened
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE session_meta SET enabled=?, archived_owner_legacy=? WHERE singleton=1",
+                    (int(eff_enabled), int(eff_archived)),
+                )
+                conn.execute("COMMIT")
+                self._invalidate_index(shash)
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return {
+            "scope": clean,
+            "enabled": eff_enabled,
+            "archived_owner_legacy": eff_archived,
+        }
+
+    def list_chronicle_revisions(self, scope: str, chronicle_id: str) -> list[dict[str, Any]]:
+        """Read decrypted revision history snapshots for one Zone 1 chronicle."""
+        cid = chronicle_id[2:] if chronicle_id.startswith("e:") else chronicle_id
+        opened = self._open_or_init(scope, create=False, readonly=True)
+        if opened is None:
+            return []
+        conn, _clean, shash = opened
+        try:
+            if not self._has_table(conn, "chronicle_revisions"):
+                return []
+            rows = conn.execute(
+                "SELECT id, payload, created FROM chronicle_revisions "
+                "WHERE chronicle_id=? ORDER BY created DESC, id DESC",
+                (cid,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                rid = str(r["id"])
+                data = self.vault.open(self._ctx(shash, f"cr:{rid}"), r["payload"])
+                out.append(
+                    {
+                        "id": rid,
+                        "chronicle_id": f"e:{cid}",
+                        "created": float(r["created"]),
+                        **(data if isinstance(data, dict) else {}),
+                    }
+                )
+            return out
+        finally:
+            conn.close()
+
+    def list_profile_revisions(self, scope: str, member_id: str, slot: str) -> list[dict[str, Any]]:
+        """Read decrypted revision history snapshots for one Zone 1 member profile slot."""
+        opened = self._open_or_init(scope, create=False, readonly=True)
+        if opened is None:
+            return []
+        conn, _clean, shash = opened
+        try:
+            if not self._has_table(conn, "profile_revisions"):
+                return []
+            rows = conn.execute(
+                "SELECT id, payload, created FROM profile_revisions "
+                "WHERE member_id=? AND slot=? ORDER BY created DESC, id DESC",
+                (str(member_id), str(slot)),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                rid = str(r["id"])
+                data = self.vault.open(self._ctx(shash, f"pr:{rid}"), r["payload"])
+                out.append(
+                    {
+                        "id": rid,
+                        "member_id": str(member_id),
+                        "slot": str(slot),
+                        "created": float(r["created"]),
+                        **(data if isinstance(data, dict) else {}),
+                    }
+                )
+            return out
+        finally:
+            conn.close()
 
     def clear(self, scope: str, *, epoch: int | None = None) -> dict[str, Any]:
         clean, shash, _ = self.db_path(scope)
@@ -1965,6 +2607,10 @@ class SessionStoreManager:
                 next_version = int(rrow["version"]) + 1
                 conn.execute("DELETE FROM member_profiles")
                 conn.execute("DELETE FROM chronicle_events")
+                if self._has_table(conn, "chronicle_revisions"):
+                    conn.execute("DELETE FROM chronicle_revisions")
+                if self._has_table(conn, "profile_revisions"):
+                    conn.execute("DELETE FROM profile_revisions")
                 conn.execute("DELETE FROM memory_slice_jobs")
                 conn.execute("DELETE FROM cold_history_slices")
                 conn.execute("DELETE FROM memory_covered")
@@ -2008,21 +2654,6 @@ class SessionStoreManager:
                 conn.execute("BEGIN IMMEDIATE")
                 soft_cut = ts - max(1, int(soft_delete_days)) * 86400.0
                 lock_cut = ts - max(int(soft_delete_days), int(locked_tombstone_days)) * 86400.0
-                old_ids: list[str] = []
-                if eff_cold_days > 0:
-                    slice_cut = ts - eff_cold_days * 86400.0
-                    old_ids = [
-                        str(r["id"])
-                        for r in conn.execute(
-                            "SELECT c.id FROM cold_history_slices c "
-                            "JOIN memory_slice_jobs j ON j.id=c.id "
-                            "WHERE j.status='done' AND c.created<=?",
-                            (slice_cut,),
-                        ).fetchall()
-                    ]
-                    for sid in old_ids:
-                        conn.execute("DELETE FROM memory_slice_jobs WHERE id=?", (sid,))
-                        conn.execute("DELETE FROM cold_history_slices WHERE id=?", (sid,))
                 p_cur = conn.execute(
                     "DELETE FROM member_profiles "
                     "WHERE (slot='state' AND locked=0 AND expires>0 AND expires<=?) "
@@ -2034,6 +2665,57 @@ class SessionStoreManager:
                     "AND ((locked=0 AND updated<=?) OR (locked=1 AND updated<=?))",
                     (soft_cut, lock_cut),
                 )
+                old_ids: list[str] = []
+                if eff_cold_days > 0:
+                    # Collect every evidence seq referenced by non-deleted profiles or chronicles
+                    # (both active AND archived) so referenced raw slices are NEVER pruned.
+                    protected_seqs: set[int] = set()
+                    for pr in conn.execute(
+                        "SELECT member_id, slot, payload FROM member_profiles WHERE deleted=0"
+                    ).fetchall():
+                        try:
+                            pdata = self.vault.open(
+                                self._ctx(shash, f"p:{pr['member_id']}:{pr['slot']}"),
+                                pr["payload"],
+                            )
+                        except Exception:
+                            continue
+                        if isinstance(pdata, dict) and pdata.get("source_seq") is not None:
+                            try:
+                                protected_seqs.add(int(pdata["source_seq"]))
+                            except (TypeError, ValueError):
+                                pass
+                    for cr in conn.execute(
+                        "SELECT id, payload FROM chronicle_events WHERE deleted=0"
+                    ).fetchall():
+                        try:
+                            cdata = self.vault.open(
+                                self._ctx(shash, f"e:{cr['id']}"), cr["payload"]
+                            )
+                        except Exception:
+                            continue
+                        if isinstance(cdata, dict):
+                            for raw_s in cdata.get("evidence_seqs") or ():
+                                try:
+                                    protected_seqs.add(int(raw_s))
+                                except (TypeError, ValueError):
+                                    pass
+
+                    slice_cut = ts - eff_cold_days * 86400.0
+                    for r in conn.execute(
+                        "SELECT c.id, c.first_seq, c.last_seq FROM cold_history_slices c "
+                        "JOIN memory_slice_jobs j ON j.id=c.id "
+                        "WHERE j.status='done' AND c.created<=?",
+                        (slice_cut,),
+                    ).fetchall():
+                        f_seq = int(r["first_seq"])
+                        l_seq = int(r["last_seq"])
+                        if any(f_seq <= seq <= l_seq for seq in protected_seqs):
+                            continue
+                        old_ids.append(str(r["id"]))
+                    for sid in old_ids:
+                        conn.execute("DELETE FROM memory_slice_jobs WHERE id=?", (sid,))
+                        conn.execute("DELETE FROM cold_history_slices WHERE id=?", (sid,))
                 conn.execute("COMMIT")
                 self._invalidate_index(shash)
                 return {

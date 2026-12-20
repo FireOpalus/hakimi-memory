@@ -42,7 +42,9 @@ export const KIND_META = {
   event: { label: "原话证据", color: "var(--kind-event)", desc: "Layer 0 不可变原话" },
   notebook: { label: "小本本", color: "var(--kind-notebook)", desc: "Layer 1 常青契约" },
   note: { label: "笔记文档", color: "var(--kind-note)", desc: "Layer 1 Markdown" },
-  session: { label: "群聊会话", color: "var(--kind-session)", desc: "Zone 1 物理隔离" },
+  self_fact: { label: "自身记忆", color: "var(--kind-self-fact, #e49cff)", desc: "Self 独立自身经历" },
+  session: { label: "会话记忆", color: "var(--kind-session)", desc: "Zone 1 物理隔离会话" },
+  public_experience: { label: "公共经历", color: "var(--kind-public-experience, #34d399)", desc: "Zone 0 脱敏公共经历" },
   knowledge_card: { label: "Zone K 蒸馏卡", color: "var(--kind-knowledge-card, #fbbf24)", desc: "Zone K 严格蒸馏/手动知识卡" },
   knowledge_doc: { label: "Zone K 文献图表", color: "var(--kind-knowledge-doc, #38bdf8)", desc: "Zone K 导入多模态文献与图表" },
 };
@@ -71,12 +73,49 @@ const KNOWLEDGE_MODALITY_META = {
 };
 
 const ALL_KINDS = Object.keys(KIND_META).filter(k => EPISODES || k !== "episode");
+const ZONE_K_KINDS = ["knowledge_card", "knowledge_doc"];
+const OWNER_Z2_KINDS = [
+  "fact",
+  "entity",
+  "conversation",
+  ...(EPISODES ? ["episode"] : []),
+  "event",
+  "notebook",
+  "note",
+];
 const HUD_PREFS_STORAGE_KEY = "hakimi.inspector.hud.v1";
 const VALID_LENSES = ["all", "kg", "issues"];
+const VALID_DOMAINS = ["all", "owner", "self", "sessions", "world"];
 const SCALE_KEYS = [
   "max_facts", "max_events", ...(EPISODES ? ["max_episodes"] : []), "max_notebook", "max_notes", "max_sessions",
 ];
 const DEFAULT_GRAPH_SCALE = { mode: "all", include_superseded: true };
+
+function selfHasPublicLens(node) {
+  return Boolean(node && (node.has_public_lens || node.meta?.has_public_lens));
+}
+
+function selfPublicSummary(node) {
+  return String(node?.public_summary || node?.meta?.public_summary || "").trim();
+}
+
+function sessionKindTag(node) {
+  const m = node?.meta || {};
+  const sk = String(node?.session_kind || m.session_kind || "").toLowerCase();
+  const rawPlat = String(node?.platform || m.platform || node?.source || "").toLowerCase();
+  const platLabel =
+    m.platform_label ||
+    (rawPlat === "onebot" || rawPlat === "qq"
+      ? "QQ"
+      : rawPlat === "telegram" || rawPlat === "tg"
+        ? "TG"
+        : rawPlat
+          ? rawPlat
+          : "");
+  const isPrivate = sk === "private" || /私聊/i.test(String(node?.label || ""));
+  const kindText = isPrivate ? "私聊" : "群";
+  return platLabel ? `${platLabel} ${kindText}` : isPrivate ? "私聊会话" : "群聊会话";
+}
 
 function sanitizeGraphScale(raw) {
   const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
@@ -121,6 +160,7 @@ export function createGraphHudController({
 
   const filterListEl = document.getElementById("hud-layer-filters");
   const lensBtns = Array.from(document.querySelectorAll(".hud-lens-btn"));
+  const domainBtns = Array.from(document.querySelectorAll(".hud-domain-btn"));
   const leftRail = document.getElementById("hud-left-rail");
   const leftRailToggle = document.getElementById("hud-left-rail-toggle");
   const graphStatPill = document.getElementById("hud-graph-stats");
@@ -172,6 +212,8 @@ export function createGraphHudController({
   let constellationData = null;
   let visibleKinds = new Set(ALL_KINDS);
   let activeLens = "all"; // "all" | "kg" | "issues"
+  let activeDomain = "all"; // "all" | "owner" | "self" | "sessions" | "world" | "custom"
+  let savedKnowledgeKinds = new Set(ZONE_K_KINDS);
   let xrayActive = false;
   let graphScale = { ...DEFAULT_GRAPH_SCALE };
   let useTopics = false;
@@ -285,6 +327,14 @@ export function createGraphHudController({
             }
           }
         }
+        if (!parsed.selfWorldLayer && parsed.lens === "all") {
+          for (const swk of ["self_fact", "public_experience"]) {
+            if (ALL_KINDS.includes(swk) && !seen.has(swk)) {
+              filtered.push(swk);
+              seen.add(swk);
+            }
+          }
+        }
         if (filtered.length > 0) {
           kinds = filtered;
         }
@@ -294,6 +344,10 @@ export function createGraphHudController({
         typeof parsed.lens === "string" && VALID_LENSES.includes(parsed.lens)
           ? parsed.lens
           : "all";
+      const domain =
+        typeof parsed.domain === "string" && VALID_DOMAINS.includes(parsed.domain)
+          ? parsed.domain
+          : "all";
       const railCollapsed = Boolean(parsed.railCollapsed);
       const xray = Boolean(parsed.xray);
       const scale = sanitizeGraphScale(parsed.scale);
@@ -301,6 +355,7 @@ export function createGraphHudController({
       return {
         visibleKinds: kinds,
         lens,
+        domain,
         railCollapsed,
         xray,
         scale,
@@ -316,13 +371,16 @@ export function createGraphHudController({
     try {
       const existing = readHudPrefs();
       const storedLens = VALID_LENSES.includes(activeLens) ? activeLens : "all";
+      const storedDomain = VALID_DOMAINS.includes(activeDomain) ? activeDomain : "all";
       const payload = {
         conversationLayer: true,
         knowledgeLayer: true,
+        selfWorldLayer: true,
         topics: useTopics,
         externalLabels: graph.externalLabels,
         visibleKinds: ALL_KINDS.filter((k) => visibleKinds.has(k)),
         lens: storedLens,
+        domain: storedDomain,
         railCollapsed: Boolean(leftRail && leftRail.classList.contains("collapsed")),
         xray: Boolean(xrayActive),
         scale: sanitizeGraphScale(graphScale || existing?.scale),
@@ -347,15 +405,46 @@ export function createGraphHudController({
   inlineLabels?.addEventListener("click", () => { setLabelMode(false); saveHudPrefs(); });
   outerLabels?.addEventListener("click", () => { setLabelMode(true); saveHudPrefs(); });
 
+  function inferDomainFromKinds(kindsSet) {
+    const nonK = [...kindsSet].filter((k) => !ZONE_K_KINDS.includes(k));
+    if (nonK.length === 1 && nonK[0] === "self_fact") return "self";
+    if (nonK.length === 1 && nonK[0] === "session") return "sessions";
+    if (nonK.length === 1 && nonK[0] === "public_experience") return "world";
+    const ownerOnly =
+      nonK.length > 0 &&
+      nonK.every((k) => OWNER_Z2_KINDS.includes(k)) &&
+      OWNER_Z2_KINDS.every((k) => kindsSet.has(k));
+    if (ownerOnly) return "owner";
+    const nonKAll = ALL_KINDS.filter((k) => !ZONE_K_KINDS.includes(k));
+    if (nonKAll.every((k) => kindsSet.has(k))) return "all";
+    return "custom";
+  }
+
+  function syncDomainButtons() {
+    for (const btn of domainBtns) {
+      const isActive = btn.dataset.domain === activeDomain;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
+    }
+  }
+
   function restorePreferences() {
     const prefs = readHudPrefs();
     if (!prefs) {
       visibleKinds = new Set(ALL_KINDS);
       activeLens = "all";
+      activeDomain = "all";
+      savedKnowledgeKinds = new Set(ZONE_K_KINDS);
       xrayActive = false;
       graphScale = { ...DEFAULT_GRAPH_SCALE };
     } else {
       visibleKinds = new Set(prefs.visibleKinds);
+      const restoredK = ZONE_K_KINDS.filter((k) => visibleKinds.has(k));
+      savedKnowledgeKinds = new Set(
+        restoredK.length > 0 || prefs.domain === "all" || prefs.domain === "owner"
+          ? restoredK
+          : ZONE_K_KINDS
+      );
       if (prefs.lens === "issues") {
         activeLens = "issues";
         xrayActive = true;
@@ -368,6 +457,7 @@ export function createGraphHudController({
         activeLens = visibleKinds.size === ALL_KINDS.length ? "all" : "custom";
         xrayActive = prefs.xray;
       }
+      activeDomain = prefs.domain === "world" ? "world" : inferDomainFromKinds(visibleKinds);
       graphScale = sanitizeGraphScale(prefs.scale);
     }
 
@@ -377,8 +467,10 @@ export function createGraphHudController({
     setRailCollapsed(prefs?.railCollapsed ?? true);
     syncScaleControls();
     syncLensButtons();
+    syncDomainButtons();
     graph.setOnlyIssues(activeLens === "issues");
     graph.setShowKnowledgeRing?.(true);
+    graph.setDomainView?.(activeDomain);
     graph.setVisibleKinds(visibleKinds);
     syncXrayUI();
     if (constellationData) {
@@ -1132,14 +1224,34 @@ export function createGraphHudController({
       const originMeta = isKnowledge ? KNOWLEDGE_ORIGIN_META[km.origin] || null : null;
       const modMeta = isKnowledge ? KNOWLEDGE_MODALITY_META[km.modality] || null : null;
       const modLabel = modMeta ? modMeta.label : isKnowledge ? km.modality || "" : "";
+      const hasSelfPub = node.kind === "self_fact" && selfHasPublicLens(node);
+      const isSelfWorldLens = hasSelfPub && activeDomain === "world";
+      const pubSum = hasSelfPub ? selfPublicSummary(node) : "";
       tooltipEl.appendChild(
         el(
           "div",
           { className: "tooltip-header" },
-          el("span", { className: "kind-dot", style: { background: meta.color } }),
+          el("span", {
+            className: "kind-dot",
+            style: { background: isSelfWorldLens ? KIND_META.public_experience.color : meta.color },
+          }),
           el("strong", { text: truncateText(node.label, 30) }),
           isCore ? badge("双生视界核心", "badge-binary-core") : null,
           isKnowledge ? badge("Zone K", "kv-badge-zone") : null,
+          isSelfWorldLens
+            ? badge("Zone 0 公开切面", "badge-ok")
+            : node.kind === "self_fact"
+              ? badge(
+                  node.visibility_tier === "self_social" ? "场域社交" : "个人阅历",
+                  node.visibility_tier === "self_social" ? "badge-self-social" : "badge-self-personal"
+                )
+              : null,
+          node.kind === "self_fact" && hasSelfPub && !isSelfWorldLens
+            ? badge("🌐 可公开", "badge-ok")
+            : null,
+          node.kind === "public_experience" ? badge("Zone 0", "badge-ok") : null,
+          node.kind === "session" ? badge(sessionKindTag(node), "badge-info") : null,
+          node.kind === "session" && node.archived_owner_legacy ? badge("归档", "badge-warn") : null,
           originMeta ? badge(originMeta.label, originMeta.cls) : null,
           isKnowledge && modLabel ? badge(String(modLabel).toUpperCase(), modMeta?.cls || "badge-mono") : null,
           hit ? badge(`#${hit.rank}`, "badge-accent") : null,
@@ -1147,7 +1259,9 @@ export function createGraphHudController({
           temporal.supersededGhost ? badge("已过时", "badge-error") : null
         )
       );
-      let subText = formatTooltipSubtitle(meta.label, node.subtitle);
+      let subText = isSelfWorldLens
+        ? "公共世界 (Zone 0) · 对外公开切面"
+        : formatTooltipSubtitle(meta.label, node.subtitle);
       if (isKnowledge) {
         const catMeta = KNOWLEDGE_CATEGORY_META[km.category];
         const catText = catMeta ? catMeta.label : km.category || "知识条目";
@@ -1155,7 +1269,11 @@ export function createGraphHudController({
         subText = `Zone K 知识星环 · ${catText}${chunks > 0 ? ` · ${chunks} 切片` : ""}`;
       }
       tooltipEl.appendChild(el("div", { className: "tooltip-sub", text: subText }));
-      const previewTxt = isKnowledge ? (node.text || node.preview || km.summary || "") : node.preview;
+      const previewTxt = isSelfWorldLens
+        ? pubSum || node.preview || ""
+        : isKnowledge
+          ? node.text || node.preview || km.summary || ""
+          : node.preview;
       if (previewTxt && !partialEpisode(node)) {
         tooltipEl.appendChild(
           el("div", { className: "tooltip-body", text: truncateText(previewTxt, 96) })
@@ -1201,16 +1319,20 @@ export function createGraphHudController({
     renderTimelineDensity();
     clear(filterListEl);
     const byKind = { ...(constellationData.counts?.by_kind || {}) };
-    if (Array.isArray(graph.nodes)) {
+    let foldedPublicCount = 0;
+    if (Array.isArray(graph.nodes) && graph.nodes.length > 0) {
       const liveCounts = {};
       for (const n of graph.nodes) {
         if (n?.kind) liveCounts[n.kind] = (liveCounts[n.kind] || 0) + 1;
+        if (n?.kind === "self_fact" && selfHasPublicLens(n)) foldedPublicCount += 1;
       }
       for (const kk of ["knowledge_card", "knowledge_doc"]) {
         if (byKind[kk] === undefined && liveCounts[kk] !== undefined) {
           byKind[kk] = liveCounts[kk];
         }
       }
+    } else if (Number.isFinite(constellationData.stats?.self_with_public_lens)) {
+      foldedPublicCount = Number(constellationData.stats.self_with_public_lens) || 0;
     }
 
     let insertedKnowledgeHeader = false;
@@ -1226,7 +1348,8 @@ export function createGraphHudController({
         );
       }
       const meta = KIND_META[kind];
-      const count = byKind[kind] || 0;
+      const count =
+        kind === "public_experience" ? (byKind[kind] || 0) + foldedPublicCount : byKind[kind] || 0;
       const isOn = visibleKinds.has(kind);
       const chip = el(
         "button",
@@ -1242,12 +1365,17 @@ export function createGraphHudController({
                 return;
               }
               visibleKinds.delete(kind);
+              if (isKnowledgeKind) savedKnowledgeKinds.delete(kind);
             } else {
               visibleKinds.add(kind);
+              if (isKnowledgeKind) savedKnowledgeKinds.add(kind);
             }
             activeLens = "custom";
+            activeDomain = inferDomainFromKinds(visibleKinds);
             syncLensButtons();
+            syncDomainButtons();
             graph.setOnlyIssues(false);
+            graph.setDomainView?.(activeDomain);
             graph.setVisibleKinds(visibleKinds);
             respectSelectionFilters();
             saveHudPrefs();
@@ -1276,19 +1404,70 @@ export function createGraphHudController({
     syncLensButtons();
     if (lens === "all") {
       visibleKinds = new Set(ALL_KINDS);
+      savedKnowledgeKinds = new Set(ZONE_K_KINDS);
+      activeDomain = "all";
       graph.setOnlyIssues(false);
+      graph.setDomainView?.(activeDomain);
       graph.setVisibleKinds(visibleKinds);
     } else if (lens === "kg") {
       visibleKinds = new Set(["fact", "entity"]);
+      activeDomain = "custom";
       graph.setOnlyIssues(false);
+      graph.setDomainView?.(activeDomain);
       graph.setVisibleKinds(visibleKinds);
     } else if (lens === "issues") {
       visibleKinds = new Set(ALL_KINDS);
+      activeDomain = "all";
       xrayActive = true;
       syncXrayUI();
+      graph.setDomainView?.(activeDomain);
       graph.setVisibleKinds(visibleKinds);
       graph.setOnlyIssues(true);
     }
+    syncDomainButtons();
+    respectSelectionFilters();
+    saveHudPrefs();
+    renderLayerFilters();
+    updateGraphStats();
+    cancelLensFitTimer();
+    lensFitTimer = window.setTimeout(() => {
+      lensFitTimer = null;
+      syncViewportInsets();
+      graph.fitToView(true);
+    }, 120);
+  }
+
+  function applyDomainFilter(domain) {
+    const target = VALID_DOMAINS.includes(domain) ? domain : "all";
+    activeDomain = target;
+    const keptK = [...savedKnowledgeKinds].filter((k) => ALL_KINDS.includes(k));
+    if (target === "all") {
+      visibleKinds = new Set([
+        ...OWNER_Z2_KINDS,
+        "self_fact",
+        "session",
+        "public_experience",
+        ...keptK,
+      ]);
+      activeLens = visibleKinds.size === ALL_KINDS.length ? "all" : "custom";
+    } else if (target === "owner") {
+      visibleKinds = new Set([...OWNER_Z2_KINDS, ...keptK]);
+      activeLens = "custom";
+    } else if (target === "self") {
+      visibleKinds = new Set(["self_fact"]);
+      activeLens = "custom";
+    } else if (target === "sessions") {
+      visibleKinds = new Set(["session"]);
+      activeLens = "custom";
+    } else if (target === "world") {
+      visibleKinds = new Set(["public_experience"]);
+      activeLens = "custom";
+    }
+    syncLensButtons();
+    syncDomainButtons();
+    graph.setOnlyIssues(false);
+    graph.setDomainView?.(target);
+    graph.setVisibleKinds(visibleKinds);
     respectSelectionFilters();
     saveHudPrefs();
     renderLayerFilters();
@@ -1303,6 +1482,9 @@ export function createGraphHudController({
 
   for (const btn of lensBtns) {
     btn.addEventListener("click", () => applyLens(btn.dataset.lens));
+  }
+  for (const btn of domainBtns) {
+    btn.addEventListener("click", () => applyDomainFilter(btn.dataset.domain));
   }
 
   function setRailCollapsed(collapsed) {
@@ -1957,6 +2139,33 @@ export function createGraphHudController({
         } else if (km.modality) {
           inspectorBadges.appendChild(badge(km.modality, "badge-mono"));
         }
+      } else if (node.kind === "self_fact") {
+        const tier = node.visibility_tier || node.meta?.visibility_tier || "self_personal";
+        inspectorBadges.appendChild(badge("Self", "badge-self-zone"));
+        inspectorBadges.appendChild(
+          badge(
+            tier === "self_social" ? "场域社交" : "个人阅历",
+            tier === "self_social" ? "badge-self-social" : "badge-self-personal"
+          )
+        );
+        if (node.domain_scope || node.meta?.domain_scope) {
+          inspectorBadges.appendChild(
+            badge(node.domain_scope || node.meta.domain_scope, "badge-mono")
+          );
+        }
+        inspectorBadges.appendChild(
+          selfHasPublicLens(node)
+            ? badge("🌐 公开切面", "badge-ok")
+            : badge("🔒 仅自身", "badge-mono")
+        );
+      } else if (node.kind === "public_experience") {
+        inspectorBadges.appendChild(badge("Zone 0 · 公共经历", "badge-ok"));
+      } else if (node.kind === "session") {
+        inspectorBadges.appendChild(badge("Zone 1", "badge-info"));
+        inspectorBadges.appendChild(badge(sessionKindTag(node), "badge-mono"));
+        if (node.archived_owner_legacy || node.meta?.archived_owner_legacy) {
+          inspectorBadges.appendChild(badge("已归档旧私有", "badge-warn"));
+        }
       } else {
         inspectorBadges.appendChild(
           badge(`Zone ${node.zone ?? 2}`, node.zone === 1 ? "badge-info" : "badge-accent")
@@ -2100,6 +2309,10 @@ export function createGraphHudController({
       );
     } else if (node.kind === "session") {
       renderSessionInspectorSection(node, inspectorBody);
+    } else if (node.kind === "self_fact") {
+      renderSelfFactInspectorSection(node, inspectorBody);
+    } else if (node.kind === "public_experience") {
+      renderPublicExperienceInspectorSection(node, inspectorBody);
     } else if (isKnowledgeNode(node)) {
       renderKnowledgeInspectorSection(node, inspectorBody);
     } else {
@@ -2452,20 +2665,177 @@ export function createGraphHudController({
     }
   }
 
+  function renderSelfFactInspectorSection(node, container) {
+    const m = node.meta || {};
+    const vtier = node.visibility_tier || m.visibility_tier || "self_personal";
+    const isSocial = vtier === "self_social";
+    const dscope = node.domain_scope || m.domain_scope || "";
+    const lid = node.lineage_id || m.lineage_id || "";
+    const participants = Array.isArray(m.participants)
+      ? m.participants.filter(Boolean)
+      : Array.isArray(node.participants)
+        ? node.participants.filter(Boolean)
+        : [];
+    const hasPublicLens = selfHasPublicLens(node);
+    const pubSummary = selfPublicSummary(node);
+    const pubExpId = node.public_experience_id || m.public_experience_id || "";
+
+    const tierLabel = isSocial
+      ? dscope
+        ? `场域社交 · ${dscope}`
+        : "场域社交"
+      : "个人阅历";
+
+    const dualWrap = el("div", { className: "ni-section ni-dual-lens" });
+
+    // Top Card: Full Self Memory
+    const selfCard = el(
+      "div",
+      { className: "ni-dual-lens-card is-self" },
+      el(
+        "div",
+        { className: "ni-dual-lens-head" },
+        el("span", { className: "ni-dual-lens-title", text: "🐾 自身完整记忆 (Self)" }),
+        el(
+          "div",
+          { className: "flex flex-wrap gap-1" },
+          badge(tierLabel, isSocial ? "badge-self-social" : "badge-self-personal"),
+          badge(`${node.source_badge || "[Self]"} ${node.source || "self"}`, "badge-mono")
+        )
+      ),
+      el("div", { className: "ni-dual-lens-body", text: node.text || node.preview || "" })
+    );
+    if (participants.length > 0) {
+      selfCard.appendChild(
+        el(
+          "div",
+          { className: "ni-dual-lens-pills" },
+          el("span", { className: "ni-dual-lens-pill-label", text: "同场伙伴" }),
+          ...participants.map((p) => badge(String(p), "badge-mono"))
+        )
+      );
+    }
+    dualWrap.appendChild(selfCard);
+
+    // Bottom Card: Zone 0 Public Visibility Lens
+    if (hasPublicLens && pubSummary) {
+      const pubCard = el(
+        "div",
+        { className: "ni-dual-lens-card is-public" },
+        el(
+          "div",
+          { className: "ni-dual-lens-head" },
+          el("span", { className: "ni-dual-lens-title", text: "🌐 对外公开切面 (Zone 0 群聊可见)" }),
+          badge("群聊可召回", "badge-ok")
+        ),
+        el("div", { className: "ni-dual-lens-body", text: pubSummary }),
+        el(
+          "div",
+          { className: "ni-dual-lens-note" },
+          el("span", { text: "QQ 群聊与公共世界仅召回该脱敏切面，不暴露私域细节。" }),
+          pubExpId ? badge(`pubexp:${truncateText(pubExpId, 16)}`, "badge-mono") : null
+        )
+      );
+      dualWrap.appendChild(pubCard);
+    } else {
+      dualWrap.appendChild(
+        el(
+          "div",
+          { className: "ni-dual-lens-card is-private-lock" },
+          el(
+            "div",
+            { className: "ni-dual-lens-head" },
+            el("span", { className: "ni-dual-lens-title", text: "🌐 对外公开切面 (Zone 0 群聊可见)" }),
+            badge("未公开", "badge-mono")
+          ),
+          el("div", {
+            className: "ni-dual-lens-lock-text",
+            text: "🔒 仅自身/场域留存 · 未向公共世界公开",
+          })
+        )
+      );
+    }
+
+    container.appendChild(dualWrap);
+
+    container.appendChild(
+      el(
+        "div",
+        { className: "ni-meta-grid" },
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "层级" }), el("strong", { text: isSocial ? "场域社交" : "个人阅历" })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "场域 (domain_scope)" }), el("strong", { className: "mono", text: dscope || "--" })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "更新时间" }), el("strong", { className: "mono", text: formatTimestamp(node.updated_at || node.created_at).slice(0, 16) })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "lineage_id" }), el("strong", { className: "mono", text: lid ? truncateText(lid, 18) : "--" }))
+      )
+    );
+    container.appendChild(
+      el(
+        "div",
+        { className: "ni-section mt-2" },
+        el("button", {
+          type: "button",
+          className: "btn btn-sm w-full",
+          text: "在列表中浏览全部自身记忆 →",
+          onClick: () => onOpenOverlay?.("explorer", "sessions_world"),
+        })
+      )
+    );
+  }
+
+  function renderPublicExperienceInspectorSection(node, container) {
+    const m = node.meta || {};
+    const lid = node.lineage_id || m.lineage_id || "";
+    container.appendChild(
+      el(
+        "div",
+        { className: "ni-section" },
+        el("div", { className: "ni-label", text: "Zone 0 脱敏公开经历" }),
+        el("div", { className: "ni-content-text", text: node.text || node.preview || "" })
+      )
+    );
+    container.appendChild(
+      el(
+        "div",
+        { className: "ni-meta-grid" },
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "来源" }), el("strong", { className: "mono", text: `${node.source_badge || "[Z0]"} ${node.source || "world"}` })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "lineage_id" }), el("strong", { className: "mono", text: lid ? truncateText(lid, 18) : "--" })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "更新时间" }), el("strong", { className: "mono", text: formatTimestamp(node.updated_at).slice(0, 16) })),
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "id" }), el("strong", { className: "mono", text: truncateText(node.raw_id || "", 18) }))
+      )
+    );
+    container.appendChild(
+      el(
+        "div",
+        { className: "ni-section mt-2" },
+        el("button", {
+          type: "button",
+          className: "btn btn-sm w-full",
+          text: "在列表中浏览全部公共世界经历 →",
+          onClick: () => onOpenOverlay?.("explorer", "sessions_world"),
+        })
+      )
+    );
+  }
+
   function renderSessionInspectorSection(node, container) {
     const m = node.meta || {};
+    const kindLabel = sessionKindTag(node);
+    const isArchived = Boolean(node.archived_owner_legacy || m.archived_owner_legacy);
     const sec = el(
       "div",
       { className: "ni-section" },
-      el("div", { className: "ni-label", text: "Zone 1 物理隔离会话库" }),
+      el(
+        "div",
+        { className: "ni-label", text: `Zone 1 独立会话 · ${kindLabel}${isArchived ? " (已归档)" : ""}` }
+      ),
       el("div", { className: "mono text-xs mb-2", style: { wordBreak: "break-all" }, text: m.scope || node.raw_id }),
       el(
         "div",
         { className: "ni-meta-grid" },
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "会话类型" }), el("strong", { text: kindLabel })),
         el("div", { className: "ni-meta-cell" }, el("span", { text: "DualMemory" }), el("strong", { className: "mono", text: `${m.dual_entries_count ?? 0} 条 / ${m.dual_chars ?? 0} 字符` })),
         el("div", { className: "ni-meta-cell" }, el("span", { text: "Epoch / Ver" }), el("strong", { className: "mono", text: `E${m.epoch ?? 0} / V${m.version ?? 0}` })),
-        el("div", { className: "ni-meta-cell" }, el("span", { text: "失败切片" }), el("strong", { className: "mono", text: String(m.archive_failed_slices ?? 0) })),
-        el("div", { className: "ni-meta-cell" }, el("span", { text: "待确认切片" }), el("strong", { className: "mono", text: String(m.archive_unconfirmed_slices ?? 0) }))
+        el("div", { className: "ni-meta-cell" }, el("span", { text: "切片告警" }), el("strong", { className: "mono", text: `失败 ${m.archive_failed_slices ?? 0} / 待确认 ${m.archive_unconfirmed_slices ?? 0}` }))
       ),
       el("button", {
         type: "button",
@@ -2506,6 +2876,8 @@ export function createGraphHudController({
         relation = e.source === nodeId ? "关联知识实体" : "关联星环知识";
       } else if (e.kind === "core_affinity") {
         relation = e.relation || "潮汐归属";
+      } else if (e.kind === "projection") {
+        relation = e.relation || (e.source === nodeId ? "脱敏投影至" : "跨区溯源自");
       }
       let rank = 2;
       if (isCoreFocus) {

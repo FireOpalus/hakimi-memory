@@ -121,6 +121,13 @@
         </button>
         <select id="topic-picker" aria-label="选择话题"></select>
       </div>
+      <div id="domain-tools" class="hud-domain-group" role="group" aria-label="记忆分区视图">
+        <button type="button" class="hud-domain-btn active" data-domain="all" aria-pressed="true" title="显示全部记忆分区">全部</button>
+        <button type="button" class="hud-domain-btn" data-domain="owner" aria-pressed="false" title="Zone 2 主人私有记忆">主人私有 (Z2)</button>
+        <button type="button" class="hud-domain-btn" data-domain="self" aria-pressed="false" title="Self 独立自身记忆">自身记忆 (Self)</button>
+        <button type="button" class="hud-domain-btn" data-domain="sessions" aria-pressed="false" title="Zone 1 社交会话记忆">会话记忆 (Z1)</button>
+        <button type="button" class="hud-domain-btn" data-domain="world" aria-pressed="false" title="Zone 0 公共世界经历">公共世界 (Z0)</button>
+      </div>
     </div>
     <div id="topic-info" role="status" aria-live="polite" hidden></div>
 
@@ -621,7 +628,7 @@
               <button type="button" class="subtab-btn" role="tab" aria-selected="false" aria-controls="explorer-content" data-subtab="workspaces" title="工作区 (Workspaces)">工作区</button>
               <button type="button" class="subtab-btn" role="tab" aria-selected="false" aria-controls="explorer-content" data-subtab="timeline" title="演化时间线 (Timeline)">时间线</button>
               <button type="button" class="subtab-btn" role="tab" aria-selected="false" aria-controls="explorer-content" data-subtab="triage" title="候选审阅 (Triage)">待审</button>
-              <button type="button" class="subtab-btn" role="tab" aria-selected="false" aria-controls="explorer-content" data-subtab="sessions_world" title="Zone 1 会话 &amp; Zone 0 公共世界">群聊和公共</button>
+              <button type="button" class="subtab-btn" role="tab" aria-selected="false" aria-controls="explorer-content" data-subtab="sessions_world" title="Self 自身记忆 · Zone 1 会话 · Zone 0 公共世界">自身·会话·公共</button>
             </div>
             <div id="explorer-content" role="tabpanel">
               <div class="loading-box"><span class="spinner"></span><span>加载记忆数据...</span></div>

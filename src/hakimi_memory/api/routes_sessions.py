@@ -156,9 +156,21 @@ async def session_view(
     request: Request,
     scope: str,
     query: str = Query(default="", max_length=200),
+    include_archived: bool = Query(default=False),
 ) -> dict[str, Any]:
     _p, clean_scope = require_session_access(request, scope)
-    return _svc(request).sessions.view(clean_scope, query=query)
+    return _svc(request).sessions.view(clean_scope, query=query, include_archived=include_archived)
+
+
+@router.get("/{scope}/entries")
+async def session_entries(
+    request: Request,
+    scope: str,
+    query: str = Query(default="", max_length=200),
+    include_archived: bool = Query(default=False),
+) -> dict[str, Any]:
+    _p, clean_scope = require_session_access(request, scope)
+    return _svc(request).sessions.view(clean_scope, query=query, include_archived=include_archived)
 
 
 @router.get("/{scope}/stats")
@@ -184,7 +196,7 @@ async def session_edit_entries(
         e for e in edit_dicts if e.get("action") == "edit" and str(e.get("id", "")).startswith("e:")
     ]
     if chron_edits and svc.embedder is not None:
-        existing_view = svc.sessions.view(clean_scope)
+        existing_view = svc.sessions.view(clean_scope, include_archived=True)
         entry_by_id = {
             str(entry["id"]): entry
             for entry in existing_view.get("entries") or []

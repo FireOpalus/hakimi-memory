@@ -212,7 +212,9 @@ class SessionChronicleRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     topic: str = Field(min_length=1, max_length=80)
     text: str = Field(min_length=1, max_length=500)
-    category: Literal["event", "slang", "consensus", "open_question"] = "event"
+    category: Literal["event", "milestone", "slang", "habit", "consensus", "open_question"] = (
+        "event"
+    )
     tags: list[str] = Field(default_factory=list, max_length=8)
     source_id: str = Field(default="", max_length=80)
     created_at: float | None = None
@@ -243,7 +245,7 @@ class SessionCompressRequest(BaseModel):
 class SessionEditItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(min_length=1, max_length=80)
-    action: Literal["edit", "delete", "unlock"]
+    action: Literal["edit", "delete", "unlock", "archive", "unarchive"]
     text: str = Field(default="", max_length=500)
     expires: float = Field(default=0.0, ge=0.0)
 
@@ -363,9 +365,61 @@ class WorldEventCreateRequest(BaseModel):
     now: float | None = None
 
 
+class PublicExperienceRecallRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    query: str = Field(default="", max_length=2000)
+    sources: list[str] | None = None
+    limit: int = Field(default=4, ge=1, le=50)
+    query_vector_b64: str | None = None
+    now: float | None = None
+
+
+# ---- Zone S Independent Self Schemas ----
+
+
+class SelfExperienceRecordRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    source: str = Field(min_length=1, max_length=64)
+    event_type: str = Field(default="experience", min_length=1, max_length=64)
+    domain_scope: str = Field(default="", max_length=128)
+    visibility_tier: Literal["self_personal", "self_social"] = "self_personal"
+    topic: str = Field(min_length=1, max_length=120)
+    text: str = Field(min_length=1, max_length=2000)
+    raw_summary: str = Field(default="", max_length=1000)
+    category: str = Field(default="experience", max_length=32)
+    tags: list[str] = Field(default_factory=list, max_length=16)
+    entities: list[str] = Field(default_factory=list, max_length=24)
+    participants: list[str] = Field(default_factory=list, max_length=32)
+    chat_highlights: list[str] = Field(default_factory=list, max_length=32)
+    public_summary: str | None = Field(default=None, max_length=600)
+    project_to_public: bool = True
+    tainted_by_owner: bool = False
+    lineage_id: str | None = Field(default=None, max_length=128)
+    dedupe_key: str | None = Field(default=None, max_length=256)
+    supersedes_topic: str | None = Field(default=None, max_length=120)
+    valid_from: float | None = None
+    valid_until: float | None = None
+    embedding_b64: str | None = None
+    public_embedding_b64: str | None = None
+    now: float | None = None
+
+
+class SelfRecallRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    query: str = Field(default="", max_length=2000)
+    caller_domain: str = Field(default="", max_length=128)
+    include_all_domains: bool = False
+    categories: list[str] | None = None
+    sources: list[str] | None = None
+    limit: int = Field(default=6, ge=1, le=50)
+    query_vector_b64: str | None = None
+    include_superseded: bool = False
+    now: float | None = None
+
+
 class BackfillRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    zone: Literal["owner", "sessions", "workspaces", "knowledge", "all"] = "owner"
+    zone: Literal["owner", "sessions", "workspaces", "knowledge", "self", "world", "all"] = "owner"
     limit: int = Field(default=50, ge=1, le=500)
 
 

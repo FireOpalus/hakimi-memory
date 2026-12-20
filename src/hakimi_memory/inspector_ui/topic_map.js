@@ -7,6 +7,8 @@ import { seedFocusedTopicSolarSystem } from "./galaxy_layout.js";
 const TINTS = [173, 215, 268, 33, 343, 194, 138, 232, 12, 295];
 const OTHER = "other";
 const SESSIONS = "sessions";
+const SELF = "self";
+const WORLD = "world";
 const generic = new Set(["owner", "用户", "项目", "配置", "偏好", "决策", "开发", "系统", "me", "event"]);
 const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
@@ -43,8 +45,34 @@ export function nameTopics(groups, eligible) {
   }
   const same = new Map();
   for (const g of groups) {
-    if (g.key === SESSIONS || g.key === OTHER) {
-      g.name = g.key === SESSIONS ? "群聊会话" : "未归类";
+    if (g.key === SESSIONS || g.key === OTHER || g.key === SELF || g.key === WORLD) {
+      if (g.key === SELF) {
+        g.name = "自身记忆";
+      } else if (g.key === WORLD) {
+        g.name = "公共经历";
+      } else if (g.key === OTHER) {
+        g.name = "未归类";
+      } else {
+        const members = (g.primary || []).filter((n) => eligible(n));
+        const pool = members.length ? members : g.primary || [];
+        let hasPrivate = false;
+        let hasGroup = false;
+        let hasTyped = false;
+        for (const n of pool) {
+          const sk = String(n?.session_kind || "").toLowerCase();
+          const rawLabel = String(n?.label || n?.raw_id || "");
+          if (sk) hasTyped = true;
+          if (sk === "private" || /私聊|\bprivate\b/i.test(rawLabel)) {
+            hasPrivate = true;
+          } else if (sk === "group" || /群|\bgroup\b/i.test(rawLabel)) {
+            hasGroup = true;
+          }
+        }
+        if (hasPrivate && hasGroup) g.name = "会话记忆";
+        else if (hasPrivate) g.name = "私聊会话";
+        else if (hasTyped && !hasGroup) g.name = "会话记忆";
+        else g.name = "群聊会话";
+      }
       g.terms = [];
       g.highlights = new Set();
       continue;
@@ -124,7 +152,7 @@ export function nameTopics(groups, eligible) {
   }
   const finalSame = new Map();
   for (const g of groups) {
-    if (g.key === SESSIONS || g.key === OTHER) continue;
+    if (g.key === SESSIONS || g.key === OTHER || g.key === SELF || g.key === WORLD) continue;
     const key = String(g.name || "").toLowerCase();
     if (!key) continue;
     if (!finalSame.has(key)) finalSame.set(key, []);
@@ -176,12 +204,18 @@ export function indexTopics(data, nodes, previous = null) {
   const group = (key, hue) => ({ key, hue, primary: [], members: new Set(), facts: [] });
   const main = Array.from({ length: data.group_count }, (_, sourceIndex) => ({ ...group(null), sourceIndex }));
   const other = group(OTHER, 210);
+  const selfGroup = group(SELF, 286);
+  const worldGroup = group(WORLD, 162);
   const sessions = group(SESSIONS, 255);
   const byNode = new Map();
   for (const n of nodes) {
     const assignment = data.by_node[n.id];
     let list = [];
-    if (n.kind === "session" || n.zone !== 2) {
+    if (n.kind === "self_fact" || n.zone === "self") {
+      list = [selfGroup];
+    } else if (n.kind === "public_experience" || n.zone === 0) {
+      list = [worldGroup];
+    } else if (n.kind === "session" || n.zone !== 2) {
       list = [sessions];
     } else if (Array.isArray(assignment)) {
       list = [...new Set(assignment.filter(i => Number.isInteger(i) && main[i]).map(i => main[i]))];
@@ -197,7 +231,7 @@ export function indexTopics(data, nodes, previous = null) {
   if (!active.length) return null;
   const serial = matchGroups(active, previous);
   const groups = [...active].sort((a, b) => a.slot - b.slot);
-  for (const g of [other, sessions]) {
+  for (const g of [other, selfGroup, sessions, worldGroup]) {
     if (g.primary.length) {
       g.place = previous?.byKey.get(g.key)?.place;
       groups.push(g);

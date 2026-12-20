@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ZoneType = Literal["owner", "session", "world", "workspace", "admin"]
+ZoneType = Literal["owner", "self", "session", "world", "workspace", "admin"]
 
 LEGACY_FROZEN_DRIVE_FOLDER_ID = "1WctDT2BK3osejwowFcoEuMy6cBD_PhEx"
 LEGACY_FROZEN_DRIVE_FOLDER_NAME = "Antigravity_Memory"
@@ -84,6 +84,7 @@ class Settings(BaseSettings):
     # Legacy alias accepted during rolling upgrade from OpenClaw -> Hermes
     token_openclaw_owner: SecretStr = Field(default=SecretStr(""))
     token_surf_owner: SecretStr = Field(default=SecretStr(""))
+    token_surf_self: SecretStr = Field(default=SecretStr(""))
     token_surf_world: SecretStr = Field(default=SecretStr(""))
     token_surf_session: SecretStr = Field(default=SecretStr(""))
     token_workspace: SecretStr = Field(default=SecretStr(""))
@@ -203,6 +204,10 @@ class Settings(BaseSettings):
         return self.memory_data_dir / "owner.sqlite3"
 
     @property
+    def self_db_path(self) -> Path:
+        return self.memory_data_dir / "self.sqlite3"
+
+    @property
     def world_db_path(self) -> Path:
         return self.memory_data_dir / "world.sqlite3"
 
@@ -254,6 +259,7 @@ class Settings(BaseSettings):
             self.token_hermes_owner.get_secret_value(),
             self.token_openclaw_owner.get_secret_value(),
             self.token_surf_owner.get_secret_value(),
+            self.token_surf_self.get_secret_value(),
             self.token_surf_world.get_secret_value(),
             self.token_surf_session.get_secret_value(),
             self.token_workspace.get_secret_value(),

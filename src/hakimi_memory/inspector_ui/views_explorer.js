@@ -47,7 +47,9 @@ const VALID_PAGE_LIMITS = [10, 20, 25, 50, 100];
 const VALID_WORLD_LIMITS = [25, 50, 100];
 const VALID_FACT_STATUSES = ["active", "superseded", "all"];
 const VALID_NOTEBOOK_SECTIONS = ["", "pinned_contract", "manual_memo", "preference", "legacy_index"];
-const VALID_WORLD_SECTIONS = ["ledger", "interactions", "shares", "world_events"];
+const VALID_WORLD_SECTIONS = ["experiences", "ledger", "interactions", "shares", "world_events"];
+const VALID_SELF_TIERS = ["", "self_personal", "self_social"];
+const VALID_MULTI_DOMAIN_VIEWS = ["all", "self", "sessions", "world"];
 const SAFE_CATEGORY_RE = /^[\p{L}\p{N}_-]{1,32}$/u;
 const EVIDENCE_PREVIEW_LIMIT = 12;
 const SESSION_DETAIL_QUERY_MAX = 200;
@@ -502,6 +504,8 @@ export function createExplorerController({
       offset: 0,
     },
     sessions: { q: "", selectedScope: null, detailQ: "" },
+    self: { tier: "", domain_scope: "", source: "", limit: 50 },
+    multiDomainView: "all",
     world: {
       section: savedPrefs.world.section,
       include_settled: savedPrefs.world.include_settled,
@@ -1646,9 +1650,21 @@ export function createExplorerController({
     container.appendChild(el("div", { className: "grid-2" }, nbCol, notesCol));
   }
 
-  /* ---------- Sub-tab 5: Zone 1 Sessions & Zone 0 World ---------- */
+  /* ---------- Sub-tab 5: Self, Zone 1 Sessions & Zone 0 World ---------- */
   async function renderSessionsWorldTab(req) {
-    const [sessData, worldData] = await Promise.all([
+    const [selfData, sessData, worldData, pubExpData] = await Promise.all([
+      api
+        .get(
+          "/api/self/facts",
+          {
+            tier: state.self.tier || undefined,
+            domain_scope: state.self.domain_scope || undefined,
+            source: state.self.source || undefined,
+            limit: state.self.limit,
+          },
+          { signal: req.signal }
+        )
+        .catch(() => ({ available: false, stats: {}, items: [], total: 0 })),
       api.get("/api/explore/sessions", { q: state.sessions.q }, { signal: req.signal }),
       api.get(
         "/api/explore/world",
@@ -1658,12 +1674,220 @@ export function createExplorerController({
         },
         { signal: req.signal }
       ),
+      api
+        .get("/api/world/experiences", { limit: state.world.limit }, { signal: req.signal })
+        .catch(() => ({ available: false, stats: {}, items: [], total: 0 })),
     ]);
     if (req.isStale()) return;
 
     clear(container);
     state.sessions.selectedScope = null;
     state.sessions.detailQ = "";
+
+    // Top Domain View Filter Strip inside Explorer
+    const domainTabs = [
+      { id: "all", label: "全部视图" },
+      { id: "self", label: "Self 自身记忆" },
+      { id: "sessions", label: "Zone 1 会话记忆" },
+      { id: "world", label: "Zone 0 公共世界" },
+    ];
+    const domainBar = el("div", {
+      className: "pill-group mb-4",
+      role: "group",
+      "aria-label": "多区列表筛选",
+    });
+
+    // Self Memory Section (+ cross-join Zone 0 Public Lens by lineage_id)
+    const selfStats = selfData?.stats || {};
+    const selfItems = Array.isArray(selfData?.items) ? selfData.items : [];
+    const publicExperiences =
+      Array.isArray(pubExpData?.items) && pubExpData.items.length
+        ? pubExpData.items
+        : Array.isArray(worldData.public_experiences)
+          ? worldData.public_experiences
+          : [];
+    const pubByLineage = new Map();
+    for (const pe of publicExperiences) {
+      const lid = String(pe?.lineage_id || "").trim();
+      if (lid && !pubByLineage.has(lid)) pubByLineage.set(lid, pe);
+    }
+    const resolveSelfPublicLens = (sf) => {
+      const lid = String(sf?.lineage_id || "").trim();
+      const matched = lid ? pubByLineage.get(lid) : null;
+      const summary = String(sf?.public_summary || matched?.summary || matched?.text || "").trim();
+      const hasPublic = Boolean(sf?.has_public_lens || summary);
+      return { hasPublic, summary };
+    };
+    const selfPublicRowCount = selfItems.reduce(
+      (acc, sf) => acc + (resolveSelfPublicLens(sf).hasPublic ? 1 : 0),
+      0
+    );
+    const selfTotalCount = Number(selfStats.self_facts_count ?? selfItems.length);
+    const selfPublicDisplayCount = Number.isFinite(Number(selfStats.self_with_public_lens))
+      ? Number(selfStats.self_with_public_lens)
+      : selfPublicRowCount;
+    const selfTierSel = el(
+      "select",
+      {
+        id: "exp-self-tier",
+        className: "select select-sm",
+        "aria-label": "按 Self 可见层级筛选",
+        onChange: () => {
+          state.self.tier = pickAllowed(selfTierSel.value, VALID_SELF_TIERS, "");
+          loadCurrent();
+        },
+      },
+      el("option", { value: "", text: "全部层级" }),
+      el("option", { value: "self_personal", text: "个人经历 (self_personal)" }),
+      el("option", { value: "self_social", text: "场域社交 (self_social)" })
+    );
+    selfTierSel.value = state.self.tier;
+
+    const selfDomainInp = el("input", {
+      id: "exp-self-domain",
+      className: "input session-search-input",
+      "aria-label": "按 domain_scope 筛选",
+      value: state.self.domain_scope,
+      placeholder: "domain_scope (如 minecraft:server:main)...",
+    });
+    const selfSourceInp = el("input", {
+      id: "exp-self-source",
+      className: "input",
+      style: { maxWidth: "140px" },
+      "aria-label": "按 source 筛选",
+      value: state.self.source,
+      placeholder: "source...",
+    });
+
+    const selfCard = el(
+      "div",
+      { className: "card mb-4" },
+      el(
+        "div",
+        { className: "section-header" },
+        el(
+          "div",
+          { className: "flex items-center gap-2 flex-wrap" },
+          el("h4", { className: "section-title" }, "Self · 自身记忆 (self.sqlite3)"),
+          badge(
+            `自身记忆 ${formatInt(selfTotalCount)} 条 · 其中 ${formatInt(selfPublicDisplayCount)} 条具备公开切面`,
+            "badge-self-zone badge-mono"
+          ),
+          badge(`个人经历: ${formatInt(selfStats.self_personal_count ?? 0)}`, "badge-self-personal badge-mono"),
+          badge(`场域社交: ${formatInt(selfStats.self_social_count ?? 0)}`, "badge-self-social badge-mono"),
+          badge(`原事件: ${formatInt(selfStats.self_events_count ?? 0)}`, "badge-mono")
+        ),
+        el(
+          "form",
+          {
+            className: "session-search-form",
+            onSubmit: (e) => {
+              e.preventDefault();
+              state.self.domain_scope = selfDomainInp.value.trim();
+              state.self.source = selfSourceInp.value.trim();
+              loadCurrent();
+            },
+          },
+          selfTierSel,
+          selfDomainInp,
+          selfSourceInp,
+          el("button", { type: "submit", className: "btn btn-sm", text: "筛选" })
+        )
+      )
+    );
+
+    if (!selfItems.length) {
+      selfCard.appendChild(
+        el("div", {
+          className: "empty-state",
+          text:
+            state.self.tier || state.self.domain_scope || state.self.source
+              ? "未找到匹配当前条件的 Self 自身记忆。"
+              : "暂无 Self 自身记忆记录（个人经历与场域社交记忆将独立存放于 self.sqlite3）。",
+        })
+      );
+    } else {
+      const sTbody = el("tbody");
+      for (const sf of selfItems) {
+        const isSocial = sf.visibility_tier === "self_social";
+        const pubLens = resolveSelfPublicLens(sf);
+        const tr = el("tr");
+        tr.appendChild(
+          el(
+            "td",
+            null,
+            el("div", { className: "font-semibold text-sm", text: sf.topic || sf.id }),
+            el("div", { className: "text-xs secondary mt-1", text: truncateText(sf.text || "", 150) })
+          )
+        );
+        tr.appendChild(
+          el(
+            "td",
+            null,
+            el(
+              "div",
+              { className: "flex flex-wrap gap-1" },
+              badge(isSocial ? "场域社交" : "个人经历", isSocial ? "badge-self-social" : "badge-self-personal"),
+              sf.domain_scope ? badge(sf.domain_scope, "badge-mono") : null
+            )
+          )
+        );
+        tr.appendChild(
+          el(
+            "td",
+            null,
+            pubLens.hasPublic
+              ? pubLens.summary
+                ? el(
+                    "details",
+                    { className: "self-public-expand" },
+                    el(
+                      "summary",
+                      { title: pubLens.summary },
+                      badge("🌐 可公开", "badge-ok")
+                    ),
+                    el("div", { className: "self-public-summary-box", text: pubLens.summary })
+                  )
+                : badge("🌐 可公开", "badge-ok")
+              : badge("🔒 仅自身", "badge-mono")
+          )
+        );
+        tr.appendChild(
+          el(
+            "td",
+            { className: "mono text-xs" },
+            el("div", { text: sf.source || "self" }),
+            sf.lineage_id ? el("div", { className: "muted", text: `lineage:${truncateText(sf.lineage_id, 16)}` }) : null
+          )
+        );
+        tr.appendChild(el("td", { className: "mono text-xs muted", text: formatTimestamp(sf.updated_at || sf.created_at) }));
+        sTbody.appendChild(tr);
+      }
+      selfCard.appendChild(
+        el(
+          "div",
+          { className: "table-wrap" },
+          el(
+            "table",
+            { className: "data-table table-compact" },
+            el(
+              "thead",
+              null,
+              el(
+                "tr",
+                null,
+                el("th", { text: "主题与内容" }),
+                el("th", { text: "层级 / domain_scope" }),
+                el("th", { text: "公开切面" }),
+                el("th", { text: "来源 / Lineage" }),
+                el("th", { text: "更新时间" })
+              )
+            ),
+            sTbody
+          )
+        )
+      );
+    }
 
     // Zone 1 Sessions Section
     const sItems = Array.isArray(sessData.items) ? sessData.items : [];
@@ -1672,10 +1896,10 @@ export function createExplorerController({
 
     const sessSearchInp = el("input", {
       id: "exp-sessions-q",
-      "aria-label": "按 scope 筛选会话",
+      "aria-label": "按 scope 或名称筛选会话",
       className: "input session-search-input",
       value: state.sessions.q,
-      placeholder: "按 scope 筛选 (qq / tg / group)...",
+      placeholder: "按 scope 或名称筛选 (QQ / Telegram / 群 / 私聊)...",
     });
 
     const sessCard = el(
@@ -1750,7 +1974,22 @@ export function createExplorerController({
         };
         tr.addEventListener("click", openSession);
         tr.addEventListener("keydown", makeRowKeydownHandler(openSession));
-        tr.appendChild(el("td", { className: "mono text-xs cell-break", text: s.scope || s.scope_hash }));
+        tr.appendChild(
+          el(
+            "td",
+            { className: "cell-break" },
+            el(
+              "div",
+              { className: "flex items-center gap-1 flex-wrap" },
+              el("strong", { className: "text-sm", text: s.display_label || s.scope || s.scope_hash }),
+              s.session_kind
+                ? badge(s.session_kind === "private" ? "私聊" : "群聊", s.session_kind === "private" ? "badge-accent" : "badge-info")
+                : null,
+              s.archived_owner_legacy ? badge("归档旧私有", "badge-warn") : null
+            ),
+            el("div", { className: "mono text-xs muted", text: s.scope || s.scope_hash })
+          )
+        );
         tr.appendChild(
           el(
             "td",
@@ -1823,6 +2062,7 @@ export function createExplorerController({
 
     const worldTableSlot = el("div", { className: "mt-3" });
     const worldSections = [
+      { id: "experiences", label: `公开经历 (${publicExperiences.length})`, rows: publicExperiences },
       { id: "ledger", label: `公共事件账本 (${ledger.length})`, rows: ledger },
       { id: "interactions", label: `公共交互 (${interactions.length})`, rows: interactions },
       { id: "shares", label: `群组待分享 (${shares.length})`, rows: shares },
@@ -1953,7 +2193,8 @@ export function createExplorerController({
           "div",
           { className: "flex items-center gap-2 flex-wrap" },
           el("h4", { className: "section-title" }, "Zone 0 · 公共世界存储 World (只读)"),
-          badge(`Pending Ledger: ${formatInt(wStats.public_ledger_pending)}`, "badge-ok badge-mono"),
+          badge(`公开经历: ${formatInt(wStats.public_experiences_count ?? publicExperiences.length)}`, "badge-ok badge-mono"),
+          badge(`Pending Ledger: ${formatInt(wStats.public_ledger_pending)}`, "badge-mono"),
           badge(`Interactions: ${formatInt(wStats.public_interactions_count)}`, "badge-mono"),
           badge(`Group Shares: ${formatInt(wStats.group_pending_shares)}`, "badge-mono"),
           badge(`World Events: ${formatInt(wStats.world_events_count)}`, "badge-mono")
@@ -1964,7 +2205,35 @@ export function createExplorerController({
       worldTableSlot
     );
 
+    const syncDomainVisibility = (viewId) => {
+      state.multiDomainView = pickAllowed(viewId, VALID_MULTI_DOMAIN_VIEWS, "all");
+      for (const b of domainBar.querySelectorAll(".pill-toggle")) {
+        const active = b.dataset.domain === state.multiDomainView;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+      selfCard.hidden = state.multiDomainView !== "all" && state.multiDomainView !== "self";
+      sessCard.hidden = state.multiDomainView !== "all" && state.multiDomainView !== "sessions";
+      worldCard.hidden = state.multiDomainView !== "all" && state.multiDomainView !== "world";
+    };
+
+    for (const dt of domainTabs) {
+      domainBar.appendChild(
+        el("button", {
+          type: "button",
+          className: `pill-toggle ${state.multiDomainView === dt.id ? "active" : ""}`,
+          "aria-pressed": state.multiDomainView === dt.id ? "true" : "false",
+          dataset: { domain: dt.id },
+          text: dt.label,
+          onClick: () => syncDomainVisibility(dt.id),
+        })
+      );
+    }
+
     renderWorldSection(state.world.section, false);
+    syncDomainVisibility(state.multiDomainView);
+    container.appendChild(domainBar);
+    container.appendChild(selfCard);
     container.appendChild(sessCard);
     container.appendChild(worldCard);
   }

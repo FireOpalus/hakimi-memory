@@ -90,6 +90,7 @@ class TokenRegistry:
             ("token_hermes_owner", "hermes_owner", "owner"),
             ("token_openclaw_owner", "hermes_owner", "owner"),
             ("token_surf_owner", "hakimi_surf_owner", "owner"),
+            ("token_surf_self", "hakimi_surf_self", "self"),
             ("token_surf_world", "hakimi_surf_world", "world"),
             ("token_surf_session", "hakimi_surf_session", "session"),
             ("token_admin", "admin", "admin"),
@@ -148,6 +149,7 @@ class TokenRegistry:
                     or zone
                     not in {
                         "owner",
+                        "self",
                         "session",
                         "world",
                         "workspace",
@@ -311,8 +313,16 @@ def require_owner_zone(request: Request) -> Principal:
     return require_zones(request, frozenset({"owner", "admin"}))
 
 
+def require_self_or_owner_zone(request: Request) -> Principal:
+    return require_zones(request, frozenset({"self", "owner", "admin"}))
+
+
 def require_world_or_owner_zone(request: Request) -> Principal:
     return require_zones(request, frozenset({"world", "owner", "admin"}))
+
+
+def require_world_experience_read_zone(request: Request) -> Principal:
+    return require_zones(request, frozenset({"world", "self", "owner", "admin"}))
 
 
 def require_world_write_zone(request: Request) -> Principal:

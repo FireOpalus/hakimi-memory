@@ -554,6 +554,7 @@ async def test_migrate_embeddings_v2_end_to_end_multi_zone(
 
     # 2. Seed Zone 1 session DB: active chronicle + locked tombstone
     scope = "surf:onebot:bot1:group:999999"
+    old_vec_tomb = pack_semantic_vector([0.0, 1.0] + [0.0] * 766)
     sessions.record_chronicle(
         scope,
         topic="群聊部署梗",
@@ -569,7 +570,7 @@ async def test_migrate_embeddings_v2_end_to_end_multi_zone(
         text="已经删掉的旧梗",
         category="slang",
         tags=["old"],
-        embedding=old_vec,
+        embedding=old_vec_tomb,
         created_at=1700000310.0,
     )
     v_before = sessions.view(scope)["version"]
@@ -731,7 +732,7 @@ async def test_migrate_embeddings_v2_end_to_end_multi_zone(
         for r in sconn.execute("SELECT id, updated, vector FROM chronicle_events"):
             assert float(r["updated"]) == sess_updated_before[str(r["id"])]
             vec = try_open_vector_blob(vault, f"session:{shash}:v:{r['id']}", r["vector"])
-            assert vec is not None and vec != old_vec
+            assert vec is not None and vec not in {old_vec, old_vec_tomb}
 
     # Verify Zone V2: updated_at and workspace_meta.cursor strictly preserved, vectors updated!
     with workspaces._open_or_init(ws_id, create=False, readonly=True)[0] as wconn:

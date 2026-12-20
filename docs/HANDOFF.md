@@ -2,6 +2,16 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-19 四区记忆架构演进（`Self` 独立记忆区 + `Zone 0` 公开经历 + `Zone 1` 容量演化与可逆迁移 + 星图多区视图）
+
+**变更范围**　本地代码升级（尚未部署 DX4600），覆盖 `Self` 独立记忆库（`self.sqlite3`）、`Zone 0` 长期脱敏公开经历（`world.sqlite3`）、`Zone 1` 512 容量与演化治理、可逆 `migrate-self-v2` 迁移引擎，以及 Inspector 诊断与星图多区独立视图。
+
+**核心架构与接口**
+- **四区 + Zone K 物理隔离存储**：在既有 `Zone 2`（`owner.sqlite3`）、`Zone 1`（`sessions/*.sqlite3`）、`Zone 0`（`world.sqlite3`）与 `Zone K`（`knowledge.sqlite3`）基础上，新增独立 **`Self` 区（`data/self.sqlite3`，`zone="self"`，`HAKIMI_TOKEN_SURF_SELF` / `token_surf_self`）**；`self_events` 具备 SQLite 不可变触发器，写入端对参与者/聊天记录/三维坐标执行写时机械降级至 `self_social` 并按 `domain_scope` 做 SQL 级跨域隔离，`session`/`world`/`workspace` 令牌访问 `/v1/self/*` 严格返回 `403`。
+- **`Self` 与 `Zone 0` 脱敏投影链路**：新增 `/v1/self/experiences`、`/v1/self/recall`、`/v1/self/facts`、`/v1/self/status` 及 `/v1/world/experiences/recall`、`/v1/world/experiences`；外发至 `Zone 0` `public_experiences` 经 Fail-Closed `scrub_public_projection` 门控拦截主人污染、玩家名、三维坐标、URL/IP、凭据及 `同服:`/`聊了「` 标记，并以 `lineage_id` 建立跨区溯源；`self.sqlite3` 纳入加密冷备（绝不导出明文 Drive）。
+- **`Zone 1` 容量修复、群记忆演化与可逆 `migrate-self-v2` CLI**：修正 512 上限计入墓碑/静默丢弃问题，改为活跃条数满额时自动降级低热度未锁条目为 `archived=1`；扩展 `relationship` 槽位与 `milestone`/`habit` 分类，支持语义合流并留存 `chronicle_revisions`/`profile_revisions` 与证据链保护裁剪；新增 `hakimi-memory migrate-self-v2`（默认 `--dry-run`，`--apply --manifest <path>` 在召回验证通过后将旧私有 Zone 1 标记为 `enabled=0, archived_owner_legacy=1` 而零删库，`--rollback <manifest_path>` 无损回滚）。
+- **Inspector 诊断与星图多区视图**：修复 `diagnostics.py` 及前端将 Telegram/QQ 私聊误标为“群”的缺陷，解析标准 5 段 `scope` 动态渲染 `QQ 群 <id>`、`Telegram 私聊 <id>`（含 `session_kind`/`platform`/`archived_owner_legacy` 及 `· 归档` 标记），并将“群聊会话/群聊卫星星团”更正为“会话记忆/社交会话星团”；Inspector 新增 `GET /api/self/facts`、`GET /api/world/experiences`、`GET /api/overview`（含 `self` 与 `world.public_experiences_count`）及星图 `self_fact`（自身记忆轨道）、`public_experience`（公共经历星团）、`lineage_id` `"projection"` 连线与 `全部 / 主人私有 (Z2) / 自身记忆 (Self) / 会话记忆 (Z1) / 公共世界 (Z0)` 分区视图切换（保留 Zone K 开关），总览与列表同步呈现 `Self`（`个人经历`/`场域社交` + `domain_scope`）及 `Zone 0` 公开经历。
+
 ## 2026-12-19 22:09 DX4600 上线知识舱 PDF、置顶与体检修复（`191160b`）
 
 **发布范围**　基于 `e3f14f4`，仅重建 `hakimi-memory`。新导入的 PDF 按页树归并内容流，保留空白页的位置，超过 6 页仍跳过原生多模态嵌入。搜索后置顶或取消置顶保留当前文档和切片。体检在只读快照里逐个读取知识舱密文的 6 字节前缀。未变更依赖、网络或数据库结构，未重新嵌入历史文档。

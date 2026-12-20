@@ -561,7 +561,9 @@ def import_surf_sessions(
                         )
                     for p, ident, pdata in decoded_profiles:
                         tconn.execute(
-                            "INSERT OR REPLACE INTO member_profiles VALUES (?,?,?,?,?,?,?,?)",
+                            "INSERT OR REPLACE INTO member_profiles("
+                            "member_id, slot, payload, expires, locked, deleted, updated, source_id"
+                            ") VALUES (?,?,?,?,?,?,?,?)",
                             (
                                 str(p["member_id"]),
                                 str(p["slot"]),
@@ -583,7 +585,10 @@ def import_surf_sessions(
                             )
                         )
                         tconn.execute(
-                            "INSERT OR REPLACE INTO chronicle_events VALUES (?,?,?,?,?,?,?,?,?)",
+                            "INSERT OR REPLACE INTO chronicle_events("
+                            "id, payload, vector, heat, created, updated, "
+                            "locked, deleted, source_id"
+                            ") VALUES (?,?,?,?,?,?,?,?,?)",
                             (
                                 cid,
                                 session_store.vault.seal(
