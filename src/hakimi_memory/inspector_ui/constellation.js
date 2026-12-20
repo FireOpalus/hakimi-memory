@@ -24,6 +24,7 @@ import { fitName, sideLabels } from "./nebula_labels.js";
 import { activityLift, paintFlight, searchTrace, startFlight } from "./sky_motion.js";
 import { SpatialNodeGrid, ScreenOccupancyGrid, computeAdaptiveDpr } from "./spatial_index.js";
 import { GalaxyLayoutWorkerClient, hydrateGalaxyLayoutSnapshot } from "./galaxy_worker_client.js";
+import { GalaxyEdgeIndex, OverlayDamage } from "./constellation_render.js";
 
 const KIND_ORDER = [
   "entity",
@@ -1683,10 +1684,12 @@ function buildNebulaSprite(theme, neb, domainView = "all") {
 
 /* ---------- Planetarium & Star-Atlas Target Reticles ---------- */
 
-function drawTargetReticle(ctx, x, y, radius, color, lineWidth, t, reduced, isPrimary = true) {
+function drawTargetReticle(ctx, x, y, radius, color, lineWidth, t, reduced, isPrimary, damage) {
   const pulse = reduced || !isPrimary ? 1.0 : 1.0 + 0.045 * Math.sin(t * 2.4);
   const rot = reduced || !isPrimary ? 0 : t * 0.38;
   const r = radius * pulse;
+  const tickOut = isPrimary ? r * 1.18 : r;
+  damage?.circle(x, y, tickOut + lineWidth / 2);
 
   ctx.save();
   ctx.translate(x, y);
@@ -1707,7 +1710,6 @@ function drawTargetReticle(ctx, x, y, radius, color, lineWidth, t, reduced, isPr
   // 4 delicate cardinal crosshair ticks (primary selection only)
   if (isPrimary) {
     const tickIn = r * 0.72;
-    const tickOut = r * 1.18;
     ctx.lineWidth = lineWidth * 0.85;
     ctx.beginPath();
     for (let i = 0; i < 4; i += 1) {
@@ -1722,7 +1724,7 @@ function drawTargetReticle(ctx, x, y, radius, color, lineWidth, t, reduced, isPr
   ctx.restore();
 }
 
-function drawSearchReticle(ctx, x, y, radius, color, lineWidth, t, reduced, rank) {
+function drawSearchReticle(ctx, x, y, radius, color, lineWidth, t, reduced, rank, damage) {
   ctx.save();
   ctx.strokeStyle = color;
   ctx.lineWidth = lineWidth;
@@ -1730,6 +1732,7 @@ function drawSearchReticle(ctx, x, y, radius, color, lineWidth, t, reduced, rank
 
   // Crisp static / gently breathing inner reticle brackets
   const rInner = radius * (reduced ? 1.0 : 1.0 + 0.04 * Math.sin(t * 3.0 + rank));
+  let extent = rInner;
   const arcHalf = 0.28;
   for (let i = 0; i < 4; i += 1) {
     const mid = (Math.PI / 4) + (i * Math.PI) / 2;
@@ -1745,9 +1748,12 @@ function drawSearchReticle(ctx, x, y, radius, color, lineWidth, t, reduced, rank
     ctx.globalAlpha *= Math.sin(pulse * Math.PI) * 0.72;
     ctx.lineWidth = lineWidth * 0.85;
     ctx.beginPath();
-    ctx.arc(x, y, radius + inv * 14, 0, Math.PI * 2);
+    const outer = radius + inv * 14;
+    extent = Math.max(extent, outer);
+    ctx.arc(x, y, outer, 0, Math.PI * 2);
     ctx.stroke();
   }
+  damage?.circle(x, y, extent + lineWidth / 2);
   ctx.restore();
 }
 
@@ -2158,6 +2164,7 @@ export class ConstellationGraph {
     this.nodes = [];
     this.nodeById = new Map();
     this.edges = [];
+    this._edgeIndex = null;
     this.adjacency = new Map();
     this.coreAffinityAdjacency = new Map();
     this.coreIds = new Set();
@@ -2259,7 +2266,7 @@ export class ConstellationGraph {
     this._pendingHoverEvent = null;
     this._lastBaseSceneSig = null;
     this._forceBaseRedraw = false;
-    this._overlayHasContent = false;
+    this._overlayDamage = null;
     this._overlayAccents = {
       reticles: [],
       searchReticles: [],
@@ -2656,6 +2663,8 @@ export class ConstellationGraph {
       this.overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
       this.overlayCtx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
       this.overlayCtx.restore();
+      if (this.overlayCanvas.style) this.overlayCanvas.style.clipPath = "";
+      this._overlayDamage = null;
     }
     releaseCanvasBackingStore(this._bgCanvas);
     this._bgCanvas = null;
@@ -2666,6 +2675,7 @@ export class ConstellationGraph {
     this._textWidthCache?.clear();
     this._spatialGrid?.clear();
     this._spatialGrid = null;
+    this._edgeIndex = null;
     this._screenGrid = null;
     this._cachedCanvasRect = null;
     this._visibleLayerCache = null;
@@ -2689,6 +2699,8 @@ export class ConstellationGraph {
     if (this.overlayCanvas) {
       this.overlayCanvas.width = this.canvas.width;
       this.overlayCanvas.height = this.canvas.height;
+      if (this.overlayCanvas.style) this.overlayCanvas.style.clipPath = "";
+      this._overlayDamage = null;
     }
     if (this.autoFit && this.nodes.length && this.width > 1 && this.height > 1) {
       this.fitToView(false);
@@ -3281,6 +3293,7 @@ export class ConstellationGraph {
     this.coreIds = rawNodes.length ? resolveBinaryCore(this.nodes).coreIds : new Set();
 
     this.edges = [];
+    this._edgeIndex = null;
     this.adjacency.clear();
     if (!this.coreAffinityAdjacency) this.coreAffinityAdjacency = new Map();
     else this.coreAffinityAdjacency.clear();
@@ -3742,6 +3755,15 @@ export class ConstellationGraph {
     return true;
   }
 
+  _renderEdges(focusId, focusConvKey, illumination) {
+    // Conversation traces and episode readers can light up an entire chain.
+    if (this.atlas.enabled || !this.galaxyState || this.episodeFocus || focusConvKey !== null) {
+      return this.edges;
+    }
+    if (!this._edgeIndex) this._edgeIndex = new GalaxyEdgeIndex(this.edges);
+    return this._edgeIndex.candidates(this, focusId, illumination);
+  }
+
   isEdgeVisible(edge) {
     if (edge.xray_only && !this.xrayMode && !this.onlyIssues) return false;
     if (edge.kind === "core_affinity" && (this.atlas?.enabled || this.onlyIssues)) return false;
@@ -4106,6 +4128,7 @@ export class ConstellationGraph {
       this.pointer.clickedEdge = null;
     }
     this.edges = this.edges.filter((e) => e.kind !== "duplicate");
+    this._edgeIndex = null;
     this.duplicateNodes = new Set();
 
     let duplicateEdges = 0;
@@ -7530,20 +7553,22 @@ export class ConstellationGraph {
           accents.searchStreaks.length > 0 ||
           accents.xrayRings.length > 0)
     );
+    let damage = null;
     if (clear) {
-      if (!hasAny && !this._overlayHasContent) return;
+      if (!hasAny && !this._overlayDamage) return;
       const cw = this.overlayCanvas?.width || Math.round(this.width * this.dpr);
       const ch = this.overlayCanvas?.height || Math.round(this.height * this.dpr);
       targetCtx.save();
       targetCtx.setTransform(1, 0, 0, 1, 0, 0);
-      targetCtx.clearRect(0, 0, cw, ch);
+      damage = this._overlayDamage ??= new OverlayDamage();
+      damage.begin(targetCtx, cw, ch, this.cam, this.dpr);
       if (!hasAny) {
         targetCtx.restore();
-        this._overlayHasContent = false;
+        if (this.overlayCanvas?.style) this.overlayCanvas.style.clipPath = "";
+        this._overlayDamage = null;
         return;
       }
       targetCtx.scale(this.dpr, this.dpr);
-      this._overlayHasContent = true;
     } else {
       if (!hasAny) return;
       targetCtx.save();
@@ -7564,6 +7589,14 @@ export class ConstellationGraph {
         const tailSeg = st.reverse
           ? subdivideQuad(st.x1, st.y1, st.cx, st.cy, st.x0, st.y0, tailStartT, pT)
           : subdivideQuad(st.x0, st.y0, st.cx, st.cy, st.x1, st.y1, tailStartT, pT);
+        // A quadratic stays inside the hull of its endpoints and control point.
+        const pad = Math.max(st.headRadius, st.lineWidth / 2);
+        damage?.cover(
+          Math.min(tailSeg.x0, tailSeg.cx, tailSeg.x1) - pad,
+          Math.min(tailSeg.y0, tailSeg.cy, tailSeg.y1) - pad,
+          Math.max(tailSeg.x0, tailSeg.cx, tailSeg.x1) + pad,
+          Math.max(tailSeg.y0, tailSeg.cy, tailSeg.y1) + pad
+        );
         const g = targetCtx.createLinearGradient(tailSeg.x0, tailSeg.y0, tailSeg.x1, tailSeg.y1);
         g.addColorStop(0, hexToRgba(st.streakColor, 0));
         g.addColorStop(0.65, hexToRgba(st.streakColor, st.isDark ? 0.52 : 0.42));
@@ -7597,6 +7630,7 @@ export class ConstellationGraph {
           const st = Math.sin(orb.diskTilt);
           const wx = orb.cx + lx * ct - ly * st;
           const wy = orb.cy + lx * st + ly * ct;
+          damage?.circle(wx, wy, orb.radius);
           targetCtx.save();
           targetCtx.fillStyle = "#ffffff";
           targetCtx.globalAlpha = orb.alpha;
@@ -7607,6 +7641,7 @@ export class ConstellationGraph {
         } else if (orb.kind === "tidal") {
           const pT = 1 - ((t * 0.36 + orb.seed) % 1);
           const pt = quadPoint(orb.x0, orb.y0, orb.cx, orb.cy, orb.x1, orb.y1, pT);
+          damage?.circle(pt.x, pt.y, orb.radius);
           targetCtx.save();
           targetCtx.fillStyle = orb.color;
           targetCtx.globalAlpha = Math.max(0, orb.alpha * (1 - Math.abs(pT - 0.45) * 1.4) * orb.peakMul);
@@ -7617,6 +7652,7 @@ export class ConstellationGraph {
         } else if (orb.kind === "knowledge") {
           const pT = (t * 0.36 + orb.seed) % 1;
           const pt = quadPoint(orb.x0, orb.y0, orb.cx, orb.cy, orb.x1, orb.y1, pT);
+          damage?.circle(pt.x, pt.y, orb.radius);
           targetCtx.save();
           targetCtx.fillStyle = orb.color;
           targetCtx.globalAlpha = Math.max(0, orb.alpha * (1 - Math.abs(pT - 0.5) * 1.5) * orb.peakMul);
@@ -7632,6 +7668,7 @@ export class ConstellationGraph {
     if (accents.xrayRings.length > 0) {
       for (let i = 0; i < accents.xrayRings.length; i += 1) {
         const xr = accents.xrayRings[i];
+        damage?.circle(xr.x, xr.y, xr.radius + xr.lineWidth / 2);
         const pulse = reduced ? 0.92 : 0.56 + 0.44 * Math.sin(t * 4.0 + xr.seed * 6);
         targetCtx.save();
         targetCtx.strokeStyle = xr.color;
@@ -7650,7 +7687,7 @@ export class ConstellationGraph {
         const sr = accents.searchReticles[i];
         targetCtx.save();
         targetCtx.globalAlpha = sr.alpha;
-        drawSearchReticle(targetCtx, sr.x, sr.y, sr.radius, sr.color, sr.lineWidth, t, reduced, sr.rank);
+        drawSearchReticle(targetCtx, sr.x, sr.y, sr.radius, sr.color, sr.lineWidth, t, reduced, sr.rank, damage);
         targetCtx.restore();
       }
     }
@@ -7670,13 +7707,15 @@ export class ConstellationGraph {
           rt.lineWidth,
           t,
           rt.isPrimary ? reduced : true,
-          rt.isPrimary
+          rt.isPrimary,
+          damage
         );
         targetCtx.restore();
       }
     }
 
     targetCtx.restore();
+    damage?.present(this.overlayCanvas);
   }
 
   _render(now = performance.now(), dt = 0.016) {
@@ -7777,20 +7816,9 @@ export class ConstellationGraph {
 
     const isGalaxy = !this.atlas?.enabled && Boolean(this.galaxyState);
     if (isGalaxy && this.galaxyState?.core?.coreIds?.size) {
-      const core = this.galaxyState.core;
-      const bx0 = core.boiserNode?.x;
-      const by0 = core.boiserNode?.y;
-      const hx0 = core.hakimiNode?.x;
-      const hy0 = core.hakimiNode?.y;
+      // SpatialNodeGrid keeps both cores out of its cells and reads their
+      // current coordinates on every hit test. Orbit alone moves no grid entry.
       stepBinaryCoreOrbit(this.galaxyState, t, Boolean(reduced), Boolean(this.physicsPaused));
-      if (
-        core.boiserNode?.x !== bx0 ||
-        core.boiserNode?.y !== by0 ||
-        core.hakimiNode?.x !== hx0 ||
-        core.hakimiNode?.y !== hy0
-      ) {
-        this._positionsDirty = true;
-      }
     }
 
     this.clickableEdgePills = [];
@@ -7944,8 +7972,8 @@ export class ConstellationGraph {
     };
     let secondaryCoreRaysDrawn = 0;
 
-    if (!skipAllEdges) {
-    for (const e of this.edges) {
+    const renderEdges = skipAllEdges ? [] : this._renderEdges(focusId, focusConvKey, illumination);
+    for (const e of renderEdges) {
       if (!this.isEdgeVisible(e)) continue;
       const src = e.srcNode;
       const dst = e.dstNode;
@@ -8376,7 +8404,6 @@ export class ConstellationGraph {
           alpha,
         });
       }
-    }
     }
 
     // 4b. Draw Binary Supermassive Black Hole Centerpiece in world space

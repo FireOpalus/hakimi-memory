@@ -321,6 +321,7 @@ export function createGraphHudController({
   let currentNode = null;
   let asOfTs = null;
   let hudTopBottom = 64;
+  let tooltipCache = null;
 
   function cancelLensFitTimer() {
     if (lensFitTimer !== null) {
@@ -742,9 +743,7 @@ export function createGraphHudController({
 
   /* ---------- Graph Callbacks ---------- */
 
-  graph.callbacks.onHover = (node, edge, sx, sy, clientX, clientY) => {
-    renderTooltip(node, edge, sx, sy, clientX, clientY);
-  };
+  graph.callbacks.onHover = renderTooltip;
 
   graph.callbacks.onZoomChange = (zoom) => {
     if (zoom >= 1.22 && constellationData?.tier === "galaxy") {
@@ -1422,7 +1421,11 @@ export function createGraphHudController({
   /* ---------- Hover Tooltip ---------- */
 
   function hideTooltip() {
-    if (tooltipEl) { tooltipEl.hidden = true; clear(tooltipEl); }
+    tooltipCache = null;
+    if (tooltipEl && !tooltipEl.hidden) {
+      tooltipEl.hidden = true;
+      clear(tooltipEl);
+    }
   }
 
   function formatTooltipSubtitle(metaLabel, subtitle) {
@@ -1455,23 +1458,7 @@ export function createGraphHudController({
     return out;
   }
 
-  function renderTooltip(node, edge, sx, sy, clientX = null, clientY = null) {
-    if (!tooltipEl) return;
-    if (!node && !edge) {
-      tooltipEl.hidden = true;
-      return;
-    }
-    if (spotlightTray && !spotlightTray.hidden) {
-      tooltipEl.hidden = true;
-      return;
-    }
-    const inset = graph.viewportInsets;
-    if (sx < inset.left || sx > graph.width - inset.right || sy < inset.top || sy > graph.height - inset.bottom
-      || (currentNode && graph.width <= 760)) {
-      tooltipEl.hidden = true;
-      return;
-    }
-
+  function populateTooltip(node, edge) {
     clear(tooltipEl);
     if (edge?.meta?.conversation_key) {
       tooltipEl.append(el("strong", { text: edge.relation }),
@@ -1593,21 +1580,53 @@ export function createGraphHudController({
         }
       }
     }
+  }
 
-    tooltipEl.hidden = false;
-    const pad = 16;
+  function renderTooltip(node, edge, sx, sy) {
+    if (!tooltipEl) return;
+    const inset = graph.viewportInsets;
+    if ((!node && !edge) || (spotlightTray && !spotlightTray.hidden) ||
+        sx < inset.left || sx > graph.width - inset.right || sy < inset.top || sy > graph.height - inset.bottom ||
+        (currentNode && graph.width <= 760)) {
+      hideTooltip();
+      return;
+    }
+
+    // Keep just the visible tooltip. A data reload replaces the target object;
+    // checkup, time travel and search can change badges on that same object.
+    const target = edge || node;
+    const visibility = graph._visibilityRev;
+    const search = graph._searchVersion;
+    const theme = document.documentElement.dataset.theme;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const minTop = Math.max(pad, updateTopbarHeight() + 8);
-    const rect = tooltipEl.getBoundingClientRect();
+    const prev = tooltipCache;
+    if (!prev || prev.target !== target || prev.visibility !== visibility ||
+        prev.search !== search || prev.domain !== activeDomain || prev.time !== asOfTs ||
+        prev.theme !== theme || prev.vw !== vw || prev.vh !== vh || prev.dpr !== window.devicePixelRatio) {
+      populateTooltip(node, edge);
+      tooltipEl.hidden = false;
+      // Measure from a fixed origin so the cursor's position cannot change
+      // the shrink-to-fit width. Movement only changes the composited offset.
+      tooltipEl.style.left = "0px";
+      tooltipEl.style.top = "0px";
+      const { width, height } = tooltipEl.getBoundingClientRect();
+      tooltipCache = { target, visibility, search, domain: activeDomain, time: asOfTs,
+        theme, vw, vh, dpr: window.devicePixelRatio, width, height };
+    }
+    const rect = tooltipCache;
+    const pad = 16;
+    const minTop = Math.max(pad, hudTopBottom + 8);
     let left = sx + 18;
     let top = sy + 16;
     if (left + rect.width + pad > vw) left = sx - rect.width - 18;
     left = Math.max(pad, Math.min(left, Math.max(pad, vw - rect.width - pad)));
     if (top + rect.height + pad > vh) top = sy - rect.height - 16;
     top = Math.max(minTop, Math.min(top, Math.max(minTop, vh - rect.height - pad)));
-    tooltipEl.style.left = `${left}px`;
-    tooltipEl.style.top = `${top}px`;
+    const dpr = rect.dpr || 1;
+    const x = Math.round(left * dpr) / dpr;
+    const y = Math.round(top * dpr) / dpr;
+    tooltipEl.style.transform = `translate3d(${x}px, ${y}px, 0)`;
   }
 
   /* ---------- Left Layer Filter Rail & Lens Presets ---------- */
