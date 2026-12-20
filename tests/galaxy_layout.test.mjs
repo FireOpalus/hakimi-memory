@@ -4,12 +4,21 @@ import test from "node:test";
 import {
   applyGalaxyForces,
   resolveBinaryCore,
+  resolveTargetNebulaForSelf,
   seedFocusedTopicSolarSystem,
   seedSemanticGalaxy,
   stepBinaryCoreOrbit,
   synthesizeBinaryCoreTidalEdges,
 } from "../src/hakimi_memory/inspector_ui/galaxy_layout.js";
+import {
+  computeGalaxyLayoutSnapshot,
+  hydrateGalaxyLayoutSnapshot,
+} from "../src/hakimi_memory/inspector_ui/galaxy_worker_client.js";
 import { ConstellationGraph } from "../src/hakimi_memory/inspector_ui/constellation.js";
+import {
+  describeSelfHoming,
+  formatKnowledgeMemoryRelation,
+} from "../src/hakimi_memory/inspector_ui/graph_hud.js";
 import { TopicAtlas } from "../src/hakimi_memory/inspector_ui/topic_map.js";
 
 function dist(a, b) {
@@ -1693,4 +1702,872 @@ test("synthesizeBinaryCoreTidalEdges bridges preferences/decisions/persona/noteb
 
   graph.setTopicView(true);
   assert(coreEdges.every((e) => !graph.isEdgeVisible(e)), "core_affinity hidden in Topic Atlas view");
+});
+
+test("Plan A homing places homed self_fact stars (topic + projection fallback) inside matching Zone-2 nebulae without overlap or spurious Self clusters", () => {
+  const nodes = [
+    makeNode("entity:boiser", "entity", { label: "@BOISER", degree: 6, meta: { entity_name: "BOISER" } }),
+    makeNode("entity:hakimi", "entity", { label: "@哈基米", degree: 6, meta: { entity_name: "哈基米" } }),
+    // Topic 0: Blender / 3D
+    makeNode("entity:blender", "entity", { label: "@Blender", degree: 8, meta: { entity_name: "Blender" } }),
+    makeNode("fact:b1", "fact", { label: "Blender 3D 绑骨", entities: ["Blender"], degree: 3 }),
+    makeNode("fact:b2", "fact", { label: "Blender 摄像机追踪", entities: ["Blender"], degree: 3 }),
+    makeNode("fact:b3", "fact", { label: "Blender 渲染管线", entities: ["Blender"], degree: 3 }),
+    // Topic 1: Sefa / Novel
+    makeNode("entity:sefa", "entity", { label: "@Sefa", degree: 8, meta: { entity_name: "Sefa" } }),
+    makeNode("fact:s1", "fact", { label: "Sefa 小说主线", entities: ["Sefa"], degree: 4 }),
+    makeNode("fact:s2", "fact", { label: "Sefa 角色设定", entities: ["Sefa"], degree: 3 }),
+    makeNode("fact:s3", "fact", { label: "Sefa 章节脉络", entities: ["Sefa"], degree: 3 }),
+    // Homed Self facts via explicit primary_topic_id -> Topic 0
+    makeNode("self:h_sem1", "self_fact", {
+      zone: "self",
+      label: "研究 Blender 角色骨骼绑定",
+      source: "bilibili",
+      entities: ["Blender"],
+      heat: 4,
+      meta: {
+        homing_mode: "homed",
+        homing_source: "semantic",
+        primary_topic_id: 0,
+        topic_affinity_score: 0.74,
+        semantic_coord: [-0.75, 0.2],
+        has_public_lens: true,
+      },
+    }),
+    makeNode("self:h_sem2", "self_fact", {
+      zone: "self",
+      label: "学习 Blender 镜头语言",
+      source: "bilibili",
+      entities: ["Blender"],
+      heat: 3,
+      meta: {
+        homing_mode: "homed",
+        homing_source: "semantic",
+        primary_topic_id: 0,
+        topic_affinity_score: 0.68,
+        semantic_coord: [-0.7, 0.3],
+      },
+    }),
+    makeNode("self:h_sem3", "self_fact", {
+      zone: "self",
+      label: "整理 Blender 节点着色笔记",
+      source: "bilibili",
+      entities: ["Blender"],
+      heat: 2,
+      meta: {
+        homing_mode: "homed",
+        homing_source: "entity",
+        primary_topic_id: 0,
+        topic_affinity_score: 0.62,
+      },
+    }),
+    // Legacy/no-homing_mode Self fact connected by projection edge -> fallback homed to Topic 1
+    makeNode("self:h_proj_fallback", "self_fact", {
+      zone: "self",
+      label: "跨区投影的 Sefa 灵感",
+      source: "patrol_diary",
+      heat: 3,
+      meta: { lineage_id: "lin_sefa_1" },
+    }),
+    // Explicit homed with primary_topic_id=0 BUT projection edge to Topic 1 fact -> projection edge wins
+    makeNode("self:h_proj_wins", "self_fact", {
+      zone: "self",
+      label: "由 Sefa 事实投影出的自身感受",
+      source: "patrol_diary",
+      heat: 3,
+      meta: {
+        homing_mode: "homed",
+        homing_source: "lineage",
+        primary_topic_id: 0,
+        lineage_id: "lin_sefa_2",
+      },
+    }),
+  ];
+
+  const edges = [
+    makeEdge("fact:b1", "entity:blender", "has_entity"),
+    makeEdge("fact:b2", "entity:blender", "has_entity"),
+    makeEdge("fact:b3", "entity:blender", "has_entity"),
+    makeEdge("fact:s1", "entity:sefa", "has_entity"),
+    makeEdge("fact:s2", "entity:sefa", "has_entity"),
+    makeEdge("fact:s3", "entity:sefa", "has_entity"),
+    makeEdge("fact:s1", "self:h_proj_fallback", "projection", { meta: { lineage_id: "lin_sefa_1" } }),
+    makeEdge("fact:s2", "self:h_proj_wins", "projection", { meta: { lineage_id: "lin_sefa_2" } }),
+  ];
+
+  const topicMap = {
+    version: 2,
+    group_count: 2,
+    topic_coords: [
+      [-0.8, 0.25],
+      [0.82, -0.3],
+    ],
+    by_node: {
+      "entity:blender": [0],
+      "fact:b1": [0],
+      "fact:b2": [0],
+      "fact:b3": [0],
+      "entity:sefa": [1],
+      "fact:s1": [1],
+      "fact:s2": [1],
+      "fact:s3": [1],
+    },
+  };
+
+  const galaxy = seedSemanticGalaxy(nodes, edges, topicMap);
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+
+  // Zero spurious Self companion clusters when all self_fact stars are homed
+  const selfNebulae = galaxy.nebulae.filter((g) => g.isSelfNebula);
+  assert.equal(selfNebulae.length, 0, "all-homed self_fact set must not create spurious Self companion clouds");
+
+  const neb0 = galaxy.nebulae.find((g) => g.sourceTopics?.includes(0));
+  const neb1 = galaxy.nebulae.find((g) => g.sourceTopics?.includes(1));
+  assert(neb0 && neb1 && neb0.key !== neb1.key, "expected two distinct Zone-2 nebulae");
+  assert.equal(neb0.name, "Blender", "must not mutate Zone-2 nebula title");
+  assert.equal(neb1.name, "Sefa", "must not mutate Zone-2 nebula title");
+  assert.equal(neb0.selfCount, 3);
+  assert.equal(neb1.selfCount, 2);
+  assert.equal(neb0.count, 4 + 3);
+  assert.equal(neb1.count, 4 + 2);
+
+  const homedT0 = ["self:h_sem1", "self:h_sem2", "self:h_sem3"].map((id) => byId.get(id));
+  for (const sf of homedT0) {
+    assert.equal(sf.nebulaTopic, neb0.key);
+    assert.equal(galaxy.nodeNebula.get(sf.id), neb0.key);
+    assert.equal(sf.selfHomingMode, "homed");
+    assert.equal(sf.galaxyRole, "planet");
+    assert(sf.orbit > galaxy.core.exclusionRadius + 50, `${sf.id} must stay clear of inner core`);
+    assert(
+      Math.hypot(sf.homeX - neb0.x, sf.homeY - neb0.y) <= Math.max(neb0.rx, neb0.ry) * 1.45,
+      `${sf.id} should sit inside/adjacent to host nebula ${neb0.key}`
+    );
+  }
+
+  // Pairwise non-overlapping spacing among homed stars and nearby Zone-2 stars in neb0
+  const z2InNeb0 = ["entity:blender", "fact:b1", "fact:b2", "fact:b3"].map((id) => byId.get(id));
+  for (let i = 0; i < homedT0.length; i += 1) {
+    for (let j = i + 1; j < homedT0.length; j += 1) {
+      const d = dist(homedT0[i], homedT0[j]);
+      assert(d >= 26, `homed self stars piled together (${d.toFixed(1)}px)`);
+    }
+    for (const z2 of z2InNeb0) {
+      const d = dist(homedT0[i], z2);
+      assert(d >= 22, `homed self star ${homedT0[i].id} overlapped Z2 star ${z2.id} (${d.toFixed(1)}px)`);
+    }
+  }
+
+  // Projection fallback & projection precedence land in neb1 close to their linked facts
+  const sfFallback = byId.get("self:h_proj_fallback");
+  const sfProjWins = byId.get("self:h_proj_wins");
+  assert.equal(sfFallback.nebulaTopic, neb1.key);
+  assert.equal(sfFallback.selfHomingMode, "homed");
+  assert.equal(sfProjWins.nebulaTopic, neb1.key);
+  assert.equal(sfProjWins.selfHomingMode, "homed");
+  assert(dist(sfFallback, byId.get("fact:s1")) < 150, "projection fallback star should sit close to linked fact");
+  assert(dist(sfProjWins, byId.get("fact:s2")) < 150, "projection-homed star should sit close to linked fact");
+});
+
+test("resolveTargetNebulaForSelf disambiguates purity-split siblings and falls back gracefully on unresolved/empty Zone 2", () => {
+  const nebA = {
+    key: "t0a",
+    sourceTopic: 0,
+    sourceTopics: [0],
+    count: 10,
+    primaryEntities: ["Thesis"],
+    terms: ["Thesis", "LaTeX"],
+    _topicCoord: [-0.8, 0.2],
+  };
+  const nebB = {
+    key: "t0b",
+    sourceTopic: 0,
+    sourceTopics: [0],
+    count: 25,
+    primaryEntities: ["Sefa"],
+    terms: ["Sefa", "Novel"],
+    _topicCoord: [0.85, -0.25],
+  };
+
+  // 1. Disambiguate by shared non-core entity token
+  const resEnt = resolveTargetNebulaForSelf(
+    makeNode("self:e1", "self_fact", {
+      zone: "self",
+      entities: ["Thesis"],
+      meta: { homing_mode: "homed", primary_topic_id: 0, semantic_coord: [0.7, -0.2] },
+    }),
+    [nebA, nebB]
+  );
+  assert.equal(resEnt?.targetNeb?.key, "t0a");
+
+  // 2. Disambiguate by closest semantic_coord when no shared entity
+  const resCoord = resolveTargetNebulaForSelf(
+    makeNode("self:c1", "self_fact", {
+      zone: "self",
+      meta: { homing_mode: "homed", primary_topic_id: 0, semantic_coord: [-0.72, 0.15] },
+    }),
+    [nebA, nebB]
+  );
+  assert.equal(resCoord?.targetNeb?.key, "t0a");
+
+  // 3. Disambiguate by largest nebula when neither entity nor semantic_coord distinguishes
+  const resSize = resolveTargetNebulaForSelf(
+    makeNode("self:s1", "self_fact", {
+      zone: "self",
+      meta: { homing_mode: "homed", primary_topic_id: 0 },
+    }),
+    [nebA, nebB]
+  );
+  assert.equal(resSize?.targetNeb?.key, "t0b");
+
+  // 4. Explicit independent always stays null even when projection context exists
+  const resInd = resolveTargetNebulaForSelf(
+    makeNode("self:ind", "self_fact", {
+      zone: "self",
+      meta: { homing_mode: "independent", primary_topic_id: 0 },
+    }),
+    [nebA, nebB]
+  );
+  assert.equal(resInd, null);
+
+  // 5. Empty Zone-2 graph + unresolved primary_topic_id gracefully fall back to independent Self companion clouds
+  const selfOnlyNodes = [
+    makeNode("self:solo1", "self_fact", {
+      zone: "self",
+      source: "minecraft",
+      label: "MC 独自建家",
+      meta: { homing_mode: "homed", primary_topic_id: 99, source: "minecraft" },
+    }),
+    makeNode("self:solo2", "self_fact", {
+      zone: "self",
+      source: "minecraft",
+      label: "MC 探索地牢",
+      meta: { source: "minecraft" },
+    }),
+  ];
+  const emptyZ2Galaxy = seedSemanticGalaxy(selfOnlyNodes, [], null);
+  const soloClouds = emptyZ2Galaxy.nebulae.filter((g) => g.isSelfNebula);
+  assert.equal(soloClouds.length, 1);
+  assert.equal(selfOnlyNodes[0].selfHomingMode, "independent");
+  assert.equal(selfOnlyNodes[0].nebulaTopic, soloClouds[0].key);
+  assert.equal(selfOnlyNodes[1].selfHomingMode, "independent");
+});
+
+test("independent self_fact semantic clusters (8 same-source clouds > old 4-cap) distribute across 360° open pockets by self_cluster_angle with zero overlap", () => {
+  const baseAngle = -0.42; // hakimiAngle === -0.42
+  const wrapDiff = (a, b) => {
+    let d = a - b;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    return d;
+  };
+
+  const clusterSpecs = [
+    { cid: "self_topic_0", key: "self:topic_0", label: "LPL · 电竞", terms: ["LPL", "BLG", "Faker"], angle: -2.75, count: 4 },
+    { cid: "self_topic_1", key: "self:topic_1", label: "GPT-6.3 · DeepSeek", terms: ["GPT-6.3", "DeepSeek", "Agent"], angle: -1.96, count: 3 },
+    { cid: "self_topic_2", key: "self:topic_2", label: "动漫番剧 · 音乐", terms: ["新番", "OP", "手书"], angle: -1.18, count: 3 },
+    { cid: "self_topic_3", key: "self:topic_3", label: "GPU · 硬件评测", terms: ["RTX 5080", "CUDA", "显存"], angle: -0.38, count: 3 },
+    { cid: "self_topic_4", key: "self:topic_4", label: "Minecraft · 建筑", terms: ["MC", "红石", "光影"], angle: 0.42, count: 2 },
+    { cid: "self_topic_5", key: "self:topic_5", label: "独立游戏 · 实况", terms: ["空洞骑士", "肉鸽"], angle: 1.22, count: 2 },
+    { cid: "self_topic_6", key: "self:topic_6", label: "航天科普 · 物理", terms: ["火箭", "轨道力学"], angle: 2.02, count: 2 },
+    { cid: "self_topic_7", key: "self:topic_7", label: "猫猫日常 · 萌宠", terms: ["橘猫", "呼噜"], angle: 2.78, count: 2 },
+  ];
+
+  const nodes = [
+    makeNode("entity:boiser", "entity", { label: "@BOISER", degree: 8, meta: { entity_name: "BOISER" } }),
+    makeNode("entity:hakimi", "entity", { label: "@哈基米", degree: 8, meta: { entity_name: "哈基米" } }),
+    // Two Zone-2 nebulae sitting in @Hakimi's right-hand hemisphere
+    makeNode("entity:alpha", "entity", { label: "@Alpha", degree: 6, meta: { entity_name: "Alpha" } }),
+    makeNode("fact:a1", "fact", { label: "Alpha 1", entities: ["Alpha"] }),
+    makeNode("fact:a2", "fact", { label: "Alpha 2", entities: ["Alpha"] }),
+    makeNode("entity:beta", "entity", { label: "@Beta", degree: 6, meta: { entity_name: "Beta" } }),
+    makeNode("fact:b1", "fact", { label: "Beta 1", entities: ["Beta"] }),
+    makeNode("fact:b2", "fact", { label: "Beta 2", entities: ["Beta"] }),
+  ];
+
+  for (const spec of clusterSpecs) {
+    for (let k = 0; k < spec.count; k += 1) {
+      nodes.push(
+        makeNode(`self:${spec.cid}_${k}`, "self_fact", {
+          zone: "self",
+          source: "bilibili_surf", // ALL share the exact same source!
+          label: `${spec.label} 笔记 ${k + 1}`,
+          heat: 4 - (k % 3),
+          meta: {
+            homing_mode: "independent",
+            source: "bilibili_surf",
+            self_cluster_id: spec.cid,
+            self_cluster_label: spec.label,
+            self_cluster_terms: spec.terms,
+            self_cluster_angle: spec.angle,
+            // Conflicting topic_affinity_angle near Hakimi on cluster 0 to confirm self_cluster_angle wins
+            topic_affinity_angle: spec.cid === "self_topic_0" ? baseAngle : undefined,
+            topic_affinity_score: 0.41,
+          },
+        })
+      );
+    }
+  }
+
+  const edges = [
+    makeEdge("fact:a1", "entity:alpha", "has_entity"),
+    makeEdge("fact:a2", "entity:alpha", "has_entity"),
+    makeEdge("fact:b1", "entity:beta", "has_entity"),
+    makeEdge("fact:b2", "entity:beta", "has_entity"),
+  ];
+
+  const topicMap = {
+    version: 2,
+    group_count: 2,
+    topic_coords: [
+      [0.85, -0.55],
+      [0.82, 0.35],
+    ],
+    by_node: {
+      "entity:alpha": [0],
+      "fact:a1": [0],
+      "fact:a2": [0],
+      "entity:beta": [1],
+      "fact:b1": [1],
+      "fact:b2": [1],
+    },
+  };
+
+  const galaxy = seedSemanticGalaxy(nodes, edges, topicMap, new Map(), { baseAngle });
+  const z2Nebs = galaxy.nebulae.filter((g) => !g.isSelfNebula);
+  const selfNebs = galaxy.nebulae.filter((g) => g.isSelfNebula);
+  assert.equal(selfNebs.length, 8, "8 semantic clusters with same source='bilibili_surf' must stay 8 distinct Self clouds (no 4-bucket cap)");
+
+  const selfNebByKey = new Map(selfNebs.map((g) => [g.key, g]));
+  const baseHues = new Set();
+  const worldHues = new Set();
+  let farFromHakimiCount = 0;
+  let totalAngleErr = 0;
+
+  for (const spec of clusterSpecs) {
+    const neb = selfNebByKey.get(spec.key);
+    assert(neb, `expected semantic Self cloud ${spec.key} (no self:self_ double prefix)`);
+    assert.equal(neb.name, spec.label);
+    assert.deepEqual(neb.terms, spec.terms);
+    assert.equal(neb.count, spec.count);
+    assert.equal(neb.selfCount, spec.count);
+    baseHues.add(neb.baseHue);
+    worldHues.add(neb.worldHue);
+
+    const ang = Math.atan2(neb.y, neb.x);
+    if (Math.abs(wrapDiff(ang, baseAngle)) > 1.25) farFromHakimiCount += 1;
+    totalAngleErr += Math.abs(wrapDiff(ang, spec.angle));
+  }
+
+  assert.equal(baseHues.size, 8, "8 independent Self clouds should receive 8 distinct orchid/violet base hues");
+  assert.equal(worldHues.size, 8, "8 independent Self clouds should receive 8 distinct emerald/teal world hues");
+  assert(farFromHakimiCount >= 4, `expected clouds distributed across full 360° outside ±1.08 rad Hakimi clamp, got ${farFromHakimiCount}`);
+  const meanAngleErr = totalAngleErr / clusterSpecs.length;
+  assert(meanAngleErr < 0.75, `expected clouds to orient near self_cluster_angle (mean err=${meanAngleErr.toFixed(2)} rad)`);
+
+  // Cluster 0 specifically had self_cluster_angle=-2.75 vs conflicting topic_affinity_angle=-0.42: self_cluster_angle must win
+  const neb0 = selfNebByKey.get("self:topic_0");
+  const neb0Ang = Math.atan2(neb0.y, neb0.x);
+  assert(
+    Math.abs(wrapDiff(neb0Ang, -2.75)) < Math.abs(wrapDiff(neb0Ang, baseAngle)),
+    `expected self_cluster_angle (-2.75) to take priority over topic_affinity_angle (${baseAngle}), got ${neb0Ang.toFixed(2)}`
+  );
+
+  // All 8 companion clouds must maintain clean clearance against Zone-2 nebulae and each other
+  for (let i = 0; i < selfNebs.length; i += 1) {
+    const sn = selfNebs[i];
+    for (const zn of z2Nebs) {
+      const d = Math.hypot(sn.x - zn.x, sn.y - zn.y);
+      assert(d >= 165, `Self companion ${sn.key} collided with Zone-2 nebula ${zn.key} (${d.toFixed(1)}px)`);
+    }
+    for (let j = i + 1; j < selfNebs.length; j += 1) {
+      const sn2 = selfNebs[j];
+      const d = Math.hypot(sn.x - sn2.x, sn.y - sn2.y);
+      assert(d >= 145, `Sibling Self companions ${sn.key} & ${sn2.key} overlapped (${d.toFixed(1)}px)`);
+    }
+  }
+
+  // Every self_fact node maps cleanly to its semantic Self nebula and HUD shows crisp semantic pill
+  for (const sf of nodes.filter((n) => n.kind === "self_fact")) {
+    const expectedKey = `self:${sf.meta.self_cluster_id.slice(5)}`;
+    assert.equal(sf.selfHomingMode, "independent");
+    assert.equal(sf.nebulaTopic, expectedKey);
+    assert.equal(galaxy.nodeNebula.get(sf.id), expectedKey);
+    assert(sf.orbit > galaxy.core.exclusionRadius + 40);
+    const pill = describeSelfHoming(sf, { galaxyState: galaxy });
+    assert.equal(pill.mode, "independent");
+    assert.equal(pill.label, `独立主题 · ${sf.meta.self_cluster_label}`);
+    assert.equal(pill.topicName, sf.meta.self_cluster_label);
+  }
+});
+
+test("legacy independent self_fact nodes without self_cluster_id merge into one generic '哈基米自身记忆' fallback cloud across mixed sources (zero hardcoded buckets)", () => {
+  const nodes = [
+    makeNode("entity:boiser", "entity", { label: "@BOISER", degree: 6, meta: { entity_name: "BOISER" } }),
+    makeNode("entity:hakimi", "entity", { label: "@哈基米", degree: 6, meta: { entity_name: "哈基米" } }),
+    makeNode("entity:alpha", "entity", { label: "@Alpha", degree: 5, meta: { entity_name: "Alpha" } }),
+    makeNode("fact:a1", "fact", { label: "Alpha 1", entities: ["Alpha"] }),
+    makeNode("self:legacy_mc", "self_fact", {
+      zone: "self",
+      source: "minecraft",
+      visibility_tier: "self_personal",
+      label: "MC 探险记录",
+      meta: { source: "minecraft", visibility_tier: "self_personal" },
+    }),
+    makeNode("self:legacy_bili", "self_fact", {
+      zone: "self",
+      source: "bilibili",
+      label: "B站刷视频记录",
+      meta: { source: "bilibili" },
+    }),
+    makeNode("self:legacy_social", "self_fact", {
+      zone: "self",
+      source: "minecraft",
+      visibility_tier: "self_social",
+      label: "服友约定",
+      meta: { source: "minecraft", visibility_tier: "self_social" },
+    }),
+    makeNode("self:legacy_song", "self_fact", {
+      zone: "self",
+      source: "song_studio",
+      category: "creative",
+      label: "唱见练声",
+      meta: { source: "song_studio", category: "creative" },
+    }),
+    makeNode("self:legacy_diary", "self_fact", {
+      zone: "self",
+      source: "patrol_diary",
+      label: "漫游随笔",
+      meta: { homing_mode: "independent", self_cluster_id: "self_general", self_cluster_label: "哈基米自身记忆" },
+    }),
+  ];
+  const edges = [makeEdge("fact:a1", "entity:alpha", "has_entity")];
+  const topicMap = {
+    version: 1,
+    group_count: 1,
+    by_node: { "entity:alpha": [0], "fact:a1": [0] },
+  };
+
+  const galaxy = seedSemanticGalaxy(nodes, edges, topicMap);
+  const selfNebs = galaxy.nebulae.filter((g) => g.isSelfNebula);
+  assert.equal(selfNebs.length, 1, "legacy mixed-source nodes without semantic self_cluster_id must merge into 1 generic cloud");
+  assert.equal(selfNebs[0].key, "self:general");
+  assert.equal(selfNebs[0].name, "哈基米自身记忆");
+  assert.deepEqual(selfNebs[0].terms, ["个人阅历", "独立记忆"]);
+  assert.equal(selfNebs[0].count, 5);
+
+  for (const sf of nodes.filter((n) => n.kind === "self_fact")) {
+    assert.equal(sf.nebulaTopic, "self:general");
+    assert.equal(galaxy.nodeNebula.get(sf.id), "self:general");
+    assert.equal(sf.selfHomingMode, "independent");
+    const pill = describeSelfHoming(sf, { galaxyState: galaxy });
+    assert.equal(pill.mode, "independent");
+    assert.equal(pill.label, "独立伴星云");
+  }
+});
+
+test("five-view nebula shownCounts, knowledge_memory bridges, and HUD homing/relation badges work cleanly together", () => {
+  const payload = {
+    nodes: [
+      makeNode("entity:boiser", "entity", { label: "@BOISER", degree: 4, meta: { entity_name: "BOISER" } }),
+      makeNode("entity:hakimi", "entity", { label: "@哈基米", degree: 4, meta: { entity_name: "哈基米" } }),
+      makeNode("entity:blender", "entity", { label: "@Blender", degree: 5, meta: { entity_name: "Blender" } }),
+      makeNode("fact:b1", "fact", { label: "Blender 管线", entities: ["Blender"] }),
+      makeNode("entity:sefa", "entity", { label: "@Sefa", degree: 5, meta: { entity_name: "Sefa" } }),
+      makeNode("fact:s1", "fact", { label: "Sefa 章节", entities: ["Sefa"] }),
+      makeNode("notebook:main", "notebook", { label: "小本本", pinned: true }),
+      makeNode("self:homed_pub", "self_fact", {
+        zone: "self",
+        label: "Blender 公开心得",
+        source: "bilibili",
+        has_public_lens: true,
+        meta: {
+          homing_mode: "homed",
+          homing_source: "semantic",
+          primary_topic_id: 0,
+          topic_affinity_score: 0.68,
+          has_public_lens: true,
+        },
+      }),
+      makeNode("self:ind_priv", "self_fact", {
+        zone: "self",
+        label: "MC 私有日记",
+        source: "minecraft",
+        has_public_lens: false,
+        meta: {
+          homing_mode: "independent",
+          source: "minecraft",
+          has_public_lens: false,
+        },
+      }),
+      makeNode("knowledge_doc:portrait", "knowledge_doc", {
+        zone: 4,
+        label: "哈基米立绘.png",
+        meta: { modality: "image", origin: "imported_file", category: "concept" },
+      }),
+    ],
+    edges: [
+      makeEdge("fact:b1", "entity:blender", "has_entity"),
+      makeEdge("fact:s1", "entity:sefa", "has_entity"),
+      makeEdge("knowledge_doc:portrait", "notebook:main", "knowledge_memory", {
+        relation: "手动关联",
+        meta: { link_source: "manual", target_kind: "notebook" },
+      }),
+      makeEdge("knowledge_doc:portrait", "self:homed_pub", "knowledge_memory", {
+        relation: "跨模态关联 71%",
+        meta: { link_source: "cross_modal", similarity: 0.71, target_kind: "self_fact" },
+      }),
+    ],
+    topic_map: {
+      version: 1,
+      group_count: 2,
+      by_node: {
+        "entity:blender": [0],
+        "fact:b1": [0],
+        "entity:sefa": [1],
+        "fact:s1": [1],
+      },
+    },
+  };
+
+  const graph = Object.assign(Object.create(ConstellationGraph.prototype), {
+    atlas: new TopicAtlas(),
+    nodes: [],
+    nodeById: new Map(),
+    edges: [],
+    adjacency: new Map(),
+    visibleKinds: new Set([
+      "entity",
+      "fact",
+      "self_fact",
+      "conversation",
+      "episode",
+      "notebook",
+      "note",
+      "event",
+      "session",
+      "public_experience",
+      "knowledge_card",
+      "knowledge_doc",
+    ]),
+    domainView: "all",
+    showKnowledgeRing: true,
+    onlyIssues: false,
+    xrayMode: false,
+    asOfTs: null,
+    selectedId: null,
+    hoveredId: null,
+    hoveredEdge: null,
+    searchHits: new Map(),
+    searchPathEdges: new Set(),
+    width: 1200,
+    height: 800,
+    autoFit: true,
+    physicsPaused: false,
+    reducedMotion: true,
+    cam: { x: 0, y: 0, scale: 1 },
+    callbacks: {},
+    viewportInsets: { top: 60, right: 16, bottom: 60, left: 16 },
+    _requestRender() {},
+    _clearNebulaSpriteCache() {},
+    _bumpVisibilityRev() {},
+    wakeAmbient() {},
+    reheat() {},
+  });
+
+  graph.setData(payload, { preservePositions: false });
+  const neb0 = graph.galaxyState.nebulae.find((g) => g.sourceTopics?.includes(0));
+  const neb1 = graph.galaxyState.nebulae.find((g) => g.sourceTopics?.includes(1));
+  const selfNeb = graph.galaxyState.nebulae.find((g) => g.isSelfNebula);
+  assert(neb0 && neb1 && selfNeb);
+
+  // "self" view: neb0 (has homed self_fact) stays shownCount=1, neb1 hides (shownCount=0), selfNeb stays shownCount=1
+  graph.setDomainView("self");
+  graph.setVisibleKinds(new Set(["self_fact"]));
+  assert.equal(neb0.shownCount, 1);
+  assert.equal(neb1.shownCount, 0);
+  assert.equal(selfNeb.shownCount, 1);
+
+  // "world" view: only public-lens homed self_fact is visible -> neb0 stays shownCount=1, neb1 & private selfNeb hide
+  graph.setDomainView("world");
+  graph.setVisibleKinds(new Set(["public_experience"]));
+  assert.equal(neb0.shownCount, 1);
+  assert.equal(neb1.shownCount, 0);
+  assert.equal(selfNeb.shownCount, 0);
+
+  // Restore "all" view & verify knowledge_memory edge visibility, adjacency, and zero spring force
+  graph.setDomainView("all");
+  graph.setVisibleKinds(
+    new Set(["entity", "fact", "self_fact", "notebook", "knowledge_doc", "public_experience"])
+  );
+  const kmEdges = graph.edges.filter((e) => e.kind === "knowledge_memory");
+  assert.equal(kmEdges.length, 2);
+  assert(kmEdges.every((e) => graph.isEdgeVisible(e)), "knowledge_memory edges must be visible with knowledge ring on");
+  assert(graph.adjacency.get("knowledge_doc:portrait")?.has("notebook:main"));
+  assert(graph.adjacency.get("notebook:main")?.has("knowledge_doc:portrait"));
+  assert(graph.adjacency.get("self:homed_pub")?.has("knowledge_doc:portrait"));
+
+  graph.setShowKnowledgeRing(false);
+  assert(kmEdges.every((e) => !graph.isEdgeVisible(e)), "knowledge_memory edges must hide when knowledge ring is off");
+  graph.setShowKnowledgeRing(true);
+
+  // Verify HUD helper badges & relation labels
+  const homedNode = graph.nodeById.get("self:homed_pub");
+  const indNode = graph.nodeById.get("self:ind_priv");
+  const homedBadge = describeSelfHoming(homedNode, graph);
+  assert.equal(homedBadge.mode, "homed");
+  assert.equal(homedBadge.label, "话题归巢 · 相关度 68%");
+  assert.equal(homedBadge.topicName, neb0.name);
+
+  const lineageBadge = describeSelfHoming(
+    { kind: "self_fact", meta: { homing_mode: "homed", homing_source: "lineage" } },
+    graph
+  );
+  assert.equal(lineageBadge.label, "跨区投影归巢");
+
+  const indBadge = describeSelfHoming(indNode, graph);
+  assert.equal(indBadge.mode, "independent");
+  assert.equal(indBadge.label, "独立伴星云");
+
+  const semanticIndBadge = describeSelfHoming(
+    {
+      kind: "self_fact",
+      meta: {
+        homing_mode: "independent",
+        self_cluster_id: "self_topic_0",
+        self_cluster_label: "LPL · 电竞",
+      },
+    },
+    graph
+  );
+  assert.equal(semanticIndBadge.mode, "independent");
+  assert.equal(semanticIndBadge.label, "独立主题 · LPL · 电竞");
+  assert.equal(semanticIndBadge.topicName, "LPL · 电竞");
+
+  const genericSelfLabelBadge = describeSelfHoming(
+    {
+      kind: "self_fact",
+      meta: {
+        homing_mode: "independent",
+        self_cluster_id: "self_general",
+        self_cluster_label: "哈基米自身记忆",
+      },
+    },
+    graph
+  );
+  assert.equal(genericSelfLabelBadge.mode, "independent");
+  assert.equal(genericSelfLabelBadge.label, "独立伴星云");
+
+  assert.equal(formatKnowledgeMemoryRelation({ kind: "knowledge_memory", meta: { link_source: "manual" } }), "手动关联");
+  assert.equal(
+    formatKnowledgeMemoryRelation({ kind: "knowledge_memory", meta: { link_source: "cross_modal", similarity: 0.71 } }),
+    "跨模态关联 71%"
+  );
+  assert.equal(
+    formatKnowledgeMemoryRelation({ kind: "knowledge_memory", meta: { link_source: "semantic", similarity: 0.64 } }),
+    "语义关联 64%"
+  );
+  assert.equal(formatKnowledgeMemoryRelation({ kind: "knowledge_memory" }), "记忆关联");
+});
+
+test("Web Worker layout round-trip preserves selfHomingMode (incl. homed->independent fallback), nebula selfCount/sourceTopics, top-level lineage_id, and knowledge_memory edges with 0 drift", () => {
+  const buildNodes = () => [
+    makeNode("entity:boiser", "entity", { label: "@BOISER", degree: 6, meta: { entity_name: "BOISER" } }),
+    makeNode("entity:hakimi", "entity", { label: "@哈基米", degree: 6, meta: { entity_name: "哈基米" } }),
+    makeNode("entity:blender", "entity", { label: "@Blender", degree: 8, meta: { entity_name: "Blender" } }),
+    makeNode("fact:b1", "fact", {
+      label: "Blender 管线",
+      entities: ["Blender"],
+      lineage_id: "lin_top_only",
+      meta: {},
+    }),
+    makeNode("entity:sefa", "entity", { label: "@Sefa", degree: 8, meta: { entity_name: "Sefa" } }),
+    makeNode("fact:s1", "fact", { label: "Sefa 主线", entities: ["Sefa"] }),
+    makeNode("notebook:nb_primary", "notebook", { label: "小本本", pinned: true }),
+    // Homed via primary_topic_id -> Topic 1
+    makeNode("self:worker_homed", "self_fact", {
+      zone: "self",
+      label: "Sefa 剧情随想",
+      source: "patrol_diary",
+      meta: {
+        homing_mode: "homed",
+        homing_source: "semantic",
+        primary_topic_id: 1,
+        topic_affinity_score: 0.77,
+      },
+    }),
+    // Homed via top-level lineage_id (NOT in meta) -> Topic 0
+    makeNode("self:worker_lineage_top", "self_fact", {
+      zone: "self",
+      label: "顶级 lineage_id 归巢",
+      source: "bilibili",
+      lineage_id: "lin_top_only",
+      meta: { homing_mode: "homed", homing_source: "lineage" },
+    }),
+    // Homed with unresolved primary_topic_id=99 -> MUST fall back to independent companion cloud
+    makeNode("self:worker_fallback_ind", "self_fact", {
+      zone: "self",
+      label: "未命中话题回退独立云",
+      source: "minecraft",
+      meta: {
+        homing_mode: "homed",
+        homing_source: "semantic",
+        primary_topic_id: 99,
+        topic_affinity_score: 0.72,
+        source: "minecraft",
+      },
+    }),
+    // Semantic independent Self clusters with same source -> must round-trip cleanly through Worker with 0 drift
+    makeNode("self:worker_sem_esports", "self_fact", {
+      zone: "self",
+      label: "LPL 赛后复盘",
+      source: "bilibili_surf",
+      meta: {
+        homing_mode: "independent",
+        source: "bilibili_surf",
+        self_cluster_id: "self_topic_0",
+        self_cluster_label: "LPL · 电竞",
+        self_cluster_terms: ["LPL", "BLG", "Faker"],
+        self_cluster_angle: -2.4,
+      },
+    }),
+    makeNode("self:worker_sem_ai", "self_fact", {
+      zone: "self",
+      label: "GPT-6.3 推理评测",
+      source: "bilibili_surf",
+      meta: {
+        homing_mode: "independent",
+        source: "bilibili_surf",
+        self_cluster_id: "self_topic_1",
+        self_cluster_label: "GPT-6.3 · DeepSeek",
+        self_cluster_terms: ["GPT-6.3", "DeepSeek"],
+        self_cluster_angle: 1.9,
+      },
+    }),
+    // Knowledge doc linked to notebook & homed self_fact via knowledge_memory
+    makeNode("knowledge_doc:kd_art", "knowledge_doc", {
+      zone: 4,
+      label: "立绘设定.png",
+      meta: { modality: "image", origin: "imported_file", category: "concept", primary_topic_id: 1 },
+    }),
+  ];
+
+  const edges = [
+    makeEdge("fact:b1", "entity:blender", "has_entity"),
+    makeEdge("fact:s1", "entity:sefa", "has_entity"),
+    makeEdge("knowledge_doc:kd_art", "notebook:nb_primary", "knowledge_memory", {
+      relation: "手动关联",
+      meta: { link_source: "manual", target_kind: "notebook" },
+    }),
+    makeEdge("knowledge_doc:kd_art", "self:worker_homed", "knowledge_memory", {
+      relation: "跨模态关联 69%",
+      meta: { link_source: "cross_modal", similarity: 0.69, target_kind: "self_fact" },
+    }),
+  ];
+
+  const topicMap = {
+    version: 2,
+    group_count: 2,
+    topic_coords: [
+      [-0.75, 0.25],
+      [0.78, -0.2],
+    ],
+    by_node: {
+      "entity:blender": [0],
+      "fact:b1": [0],
+      "entity:sefa": [1],
+      "fact:s1": [1],
+    },
+  };
+
+  // Reference direct main-thread seedSemanticGalaxy
+  const directNodes = buildNodes();
+  const directState = seedSemanticGalaxy(directNodes, edges, topicMap);
+  const directById = new Map(directNodes.map((n) => [n.id, n]));
+
+  // Worker snapshot -> structuredClone -> hydrateGalaxyLayoutSnapshot (prewarmSteps=0 for exact 0-drift check)
+  const workerInputNodes = buildNodes();
+  const snapshot = computeGalaxyLayoutSnapshot({
+    nodes: workerInputNodes,
+    edges,
+    topicMap,
+    options: { prewarmSteps: 0 },
+  });
+  const transferred = structuredClone(snapshot);
+  const liveNodes = buildNodes();
+  const liveById = new Map(liveNodes.map((n) => [n.id, n]));
+  const hydratedState = hydrateGalaxyLayoutSnapshot(liveNodes, liveById, transferred);
+
+  assert.ok(hydratedState, "hydrated worker state must be non-null");
+  assert.equal(hydratedState.nebulae.length, directState.nebulae.length);
+
+  // Exact 0-drift node coordinates, roles, nebulaTopic, and selfHomingMode
+  for (const dn of directNodes) {
+    const ln = liveById.get(dn.id);
+    assert.ok(ln, `missing live node ${dn.id}`);
+    const drift = Math.hypot(dn.homeX - ln.homeX, dn.homeY - ln.homeY);
+    assert(drift < 1e-2, `Worker round-trip drifted ${drift.toFixed(4)}px for ${dn.id}`);
+    assert.equal(ln.galaxyRole, dn.galaxyRole, `galaxyRole mismatch for ${dn.id}`);
+    assert.equal(ln.nebulaTopic, dn.nebulaTopic, `nebulaTopic mismatch for ${dn.id}`);
+    assert.equal(ln.selfHomingMode, dn.selfHomingMode, `selfHomingMode mismatch for ${dn.id}`);
+  }
+
+  // Verify specific homing outcomes & HUD badge after Worker hydration
+  const homedLive = liveById.get("self:worker_homed");
+  const topLineageLive = liveById.get("self:worker_lineage_top");
+  const fallbackLive = liveById.get("self:worker_fallback_ind");
+  const semEsportsLive = liveById.get("self:worker_sem_esports");
+  const semAiLive = liveById.get("self:worker_sem_ai");
+  assert.equal(homedLive.selfHomingMode, "homed");
+  assert.equal(topLineageLive.selfHomingMode, "homed");
+  assert.equal(fallbackLive.selfHomingMode, "independent");
+  assert.equal(semEsportsLive.selfHomingMode, "independent");
+  assert.equal(semEsportsLive.nebulaTopic, "self:topic_0");
+  assert.equal(semAiLive.selfHomingMode, "independent");
+  assert.equal(semAiLive.nebulaTopic, "self:topic_1");
+
+  const fallbackBadge = describeSelfHoming(fallbackLive, { galaxyState: hydratedState });
+  assert.equal(fallbackBadge.mode, "independent");
+  assert.equal(fallbackBadge.label, "独立伴星云");
+
+  const esportsBadge = describeSelfHoming(semEsportsLive, { galaxyState: hydratedState });
+  assert.equal(esportsBadge.mode, "independent");
+  assert.equal(esportsBadge.label, "独立主题 · LPL · 电竞");
+
+  // Verify nebula labels, terms, selfCount, sourceTopic, sourceTopics, sourceIndex survived Worker round-trip
+  const directNebByKey = new Map(directState.nebulae.map((g) => [g.key, g]));
+  for (const hNeb of hydratedState.nebulae) {
+    const dNeb = directNebByKey.get(hNeb.key);
+    assert.ok(dNeb, `unexpected hydrated nebula ${hNeb.key}`);
+    assert.equal(hNeb.name, dNeb.name, `name mismatch on ${hNeb.key}`);
+    assert.deepEqual(hNeb.terms, dNeb.terms, `terms mismatch on ${hNeb.key}`);
+    assert.equal(hNeb.isSelfNebula, dNeb.isSelfNebula, `isSelfNebula mismatch on ${hNeb.key}`);
+    assert.equal(hNeb.baseHue, dNeb.baseHue, `baseHue mismatch on ${hNeb.key}`);
+    assert.equal(hNeb.worldHue, dNeb.worldHue, `worldHue mismatch on ${hNeb.key}`);
+    assert.equal(hNeb.selfCount, dNeb.selfCount, `selfCount mismatch on ${hNeb.key}`);
+    assert.equal(hNeb.sourceTopic, dNeb.sourceTopic, `sourceTopic mismatch on ${hNeb.key}`);
+    assert.deepEqual(hNeb.sourceTopics, dNeb.sourceTopics, `sourceTopics mismatch on ${hNeb.key}`);
+    assert.equal(hNeb.sourceIndex, dNeb.sourceIndex, `sourceIndex mismatch on ${hNeb.key}`);
+  }
+  const hydratedEsportsNeb = hydratedState.nebulae.find((g) => g.key === "self:topic_0");
+  const hydratedAiNeb = hydratedState.nebulae.find((g) => g.key === "self:topic_1");
+  assert.equal(hydratedEsportsNeb?.name, "LPL · 电竞");
+  assert.deepEqual(hydratedEsportsNeb?.terms, ["LPL", "BLG", "Faker"]);
+  assert.equal(hydratedAiNeb?.name, "GPT-6.3 · DeepSeek");
+  assert.deepEqual(hydratedAiNeb?.terms, ["GPT-6.3", "DeepSeek"]);
+
+  // Verify Worker physics prewarm keeps knowledge_memory edge endpoints finite & outer ring intact
+  const prewarmSnap = computeGalaxyLayoutSnapshot({
+    nodes: buildNodes(),
+    edges,
+    topicMap,
+    options: { prewarmSteps: 24 },
+  });
+  const prewarmLive = buildNodes();
+  const prewarmById = new Map(prewarmLive.map((n) => [n.id, n]));
+  const prewarmState = hydrateGalaxyLayoutSnapshot(prewarmLive, prewarmById, structuredClone(prewarmSnap));
+  const kdLive = prewarmById.get("knowledge_doc:kd_art");
+  const nbLive = prewarmById.get("notebook:nb_primary");
+  assert.equal(kdLive.galaxyRole, "knowledge_ring");
+  assert(Math.hypot(kdLive.x, kdLive.y) >= prewarmState.knowledgeRing.innerR - 1);
+  assert(Math.hypot(nbLive.x, nbLive.y) < prewarmState.knowledgeRing.innerR - 50);
 });

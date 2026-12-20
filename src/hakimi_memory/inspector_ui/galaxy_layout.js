@@ -108,107 +108,124 @@ function selfNodeBrightness(node) {
   return heat * 1.6 + deg * 1.1 + pubBonus + tierBonus;
 }
 
-const SELF_CLUSTER_PRIORITY = [
-  "minecraft",
-  "social",
-  "bilibili",
-  "song_studio",
-  "patrol_diary",
-  "general",
-];
+const SELF_FALLBACK_NAME = "哈基米自身记忆";
+const SELF_FALLBACK_TERMS = ["个人阅历", "独立记忆"];
+const MAX_SELF_CLUSTERS = 12;
 
-function classifySelfBucket(node) {
-  const tier = String(node?.visibility_tier || node?.meta?.visibility_tier || "")
-    .trim()
-    .toLowerCase();
-  const src = String(node?.source || node?.meta?.source || "")
-    .trim()
-    .toLowerCase();
-  const cat = String(node?.category || node?.meta?.category || "")
-    .trim()
-    .toLowerCase();
-  if (tier === "self_social") {
-    return { id: "social", name: "服友社交与约定", terms: ["场域社交", "同服伙伴"] };
-  }
-  if (src === "minecraft" || src === "mc" || src.startsWith("plugin:minecraft")) {
-    return { id: "minecraft", name: "MC 探险与成长", terms: ["Minecraft", "自主探险"] };
-  }
-  if (src.startsWith("bili")) {
-    return { id: "bilibili", name: "B站冲浪与见闻", terms: ["Bilibili", "冲浪见闻"] };
-  }
-  if (src === "song_studio" || cat === "creative") {
-    return { id: "song_studio", name: "唱见工坊与学歌", terms: ["翻唱", "音乐工坊"] };
-  }
-  if (src === "patrol_diary") {
-    return { id: "patrol_diary", name: "漫游日记", terms: ["巡游", "日记随笔"] };
-  }
-  return { id: "general", name: "哈基米自身记忆", terms: ["个人阅历", "独立记忆"] };
+function normalizeSelfClusterId(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("self:") && trimmed.length > 5) return trimmed.slice(5);
+  if (trimmed.startsWith("self_") && trimmed.length > 5) return trimmed.slice(5);
+  return trimmed;
 }
 
 function groupSelfNodesIntoClusters(selfNodes) {
   if (!Array.isArray(selfNodes) || selfNodes.length === 0) return [];
+  const orderedNodes = selfNodes.filter(Boolean).sort((a, b) => compareId(a.id, b.id));
+  if (orderedNodes.length === 0) return [];
+
   const buckets = new Map();
-  for (const sf of selfNodes) {
-    const spec = classifySelfBucket(sf);
-    let b = buckets.get(spec.id);
+  const ensureBucket = (id) => {
+    let b = buckets.get(id);
     if (!b) {
-      b = { id: spec.id, name: spec.name, terms: spec.terms.slice(), members: [] };
-      buckets.set(spec.id, b);
+      b = {
+        id,
+        name: SELF_FALLBACK_NAME,
+        terms: [],
+        _termSet: new Set(),
+        _angleCos: 0,
+        _angleSin: 0,
+        _angleCount: 0,
+        _firstAngle: null,
+        members: [],
+      };
+      buckets.set(id, b);
     }
-    b.members.push(sf);
-  }
-
-  const sortBucketList = (list) =>
-    list.sort((a, b) => {
-      const sz = b.members.length - a.members.length;
-      if (sz !== 0) return sz;
-      const pa = SELF_CLUSTER_PRIORITY.indexOf(a.id);
-      const pb = SELF_CLUSTER_PRIORITY.indexOf(b.id);
-      return (pa === -1 ? 99 : pa) - (pb === -1 ? 99 : pb) || compareId(a.id, b.id);
-    });
-
-  let list = sortBucketList([...buckets.values()]);
-
-  // Avoid fragmenting a tiny 2-3 star Self set into singletons
-  if (selfNodes.length <= 3 && list.length > 1 && list.every((b) => b.members.length === 1)) {
-    list = [
-      {
-        id: "general",
-        name: "哈基米自身记忆",
-        terms: ["个人阅历", "独立记忆"],
-        members: selfNodes.slice(),
-      },
-    ];
-  }
-
-  // Merge excess (>4) buckets or tiny 1-node leftover buckets sensibly into "哈基米自身记忆"
-  const mergeIntoGeneral = (keepList, absorbList) => {
-    if (!absorbList.length) return keepList;
-    let gen = keepList.find((b) => b.id === "general");
-    if (!gen) {
-      gen = { id: "general", name: "哈基米自身记忆", terms: ["个人阅历", "独立记忆"], members: [] };
-      keepList.push(gen);
-    }
-    for (const b of absorbList) {
-      for (const m of b.members) gen.members.push(m);
-    }
-    return keepList;
+    return b;
   };
 
-  if (list.length > 4) {
-    const kept = list.slice(0, 3);
-    const overflow = list.slice(3);
-    list = mergeIntoGeneral(kept, overflow);
-  } else if (list.length >= 3) {
-    const singletons = list.filter((b) => b.members.length === 1 && b.id !== "minecraft" && b.id !== "social");
-    if (singletons.length >= 2) {
-      const singleSet = new Set(singletons.map((b) => b.id));
-      const kept = list.filter((b) => !singleSet.has(b.id));
-      list = mergeIntoGeneral(kept, singletons);
+  for (const sf of orderedNodes) {
+    const m = sf.meta || {};
+    const rawCid = typeof m.self_cluster_id === "string" ? m.self_cluster_id.trim() : "";
+    const normCid = normalizeSelfClusterId(rawCid);
+    const bucketId = !normCid || normCid === "general" ? "general" : normCid;
+    const b = ensureBucket(bucketId);
+    b.members.push(sf);
+
+    const rawLabel = typeof m.self_cluster_label === "string" ? m.self_cluster_label.trim() : "";
+    if (rawLabel && b.name === SELF_FALLBACK_NAME) {
+      b.name = rawLabel;
+    }
+
+    if (Array.isArray(m.self_cluster_terms)) {
+      for (const rawTerm of m.self_cluster_terms) {
+        if (typeof rawTerm !== "string") continue;
+        const t = rawTerm.trim();
+        if (!t) continue;
+        const tk = t.toLowerCase();
+        if (!b._termSet.has(tk)) {
+          b._termSet.add(tk);
+          b.terms.push(t);
+        }
+      }
+    }
+
+    const rawAng = m.self_cluster_angle;
+    if (typeof rawAng === "number" && Number.isFinite(rawAng)) {
+      if (b._firstAngle === null) b._firstAngle = rawAng;
+      b._angleCos += Math.cos(rawAng);
+      b._angleSin += Math.sin(rawAng);
+      b._angleCount += 1;
     }
   }
 
+  let list = [...buckets.values()].map((b) => {
+    let preferredAngle = null;
+    if (b._angleCount === 1) {
+      preferredAngle = wrapAngleDiff(b._firstAngle, 0);
+    } else if (b._angleCount > 1) {
+      const mag = Math.hypot(b._angleCos, b._angleSin);
+      preferredAngle =
+        mag > 1e-4 ? Math.atan2(b._angleSin, b._angleCos) : wrapAngleDiff(b._firstAngle, 0);
+    }
+    const terms =
+      b.terms.length > 0 ? b.terms : b.id === "general" ? SELF_FALLBACK_TERMS.slice() : [];
+    return {
+      id: b.id,
+      name: b.name || SELF_FALLBACK_NAME,
+      terms,
+      preferredAngle,
+      members: b.members,
+    };
+  });
+
+  const sortBucketList = (arr) =>
+    arr.sort((a, b) => b.members.length - a.members.length || compareId(a.id, b.id));
+
   list = sortBucketList(list);
+
+  // Support up to 12 independent semantic Self thematic clusters; only fold overflow (> 12) into "general"
+  if (list.length > MAX_SELF_CLUSTERS) {
+    const nonGeneral = list.filter((b) => b.id !== "general");
+    const existingGeneral = list.find((b) => b.id === "general");
+    const kept = nonGeneral.slice(0, MAX_SELF_CLUSTERS - 1);
+    const overflow = nonGeneral.slice(MAX_SELF_CLUSTERS - 1);
+    const gen = existingGeneral || {
+      id: "general",
+      name: SELF_FALLBACK_NAME,
+      terms: SELF_FALLBACK_TERMS.slice(),
+      preferredAngle: null,
+      members: [],
+    };
+    for (const b of overflow) {
+      for (const m of b.members) gen.members.push(m);
+    }
+    if (gen.members.length > 0) kept.push(gen);
+    list = sortBucketList(kept);
+  }
+
   for (const c of list) {
     c.members.sort((a, b) => selfNodeBrightness(b) - selfNodeBrightness(a) || compareId(a.id, b.id));
   }
@@ -222,6 +239,239 @@ function wrapAngleDiff(a, b) {
   return d;
 }
 
+function collectNonCoreNodeTokens(node) {
+  const out = new Set();
+  if (!node) return out;
+  const push = (raw) => {
+    const tok = normalizeEntityToken(raw);
+    if (
+      !tok ||
+      tok.length > 32 ||
+      TOPIC_STOPWORDS.has(tok) ||
+      CORE_BOISER_ALIASES.has(tok) ||
+      CORE_HAKIMI_ALIASES.has(tok) ||
+      tok === CORE_BOISER_PRIMARY ||
+      tok === CORE_HAKIMI_PRIMARY
+    ) {
+      return;
+    }
+    out.add(tok);
+  };
+  if (node.kind === "entity") {
+    push(node.meta?.entity_name);
+    push(node.label);
+    push(node.raw_id);
+  }
+  for (const ent of Array.isArray(node.entities) ? node.entities : []) push(ent);
+  for (const tag of Array.isArray(node.tags) ? node.tags : []) push(tag);
+  return out;
+}
+
+function nebulaMatchesSourceTopic(neb, topicId) {
+  if (!neb || !Number.isInteger(topicId)) return false;
+  if (Array.isArray(neb.sourceTopics) && neb.sourceTopics.includes(topicId)) return true;
+  if (Number.isInteger(neb.sourceTopic) && neb.sourceTopic === topicId) return true;
+  if (Number.isInteger(neb.sourceIndex) && neb.sourceIndex === topicId) return true;
+  if (Number.isInteger(neb._sourceIndex) && neb._sourceIndex === topicId) return true;
+  return false;
+}
+
+/**
+ * Plan A Hybrid Topic Homing resolver: decides whether a `self_fact` star should
+ * home into a placed Zone-2 nebula or stay in an independent Self companion cloud.
+ *
+ * Returns `{ targetNeb, anchorFact, homingSource }` when homed, or `null` when
+ * the star should fall back to an independent Self companion cloud.
+ */
+export function resolveTargetNebulaForSelf(sf, z2Nebulae, ctx = {}) {
+  if (!sf || !Array.isArray(z2Nebulae) || z2Nebulae.length === 0) return null;
+
+  const meta = sf.meta || {};
+  const rawMode = meta.homing_mode;
+  if (rawMode === "independent") return null;
+
+  const z2NebulaByKey =
+    ctx.z2NebulaByKey instanceof Map
+      ? ctx.z2NebulaByKey
+      : new Map(z2Nebulae.map((neb) => [neb.key, neb]));
+  const nodeNebula = ctx.nodeNebula instanceof Map ? ctx.nodeNebula : null;
+  const nodeById = ctx.nodeById instanceof Map ? ctx.nodeById : null;
+  const effDegreeFn = typeof ctx.effDegree === "function" ? ctx.effDegree : (n) => Number(n?.degree) || 0;
+
+  const pickBestFactInZ2Nebula = (factIds) => {
+    if (!factIds || !nodeById) return null;
+    const candidates = [];
+    for (const fid of factIds) {
+      const fNode = nodeById.get(fid);
+      if (!fNode || !Number.isFinite(fNode.homeX) || !Number.isFinite(fNode.homeY)) continue;
+      const nebKey = nodeNebula?.get(fid) || fNode.nebulaTopic;
+      const neb = nebKey ? z2NebulaByKey.get(nebKey) : null;
+      if (!neb) continue;
+      candidates.push({ fact: fNode, neb });
+    }
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => {
+      const actA = a.fact.is_active === false || a.fact.superseded_by ? 1 : 0;
+      const actB = b.fact.is_active === false || b.fact.superseded_by ? 1 : 0;
+      return actA - actB || effDegreeFn(b.fact) - effDegreeFn(a.fact) || compareId(a.fact.id, b.fact.id);
+    });
+    return candidates[0];
+  };
+
+  // 1) Check direct `projection` edge to a Zone-2 fact inside a placed Zone-2 nebula
+  const projMatch = pickBestFactInZ2Nebula(ctx.selfToProjectionFacts?.get(sf.id));
+
+  const explicitHomed = rawMode === "homed";
+  if (!explicitHomed) {
+    // Graceful fallback when `homing_mode` is absent: home ONLY when projection-linked to a placed Z2 nebula fact
+    if ((rawMode === undefined || rawMode === null || rawMode === "") && projMatch) {
+      return { targetNeb: projMatch.neb, anchorFact: projMatch.fact, homingSource: "lineage" };
+    }
+    return null;
+  }
+
+  // 2) Explicit `homing_mode === "homed"`: prefer projection / lineage-linked Zone-2 fact nebula first
+  if (projMatch) {
+    return { targetNeb: projMatch.neb, anchorFact: projMatch.fact, homingSource: "lineage" };
+  }
+  const lid = sf.lineage_id || meta.lineage_id;
+  if (lid && ctx.lineageToZ2Facts instanceof Map) {
+    const lineageMatch = pickBestFactInZ2Nebula(ctx.lineageToZ2Facts.get(String(lid)));
+    if (lineageMatch) {
+      return { targetNeb: lineageMatch.neb, anchorFact: lineageMatch.fact, homingSource: "lineage" };
+    }
+  }
+
+  // 3) Match `meta.primary_topic_id` against Zone-2 nebulae (`sourceTopics` / `sourceTopic` / `sourceIndex`)
+  const primaryTopicId = meta.primary_topic_id;
+  if (!Number.isInteger(primaryTopicId)) return null;
+
+  const matchingNebulae = z2Nebulae.filter((neb) => nebulaMatchesSourceTopic(neb, primaryTopicId));
+  if (matchingNebulae.length === 0) return null;
+  const homingSource = typeof meta.homing_source === "string" && meta.homing_source ? meta.homing_source : "semantic";
+  if (matchingNebulae.length === 1) {
+    return { targetNeb: matchingNebulae[0], anchorFact: null, homingSource };
+  }
+
+  // Disambiguate purity-split sibling nebulae: shared non-core entities -> closest semantic_coord -> largest nebula
+  const sfEntIds = ctx.nodeToDomainEntities?.get(sf.id) || null;
+  const sfTokens = collectNonCoreNodeTokens(sf);
+  const sfCoord =
+    Array.isArray(meta.semantic_coord) &&
+    meta.semantic_coord.length >= 2 &&
+    Number.isFinite(meta.semantic_coord[0]) &&
+    Number.isFinite(meta.semantic_coord[1])
+      ? meta.semantic_coord
+      : null;
+
+  const scored = matchingNebulae.map((neb) => {
+    let sharedEntityScore = 0;
+    const nebEntIds = ctx.z2EntityIdsByKey?.get(neb.key);
+    if (sfEntIds && nebEntIds) {
+      for (const eid of sfEntIds) {
+        if (nebEntIds.has(eid)) sharedEntityScore += 2;
+      }
+    }
+    let nebTokens = ctx.z2EntityTokensByKey?.get(neb.key);
+    if (!nebTokens) {
+      nebTokens = new Set();
+      for (const raw of [...(neb.primaryEntities || []), ...(neb.terms || [])]) {
+        const tok = normalizeEntityToken(raw);
+        if (tok && !TOPIC_STOPWORDS.has(tok)) nebTokens.add(tok);
+      }
+      if (Array.isArray(neb.members)) {
+        for (const m of neb.members) {
+          for (const tok of collectNonCoreNodeTokens(m)) nebTokens.add(tok);
+        }
+      }
+    }
+    if (sfTokens.size > 0 && nebTokens.size > 0) {
+      for (const tok of sfTokens) {
+        if (nebTokens.has(tok)) sharedEntityScore += 1;
+      }
+    }
+
+    const tc = ctx.z2TopicCoordByKey?.get(neb.key) ?? neb._topicCoord ?? neb.topicCoord ?? null;
+    const coordDist =
+      sfCoord &&
+      Array.isArray(tc) &&
+      tc.length >= 2 &&
+      Number.isFinite(tc[0]) &&
+      Number.isFinite(tc[1])
+        ? Math.hypot(sfCoord[0] - tc[0], sfCoord[1] - tc[1])
+        : Infinity;
+
+    return { neb, sharedEntityScore, coordDist, count: Number(neb.count) || 0 };
+  });
+
+  scored.sort((a, b) => {
+    if (b.sharedEntityScore !== a.sharedEntityScore) return b.sharedEntityScore - a.sharedEntityScore;
+    const aFin = Number.isFinite(a.coordDist);
+    const bFin = Number.isFinite(b.coordDist);
+    if (aFin !== bFin) return aFin ? -1 : 1;
+    if (aFin && bFin && Math.abs(a.coordDist - b.coordDist) > 1e-9) return a.coordDist - b.coordDist;
+    if (b.count !== a.count) return b.count - a.count;
+    return compareId(a.neb.key, b.neb.key);
+  });
+
+  return { targetNeb: scored[0].neb, anchorFact: null, homingSource };
+}
+
+function computePreferredIndependentSelfAngle(cluster, placedSelfSpecs, fallbackBaseAngle, nebKey) {
+  if (typeof cluster?.preferredAngle === "number" && Number.isFinite(cluster.preferredAngle)) {
+    return {
+      angle: wrapAngleDiff(cluster.preferredAngle, 0),
+      explicit: true,
+    };
+  }
+
+  let sumCos = 0;
+  let sumSin = 0;
+  let count = 0;
+  let firstFiniteAngle = null;
+  for (const m of cluster.members || []) {
+    const a = m?.meta?.topic_affinity_angle;
+    if (typeof a === "number" && Number.isFinite(a)) {
+      if (firstFiniteAngle === null) firstFiniteAngle = a;
+      const w = clamp(Number(m?.meta?.topic_affinity_score) || 0.5, 0.2, 1.5);
+      sumCos += Math.cos(a) * w;
+      sumSin += Math.sin(a) * w;
+      count += 1;
+    }
+  }
+  if (count > 0) {
+    const mag = Math.hypot(sumCos, sumSin);
+    return {
+      angle: mag > 1e-4 ? Math.atan2(sumSin, sumCos) : firstFiniteAngle,
+      explicit: true,
+    };
+  }
+
+  // No explicit affinity angle: distribute deterministically into the widest open angular gap across full 360°
+  if (placedSelfSpecs.length === 0) {
+    const offset = (hashString(`${nebKey}:a0`) - 0.5) * 0.45;
+    return { angle: wrapAngleDiff(fallbackBaseAngle + offset, 0), explicit: false };
+  }
+  if (placedSelfSpecs.length === 1) {
+    return { angle: wrapAngleDiff(placedSelfSpecs[0].ang + Math.PI, 0), explicit: false };
+  }
+  const sorted = placedSelfSpecs
+    .map((s) => wrapAngleDiff(s.ang, 0))
+    .sort((a, b) => a - b);
+  let bestGap = -1;
+  let bestMid = fallbackBaseAngle;
+  for (let i = 0; i < sorted.length; i += 1) {
+    const a = sorted[i];
+    const b = i + 1 < sorted.length ? sorted[i + 1] : sorted[0] + TAU;
+    const gap = b - a;
+    if (gap > bestGap + 1e-9) {
+      bestGap = gap;
+      bestMid = wrapAngleDiff(a + gap * 0.5, 0);
+    }
+  }
+  return { angle: bestMid, explicit: false };
+}
+
 function buildSelfNebulaSpineGeom(cx, cy, estRadius, key) {
   const seedKey = String(key ?? "self:general");
   const seedA = hashString(`${seedKey}:slen`);
@@ -230,9 +480,9 @@ function buildSelfNebulaSpineGeom(cx, cy, estRadius, key) {
   const seedP = hashString(`${seedKey}:spitch`);
   const seedJ = hashString(`${seedKey}:sjit`);
 
-  const spineHalfLen = clamp(estRadius * (1.08 + 0.24 * seedA), 108, 255);
+  const spineHalfLen = clamp(estRadius * (1.06 + 0.22 * seedA), 92, 245);
   const aspectTarget = 1.85 + 0.55 * seedB;
-  const crossWidth = clamp(spineHalfLen / aspectTarget, 54, 126);
+  const crossWidth = clamp(spineHalfLen / aspectTarget, 48, 122);
   const bend = (0.15 + 0.15 * seedC) * spineHalfLen;
 
   const radialAng = Math.atan2(cy || 0, cx || 1);
@@ -595,9 +845,11 @@ export function synthesizeBinaryCoreTidalEdges(nodes, rawEdges) {
     }
   }
 
-  // Synthesize gentle core_affinity tidal edges from top 1-2 brightest stars of each Self cluster to @Hakimi
+  // Synthesize gentle core_affinity tidal edges from top 1-2 brightest stars of each independent Self cluster to @Hakimi
   if (hakimiNode) {
-    const selfNodes = nodes.filter((n) => n && n.id && isSelfNode(n));
+    const selfNodes = nodes.filter(
+      (n) => n && n.id && isSelfNode(n) && n.meta?.homing_mode !== "homed"
+    );
     if (selfNodes.length > 0) {
       const selfClusters = groupSelfNodesIntoClusters(selfNodes);
       for (const cluster of selfClusters) {
@@ -1648,6 +1900,7 @@ function coalesceRelatedNebulae(
   if (!Array.isArray(rawBuckets) || rawBuckets.length <= 1) {
     return (rawBuckets || []).map((b) => ({
       ...b,
+      sourceIndices: new Set(Number.isInteger(b.origIndex) ? [b.origIndex] : []),
       _rawSubBuckets: [{ key: b.key, origIndex: b.origIndex, members: [...b.members] }],
     }));
   }
@@ -3730,13 +3983,24 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
   const eventToConv = new Map();
   const tagFactLinks = new Map();
   const eventSeqAdj = new Map();
+  const selfToProjectionFacts = new Map();
+  const lineageToZ2Facts = new Map();
 
   for (const e of Array.isArray(edges) ? edges : []) {
-    if (!e || e.xray_only || e.kind === "episode_thread") continue;
+    if (!e || e.kind === "episode_thread") continue;
     const [srcId, dstId] = resolveEdgeEndpointIds(e);
     const src = nodeById.get(srcId);
     const dst = nodeById.get(dstId);
     if (!src || !dst || src === dst) continue;
+
+    if (e.kind === "projection") {
+      if (isSelfNode(src) && isZone2(dst) && dst.kind === "fact") {
+        addMapSet(selfToProjectionFacts, srcId, dstId);
+      } else if (isSelfNode(dst) && isZone2(src) && src.kind === "fact") {
+        addMapSet(selfToProjectionFacts, dstId, srcId);
+      }
+    }
+    if (e.xray_only) continue;
 
     structuralEdges.push(e);
     const fw = FISSION_EDGE_WEIGHTS[e.kind] || 0.6;
@@ -3820,7 +4084,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     }
   }
 
-  // Also index conversation membership via meta.conversation_key
+  // Also index conversation membership via meta.conversation_key & Zone-2 fact lineage IDs
   for (const n of nodes) {
     if (n.kind === "event" && n.meta?.conversation_key) {
       const cid = `conversation:${n.meta.conversation_key}`;
@@ -3828,6 +4092,9 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         addMapSet(convToEvents, cid, n.id);
         if (!eventToConv.has(n.id)) eventToConv.set(n.id, cid);
       }
+    } else if (isZone2(n) && n.kind === "fact") {
+      const lid = n.lineage_id || n.meta?.lineage_id;
+      if (lid) addMapSet(lineageToZ2Facts, String(lid), n.id);
     }
   }
 
@@ -4026,6 +4293,12 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
   const nodeNebula = new Map();
   const entityAnchor = new Map();
   const nebulae = [];
+  const z2GeomByKey = new Map();
+  const z2TopicCoordByKey = new Map();
+  const z2MembersByKey = new Map();
+  const z2EntityIdsByKey = new Map();
+  const z2EntityTokensByKey = new Map();
+  const z2SunsByKey = new Map();
 
   if (zoneCNodes.length > 0) {
     // C1a. Extract topic groups (from topicMap.by_node or deterministic label propagation)
@@ -4223,10 +4496,24 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
           }
         });
       }
+      const sourceTopics =
+        b.sourceIndices instanceof Set && b.sourceIndices.size > 0
+          ? [...b.sourceIndices].filter(Number.isInteger).sort((a, c) => a - c)
+          : Number.isInteger(b.origIndex)
+            ? [b.origIndex]
+            : [];
+      const primarySourceTopic = Number.isInteger(b.origIndex)
+        ? b.origIndex
+        : sourceTopics.length > 0
+          ? sourceTopics[0]
+          : null;
       nebulae.push({
         key: b.key,
         index: idx,
         slot,
+        sourceTopic: primarySourceTopic,
+        sourceTopics,
+        sourceIndex: primarySourceTopic,
         _sourceIndex: b.origIndex,
         _topicCoord: b.coord,
         _rawSubBuckets: rawSubs,
@@ -5295,6 +5582,28 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         effDegree,
       });
 
+      // Snapshot Zone-2 nebula geometry, coordinates, and entity profiles for Plan A Self Homing
+      if (neb._geom) z2GeomByKey.set(neb.key, neb._geom);
+      if (Array.isArray(neb._topicCoord)) z2TopicCoordByKey.set(neb.key, neb._topicCoord);
+      z2MembersByKey.set(neb.key, members);
+      z2SunsByKey.set(neb.key, sunsByNebula.get(neb.key) || []);
+      const entIdSet = new Set();
+      const entTokSet = new Set();
+      for (const m of members) {
+        if (m.kind === "entity" && !coreIds.has(m.id)) entIdSet.add(m.id);
+        const domEnts = nodeToDomainEntities.get(m.id);
+        if (domEnts) {
+          for (const eid of domEnts) {
+            if (!coreIds.has(eid)) entIdSet.add(eid);
+          }
+        }
+        if (m.kind === "entity" || m.kind === "fact" || m.kind === "note" || m.kind === "notebook") {
+          for (const tok of collectNonCoreNodeTokens(m)) entTokSet.add(tok);
+        }
+      }
+      z2EntityIdsByKey.set(neb.key, entIdSet);
+      z2EntityTokensByKey.set(neb.key, entTokSet);
+
       // Remove internal temporary fields before exposing clean public object
       delete neb._geom;
       delete neb._rawSubBuckets;
@@ -5305,7 +5614,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     }
   }
 
-  // Compute main galactic chartRadius before placing Self nebulae & outer clusters
+  // Compute main galactic chartRadius before placing Self stars & outer clusters
   let maxZoneR = 0;
   for (const n of nodes) {
     if (coreIds.has(n.id) || !isZone2(n)) continue;
@@ -5317,7 +5626,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     if (r > maxZoneR) maxZoneR = r;
   }
 
-  // ---------- Zone S: Organic Curved Self Nebulae in @Hakimi's Hemisphere ----------
+  // ---------- Zone S: Plan A Hybrid Topic Homing + Unchained 360° Self Companion Clouds ----------
   const hakimiAngle =
     hakimiNode && Math.hypot(hakimiNode.homeX || 0, hakimiNode.homeY || 0) > 1
       ? Math.atan2(hakimiNode.homeY, hakimiNode.homeX)
@@ -5327,7 +5636,290 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     coronaOuter + Math.round(92 * coreScale),
     exclusionRadius + Math.round(160 * coreScale)
   );
-  const selfClusters = groupSelfNodesIntoClusters(selfNodes);
+  const SELF_MIN_R = Math.max(
+    coronaOuter + Math.round(34 * coreScale),
+    exclusionRadius + Math.round(68 * coreScale)
+  );
+
+  // S1. Partition selfNodes into homed (mapped onto placed Zone-2 nebulae) vs independent companion clouds
+  const z2Nebulae = nebulae.slice();
+  const z2NebulaByKey = new Map(z2Nebulae.map((g) => [g.key, g]));
+  const homedByNebKey = new Map();
+  const independentSelfNodes = [];
+  const homingCtx = {
+    z2NebulaByKey,
+    nodeNebula,
+    nodeById,
+    selfToProjectionFacts,
+    lineageToZ2Facts,
+    z2EntityIdsByKey,
+    z2EntityTokensByKey,
+    z2TopicCoordByKey,
+    nodeToDomainEntities,
+    coreIds,
+    effDegree,
+  };
+
+  for (const sf of selfNodes) {
+    const resolved = resolveTargetNebulaForSelf(sf, z2Nebulae, homingCtx);
+    if (resolved && resolved.targetNeb) {
+      let arr = homedByNebKey.get(resolved.targetNeb.key);
+      if (!arr) {
+        arr = [];
+        homedByNebKey.set(resolved.targetNeb.key, arr);
+      }
+      arr.push({ sf, targetNeb: resolved.targetNeb, anchorFact: resolved.anchorFact, homingSource: resolved.homingSource });
+    } else {
+      independentSelfNodes.push(sf);
+    }
+  }
+
+  // S2. Place homed `self_fact` stars organically inside/around their target Zone-2 nebula (zero piling, Z2 stars untouched)
+  for (const targetNeb of z2Nebulae) {
+    const homedItems = homedByNebKey.get(targetNeb.key);
+    if (!homedItems || homedItems.length === 0) continue;
+
+    homedItems.sort((a, b) => selfNodeBrightness(b.sf) - selfNodeBrightness(a.sf) || compareId(a.sf.id, b.sf.id));
+
+    const geom = z2GeomByKey.get(targetNeb.key) || null;
+    const dampTarget = geom ? { _geom: geom } : null;
+    const topicCoord = z2TopicCoordByKey.get(targetNeb.key) || null;
+    const existingMembers = z2MembersByKey.get(targetNeb.key) || [];
+    const nebSuns = z2SunsByKey.get(targetNeb.key) || [];
+    const rot = Number.isFinite(targetNeb.rot) ? targetNeb.rot : 0;
+    const cosRot = Math.cos(rot);
+    const sinRot = Math.sin(rot);
+    const nebNormX = -sinRot;
+    const nebNormY = cosRot;
+    const nebFallbackAng = Math.atan2(targetNeb.y || 1, targetNeb.x || 1);
+
+    // Build quick token -> sun lookup inside this nebula to bias entity-matched homed stars along the right arm section
+    const sunByToken = new Map();
+    for (const sunEntry of nebSuns) {
+      const sunNode = sunEntry?.node;
+      if (!sunNode) continue;
+      for (const tok of collectNonCoreNodeTokens(sunNode)) {
+        if (!sunByToken.has(tok)) sunByToken.set(tok, sunNode);
+      }
+    }
+
+    const placedHomed = [];
+    for (let idx = 0; idx < homedItems.length; idx += 1) {
+      const { sf, anchorFact } = homedItems[idx];
+      let px;
+      let py;
+
+      if (anchorFact && Number.isFinite(anchorFact.homeX) && Number.isFinite(anchorFact.homeY)) {
+        // Keep cross-zone projection bridges short and intuitive beside the linked Zone-2 fact
+        const rad = 46 + (idx % 3) * 9 + hashString(`${sf.id}:hpr`) * 14;
+        const localAng = (hashString(`${sf.id}:hpa`) - 0.5) * 1.05;
+        if (geom) {
+          const sp = projectOntoSpine(geom, anchorFact.homeX, anchorFact.homeY);
+          const outSign =
+            Math.abs(sp.dPerp) >= 4
+              ? sp.dPerp >= 0
+                ? 1
+                : -1
+              : hashString(`${sf.id}:hpsign`) < 0.5
+                ? 1
+                : -1;
+          px = anchorFact.homeX + (sp.nx * outSign * Math.cos(localAng) + sp.tx * Math.sin(localAng)) * rad;
+          py = anchorFact.homeY + (sp.ny * outSign * Math.cos(localAng) + sp.ty * Math.sin(localAng)) * rad;
+          [px, py] = softDampToSpine(px, py, dampTarget, false);
+        } else {
+          const baseAng =
+            Math.hypot(anchorFact.homeX - targetNeb.x, anchorFact.homeY - targetNeb.y) > 4
+              ? Math.atan2(anchorFact.homeY - targetNeb.y, anchorFact.homeX - targetNeb.x)
+              : hashString(`${sf.id}:hpa`) * TAU;
+          px = anchorFact.homeX + Math.cos(baseAng + localAng * 0.5) * rad;
+          py = anchorFact.homeY + Math.sin(baseAng + localAng * 0.5) * rad;
+        }
+      } else if (geom) {
+        // Place organically along the host Zone-2 nebula's curved spine / outer rim halo
+        const frac = homedItems.length > 1 ? idx / (homedItems.length - 1) : 0.5;
+        let s = -0.78 + frac * 1.56 + (hashString(`${sf.id}:hs`) - 0.5) * 0.24;
+        let rimSign = idx % 2 === 0 ? 1 : -1;
+
+        const sfCoord =
+          Array.isArray(sf.meta?.semantic_coord) &&
+          sf.meta.semantic_coord.length >= 2 &&
+          Number.isFinite(sf.meta.semantic_coord[0]) &&
+          Number.isFinite(sf.meta.semantic_coord[1])
+            ? sf.meta.semantic_coord
+            : null;
+        if (sfCoord && Array.isArray(topicCoord) && topicCoord.length >= 2) {
+          const dcx = sfCoord[0] - topicCoord[0];
+          const dcy = sfCoord[1] - topicCoord[1];
+          const alongBias = dcx * geom.tx + dcy * geom.ty;
+          const crossBias = dcx * geom.nx + dcy * geom.ny;
+          s = s * 0.62 + clamp(alongBias * 1.25, -0.88, 0.88) * 0.38;
+          if (Math.abs(crossBias) > 0.06) rimSign = crossBias >= 0 ? 1 : -1;
+        } else {
+          let matchedSun = null;
+          for (const tok of collectNonCoreNodeTokens(sf)) {
+            if (sunByToken.has(tok)) {
+              matchedSun = sunByToken.get(tok);
+              break;
+            }
+          }
+          if (matchedSun && Number.isFinite(matchedSun.homeX) && Number.isFinite(matchedSun.homeY)) {
+            const eProj = projectOntoSpine(geom, matchedSun.homeX, matchedSun.homeY);
+            s = s * 0.5 + clamp(eProj.s, -0.84, 0.84) * 0.5;
+            if (Math.abs(eProj.dPerp) >= 6) rimSign = eProj.dPerp >= 0 ? 1 : -1;
+          }
+        }
+
+        s = clamp(s, -0.94, 0.94);
+        const pt = evalSpinePoint(geom, s);
+        const rimFrac = 0.54 + 0.44 * hashString(`${sf.id}:hrim`);
+        const crossOff = rimSign * pt.width * rimFrac;
+        px = pt.x + pt.nx * crossOff;
+        py = pt.y + pt.ny * crossOff;
+        [px, py] = softDampToSpine(px, py, dampTarget, false);
+      } else {
+        const ang = (idx * GOLDEN_ANGLE + hashString(`${sf.id}:hang`) * 0.8) % TAU;
+        const along = Math.cos(ang) * Math.max(84, (targetNeb.rx || 160) * 0.72);
+        const cross = Math.sin(ang) * Math.max(54, (targetNeb.ry || 110) * 0.78);
+        px = targetNeb.x + cosRot * along + nebNormX * cross;
+        py = targetNeb.y + sinRot * along + nebNormY * cross;
+      }
+
+      [px, py] = pushOutsideRadius(px, py, SELF_MIN_R, nebFallbackAng);
+      sf.homeX = px;
+      sf.homeY = py;
+      sf.x = px;
+      sf.y = py;
+      placedHomed.push({ sf, anchorFact });
+    }
+
+    // Deterministic separation pass against nearby Zone-2 stars (read-only) and sibling homed Self stars
+    const minHomedPairSep = 38;
+    const minFixedCoreSep = 34;
+    const minFixedMoonSep = 20;
+    const fixedObstaclesInNeb = existingMembers.filter(
+      (m) => m && Number.isFinite(m.homeX) && Number.isFinite(m.homeY)
+    );
+
+    for (let pass = 0; pass < 14; pass += 1) {
+      // Pairwise repulsion among sibling homed Self stars inside the same nebula
+      for (let a = 0; a < placedHomed.length; a += 1) {
+        const na = placedHomed[a].sf;
+        for (let b = a + 1; b < placedHomed.length; b += 1) {
+          const nb = placedHomed[b].sf;
+          let dx = nb.homeX - na.homeX;
+          let dy = nb.homeY - na.homeY;
+          let d = Math.hypot(dx, dy);
+          if (d < minHomedPairSep) {
+            if (d < 1e-4) {
+              const ang = hashString(`${na.id}:${nb.id}:${pass}`) * TAU;
+              dx = Math.cos(ang);
+              dy = Math.sin(ang);
+              d = 1;
+            }
+            const push = ((minHomedPairSep - d) * 0.45) / d;
+            na.homeX -= dx * push;
+            na.homeY -= dy * push;
+            nb.homeX += dx * push;
+            nb.homeY += dy * push;
+          }
+        }
+      }
+
+      // Push ONLY the homed Self star away from nearby placed Zone-2 stars (never perturb Z2 stars!)
+      for (let a = 0; a < placedHomed.length; a += 1) {
+        const na = placedHomed[a].sf;
+        let fx = 0;
+        let fy = 0;
+        for (let k = 0; k < fixedObstaclesInNeb.length; k += 1) {
+          const ob = fixedObstaclesInNeb[k];
+          const minSep = ob.galaxyRole === "moon" ? minFixedMoonSep : minFixedCoreSep;
+          let dx = na.homeX - ob.homeX;
+          if (dx > minSep || dx < -minSep) continue;
+          let dy = na.homeY - ob.homeY;
+          if (dy > minSep || dy < -minSep) continue;
+          let d = Math.hypot(dx, dy);
+          if (d < minSep) {
+            if (d < 1e-4) {
+              const ang = hashString(`${na.id}:${ob.id}:${pass}`) * TAU;
+              dx = Math.cos(ang);
+              dy = Math.sin(ang);
+              d = 1;
+            }
+            const push = ((minSep - d) * 0.56) / d;
+            fx += dx * push;
+            fy += dy * push;
+          }
+        }
+        na.homeX += clamp(fx, -44, 44);
+        na.homeY += clamp(fy, -44, 44);
+        if (dampTarget && pass < 12) {
+          [na.homeX, na.homeY] = softDampToSpine(na.homeX, na.homeY, dampTarget, false);
+        }
+        [na.homeX, na.homeY] = pushOutsideRadius(na.homeX, na.homeY, SELF_MIN_R, nebFallbackAng);
+      }
+    }
+
+    // Finalize homed Self star fields, subCluster membership, and gentle host envelope expansion
+    const subList = Array.isArray(targetNeb.subClusters) ? targetNeb.subClusters : [];
+    const subByKey = new Map(subList.map((sc) => [sc.key, sc]));
+    let maxAlong = 0;
+    let maxCross = 0;
+
+    for (const { sf, anchorFact } of placedHomed) {
+      sf.x = sf.homeX;
+      sf.y = sf.homeY;
+      sf.orbit = Math.hypot(sf.homeX, sf.homeY);
+      sf.galaxyRole = "planet";
+      sf.nebulaTopic = targetNeb.key;
+      sf.selfHomingMode = "homed";
+      sf.anchorStrength = 0.11;
+      sf.chargeScale = 0.78;
+      sf.radialStrength = 0;
+      nodeNebula.set(sf.id, targetNeb.key);
+
+      let chosenSub = null;
+      if (anchorFact?.nebulaSubTopic && subByKey.has(anchorFact.nebulaSubTopic)) {
+        chosenSub = subByKey.get(anchorFact.nebulaSubTopic);
+      } else if (subList.length > 0) {
+        let bestD = Infinity;
+        for (const sub of subList) {
+          const d = Math.hypot(sf.homeX - (sub.x || targetNeb.x), sf.homeY - (sub.y || targetNeb.y));
+          if (d < bestD) {
+            bestD = d;
+            chosenSub = sub;
+          }
+        }
+      }
+      if (chosenSub) {
+        sf.nebulaSubTopic = chosenSub.key;
+        if (chosenSub.memberIds instanceof Set) chosenSub.memberIds.add(sf.id);
+        if (Array.isArray(chosenSub.members)) chosenSub.members.push(sf);
+        chosenSub.count = (chosenSub.count || 0) + 1;
+      } else {
+        sf.nebulaSubTopic = null;
+      }
+
+      const dx = sf.homeX - targetNeb.x;
+      const dy = sf.homeY - targetNeb.y;
+      maxAlong = Math.max(maxAlong, Math.abs(dx * cosRot + dy * sinRot));
+      maxCross = Math.max(maxCross, Math.abs(dx * nebNormX + dy * nebNormY));
+      if (sf.orbit > maxZoneR) maxZoneR = sf.orbit;
+    }
+
+    targetNeb.count = (targetNeb.count || 0) + placedHomed.length;
+    targetNeb.selfCount = (targetNeb.selfCount || 0) + placedHomed.length;
+    if (maxAlong + 32 > (targetNeb.rx || 0)) {
+      targetNeb.rx = Math.round(Math.min(640, Math.max(targetNeb.rx || 160, maxAlong + 32)));
+    }
+    if (maxCross + 26 > (targetNeb.ry || 0)) {
+      targetNeb.ry = Math.round(Math.min(310, Math.max(targetNeb.ry || 78, maxCross + 26)));
+    }
+    const nebOuter = Math.hypot(targetNeb.x, targetNeb.y) + Math.max(targetNeb.rx, targetNeb.ry) * 0.65;
+    if (nebOuter > maxZoneR) maxZoneR = nebOuter;
+  }
+
+  // S3. Place remaining `independent` Self stars in unchained 360° open-pocket companion clouds
+  const selfClusters = groupSelfNodesIntoClusters(independentSelfNodes);
 
   if (selfClusters.length > 0) {
     // Collect obstacle capsules from all already-placed Zone 2 nebulae so Self nebulae fit into open pockets
@@ -5335,7 +5927,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     let z2RadiusSum = 0;
     for (const zNeb of nebulae) {
       z2RadiusSum += Math.hypot(zNeb.x || 0, zNeb.y || 0);
-      const zCross = Math.max(72, Number(zNeb.crossWidth || zNeb.ry || 96));
+      const zCross = Math.max(72, Number(zNeb.crossWidth || 0), Number(zNeb.ry || 0) * 0.92);
       if (
         zNeb.spine &&
         Array.isArray(zNeb.spine.p0) &&
@@ -5366,18 +5958,23 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
       nebulae.length > 0
         ? clamp(z2AvgR * 0.92, minSelfNebR + 36, minSelfNebR + Math.round(280 * coreScale))
         : minSelfNebR + Math.round(64 * coreScale);
-    const selfDustLane = Math.round(88 * coreScale);
-    const sectorHalfSpan = 0.95;
+    const selfDustLane = Math.round((selfClusters.length >= 6 ? 76 : 88) * coreScale);
+    const selfSiblingLane = Math.round((selfClusters.length >= 6 ? 56 : 64) * coreScale);
+    const outerTier1 = Math.max(
+      maxZoneR + Math.round(115 * coreScale),
+      baseSelfR + Math.round(460 * coreScale)
+    );
     const radialCandidates = [
       baseSelfR,
-      baseSelfR + Math.round(115 * coreScale),
-      baseSelfR + Math.round(230 * coreScale),
-      baseSelfR + Math.round(355 * coreScale),
-      Math.max(maxZoneR + Math.round(130 * coreScale), baseSelfR + Math.round(470 * coreScale)),
+      baseSelfR + Math.round(105 * coreScale),
+      baseSelfR + Math.round(215 * coreScale),
+      baseSelfR + Math.round(330 * coreScale),
+      outerTier1,
+      outerTier1 + Math.round(145 * coreScale),
     ];
 
     const placedSelfSpecs = [];
-    const selfEstRadii = selfClusters.map((c) => clamp(96 + Math.sqrt(c.members.length) * 28, 108, 220));
+    const selfEstRadii = selfClusters.map((c) => clamp(78 + Math.sqrt(c.members.length) * 24, 88, 210));
     const evalMaxOverlap = (caps, otherCapsList, lanePad) => {
       let worst = 0;
       for (const ca of caps) {
@@ -5390,19 +5987,25 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
       return worst;
     };
 
+    const idealSelfSector = TAU / Math.max(4, selfClusters.length);
     for (let idx = 0; idx < selfClusters.length; idx += 1) {
       const cluster = selfClusters[idx];
       const estR = selfEstRadii[idx];
       const nebKey = `self:${cluster.id}`;
       const existingSelfObs = placedSelfSpecs.flatMap((s) => s.caps);
       const allObs = fixedObstacles.concat(existingSelfObs);
+      const { angle: preferredAngle, explicit: hasExplicitAffinityAngle } =
+        computePreferredIndependentSelfAngle(cluster, placedSelfSpecs, hakimiAngle, nebKey);
+      const anglePrefWeight = hasExplicitAffinityAngle ? 115 : 42;
+      const crowdAngleThreshold = hasExplicitAffinityAngle
+        ? Math.min(0.48, idealSelfSector * 0.62)
+        : Math.min(0.62, idealSelfSector * 0.78);
 
       let bestCand = null;
-      const angleSteps = 37;
+      const angleSteps = 72;
       for (const rCand of radialCandidates) {
         for (let ai = 0; ai < angleSteps; ai += 1) {
-          const frac = angleSteps > 1 ? ai / (angleSteps - 1) : 0.5;
-          const ang = hakimiAngle - sectorHalfSpan + frac * (sectorHalfSpan * 2);
+          const ang = -Math.PI + (ai / angleSteps) * TAU;
           const cx = Math.cos(ang) * rCand;
           const cy = Math.sin(ang) * rCand;
           const geom = buildSelfNebulaSpineGeom(cx, cy, estR, nebKey);
@@ -5419,14 +6022,18 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
           let angularCrowdCost = 0;
           for (const prev of placedSelfSpecs) {
             const dAng = Math.abs(wrapAngleDiff(ang, prev.ang));
-            if (dAng < 0.42) angularCrowdCost += (0.42 - dAng) * 240;
+            if (dAng < crowdAngleThreshold) {
+              const rDiff = Math.abs(rCand - (prev.r ?? Math.hypot(prev.cx, prev.cy)));
+              const radialRelief = rDiff > 160 ? 0.45 : 1.0;
+              angularCrowdCost += (crowdAngleThreshold - dAng) * 260 * radialRelief;
+            }
           }
 
           const score =
-            pen * 24 +
-            tipInwardPen * 18 +
-            Math.abs(wrapAngleDiff(ang, hakimiAngle)) * 150 +
-            Math.max(0, rCand - baseSelfR) * 0.58 +
+            pen * 28 +
+            tipInwardPen * 20 +
+            Math.abs(wrapAngleDiff(ang, preferredAngle)) * anglePrefWeight +
+            Math.max(0, rCand - baseSelfR) * 0.62 +
             angularCrowdCost;
 
           if (!bestCand || score < bestCand.score) {
@@ -5439,6 +6046,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         cluster,
         nebKey,
         estR,
+        r: bestCand.r,
         cx: bestCand.cx,
         cy: bestCand.cy,
         ang: bestCand.ang,
@@ -5447,7 +6055,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
       });
     }
 
-    // Gentle spine-capsule clearance relaxation against fixed Zone 2 obstacles & sibling Self nebulae
+    // Gentle spine-capsule clearance relaxation against fixed Zone 2 obstacles & sibling Self nebulae (full 360° freedom)
     const minTipSelfR = Math.max(coronaOuter + Math.round(44 * coreScale), exclusionRadius + Math.round(90 * coreScale));
     for (let iter = 0; iter < 30; iter += 1) {
       if (iter > 0 && iter % 3 === 0) {
@@ -5489,10 +6097,10 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
               let dx = ca.x - cb.x;
               let dy = ca.y - cb.y;
               let d = Math.hypot(dx, dy);
-              const req = ca.r + cb.r + Math.round(64 * coreScale);
+              const req = ca.r + cb.r + selfSiblingLane;
               if (d < req) {
                 if (d < 1e-4) {
-                  const a = hakimiAngle + (i - j) * 0.45;
+                  const a = si.ang + (i - j) * 0.45;
                   dx = Math.cos(a);
                   dy = Math.sin(a);
                   d = 1;
@@ -5506,13 +6114,13 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         }
         si.cx += clamp(fx, -60, 60);
         si.cy += clamp(fy, -60, 60);
-        // Keep within @Hakimi's hemisphere and outside inner corona
+        // Keep outside inner corona while allowing free 360° settling into open pockets
         const curAng = Math.atan2(si.cy || 0, si.cx || 1);
-        const dAng = wrapAngleDiff(curAng, hakimiAngle);
-        const clampedAng = hakimiAngle + clamp(dAng, -1.08, 1.08);
         const curR = Math.max(minSelfNebR, Math.hypot(si.cx, si.cy));
-        si.cx = Math.cos(clampedAng) * curR;
-        si.cy = Math.sin(clampedAng) * curR;
+        si.cx = Math.cos(curAng) * curR;
+        si.cy = Math.sin(curAng) * curR;
+        si.ang = curAng;
+        si.r = curR;
       }
     }
 
@@ -5520,10 +6128,10 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
     for (let i = 0; i < placedSelfSpecs.length; i += 1) {
       const spec = placedSelfSpecs[i];
       const prevObs = fixedObstacles.concat(placedSelfSpecs.slice(0, i).flatMap((p) => p.caps));
-      for (let step = 0; step < 18; step += 1) {
+      for (let step = 0; step < 24; step += 1) {
         spec.geom = buildSelfNebulaSpineGeom(spec.cx, spec.cy, spec.estR, spec.nebKey);
         spec.caps = sampleSpineCapsules(spec.geom);
-        const pen = evalMaxOverlap(spec.caps, prevObs, Math.round(68 * coreScale));
+        const pen = evalMaxOverlap(spec.caps, prevObs, Math.round(64 * coreScale));
         let tipPen = 0;
         for (const cap of spec.caps) {
           const cr = Math.hypot(cap.x, cap.y) - cap.r * 0.5;
@@ -5535,14 +6143,15 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         const ang = Math.atan2(spec.cy || 0, spec.cx || 1);
         spec.cx = Math.cos(ang) * nextR;
         spec.cy = Math.sin(ang) * nextR;
+        spec.ang = ang;
+        spec.r = nextR;
       }
       spec.geom = buildSelfNebulaSpineGeom(spec.cx, spec.cy, spec.estR, spec.nebKey);
       spec.caps = sampleSpineCapsules(spec.geom);
     }
 
-    const SELF_BASE_HUES = [296, 314, 280, 330];
-    const SELF_WORLD_HUES = [160, 174, 148, 186];
-    const SELF_MIN_R = Math.max(coronaOuter + Math.round(34 * coreScale), exclusionRadius + Math.round(68 * coreScale));
+    const SELF_BASE_HUES = [296, 314, 280, 330, 268, 304, 340, 288, 274, 322];
+    const SELF_WORLD_HUES = [160, 174, 148, 186, 138, 168, 194, 154, 142, 180];
     const round1 = (v) => Math.round(v * 10) / 10;
 
     for (let ci = 0; ci < placedSelfSpecs.length; ci += 1) {
@@ -5571,6 +6180,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         crossWidth: Math.round(geom.crossWidth),
         primaryEntities: [],
         count: members.length,
+        selfCount: members.length,
         subClusters: [],
         _geom: geom,
       };
@@ -5625,6 +6235,7 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         sf.galaxyRole = isSun ? "sun" : "planet";
         sf.nebulaTopic = neb.key;
         sf.nebulaSubTopic = null;
+        sf.selfHomingMode = "independent";
         sf.anchorStrength = isSun ? 0.14 : 0.10;
         sf.chargeScale = 0.78;
         sf.radialStrength = 0;
@@ -5684,8 +6295,8 @@ export function seedSemanticGalaxy(rawNodes, rawEdges, topicMap, previous = new 
         maxAlong = Math.max(maxAlong, Math.abs(dx * tx + dy * ty));
         maxCross = Math.max(maxCross, Math.abs(dx * nx + dy * ny));
       }
-      neb.rx = Math.round(clamp(Math.max(geom.spineHalfLen * 1.06, maxAlong + 42), 112, 310));
-      neb.ry = Math.round(clamp(Math.max(geom.crossWidth * 0.92, maxCross + 32), 62, 168));
+      neb.rx = Math.round(clamp(Math.max(geom.spineHalfLen * 1.06, maxAlong + 42), 96, 300));
+      neb.ry = Math.round(clamp(Math.max(geom.crossWidth * 0.92, maxCross + 32), 54, 164));
       neb.spine = {
         p0: [round1(geom.p0[0]), round1(geom.p0[1])],
         p1: [round1(geom.p1[0]), round1(geom.p1[1])],
@@ -5950,7 +6561,16 @@ export function applyGalaxyForces(activeNodes, edges, galaxyState, alpha) {
   // 2) Springs on non-xray_only, non-episode_thread edges (SKIPPING ALL binary core & cross-nebula turn edges!)
   if (Array.isArray(edges)) {
     for (const e of edges) {
-      if (!e || e.xray_only || e.kind === "episode_thread" || e.kind === "projection" || isKnowledgeEdge(e)) continue;
+      if (
+        !e ||
+        e.xray_only ||
+        e.kind === "episode_thread" ||
+        e.kind === "projection" ||
+        isKnowledgeEdge(e) ||
+        e.kind === "knowledge_memory"
+      ) {
+        continue;
+      }
       const [srcId, dstId] = resolveEdgeEndpointIds(e);
       if (!srcId || !dstId || srcId === dstId) continue;
       if (coreIds.has(srcId) || coreIds.has(dstId)) continue;

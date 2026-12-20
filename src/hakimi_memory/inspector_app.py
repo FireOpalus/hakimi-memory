@@ -25,6 +25,7 @@ import inspect
 import json
 import mimetypes
 import secrets
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -51,10 +52,16 @@ from .api.routes_knowledge import (
 )
 from .api.schemas import (
     KnowledgeDistillRequest,
-    KnowledgeIngestTextRequest,
     KnowledgeSearchRequest,
-    KnowledgeUpdateRequest,
-    KnowledgeUploadRequest,
+)
+from .api.schemas import (
+    KnowledgeIngestTextRequest as _BaseKnowledgeIngestTextRequest,
+)
+from .api.schemas import (
+    KnowledgeUpdateRequest as _BaseKnowledgeUpdateRequest,
+)
+from .api.schemas import (
+    KnowledgeUploadRequest as _BaseKnowledgeUploadRequest,
 )
 from .app import MemoryService
 from .auth import ApiError, new_request_id
@@ -62,6 +69,7 @@ from .config import Settings
 from .diagnostics import MemoryDiagnostics
 from .entities import embedding_labels
 from .pipeline.embedder import build_titled_doc_text
+from .storage.sqlite_util import open_sqlite
 
 SESSION_COOKIE_NAME = "hakimi_inspector_session"
 SESSION_TTL_SECONDS = 12 * 3600
@@ -184,6 +192,21 @@ class InspectorCandidateBatchDecideRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     candidate_ids: list[str] = Field(min_length=1, max_length=200)
     action: Literal["approve", "skip", "reset"]
+
+
+class KnowledgeUploadRequest(_BaseKnowledgeUploadRequest):
+    entities: list[str] = Field(default_factory=list, max_length=32)
+    related_memory_ids: list[str] = Field(default_factory=list, max_length=32)
+
+
+class KnowledgeIngestTextRequest(_BaseKnowledgeIngestTextRequest):
+    entities: list[str] = Field(default_factory=list, max_length=32)
+    related_memory_ids: list[str] = Field(default_factory=list, max_length=32)
+
+
+class KnowledgeUpdateRequest(_BaseKnowledgeUpdateRequest):
+    entities: list[str] | None = Field(default=None, max_length=32)
+    related_memory_ids: list[str] | None = Field(default=None, max_length=32)
 
 
 # ---------------------------------------------------------------------------
@@ -1253,6 +1276,302 @@ def create_inspector_app(
         store = _require_knowledge()
         return await asyncio.to_thread(store.stats)
 
+    def _load_knowledge_link_targets(q: str, limit: int) -> dict[str, Any]:
+        needle = str(q or "").strip().casefold()
+        eff_limit = max(1, min(100, int(limit)))
+        now = time.time()
+
+        entities_out: list[dict[str, Any]] = []
+        notebooks: list[dict[str, Any]] = []
+        facts: list[tuple[int, int, float, dict[str, Any]]] = []
+        self_facts: list[tuple[int, int, float, dict[str, Any]]] = []
+        notes: list[tuple[int, float, dict[str, Any]]] = []
+
+        owner_db = getattr(svc.owner, "db_path", None)
+        if isinstance(owner_db, Path) and owner_db.exists() and not owner_db.is_symlink():
+            conn = open_sqlite(
+                owner_db, readonly=True, durable=cfg.sqlite_durable, root=cfg.memory_data_dir
+            )
+            try:
+                try:
+                    nb_rows = conn.execute(
+                        "SELECT * FROM notebook_entries "
+                        "ORDER BY pinned DESC, sort_order ASC, updated_at DESC"
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    nb_rows = []
+                for row in nb_rows:
+                    try:
+                        nb = svc.owner._decode_notebook_row(row)
+                    except Exception:
+                        continue
+                    nb_id = str(nb["id"])
+                    nb_title = str(nb.get("title") or "").strip() or str(
+                        nb.get("section") or "主条目"
+                    )
+                    nb_content = str(nb.get("content") or "")
+                    nb_tags = [str(t) for t in (nb.get("tags") or ())]
+                    haystack = (
+                        f"小本本 notebook {nb_id} {nb.get('section', '')} "
+                        f"{nb_title} {' '.join(nb_tags)} {nb_content}"
+                    ).casefold()
+                    if needle and needle not in haystack:
+                        continue
+                    label = nb_title if nb_title.startswith("小本本") else f"小本本 · {nb_title}"
+                    notebooks.append(
+                        {
+                            "id": f"notebook:{nb_id}",
+                            "kind": "notebook",
+                            "label": label,
+                            "preview": " ".join(nb_content.split())[:140],
+                        }
+                    )
+
+                active_fact_ids: set[str] = set()
+                try:
+                    f_rows = conn.execute(
+                        "SELECT id, payload_blob, heat, valid_from, valid_until, updated_at "
+                        "FROM semantic_facts "
+                        "WHERE superseded_by IS NULL "
+                        "ORDER BY heat DESC, updated_at DESC"
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    f_rows = []
+                for row in f_rows:
+                    v_from = float(row["valid_from"])
+                    v_until = float(row["valid_until"]) if row["valid_until"] is not None else None
+                    if v_from > now or (v_until is not None and v_until <= now):
+                        continue
+                    fid = str(row["id"])
+                    active_fact_ids.add(fid)
+                    try:
+                        data = svc.owner.vault.open(f"owner-memory:e:{fid}", row["payload_blob"])
+                    except Exception:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    topic = str(data.get("topic") or "").strip()
+                    text = str(data.get("text") or "").strip()
+                    tags = [str(t) for t in (data.get("tags") or ())]
+                    ents = [str(e) for e in (data.get("entities") or ())]
+                    if needle:
+                        title_cf = f"{fid} {topic} {' '.join(ents)}".casefold()
+                        full_cf = f"{title_cf} {' '.join(tags)} {text}".casefold()
+                        if needle not in full_cf:
+                            continue
+                        rank = 2 if needle in title_cf else 1
+                    else:
+                        rank = 0
+                    facts.append(
+                        (
+                            rank,
+                            int(row["heat"] or 1),
+                            float(row["updated_at"] or 0.0),
+                            {
+                                "id": f"fact:{fid}",
+                                "kind": "fact",
+                                "label": topic or fid,
+                                "preview": " ".join(text.split())[:140],
+                            },
+                        )
+                    )
+
+                entity_counts: dict[str, int] = {}
+                entity_labels: dict[str, str] = {}
+                try:
+                    ent_rows = conn.execute(
+                        "SELECT fact_id, entity_norm, entity_label FROM fact_entities"
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    ent_rows = []
+                for er in ent_rows:
+                    fid = str(er["fact_id"])
+                    if fid not in active_fact_ids:
+                        continue
+                    enorm = str(er["entity_norm"])
+                    entity_counts[enorm] = entity_counts.get(enorm, 0) + 1
+                    if enorm not in entity_labels:
+                        try:
+                            entity_labels[enorm] = str(
+                                svc.owner.vault.open(
+                                    f"owner-memory:ent:{fid}:{enorm}", er["entity_label"]
+                                )
+                            ).strip()
+                        except Exception:
+                            entity_labels[enorm] = enorm[:12]
+
+                resolver_names = getattr(getattr(svc.owner, "entity_resolver", None), "_names", {})
+                aliases_by_canon: dict[str, list[str]] = {}
+                if isinstance(resolver_names, dict):
+                    for alias_cf, canon_name in resolver_names.items():
+                        if isinstance(canon_name, str):
+                            aliases_by_canon.setdefault(canon_name.strip().casefold(), []).append(
+                                str(alias_cf)
+                            )
+
+                ranked_entities: list[tuple[int, int, str, dict[str, Any]]] = []
+                for enorm, cnt in entity_counts.items():
+                    elabel = entity_labels.get(enorm) or enorm[:12]
+                    enid = f"entity:{enorm[:16]}"
+                    if needle:
+                        alias_txt = " ".join(aliases_by_canon.get(elabel.casefold(), ()))
+                        hay = f"{elabel} {enid} {alias_txt}".casefold()
+                        if needle not in hay:
+                            continue
+                        erank = 2 if needle in elabel.casefold() else 1
+                    else:
+                        erank = 0
+                    ranked_entities.append(
+                        (
+                            erank,
+                            cnt,
+                            elabel.casefold(),
+                            {"name": elabel, "id": enid, "kind": "entity"},
+                        )
+                    )
+                ranked_entities.sort(key=lambda item: (-item[0], -item[1], item[2]))
+                entities_out = [item[3] for item in ranked_entities[:eff_limit]]
+
+                try:
+                    n_rows = conn.execute(
+                        "SELECT * FROM notes_docs ORDER BY updated_at DESC"
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    n_rows = []
+                for nr in n_rows:
+                    try:
+                        ndoc = svc.owner._decode_note_row(nr)
+                    except Exception:
+                        continue
+                    slug = str(ndoc["slug"])
+                    ntitle = str(ndoc.get("title") or slug)
+                    ncontent = str(ndoc.get("content") or "")
+                    ntags = [str(t) for t in (ndoc.get("tags") or ())]
+                    if needle:
+                        note_cat = ndoc.get("category", "")
+                        title_cf = f"笔记 note {slug} {ntitle} {note_cat}".casefold()
+                        full_cf = f"{title_cf} {' '.join(ntags)} {ncontent}".casefold()
+                        if needle not in full_cf:
+                            continue
+                        nrank = 2 if needle in title_cf else 1
+                    else:
+                        nrank = 0
+                    notes.append(
+                        (
+                            nrank,
+                            float(ndoc.get("updated_at") or 0.0),
+                            {
+                                "id": f"note:{slug}",
+                                "kind": "note",
+                                "label": ntitle,
+                                "preview": " ".join(ncontent.split())[:140],
+                            },
+                        )
+                    )
+            finally:
+                conn.close()
+
+        self_store = getattr(svc, "self_store", None)
+        self_db = getattr(self_store, "db_path", None) if self_store is not None else None
+        if isinstance(self_db, Path) and self_db.exists() and not self_db.is_symlink():
+            sconn = open_sqlite(
+                self_db, readonly=True, durable=cfg.sqlite_durable, root=cfg.memory_data_dir
+            )
+            try:
+                try:
+                    sf_rows = sconn.execute(
+                        "SELECT id, visibility_tier, domain_scope, payload_blob, heat, "
+                        "valid_from, valid_until, updated_at "
+                        "FROM self_facts "
+                        "WHERE superseded_by IS NULL "
+                        "ORDER BY heat DESC, updated_at DESC"
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    sf_rows = []
+                for sr in sf_rows:
+                    v_from = float(sr["valid_from"])
+                    v_until = float(sr["valid_until"]) if sr["valid_until"] is not None else None
+                    if v_from > now or (v_until is not None and v_until <= now):
+                        continue
+                    sf_id = str(sr["id"])
+                    tier = str(sr["visibility_tier"])
+                    dscope = str(sr["domain_scope"])
+                    try:
+                        sdata = self_store.vault.open(
+                            self_store._fact_aad(tier, dscope, sf_id), sr["payload_blob"]
+                        )
+                    except Exception:
+                        continue
+                    if not isinstance(sdata, dict):
+                        continue
+                    sf_topic = str(sdata.get("topic") or "").strip()
+                    sf_text = str(sdata.get("text") or "").strip()
+                    sf_tags = [str(t) for t in (sdata.get("tags") or ())]
+                    sf_ents = [str(e) for e in (sdata.get("entities") or ())]
+                    if needle:
+                        ent_str = " ".join(sf_ents)
+                        title_cf = f"自身记忆 self {sf_id} {sf_topic} {ent_str}".casefold()
+                        full_cf = f"{title_cf} {' '.join(sf_tags)} {sf_text}".casefold()
+                        if needle not in full_cf:
+                            continue
+                        srank = 2 if needle in title_cf else 1
+                    else:
+                        srank = 0
+                    self_facts.append(
+                        (
+                            srank,
+                            int(sr["heat"] or 1),
+                            float(sr["updated_at"] or 0.0),
+                            {
+                                "id": f"self:{sf_id}",
+                                "kind": "self_fact",
+                                "label": sf_topic or sf_id,
+                                "preview": " ".join(sf_text.split())[:140],
+                            },
+                        )
+                    )
+            finally:
+                sconn.close()
+
+        facts.sort(key=lambda item: (-item[0], -item[1], -item[2]))
+        self_facts.sort(key=lambda item: (-item[0], -item[1], -item[2]))
+        notes.sort(key=lambda item: (-item[0], -item[1]))
+
+        fact_items = [item[3] for item in facts]
+        self_items = [item[3] for item in self_facts]
+        note_items = [item[2] for item in notes]
+
+        memories_out: list[dict[str, Any]] = list(notebooks[:eff_limit])
+        rem = eff_limit - len(memories_out)
+        if rem > 0:
+            fact_quota = max(4, (rem + 1) // 2)
+            self_quota = max(2, rem // 4)
+            note_quota = max(2, rem - fact_quota - self_quota)
+
+            picked_facts = fact_items[:fact_quota]
+            picked_self = self_items[:self_quota]
+            picked_notes = note_items[:note_quota]
+
+            rem_facts = fact_items[len(picked_facts) :]
+            rem_self = self_items[len(picked_self) :]
+            rem_notes = note_items[len(picked_notes) :]
+
+            combined = picked_facts + picked_self + picked_notes
+            if len(combined) < rem:
+                combined.extend((rem_facts + rem_self + rem_notes)[: rem - len(combined)])
+            memories_out.extend(combined[:rem])
+
+        return {"entities": entities_out, "memories": memories_out}
+
+    @app.get("/api/knowledge/link-targets")
+    async def api_knowledge_link_targets(
+        _auth: str = Depends(require_inspector_auth),
+        q: str = Query(default="", max_length=200),
+        limit: int = Query(default=30, ge=1, le=100),
+    ) -> dict[str, Any]:
+        _require_knowledge()
+        return await asyncio.to_thread(_load_knowledge_link_targets, q, limit)
+
     @app.get("/api/knowledge/docs")
     async def api_knowledge_list_docs(
         _auth: str = Depends(require_inspector_auth),
@@ -1341,7 +1660,7 @@ def create_inspector_app(
             raw_bytes = decode_upload_b64(
                 body.content_b64, max_bytes=cfg.knowledge_max_upload_bytes
             )
-        return await svc.knowledge_ingestor.ingest_file(
+        res = await svc.knowledge_ingestor.ingest_file(
             body.filename,
             raw_bytes,
             mime_type=body.mime_type,
@@ -1349,11 +1668,15 @@ def create_inspector_app(
             category=body.category,
             tags=body.tags,
             entities=body.entities,
+            related_memory_ids=body.related_memory_ids,
             caption=body.caption,
             source_uri=body.source_uri,
             pinned=body.pinned,
             preview_data_url=getattr(body, "preview_data_url", ""),
         )
+        diag.invalidate_caches()
+        _clear_encoded_graph_cache()
+        return res
 
     @app.post("/api/knowledge/ingest-text")
     async def api_knowledge_ingest_text(
@@ -1361,7 +1684,7 @@ def create_inspector_app(
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
         _require_knowledge()
-        return await svc.knowledge_ingestor.ingest_text(
+        res = await svc.knowledge_ingestor.ingest_text(
             title=body.title,
             content=body.content,
             summary=body.summary,
@@ -1371,10 +1694,14 @@ def create_inspector_app(
             tags=body.tags,
             entities=body.entities,
             evidence_event_ids=body.evidence_event_ids,
+            related_memory_ids=body.related_memory_ids,
             source_uri=body.source_uri,
             formula_latex=body.formula_latex,
             pinned=body.pinned,
         )
+        diag.invalidate_caches()
+        _clear_encoded_graph_cache()
+        return res
 
     @app.post("/api/knowledge/distill")
     async def api_knowledge_distill(
@@ -1382,7 +1709,10 @@ def create_inspector_app(
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
         _require_knowledge()
-        return await run_knowledge_distill(svc, body or KnowledgeDistillRequest())
+        res = await run_knowledge_distill(svc, body or KnowledgeDistillRequest())
+        diag.invalidate_caches()
+        _clear_encoded_graph_cache()
+        return res
 
     @app.patch("/api/knowledge/docs/{doc_id}")
     async def api_knowledge_update_doc(
@@ -1398,11 +1728,15 @@ def create_inspector_app(
             archived=body.archived,
             category=body.category,
             tags=body.tags,
+            entities=body.entities,
+            related_memory_ids=body.related_memory_ids,
             title=body.title,
             summary=body.summary,
         )
         if updated is None:
             raise ApiError(404, "knowledge_doc_not_found", f"Knowledge doc '{doc_id}' not found.")
+        diag.invalidate_caches()
+        _clear_encoded_graph_cache()
         return {"status": "ok", "doc": updated}
 
     @app.delete("/api/knowledge/docs/{doc_id}")
@@ -1414,6 +1748,8 @@ def create_inspector_app(
         deleted = await asyncio.to_thread(store.delete_document, doc_id)
         if not deleted:
             raise ApiError(404, "knowledge_doc_not_found", f"Knowledge doc '{doc_id}' not found.")
+        diag.invalidate_caches()
+        _clear_encoded_graph_cache()
         return {"status": "ok", "deleted": True, "doc_id": doc_id}
 
     # ------------------------------------------------------------------

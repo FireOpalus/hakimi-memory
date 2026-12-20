@@ -148,6 +148,7 @@ function cloneLightNode(n, { stripHeavyPreview = false } = {}) {
     has_public_lens: n.has_public_lens,
     domain_scope: n.domain_scope,
     visibility_tier: n.visibility_tier,
+    lineage_id: n.lineage_id,
   };
 }
 
@@ -480,6 +481,16 @@ function serializeGalaxyState(galaxyState, workNodes) {
         if (Number.isFinite(neb.crossWidth)) wire.crossWidth = neb.crossWidth;
         if (Number.isFinite(neb.baseHue)) wire.baseHue = neb.baseHue;
         if (Number.isFinite(neb.worldHue)) wire.worldHue = neb.worldHue;
+        if (Number.isFinite(neb.selfCount)) wire.selfCount = neb.selfCount;
+        if (Number.isInteger(neb.sourceTopic) || neb.sourceTopic === null) {
+          wire.sourceTopic = neb.sourceTopic;
+        }
+        if (Array.isArray(neb.sourceTopics)) {
+          wire.sourceTopics = neb.sourceTopics.filter(Number.isInteger);
+        }
+        if (Number.isInteger(neb.sourceIndex) || neb.sourceIndex === null) {
+          wire.sourceIndex = neb.sourceIndex;
+        }
         if (neb.isSelfNebula !== undefined) wire.isSelfNebula = Boolean(neb.isSelfNebula);
         if (neb.zone !== undefined) wire.zone = neb.zone;
         if (neb.shownCount !== undefined) wire.shownCount = neb.shownCount;
@@ -644,7 +655,12 @@ export function computeGalaxyLayoutSnapshot({
     coords[base + IDX_ANCHOR_STRENGTH] = Number.isFinite(n.anchorStrength) ? n.anchorStrength : 0;
     coords[base + IDX_RADIAL_STRENGTH] = Number.isFinite(n.radialStrength) ? n.radialStrength : 0;
 
-    roles[i] = [n.galaxyRole ?? null, n.nebulaTopic ?? null, n.nebulaSubTopic ?? null];
+    roles[i] = [
+      n.galaxyRole ?? null,
+      n.nebulaTopic ?? null,
+      n.nebulaSubTopic ?? null,
+      n.selfHomingMode ?? null,
+    ];
     nodeIds[i] = n.id;
 
     if (n.galaxyRole === "knowledge_ring" || isKnowledgeNode(n)) {
@@ -725,6 +741,10 @@ export function hydrateGalaxyLayoutSnapshot(liveNodes, nodeById, snapshot) {
       target.galaxyRole = role[0] ?? null;
       target.nebulaTopic = role[1] ?? null;
       target.nebulaSubTopic = role[2] ?? null;
+      if (role.length >= 4) {
+        if (role[3] != null) target.selfHomingMode = role[3];
+        else if ("selfHomingMode" in target) delete target.selfHomingMode;
+      }
     }
   }
 
@@ -814,6 +834,16 @@ export function hydrateGalaxyLayoutSnapshot(liveNodes, nodeById, snapshot) {
         if (Number.isFinite(nebWire.crossWidth)) hydratedNeb.crossWidth = nebWire.crossWidth;
         if (Number.isFinite(nebWire.baseHue)) hydratedNeb.baseHue = nebWire.baseHue;
         if (Number.isFinite(nebWire.worldHue)) hydratedNeb.worldHue = nebWire.worldHue;
+        if (Number.isFinite(nebWire.selfCount)) hydratedNeb.selfCount = nebWire.selfCount;
+        if (Number.isInteger(nebWire.sourceTopic) || nebWire.sourceTopic === null) {
+          hydratedNeb.sourceTopic = nebWire.sourceTopic;
+        }
+        if (Array.isArray(nebWire.sourceTopics)) {
+          hydratedNeb.sourceTopics = nebWire.sourceTopics.filter(Number.isInteger);
+        }
+        if (Number.isInteger(nebWire.sourceIndex) || nebWire.sourceIndex === null) {
+          hydratedNeb.sourceIndex = nebWire.sourceIndex;
+        }
         if (nebWire.isSelfNebula !== undefined) {
           hydratedNeb.isSelfNebula = Boolean(nebWire.isSelfNebula);
         }

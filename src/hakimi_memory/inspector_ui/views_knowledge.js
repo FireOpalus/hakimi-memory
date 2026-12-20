@@ -688,13 +688,173 @@ const TEXT_MODALITY_OPTIONS = [
   { value: "code", label: "</> Code 源码剖析" },
 ];
 
-function parseCsvList(raw) {
+function parseCsvList(raw, maxLen = 32) {
   return String(raw || "")
     .split(/[,，\n]+/)
     .map((s) => s.trim())
     .filter(Boolean)
     .filter((v, idx, arr) => arr.indexOf(v) === idx)
-    .slice(0, 20);
+    .slice(0, maxLen);
+}
+
+export const RELATED_MEMORY_PREFIXES = Object.freeze([
+  "notebook:",
+  "note:",
+  "fact:",
+  "self:",
+  "entity:",
+]);
+
+export function parseRelatedMemoryIds(raw, maxLen = 32) {
+  const items = Array.isArray(raw)
+    ? raw
+    : String(raw || "").split(/[,，\n\s]+/);
+  const out = [];
+  const seen = new Set();
+  for (const entry of items) {
+    const cleaned = String(entry || "").trim().slice(0, 160);
+    const colonIdx = cleaned.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const prefix = `${cleaned.slice(0, colonIdx).trim().toLowerCase()}:`;
+    const suffix = cleaned.slice(colonIdx + 1).trim();
+    if (!RELATED_MEMORY_PREFIXES.includes(prefix) || !suffix) continue;
+    const normalized = `${prefix}${suffix}`;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+      if (out.length >= maxLen) break;
+    }
+  }
+  return out;
+}
+
+export function splitQuickLinkTokens(raw) {
+  const tokens = parseCsvList(raw, 32);
+  const entities = [];
+  const memoryIds = [];
+  for (const tok of tokens) {
+    const parsedMem = parseRelatedMemoryIds([tok], 1);
+    if (parsedMem.length > 0) {
+      memoryIds.push(parsedMem[0]);
+    } else {
+      entities.push(tok);
+    }
+  }
+  return { entities, memoryIds };
+}
+
+export function mergeUniqueValues(
+  existing,
+  additions,
+  { maxLen = 32, caseInsensitive = false } = {}
+) {
+  const out = [];
+  const seen = new Set();
+  const pushOne = (rawVal) => {
+    const val = String(rawVal || "").trim();
+    if (!val) return;
+    const key = caseInsensitive ? val.toLowerCase() : val;
+    if (seen.has(key) || out.length >= maxLen) return;
+    seen.add(key);
+    out.push(val);
+  };
+  if (Array.isArray(existing)) existing.forEach(pushOne);
+  if (Array.isArray(additions)) additions.forEach(pushOne);
+  return out;
+}
+
+export function pickPrimaryNotebookTarget(linkTargets) {
+  const memories = Array.isArray(linkTargets?.memories) ? linkTargets.memories : [];
+  const found = memories.find(
+    (m) =>
+      m &&
+      typeof m.id === "string" &&
+      (m.kind === "notebook" || m.id.toLowerCase().startsWith("notebook:"))
+  );
+  return found ? found.id : "notebook:main";
+}
+
+export function formatRelatedMemoryMeta(memoryId, targetMap = null) {
+  const raw = String(memoryId || "").trim();
+  const colonIdx = raw.indexOf(":");
+  const prefix = colonIdx > 0 ? raw.slice(0, colonIdx).toLowerCase() : "";
+  const suffix = colonIdx > 0 ? raw.slice(colonIdx + 1) : raw;
+  const known = targetMap instanceof Map ? targetMap.get(raw) : null;
+  const knownLabel = String(known?.label || "").trim();
+
+  if (prefix === "notebook") {
+    const labelText = knownLabel
+      ? (knownLabel.startsWith("小本本") ? knownLabel : `小本本 · ${knownLabel}`)
+      : (suffix === "main" ? "小本本" : `小本本 (${truncateText(suffix, 16)})`);
+    return {
+      id: raw,
+      kind: "notebook",
+      icon: "📓",
+      prefixLabel: "小本本",
+      displayLabel: `📓 ${labelText}`,
+      badgeClass: "kv-badge-origin-distilled",
+    };
+  }
+  if (prefix === "fact") {
+    const labelText = knownLabel
+      ? `事实 · ${truncateText(knownLabel, 24)}`
+      : `事实 (${truncateText(suffix, 16)})`;
+    return {
+      id: raw,
+      kind: "fact",
+      icon: "✨",
+      prefixLabel: "事实",
+      displayLabel: `✨ ${labelText}`,
+      badgeClass: "kv-badge-cat-research",
+    };
+  }
+  if (prefix === "self") {
+    const labelText = knownLabel
+      ? `自身记忆 · ${truncateText(knownLabel, 24)}`
+      : `自身记忆 (${truncateText(suffix, 16)})`;
+    return {
+      id: raw,
+      kind: "self_fact",
+      icon: "🟣",
+      prefixLabel: "自身记忆",
+      displayLabel: `🟣 ${labelText}`,
+      badgeClass: "kv-badge-origin-manual",
+    };
+  }
+  if (prefix === "note") {
+    const labelText = knownLabel
+      ? `笔记 · ${truncateText(knownLabel, 24)}`
+      : `笔记 (${truncateText(suffix, 18)})`;
+    return {
+      id: raw,
+      kind: "note",
+      icon: "📝",
+      prefixLabel: "笔记",
+      displayLabel: `📝 ${labelText}`,
+      badgeClass: "kv-badge-mod-markdown",
+    };
+  }
+  if (prefix === "entity") {
+    const labelText = knownLabel
+      ? `实体 · ${truncateText(knownLabel, 24)}`
+      : `实体 (${truncateText(suffix, 16)})`;
+    return {
+      id: raw,
+      kind: "entity",
+      icon: "✦",
+      prefixLabel: "实体",
+      displayLabel: `✦ ${labelText}`,
+      badgeClass: "kv-badge-cat-architecture",
+    };
+  }
+  return {
+    id: raw,
+    kind: "memory",
+    icon: "🔗",
+    prefixLabel: "记忆",
+    displayLabel: `🔗 ${truncateText(knownLabel || raw, 26)}`,
+    badgeClass: "",
+  };
 }
 
 const CODE_UPLOAD_EXTENSIONS = [
@@ -951,9 +1111,11 @@ export function createKnowledgeController({
   const detailReq = createLatestRequest();
   const searchReq = createLatestRequest();
   const distillReq = createLatestRequest();
+  const linkTargetsReq = createLatestRequest();
 
   let resetSeq = 0;
   let uploadReadPromise = null;
+  let linkSearchTimer = null;
 
   const state = {
     mounted: false,
@@ -986,6 +1148,10 @@ export function createKnowledgeController({
     distillResult: null,
     deleteConfirmDocId: null,
     figureZoomed: false,
+    linkTargets: null,
+    linkTargetsLoaded: false,
+    linkTargetMap: new Map(),
+    linkSaving: false,
   };
 
   let rootEl = null;
@@ -1008,6 +1174,90 @@ export function createKnowledgeController({
   function notifyDocSelect(docId) {
     if (typeof onDocSelect === "function") {
       onDocSelect(docId || null);
+    }
+  }
+
+  async function fetchLinkTargets(query = "", { updateDefaultCache = false } = {}) {
+    if (!api || typeof api.get !== "function") return null;
+    const req = linkTargetsReq.begin();
+    const myResetSeq = resetSeq;
+    try {
+      const params = { limit: 30 };
+      const cleanQ = String(query || "").trim();
+      if (cleanQ) params.q = cleanQ;
+      const data = await api.get("/api/knowledge/link-targets", params, {
+        signal: req.signal,
+      });
+      if (req.isStale() || myResetSeq !== resetSeq) return null;
+      if (!data || typeof data !== "object") return null;
+      const normalized = {
+        entities: Array.isArray(data.entities) ? data.entities : [],
+        memories: Array.isArray(data.memories) ? data.memories : [],
+      };
+      if (updateDefaultCache || (!cleanQ && !state.linkTargetsLoaded)) {
+        state.linkTargets = normalized;
+        state.linkTargetsLoaded = true;
+      }
+      for (const mem of normalized.memories) {
+        if (mem?.id) state.linkTargetMap.set(mem.id, mem);
+      }
+      for (const ent of normalized.entities) {
+        if (ent?.id) {
+          state.linkTargetMap.set(ent.id, {
+            id: ent.id,
+            kind: "entity",
+            label: ent.name || ent.id,
+          });
+        }
+      }
+      return normalized;
+    } catch {
+      return null;
+    }
+  }
+
+  async function saveDocLinks(docId, patchBody) {
+    if (state.linkSaving || !docId) return false;
+    const myResetSeq = resetSeq;
+    state.linkSaving = true;
+    try {
+      const res = await apiPatch(api, `/api/knowledge/docs/${encodeURIComponent(docId)}`, patchBody);
+      if (myResetSeq !== resetSeq) return false;
+      const updatedDoc = res?.doc;
+      if (state.selectedDetail?.doc && getDocId(state.selectedDetail.doc) === docId) {
+        state.selectedDetail = {
+          ...state.selectedDetail,
+          doc: updatedDoc
+            ? { ...state.selectedDetail.doc, ...updatedDoc }
+            : { ...state.selectedDetail.doc, ...patchBody },
+        };
+      }
+      if (updatedDoc) {
+        state.docs = state.docs.map((item) =>
+          getDocId(item) === docId ? { ...item, ...updatedDoc } : item
+        );
+        state.searchHits = state.searchHits.map((item) =>
+          getDocId(item) === docId
+            ? {
+                ...item,
+                entities: updatedDoc.entities ?? item.entities,
+                related_memory_ids: updatedDoc.related_memory_ids ?? item.related_memory_ids,
+              }
+            : item
+        );
+      }
+      showToast("已更新记忆关联", "ok", 2200);
+      notifyMutated();
+      renderReader();
+      return true;
+    } catch (err) {
+      if (myResetSeq !== resetSeq) return false;
+      showToast(`更新记忆关联失败：${err?.message || err}`, "error");
+      return false;
+    } finally {
+      if (myResetSeq === resetSeq) {
+        state.linkSaving = false;
+      }
     }
   }
 
@@ -1332,6 +1582,22 @@ export function createKnowledgeController({
       className: "input",
       placeholder: "逗号分隔，如: thesis, embedding, ablation",
     });
+    const uploadEntities = el("input", {
+      id: "kv-upload-entities",
+      type: "text",
+      className: "input",
+      placeholder: "逗号分隔，如: 哈基米, BOISER, DX4600",
+    });
+    const uploadLinkNotebook = el("input", {
+      id: "kv-upload-link-notebook",
+      type: "checkbox",
+    });
+    const uploadRelatedMemories = el("input", {
+      id: "kv-upload-related-memories",
+      type: "text",
+      className: "input mono",
+      placeholder: "可选：节点 ID，如 notebook:main, fact:...",
+    });
     const uploadCaption = el("textarea", {
       id: "kv-upload-caption",
       className: "input kv-textarea",
@@ -1356,6 +1622,32 @@ export function createKnowledgeController({
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "kv-upload-category", text: "知识分类" }), uploadCategory),
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "kv-upload-title", text: "自定义标题（可选）" }), uploadTitle),
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "kv-upload-tags", text: "标签（逗号分隔）" }), uploadTags)
+      ),
+      el(
+        "div",
+        { className: "kv-form-grid-2" },
+        el(
+          "div",
+          { className: "field-group" },
+          el("label", { className: "field-label", for: "kv-upload-entities", text: "关联实体（可选，逗号分隔）" }),
+          uploadEntities
+        ),
+        el(
+          "div",
+          { className: "field-group" },
+          el(
+            "div",
+            { className: "flex items-center justify-between gap-2 flex-wrap" },
+            el("label", { className: "field-label", for: "kv-upload-related-memories", text: "关联记忆（可选，如快捷勾选小本本）" }),
+            el(
+              "label",
+              { className: "check-toggle text-xs", for: "kv-upload-link-notebook" },
+              uploadLinkNotebook,
+              el("span", { text: "📓 关联小本本" })
+            )
+          ),
+          uploadRelatedMemories
+        )
       ),
       el(
         "div",
@@ -1389,11 +1681,25 @@ export function createKnowledgeController({
         if (state.selectedUploadFile !== file || !state.selectedUploadB64) {
           throw new Error("文件内容尚未读取完成，请重新选择文件");
         }
+        let relatedIds = parseRelatedMemoryIds(uploadRelatedMemories.value);
+        if (uploadLinkNotebook.checked) {
+          if (!state.linkTargetsLoaded) {
+            await fetchLinkTargets("", { updateDefaultCache: true });
+            if (myResetSeq !== resetSeq) return;
+          }
+          relatedIds = mergeUniqueValues(
+            [pickPrimaryNotebookTarget(state.linkTargets)],
+            relatedIds,
+            { maxLen: 32 }
+          );
+        }
         const payload = {
           filename: file.name,
           content_b64: state.selectedUploadB64,
           category: uploadCategory.value || "research",
           tags: parseCsvList(uploadTags.value),
+          entities: parseCsvList(uploadEntities.value),
+          related_memory_ids: relatedIds,
         };
         if (file.type) payload.mime_type = file.type;
         if (uploadTitle.value.trim()) payload.title = uploadTitle.value.trim();
@@ -1419,6 +1725,9 @@ export function createKnowledgeController({
         fileInput.value = "";
         uploadTitle.value = "";
         uploadTags.value = "";
+        uploadEntities.value = "";
+        uploadRelatedMemories.value = "";
+        uploadLinkNotebook.checked = false;
         uploadCaption.value = "";
         renderSelectedFilePreview();
         setIngestOpen(false);
@@ -1476,6 +1785,10 @@ export function createKnowledgeController({
       className: "input",
       placeholder: "可选：关联实体名（逗号分隔，自动连线星图实体）",
     });
+    const textLinkNotebook = el("input", {
+      id: "kv-card-link-notebook",
+      type: "checkbox",
+    });
     const textBody = el("textarea", {
       id: "kv-card-body",
       className: "input kv-textarea kv-textarea-lg",
@@ -1510,7 +1823,22 @@ export function createKnowledgeController({
         "div",
         { className: "kv-form-grid-2" },
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "kv-card-source-uri", text: "来源路径 / URI（可选）" }), textSourceUri),
-        el("div", { className: "field-group" }, el("label", { className: "field-label", for: "kv-card-entities", text: "关联实体（可选）" }), textEntities)
+        el(
+          "div",
+          { className: "field-group" },
+          el(
+            "div",
+            { className: "flex items-center justify-between gap-2 flex-wrap" },
+            el("label", { className: "field-label", for: "kv-card-entities", text: "关联实体（可选）" }),
+            el(
+              "label",
+              { className: "check-toggle text-xs", for: "kv-card-link-notebook" },
+              textLinkNotebook,
+              el("span", { text: "📓 关联小本本" })
+            )
+          ),
+          textEntities
+        )
       ),
       el(
         "div",
@@ -1538,6 +1866,14 @@ export function createKnowledgeController({
       textSubmitBtn.disabled = true;
       textSubmitBtn.textContent = "正在写入知识舱...";
       try {
+        let relatedIds = [];
+        if (textLinkNotebook.checked) {
+          if (!state.linkTargetsLoaded) {
+            await fetchLinkTargets("", { updateDefaultCache: true });
+            if (myResetSeq !== resetSeq) return;
+          }
+          relatedIds = [pickPrimaryNotebookTarget(state.linkTargets)];
+        }
         const payload = {
           title,
           content,
@@ -1545,6 +1881,7 @@ export function createKnowledgeController({
           modality: textModality.value || "markdown",
           tags: parseCsvList(textTags.value),
           entities: parseCsvList(textEntities.value),
+          related_memory_ids: relatedIds,
         };
         if (textSourceUri.value.trim()) {
           payload.source_uri = textSourceUri.value.trim();
@@ -1558,6 +1895,7 @@ export function createKnowledgeController({
         textBody.value = "";
         textTags.value = "";
         textEntities.value = "";
+        textLinkNotebook.checked = false;
         textSourceUri.value = "";
         setIngestOpen(false);
         notifyMutated();
@@ -2675,6 +3013,11 @@ export function createKnowledgeController({
     if (!keepChunkView) state.activeChunkView = chunkId || "auto";
     state.deleteConfirmDocId = null;
     state.figureZoomed = false;
+    state.linkSaving = false;
+    if (linkSearchTimer) {
+      clearTimeout(linkSearchTimer);
+      linkSearchTimer = null;
+    }
     highlightSelectedCard();
     if (notify) notifyDocSelect(cleanId);
 
@@ -2700,6 +3043,16 @@ export function createKnowledgeController({
       state.selectedDetail = detail;
       renderReader();
       if (refs.readerPane) refs.readerPane.scrollTop = 0;
+
+      if (!state.linkTargetsLoaded) {
+        fetchLinkTargets("", { updateDefaultCache: true }).then((loaded) => {
+          if (loaded && state.selectedDocId === cleanId && refs.readerPane?.isConnected !== false) {
+            if (typeof refs.refreshLinkedMemoryChips === "function") {
+              refs.refreshLinkedMemoryChips();
+            }
+          }
+        });
+      }
 
       if (!state.searchMode && detail?.doc && !state.docs.some((d) => getDocId(d) === cleanId)) {
         if (detail.doc.archived && !state.filters.include_archived) {
@@ -2876,6 +3229,7 @@ export function createKnowledgeController({
     const isArchived = Boolean(doc.archived);
     const tags = Array.isArray(doc.tags) ? doc.tags : [];
     const entities = Array.isArray(doc.entities) ? doc.entities : [];
+    const relatedMemoryIds = Array.isArray(doc.related_memory_ids) ? doc.related_memory_ids : [];
     const evidenceIds = Array.isArray(doc.evidence_event_ids) ? doc.evidence_event_ids : [];
 
     // Resolve active chunk selection
@@ -3239,74 +3593,383 @@ export function createKnowledgeController({
       pane.appendChild(bodySection);
     }
 
-    // 5. Tags, Linked Entities & Layer 0 Verbatim Evidence Footer
-    if (tags.length > 0 || entities.length > 0 || evidenceIds.length > 0) {
-      const footer = el("div", { className: "kv-reader-footer" });
+    // 5. Tags, Interactive Memory Links (Entities & Memory Nodes) & Layer 0 Verbatim Evidence Footer
+    const footer = el("div", { className: "kv-reader-footer" });
 
-      if (tags.length > 0) {
-        footer.appendChild(
+    if (tags.length > 0) {
+      footer.appendChild(
+        el(
+          "div",
+          { className: "kv-footer-group" },
+          el("div", { className: "kv-section-eyebrow", text: "标签 · TAGS" }),
           el(
             "div",
-            { className: "kv-footer-group" },
-            el("div", { className: "kv-section-eyebrow", text: "标签 · TAGS" }),
-            el(
-              "div",
-              { className: "flex flex-wrap gap-1" },
-              ...tags.map((tag) =>
-                el("button", {
-                  type: "button",
-                  className: "kv-tag-chip",
-                  title: `按标签 #${tag} 筛选知识舱`,
-                  text: `#${tag}`,
-                  onClick: () => {
-                    state.filters.tag = state.filters.tag === tag ? "" : tag;
-                    renderFacetPills();
-                    reloadAfterFilterChange();
-                  },
-                })
-              )
+            { className: "flex flex-wrap gap-1" },
+            ...tags.map((tag) =>
+              el("button", {
+                type: "button",
+                className: "kv-tag-chip",
+                title: `按标签 #${tag} 筛选知识舱`,
+                text: `#${tag}`,
+                onClick: () => {
+                  state.filters.tag = state.filters.tag === tag ? "" : tag;
+                  renderFacetPills();
+                  reloadAfterFilterChange();
+                },
+              })
             )
           )
-        );
-      }
-
-      if (entities.length > 0) {
-        footer.appendChild(
-          el(
-            "div",
-            { className: "kv-footer-group" },
-            el("div", { className: "kv-section-eyebrow", text: "关联星图实体 · ENTITIES" }),
-            el(
-              "div",
-              { className: "flex flex-wrap gap-1" },
-              ...entities.map((ent) =>
-                el("span", { className: "kv-entity-chip", text: `✦ ${ent}` })
-              )
-            )
-          )
-        );
-      }
-
-      if (evidenceIds.length > 0) {
-        footer.appendChild(
-          el(
-            "div",
-            { className: "kv-footer-group" },
-            el("div", {
-              className: "kv-section-eyebrow",
-              text: `Layer 0 不可变原话溯源 (${evidenceIds.length})`,
-            }),
-            el(
-              "div",
-              { className: "flex flex-wrap gap-1" },
-              ...evidenceIds.map((eid) => evidenceChip(eid, onOpenEvidence))
-            )
-          )
-        );
-      }
-
-      pane.appendChild(footer);
+        )
+      );
     }
+
+    // Interactive Memory Links Manager ("记忆关联（实体 & 记忆节点）")
+    const primaryNbId = pickPrimaryNotebookTarget(state.linkTargets);
+    const hasNotebookLinked = relatedMemoryIds.some((id) =>
+      String(id || "").toLowerCase().startsWith("notebook:")
+    );
+
+    const quickNotebookBtn = el("button", {
+      type: "button",
+      id: "kv-link-notebook-btn",
+      className: `btn btn-xs${hasNotebookLinked ? " kv-btn-pinned" : ""}`,
+      title: `一键锚定到小本本 (${primaryNbId})`,
+      text: hasNotebookLinked ? "📓 已关联小本本" : "📓 关联小本本",
+      onClick: async () => {
+        if (state.linkSaving) return;
+        const myResetSeq = resetSeq;
+        if (!state.linkTargetsLoaded) {
+          await fetchLinkTargets("", { updateDefaultCache: true });
+          if (myResetSeq !== resetSeq || state.selectedDocId !== docId) return;
+        }
+        const nbTargetId = pickPrimaryNotebookTarget(state.linkTargets);
+        if (quickNotebookBtn.isConnected !== false) {
+          quickNotebookBtn.setAttribute("title", `一键锚定到小本本 (${nbTargetId})`);
+        }
+        if (relatedMemoryIds.includes(nbTargetId)) {
+          showToast("当前条目已关联该小本本节点", "info", 2000);
+          return;
+        }
+        const nextIds = mergeUniqueValues(relatedMemoryIds, [nbTargetId], { maxLen: 32 });
+        await saveDocLinks(docId, { related_memory_ids: nextIds });
+      },
+    });
+
+    const chipRemoveBtnStyle = {
+      background: "transparent",
+      border: "0",
+      color: "inherit",
+      cursor: "pointer",
+      padding: "0 0 0 5px",
+      fontSize: "13px",
+      lineHeight: "1",
+      opacity: "0.82",
+    };
+
+    const entityChipsWrap = el(
+      "div",
+      { id: "kv-linked-entities", className: "flex flex-wrap gap-1 items-center" },
+      ...(entities.length > 0
+        ? entities.map((ent) =>
+            el(
+              "span",
+              { className: "kv-entity-chip", dataset: { entity: ent } },
+              el("span", { text: `✦ ${ent}` }),
+              el("button", {
+                type: "button",
+                className: "kv-chip-x",
+                "aria-label": `移除实体 ${ent}`,
+                title: `移除实体 ${ent}`,
+                style: chipRemoveBtnStyle,
+                text: "×",
+                onClick: async () => {
+                  const nextEntities = entities.filter((item) => item !== ent);
+                  await saveDocLinks(docId, { entities: nextEntities });
+                },
+              })
+            )
+          )
+        : [el("span", { className: "text-xs muted", text: "暂无关联实体" })])
+    );
+
+    const memoryChipsWrap = el("div", {
+      id: "kv-linked-memories",
+      className: "flex flex-wrap gap-1 items-center",
+    });
+
+    const renderLinkedMemoryChips = () => {
+      if (memoryChipsWrap.isConnected === false && memoryChipsWrap.childNodes.length > 0) return;
+      if (quickNotebookBtn.isConnected !== false) {
+        const resolvedNbId = pickPrimaryNotebookTarget(state.linkTargets);
+        quickNotebookBtn.setAttribute("title", `一键锚定到小本本 (${resolvedNbId})`);
+      }
+      clear(memoryChipsWrap);
+      if (relatedMemoryIds.length === 0) {
+        memoryChipsWrap.appendChild(
+          el("span", { className: "text-xs muted", text: "暂无关联记忆节点" })
+        );
+        return;
+      }
+      for (const mid of relatedMemoryIds) {
+        const memMeta = formatRelatedMemoryMeta(mid, state.linkTargetMap);
+        memoryChipsWrap.appendChild(
+          el(
+            "span",
+            {
+              className: `badge ${memMeta.badgeClass} kv-memory-chip`,
+              dataset: { memoryId: mid },
+              title: mid,
+            },
+            el("span", { text: memMeta.displayLabel }),
+            el("button", {
+              type: "button",
+              className: "kv-chip-x",
+              "aria-label": `移除记忆关联 ${mid}`,
+              title: `移除记忆关联 ${mid}`,
+              style: chipRemoveBtnStyle,
+              text: "×",
+              onClick: async () => {
+                const nextIds = relatedMemoryIds.filter((item) => item !== mid);
+                await saveDocLinks(docId, { related_memory_ids: nextIds });
+              },
+            })
+          )
+        );
+      }
+    };
+    renderLinkedMemoryChips();
+    refs.refreshLinkedMemoryChips = renderLinkedMemoryChips;
+
+    const linkSearchInput = el("input", {
+      id: "kv-link-search-input",
+      type: "text",
+      className: "input",
+      style: { flex: "1", minWidth: "180px" },
+      placeholder: "搜索小本本 / 事实 / 自身记忆 / 实体，或输入逗号分隔实体名直接添加...",
+      "aria-label": "搜索或添加关联实体与记忆节点",
+    });
+
+    const linkPickerResults = el("div", {
+      id: "kv-link-picker-results",
+      hidden: true,
+      style: {
+        display: "flex",
+        flexDirection: "column",
+        gap: "6px",
+        padding: "8px",
+        borderRadius: "var(--radius-sm)",
+        border: "1px solid var(--border-subtle)",
+        background: "var(--bg-surface-2)",
+        maxHeight: "220px",
+        overflowY: "auto",
+      },
+    });
+
+    const commitQuickAddInput = async () => {
+      const rawText = linkSearchInput.value.trim();
+      if (!rawText || state.linkSaving) return;
+      const { entities: addEnts, memoryIds: addMems } = splitQuickLinkTokens(rawText);
+      const patch = {};
+      if (addEnts.length > 0) {
+        patch.entities = mergeUniqueValues(entities, addEnts, {
+          maxLen: 32,
+          caseInsensitive: true,
+        });
+      }
+      if (addMems.length > 0) {
+        patch.related_memory_ids = mergeUniqueValues(relatedMemoryIds, addMems, { maxLen: 32 });
+      }
+      if (Object.keys(patch).length === 0) return;
+      const ok = await saveDocLinks(docId, patch);
+      if (ok && linkSearchInput.isConnected) {
+        linkSearchInput.value = "";
+      }
+    };
+
+    const linkAddBtn = el("button", {
+      type: "button",
+      id: "kv-link-add-btn",
+      className: "btn btn-xs btn-primary",
+      text: "＋ 添加",
+      onClick: () => commitQuickAddInput(),
+    });
+
+    const renderPickerResults = (targets) => {
+      clear(linkPickerResults);
+      if (!targets) {
+        linkPickerResults.hidden = true;
+        return;
+      }
+      const mems = Array.isArray(targets.memories) ? targets.memories : [];
+      const ents = Array.isArray(targets.entities) ? targets.entities : [];
+      if (mems.length === 0 && ents.length === 0) {
+        linkPickerResults.hidden = true;
+        return;
+      }
+
+      const entLowerSet = new Set(entities.map((e) => String(e).toLowerCase()));
+      const memIdSet = new Set(relatedMemoryIds);
+
+      if (mems.length > 0) {
+        linkPickerResults.appendChild(
+          el("div", { className: "text-xs muted", text: "可选记忆节点（点击关联）" })
+        );
+        for (const mem of mems.slice(0, 12)) {
+          if (!mem?.id) continue;
+          const already = memIdSet.has(mem.id);
+          const meta = formatRelatedMemoryMeta(mem.id, state.linkTargetMap);
+          linkPickerResults.appendChild(
+            el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-xs btn-ghost",
+                disabled: already,
+                dataset: { pickMemoryId: mem.id },
+                style: {
+                  justifyContent: "space-between",
+                  textAlign: "left",
+                  width: "100%",
+                  gap: "8px",
+                },
+                onClick: async () => {
+                  if (already || state.linkSaving) return;
+                  const nextIds = mergeUniqueValues(relatedMemoryIds, [mem.id], { maxLen: 32 });
+                  await saveDocLinks(docId, { related_memory_ids: nextIds });
+                },
+              },
+              el(
+                "span",
+                { className: "truncate", text: `${meta.icon} ${mem.label || mem.id}` }
+              ),
+              el("span", {
+                className: "text-xs muted mono",
+                text: already
+                  ? "已关联"
+                  : mem.preview
+                    ? truncateText(mem.preview, 28)
+                    : meta.prefixLabel,
+              })
+            )
+          );
+        }
+      }
+
+      if (ents.length > 0) {
+        linkPickerResults.appendChild(
+          el("div", { className: "text-xs muted", text: "可选星图实体（点击添加）" })
+        );
+        const entRow = el("div", { className: "flex flex-wrap gap-1" });
+        for (const ent of ents.slice(0, 16)) {
+          const ename = String(ent?.name || "").trim();
+          if (!ename) continue;
+          const already = entLowerSet.has(ename.toLowerCase());
+          entRow.appendChild(
+            el("button", {
+              type: "button",
+              className: "kv-tag-chip",
+              disabled: already,
+              dataset: { pickEntityName: ename },
+              text: already ? `✓ ${ename}` : `＋ ✦ ${ename}`,
+              onClick: async () => {
+                if (already || state.linkSaving) return;
+                const nextEntities = mergeUniqueValues(entities, [ename], {
+                  maxLen: 32,
+                  caseInsensitive: true,
+                });
+                await saveDocLinks(docId, { entities: nextEntities });
+              },
+            })
+          );
+        }
+        linkPickerResults.appendChild(entRow);
+      }
+
+      linkPickerResults.hidden = false;
+    };
+
+    const queryAndRenderPicker = async (qStr) => {
+      const targets = await fetchLinkTargets(qStr, {
+        updateDefaultCache: !qStr && !state.linkTargetsLoaded,
+      });
+      if (linkPickerResults.isConnected === false) return;
+      renderPickerResults(targets);
+    };
+
+    linkSearchInput.addEventListener("focus", () => {
+      const q = linkSearchInput.value.trim();
+      if (!q && state.linkTargets) {
+        renderPickerResults(state.linkTargets);
+      } else {
+        queryAndRenderPicker(q);
+      }
+    });
+
+    linkSearchInput.addEventListener("input", () => {
+      if (linkSearchTimer) clearTimeout(linkSearchTimer);
+      const q = linkSearchInput.value.trim();
+      linkSearchTimer = setTimeout(() => {
+        linkSearchTimer = null;
+        queryAndRenderPicker(q);
+      }, 180);
+    });
+
+    linkSearchInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        commitQuickAddInput();
+      } else if (ev.key === "Escape") {
+        linkPickerResults.hidden = true;
+      }
+    });
+
+    footer.appendChild(
+      el(
+        "div",
+        {
+          id: "kv-memory-links-section",
+          className: "kv-footer-group kv-memory-links-section",
+        },
+        el(
+          "div",
+          { className: "flex items-center justify-between gap-2 flex-wrap" },
+          el("div", {
+            className: "kv-section-eyebrow",
+            text: "记忆关联（实体 & 记忆节点） · MEMORY LINKS",
+          }),
+          quickNotebookBtn
+        ),
+        entityChipsWrap,
+        memoryChipsWrap,
+        el(
+          "div",
+          { className: "flex items-center gap-2 flex-wrap" },
+          linkSearchInput,
+          linkAddBtn
+        ),
+        linkPickerResults
+      )
+    );
+
+    if (evidenceIds.length > 0) {
+      footer.appendChild(
+        el(
+          "div",
+          { className: "kv-footer-group" },
+          el("div", {
+            className: "kv-section-eyebrow",
+            text: `Layer 0 不可变原话溯源 (${evidenceIds.length})`,
+          }),
+          el(
+            "div",
+            { className: "flex flex-wrap gap-1" },
+            ...evidenceIds.map((eid) => evidenceChip(eid, onOpenEvidence))
+          )
+        )
+      );
+    }
+
+    pane.appendChild(footer);
   }
 
   /* ---------- Drawer Controls ---------- */
@@ -3319,6 +3982,9 @@ export function createKnowledgeController({
     if (refs.ingestToggleBtn) {
       refs.ingestToggleBtn.setAttribute("aria-expanded", String(state.ingestOpen));
       refs.ingestToggleBtn.classList.toggle("active", state.ingestOpen);
+    }
+    if (state.ingestOpen && !state.linkTargetsLoaded) {
+      fetchLinkTargets("", { updateDefaultCache: true });
     }
   }
 
@@ -3398,6 +4064,11 @@ export function createKnowledgeController({
     detailReq.cancel();
     searchReq.cancel();
     distillReq.cancel();
+    linkTargetsReq.cancel();
+    if (linkSearchTimer) {
+      clearTimeout(linkSearchTimer);
+      linkSearchTimer = null;
+    }
     uploadReadPromise = null;
     state.mounted = false;
     state.stats = null;
@@ -3429,6 +4100,10 @@ export function createKnowledgeController({
     state.distillResult = null;
     state.deleteConfirmDocId = null;
     state.figureZoomed = false;
+    state.linkTargets = null;
+    state.linkTargetsLoaded = false;
+    state.linkTargetMap.clear();
+    state.linkSaving = false;
     for (const key of Object.keys(refs)) {
       delete refs[key];
     }

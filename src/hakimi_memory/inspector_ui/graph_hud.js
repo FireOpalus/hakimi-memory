@@ -99,6 +99,88 @@ function selfPublicSummary(node) {
   return String(node?.public_summary || node?.meta?.public_summary || "").trim();
 }
 
+export function describeSelfHoming(node, graph) {
+  if (!node || node.kind !== "self_fact") return null;
+  const m = node.meta || {};
+  const neb =
+    node.nebulaTopic && Array.isArray(graph?.galaxyState?.nebulae)
+      ? graph.galaxyState.nebulae.find((g) => g.key === node.nebulaTopic) || null
+      : null;
+  const mode =
+    node.selfHomingMode ||
+    (neb
+      ? neb.isSelfNebula
+        ? "independent"
+        : "homed"
+      : m.homing_mode === "homed" || m.homing_mode === "independent"
+        ? m.homing_mode
+        : "independent");
+  if (mode === "homed") {
+    const src = String(m.homing_source || "").toLowerCase();
+    const rawScore = Number(m.topic_affinity_score);
+    const pct =
+      Number.isFinite(rawScore) && rawScore > 0
+        ? Math.round(Math.max(0, Math.min(1, rawScore)) * 100)
+        : null;
+    const label =
+      src === "lineage"
+        ? "跨区投影归巢"
+        : pct !== null
+          ? `话题归巢 · 相关度 ${pct}%`
+          : "话题归巢";
+    const topicName = neb && !neb.isSelfNebula && neb.name ? neb.name : "";
+    return {
+      mode: "homed",
+      label,
+      cls: "badge-info",
+      topicName,
+      detail: topicName ? `${label} · ${topicName}` : label,
+    };
+  }
+  const rawClusterLabel =
+    typeof m.self_cluster_label === "string" ? m.self_cluster_label.trim() : "";
+  const nebClusterName =
+    neb && neb.isSelfNebula && typeof neb.name === "string" ? neb.name.trim() : "";
+  const isGenericSelfLabel = (s) => !s || s === "哈基米自身记忆" || s === "自身记忆";
+  const semanticLabel = !isGenericSelfLabel(rawClusterLabel)
+    ? rawClusterLabel
+    : !isGenericSelfLabel(nebClusterName)
+      ? nebClusterName
+      : "";
+  const clusterName = semanticLabel || nebClusterName || rawClusterLabel;
+  if (semanticLabel) {
+    return {
+      mode: "independent",
+      label: `独立主题 · ${semanticLabel}`,
+      cls: "badge-mono",
+      topicName: semanticLabel,
+      detail: `独立主题 · ${semanticLabel}`,
+    };
+  }
+  return {
+    mode: "independent",
+    label: "独立伴星云",
+    cls: "badge-mono",
+    topicName: clusterName,
+    detail: clusterName ? `独立伴星云 · ${clusterName}` : "独立伴星云",
+  };
+}
+
+export function formatKnowledgeMemoryRelation(edge) {
+  const rel = String(edge?.relation || "").trim();
+  if (rel && rel !== "knowledge_memory") return rel;
+  const src = String(edge?.meta?.link_source || "").toLowerCase();
+  const sim = Number(edge?.meta?.similarity);
+  const pct =
+    Number.isFinite(sim) && sim > 0
+      ? `${Math.round(Math.max(0, Math.min(1, sim)) * 100)}%`
+      : "";
+  if (src === "manual") return "手动关联";
+  if (src === "cross_modal") return pct ? `跨模态关联 ${pct}` : "跨模态关联";
+  if (src === "semantic") return pct ? `语义关联 ${pct}` : "语义关联";
+  return "记忆关联";
+}
+
 function sessionKindTag(node) {
   const m = node?.meta || {};
   const sk = String(node?.session_kind || m.session_kind || "").toLowerCase();
@@ -1407,6 +1489,21 @@ export function createGraphHudController({
           text: `点击这条连线即可预览安全的双时态合并（不删除 Layer 0 原话）`,
         })
       );
+    } else if (edge && edge.kind === "knowledge_memory") {
+      tooltipEl.appendChild(
+        el(
+          "div",
+          { className: "tooltip-header" },
+          el("span", { className: "kind-dot", style: { background: "var(--kind-knowledge-doc, #38bdf8)" } }),
+          el("strong", { text: `记忆关联 · ${formatKnowledgeMemoryRelation(edge)}` })
+        )
+      );
+      tooltipEl.appendChild(
+        el("div", {
+          className: "tooltip-body",
+          text: "Zone K 知识星环与记忆节点关联，点击任一端点可在右侧面板双向跳转",
+        })
+      );
     } else if (node) {
       const meta = KIND_META[node.kind] || KIND_META.fact;
       const hit = graph.searchHits.get(node.id);
@@ -2387,6 +2484,12 @@ export function createGraphHudController({
             ? badge("🌐 公开切面", "badge-ok")
             : badge("🔒 仅自身", "badge-mono")
         );
+        const homing = describeSelfHoming(node, graph);
+        if (homing) {
+          inspectorBadges.appendChild(
+            badge(homing.label, homing.cls, homing.topicName ? `星云归属：${homing.topicName}` : "")
+          );
+        }
       } else if (node.kind === "public_experience") {
         inspectorBadges.appendChild(badge("Zone 0 · 公共经历", "badge-ok"));
       } else if (node.kind === "session") {
@@ -2944,6 +3047,20 @@ export function createGraphHudController({
         )
       );
     }
+    const homing = describeSelfHoming(node, graph);
+    if (homing) {
+      selfCard.appendChild(
+        el(
+          "div",
+          { className: "ni-dual-lens-pills" },
+          el("span", { className: "ni-dual-lens-pill-label", text: "星图归巢" }),
+          badge(homing.label, homing.cls),
+          homing.topicName && !homing.label.includes(homing.topicName)
+            ? badge(homing.topicName, "badge-mono")
+            : null
+        )
+      );
+    }
     dualWrap.appendChild(selfCard);
 
     // Bottom Card: Zone 0 Public Visibility Lens
@@ -3103,6 +3220,8 @@ export function createGraphHudController({
         relation = e.source === nodeId ? "引用原话证据" : "知识蒸馏溯源";
       } else if (e.kind === "knowledge_entity") {
         relation = e.source === nodeId ? "关联知识实体" : "关联星环知识";
+      } else if (e.kind === "knowledge_memory") {
+        relation = formatKnowledgeMemoryRelation(e);
       } else if (e.kind === "core_affinity") {
         relation = e.relation || "潮汐归属";
       } else if (e.kind === "projection") {

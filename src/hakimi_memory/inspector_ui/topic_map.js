@@ -5,12 +5,31 @@
 import { seedFocusedTopicSolarSystem } from "./galaxy_layout.js";
 
 const TINTS = [173, 215, 268, 33, 343, 194, 138, 232, 12, 295];
+const SELF_TINTS = [296, 314, 280, 330, 268, 304, 340, 288, 274, 322];
 const OTHER = "other";
 const SESSIONS = "sessions";
 const SELF = "self";
 const WORLD = "world";
 const generic = new Set(["owner", "用户", "项目", "配置", "偏好", "决策", "开发", "系统", "me", "event"]);
 const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
+function normalizeSelfClusterId(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("self:") && trimmed.length > 5) return trimmed.slice(5);
+  if (trimmed.startsWith("self_") && trimmed.length > 5) return trimmed.slice(5);
+  return trimmed;
+}
+
+function isSelfSemanticTopicGroup(g) {
+  return Boolean(
+    g &&
+      (g.isSelfSemanticGroup ||
+        String(g.key || "").startsWith("self:") ||
+        g.neb?.isSelfNebula)
+  );
+}
 
 function termList(fact) {
   const terms = new Map();
@@ -33,6 +52,7 @@ export function nameTopics(groups, eligible) {
   for (const g of groups) {
     const table = new Map();
     tables.set(g, table);
+    if (isSelfSemanticTopicGroup(g)) continue;
     for (const fact of g.facts) {
       if (!eligible(fact)) continue;
       total++;
@@ -45,6 +65,19 @@ export function nameTopics(groups, eligible) {
   }
   const same = new Map();
   for (const g of groups) {
+    if (isSelfSemanticTopicGroup(g)) {
+      const rawLabel = typeof g.selfClusterLabel === "string" ? g.selfClusterLabel.trim() : "";
+      const nebLabel = typeof g.neb?.name === "string" ? g.neb.name.trim() : "";
+      g.name = rawLabel || nebLabel || "自身记忆";
+      const srcTerms = Array.isArray(g.selfClusterTerms)
+        ? g.selfClusterTerms
+        : Array.isArray(g.neb?.terms)
+          ? g.neb.terms
+          : [];
+      g.terms = srcTerms.slice(0, 4);
+      g.highlights = new Set();
+      continue;
+    }
     if (g.key === SESSIONS || g.key === OTHER || g.key === SELF || g.key === WORLD) {
       if (g.key === SELF) {
         g.name = "自身记忆";
@@ -152,7 +185,15 @@ export function nameTopics(groups, eligible) {
   }
   const finalSame = new Map();
   for (const g of groups) {
-    if (g.key === SESSIONS || g.key === OTHER || g.key === SELF || g.key === WORLD) continue;
+    if (
+      g.key === SESSIONS ||
+      g.key === OTHER ||
+      g.key === SELF ||
+      g.key === WORLD ||
+      isSelfSemanticTopicGroup(g)
+    ) {
+      continue;
+    }
     const key = String(g.name || "").toLowerCase();
     if (!key) continue;
     if (!finalSame.has(key)) finalSame.set(key, []);
@@ -207,12 +248,69 @@ export function indexTopics(data, nodes, previous = null) {
   const selfGroup = group(SELF, 286);
   const worldGroup = group(WORLD, 162);
   const sessions = group(SESSIONS, 255);
+  const selfSemanticMap = new Map();
+  const selfSemanticTermSets = new Map();
+  const ensureSelfSemanticGroup = (cid) => {
+    const key = `self:${cid}`;
+    let sg = selfSemanticMap.get(key);
+    if (!sg) {
+      sg = {
+        ...group(key, SELF_TINTS[0]),
+        isSelfSemanticGroup: true,
+        selfClusterLabel: "",
+        selfClusterTerms: [],
+      };
+      selfSemanticMap.set(key, sg);
+      selfSemanticTermSets.set(key, new Set());
+    }
+    return sg;
+  };
   const byNode = new Map();
   for (const n of nodes) {
     const assignment = data.by_node[n.id];
     let list = [];
     if (n.kind === "self_fact" || n.zone === "self") {
-      list = [selfGroup];
+      const m = n.meta || {};
+      const primaryId = m.primary_topic_id;
+      const secondaryId = m.secondary_topic_id;
+      if (m.homing_mode === "homed" && Number.isInteger(primaryId) && main[primaryId]) {
+        list = [main[primaryId]];
+        if (Number.isInteger(secondaryId) && secondaryId !== primaryId && main[secondaryId]) {
+          list.push(main[secondaryId]);
+        }
+      } else {
+        const rawCid = typeof m.self_cluster_id === "string" ? m.self_cluster_id.trim() : "";
+        const cid = normalizeSelfClusterId(rawCid);
+        if (cid && cid !== "general") {
+          const sg = ensureSelfSemanticGroup(cid);
+          const rawLabel =
+            typeof m.self_cluster_label === "string" ? m.self_cluster_label.trim() : "";
+          if (
+            rawLabel &&
+            (!sg.selfClusterLabel ||
+              sg.selfClusterLabel === "哈基米自身记忆" ||
+              sg.selfClusterLabel === "自身记忆")
+          ) {
+            sg.selfClusterLabel = rawLabel;
+          }
+          if (Array.isArray(m.self_cluster_terms)) {
+            const seen = selfSemanticTermSets.get(sg.key);
+            for (const rawTerm of m.self_cluster_terms) {
+              if (typeof rawTerm !== "string") continue;
+              const t = rawTerm.trim();
+              if (!t) continue;
+              const tk = t.toLowerCase();
+              if (!seen.has(tk)) {
+                seen.add(tk);
+                sg.selfClusterTerms.push(t);
+              }
+            }
+          }
+          list = [sg];
+        } else {
+          list = [selfGroup];
+        }
+      }
     } else if (n.kind === "public_experience" || n.zone === 0) {
       list = [worldGroup];
     } else if (n.kind === "session" || n.zone !== 2) {
@@ -227,11 +325,18 @@ export function indexTopics(data, nodes, previous = null) {
     for (const g of list) g.members.add(n.id);
     byNode.set(n.id, list);
   }
+  const selfSemanticGroups = [...selfSemanticMap.values()]
+    .filter(g => g.primary.length)
+    .sort((a, b) => b.primary.length - a.primary.length || order(a.key, b.key));
+  selfSemanticGroups.forEach((g, idx) => {
+    const prev = previous?.byKey?.get(g.key);
+    g.hue = Number.isFinite(prev?.hue) ? prev.hue : SELF_TINTS[idx % SELF_TINTS.length];
+  });
   const active = main.filter(g => g.primary.length).sort((a, b) => b.primary.length - a.primary.length);
   if (!active.length) return null;
   const serial = matchGroups(active, previous);
   const groups = [...active].sort((a, b) => a.slot - b.slot);
-  for (const g of [other, selfGroup, sessions, worldGroup]) {
+  for (const g of [...selfSemanticGroups, other, selfGroup, sessions, worldGroup]) {
     if (g.primary.length) {
       g.place = previous?.byKey.get(g.key)?.place;
       groups.push(g);

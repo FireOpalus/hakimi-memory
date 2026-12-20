@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from . import topic_layout
 from .auth import ApiError, clean_text
 from .config import (
     LEGACY_FROZEN_DRIVE_FOLDER_ID,
@@ -707,6 +708,1286 @@ def _extract_lineage_id(item: dict[str, Any]) -> str:
     return ""
 
 
+_SELF_HOMING_CORE_ENTITIES = frozenset(
+    {
+        "boiser",
+        "哈基米",
+        "hakimi",
+        "geminy",
+        "吉米奈",
+        "咕咕噜",
+        "咕咕噜·吉米尼·吉米奈",
+        "owner",
+        "主人",
+        "user",
+        "用户",
+        "助手",
+        "assistant",
+    }
+)
+
+
+def _compute_self_homing(
+    *,
+    sf: dict[str, Any],
+    lid: str,
+    vtier: str,
+    nodes_map: dict[str, dict[str, Any]],
+    fact_by_lineage: dict[str, list[str]],
+    entity_name_to_node: dict[str, str],
+    resolver_names: Any,
+    topic_by_node: dict[str, list[int]],
+    topic_coords: list[list[float]],
+    group_count: int,
+    topic_centroids: np.ndarray | None,
+    fact_mean_vec: np.ndarray | None,
+    centroid_dim: int | None,
+    basis_2d: np.ndarray | None,
+    centroid_mean_vec: np.ndarray | None,
+    basis_proj_scale: float,
+) -> dict[str, Any]:
+    """Read-only Plan A hybrid topic homing projection for a single `self_fact` node.
+
+    Never mutates Zone-2 clustering or persists any links.
+    """
+    homing_mode = "independent"
+    homing_source = "none"
+    primary_topic_id: int | None = None
+    secondary_topic_id: int | None = None
+    topic_affinity_score: float | None = None
+    topic_affinity_angle: float | None = None
+    semantic_coord: list[float] | None = None
+
+    if group_count <= 0:
+        return {
+            "homing_mode": homing_mode,
+            "homing_source": homing_source,
+            "primary_topic_id": primary_topic_id,
+            "secondary_topic_id": secondary_topic_id,
+            "topic_affinity_score": topic_affinity_score,
+            "topic_affinity_angle": topic_affinity_angle,
+            "semantic_coord": semantic_coord,
+        }
+
+    # Prepare normalized vector & Zone-2-centered unit direction when available
+    v_unit: np.ndarray | None = None
+    u_s: np.ndarray | None = None
+    raw_vec_np = sf.get("vector_np")
+    if (
+        centroid_dim is not None
+        and isinstance(raw_vec_np, np.ndarray)
+        and raw_vec_np.ndim == 1
+        and len(raw_vec_np) == centroid_dim
+    ):
+        v64 = np.asarray(raw_vec_np, dtype=np.float64)
+        if bool(np.all(np.isfinite(v64))):
+            vn = float(np.linalg.norm(v64))
+            if math.isfinite(vn) and vn > 1e-8:
+                v_unit = v64 / vn
+                if fact_mean_vec is not None:
+                    shifted_s = v_unit - fact_mean_vec
+                    sn_s = float(np.linalg.norm(shifted_s))
+                    if math.isfinite(sn_s) and sn_s > 1e-8:
+                        u_s = shifted_s / sn_s
+
+    # Signal 1: lineage_id cross-zone projection to active Zone-2 facts
+    if lid and topic_by_node:
+        lin_votes: Counter[int] = Counter()
+        for fnid in fact_by_lineage.get(lid, ()):
+            fnode = nodes_map.get(fnid)
+            if (
+                fnode is None
+                or not bool(fnode.get("is_active"))
+                or fnode.get("superseded_by") is not None
+            ):
+                continue
+            for rank, gid in enumerate(topic_by_node.get(fnid, ())):
+                igid = int(gid)
+                if 0 <= igid < group_count:
+                    lin_votes[igid] += 2 if rank == 0 else 1
+        if lin_votes:
+            ranked_lin = sorted(lin_votes, key=lambda g: (-lin_votes[g], g))
+            primary_topic_id = ranked_lin[0]
+            if len(ranked_lin) > 1:
+                secondary_topic_id = ranked_lin[1]
+            homing_mode = "homed"
+            homing_source = "lineage"
+            if (
+                topic_centroids is not None
+                and u_s is not None
+                and 0 <= primary_topic_id < len(topic_centroids)
+            ):
+                cos_val = float(u_s @ topic_centroids[primary_topic_id])
+                topic_affinity_score = (
+                    round(max(0.0, min(1.0, cos_val)), 4) if math.isfinite(cos_val) else 1.0
+                )
+            elif group_count == 1 and v_unit is not None and fact_mean_vec is not None:
+                mean_nrm = float(np.linalg.norm(fact_mean_vec))
+                if math.isfinite(mean_nrm) and mean_nrm > 1e-8:
+                    cos_val = float(v_unit @ (fact_mean_vec / mean_nrm))
+                    topic_affinity_score = (
+                        round(max(0.0, min(1.0, cos_val)), 4) if math.isfinite(cos_val) else 1.0
+                    )
+                else:
+                    topic_affinity_score = 1.0
+            else:
+                topic_affinity_score = 1.0
+
+    # Signal 2: Read-only semantic projection onto Zone-2 topic centroids
+    if homing_mode != "homed":
+        if topic_centroids is not None and u_s is not None and len(topic_centroids) > 0:
+            scores = u_s @ topic_centroids.T
+            order = sorted(range(len(scores)), key=lambda idx: (-float(scores[idx]), idx))
+            best_tid = int(order[0])
+            best_sim = float(scores[best_tid])
+            if math.isfinite(best_sim):
+                threshold = 0.34 if vtier == "self_social" else 0.22
+                sec_cand: int | None = None
+                if len(order) > 1:
+                    s_tid = int(order[1])
+                    s_sim = float(scores[s_tid])
+                    if math.isfinite(s_sim) and s_sim > 0.0 and s_sim >= 0.55 * best_sim:
+                        sec_cand = s_tid
+                if best_sim >= threshold:
+                    primary_topic_id = best_tid
+                    secondary_topic_id = sec_cand
+                    topic_affinity_score = round(min(1.0, best_sim), 4)
+                    homing_mode = "homed"
+                    homing_source = "semantic"
+                elif best_sim > 0.05:
+                    # Retain weak sector orientation hint for independent Self companion clouds
+                    primary_topic_id = best_tid
+                    secondary_topic_id = sec_cand
+                    topic_affinity_score = round(min(1.0, best_sim), 4)
+                elif best_sim > 0.0:
+                    topic_affinity_score = round(min(1.0, best_sim), 4)
+        elif (
+            group_count == 1
+            and topic_centroids is None
+            and v_unit is not None
+            and fact_mean_vec is not None
+        ):
+            mean_nrm = float(np.linalg.norm(fact_mean_vec))
+            if math.isfinite(mean_nrm) and mean_nrm > 1e-8:
+                raw_cos = float(v_unit @ (fact_mean_vec / mean_nrm))
+                if math.isfinite(raw_cos):
+                    if raw_cos >= 0.45 and vtier != "self_social":
+                        primary_topic_id = 0
+                        topic_affinity_score = round(min(1.0, raw_cos), 4)
+                        homing_mode = "homed"
+                        homing_source = "semantic"
+                    elif raw_cos > 0.05:
+                        primary_topic_id = 0
+                        topic_affinity_score = round(min(1.0, raw_cos), 4)
+
+    # Signal 3: Non-core Zone-2 entity topic vote fallback
+    if homing_mode != "homed" and topic_by_node:
+        matched_enids: list[str] = []
+        seen_enids: set[str] = set()
+        for raw_ent in sf.get("entities") or ():
+            ecf = str(raw_ent or "").strip().casefold()
+            if not ecf or ecf in _SELF_HOMING_CORE_ENTITIES:
+                continue
+            canon_cf = ecf
+            if isinstance(resolver_names, dict):
+                canon = resolver_names.get(ecf)
+                if isinstance(canon, str) and canon.strip():
+                    canon_cf = canon.strip().casefold()
+            if canon_cf in _SELF_HOMING_CORE_ENTITIES:
+                continue
+            enid = entity_name_to_node.get(ecf) or entity_name_to_node.get(canon_cf)
+            if enid is None or enid in seen_enids or enid not in topic_by_node:
+                continue
+            enode = nodes_map.get(enid)
+            if enode is None:
+                continue
+            emeta = enode.get("meta") if isinstance(enode.get("meta"), dict) else {}
+            ename_cf = str(emeta.get("entity_name") or "").strip().casefold()
+            if ename_cf in _SELF_HOMING_CORE_ENTITIES:
+                continue
+            seen_enids.add(enid)
+            matched_enids.append(enid)
+
+        if matched_enids:
+            ent_votes: Counter[int] = Counter()
+            for enid in matched_enids:
+                for rank, gid in enumerate(topic_by_node.get(enid, ())):
+                    igid = int(gid)
+                    if 0 <= igid < group_count:
+                        ent_votes[igid] += 2 if rank == 0 else 1
+            total_weight = sum(ent_votes.values())
+            if total_weight > 0:
+                ranked_ent = sorted(ent_votes, key=lambda g: (-ent_votes[g], g))
+                top_gid = ranked_ent[0]
+                top_weight = ent_votes[top_gid]
+                if top_weight / total_weight >= 0.60:
+                    primary_topic_id = top_gid
+                    secondary_topic_id = ranked_ent[1] if len(ranked_ent) > 1 else None
+                    homing_mode = "homed"
+                    homing_source = "entity"
+                    topic_affinity_score = round(top_weight / total_weight, 4)
+
+    # Sector affinity angle & 2D semantic coordinate in [-1, 1]^2
+    if primary_topic_id is not None and 0 <= primary_topic_id < len(topic_coords):
+        tx = float(topic_coords[primary_topic_id][0])
+        ty = float(topic_coords[primary_topic_id][1])
+        if math.hypot(tx, ty) > 1e-6:
+            topic_affinity_angle = round(math.atan2(ty, tx), 4)
+
+    if v_unit is not None and topic_coords:
+        t_groups: list[int] = []
+        if primary_topic_id is not None and 0 <= primary_topic_id < len(topic_coords):
+            t_groups.append(primary_topic_id)
+        if (
+            secondary_topic_id is not None
+            and secondary_topic_id != primary_topic_id
+            and 0 <= secondary_topic_id < len(topic_coords)
+        ):
+            t_groups.append(secondary_topic_id)
+
+        topic_part: np.ndarray | None = None
+        if t_groups:
+            t_weights = np.array(
+                [2.0 if rank == 0 else 1.0 for rank in range(len(t_groups))],
+                dtype=np.float64,
+            )
+            t_pts = np.asarray([topic_coords[g] for g in t_groups], dtype=np.float64)
+            topic_part = (t_weights[:, None] * t_pts).sum(axis=0) / t_weights.sum()
+
+        global_2d: np.ndarray | None = None
+        if basis_2d is not None and u_s is not None and centroid_mean_vec is not None:
+            raw_2d = (u_s - centroid_mean_vec) @ basis_2d.T
+            if basis_proj_scale > 1e-9:
+                global_2d = np.clip((raw_2d / basis_proj_scale) * 0.92, -1.0, 1.0)
+            else:
+                global_2d = np.zeros(2, dtype=np.float64)
+
+        blended: np.ndarray | None = None
+        if topic_part is not None and global_2d is not None:
+            blended = 0.64 * topic_part + 0.36 * global_2d
+        elif topic_part is not None:
+            blended = topic_part
+        elif global_2d is not None:
+            blended = 0.36 * global_2d
+
+        if blended is not None:
+            sx = max(-1.0, min(1.0, float(blended[0])))
+            sy = max(-1.0, min(1.0, float(blended[1])))
+            if math.isfinite(sx) and math.isfinite(sy):
+                semantic_coord = [round(sx, 4) + 0.0, round(sy, 4) + 0.0]
+
+    return {
+        "homing_mode": homing_mode,
+        "homing_source": homing_source,
+        "primary_topic_id": primary_topic_id,
+        "secondary_topic_id": secondary_topic_id,
+        "topic_affinity_score": topic_affinity_score,
+        "topic_affinity_angle": topic_affinity_angle,
+        "semantic_coord": semantic_coord,
+    }
+
+
+_SELF_CHANNEL_PREFIX_RE = re.compile(
+    r"^(?:\[?(?:B站看片|B站冲浪|B站视频|漫游日记|唱见工坊(?:创作)?|巡游日记|MC[^:：]{0,8})\]?)"
+    r"\s*[:：]\s*",
+    re.IGNORECASE,
+)
+_SELF_BRACKET_PREFIX_RE = re.compile(r"^【[^】]{1,12}】\s*")
+_SELF_QUOTED_SPAN_RE = re.compile(r"[《「“\"]([^》」”\"\n]{2,18})[》」”\"]")
+_SELF_ALNUM_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:\d+[A-Za-z]{1,4}[\u4e00-\u9fff]{2}"
+    r"|[A-Za-z][A-Za-z0-9]*(?:[._+-][A-Za-z0-9]+)*"
+    r"|\d+[A-Za-z]{1,4})(?![A-Za-z0-9])"
+)
+_SELF_CJK_VER_RE = re.compile(
+    r"([\u4e00-\u4e27\u4e29-\u9fff]{2,6}\d{1,2})"
+    r"(?![A-Za-z0-9.%％年月日天周秒分时次个款种柜张层台套位名岁代号届元万亿倍公里米斤克度])"
+)
+_SELF_TAIL_AUTHOR_RE = re.compile(r"\s*[|｜]\s*[^|｜]{1,24}$")
+_SELF_VER_BAD_PREFIX_CHARS = frozenset("一二三四五六七八九十每搞用错让给把被做打看吃去来买找拍")
+_SELF_BVID_RE = re.compile(r"^bv[0-9a-z]{8,}$", re.IGNORECASE)
+_SELF_OPAQUE_DIGITS_RE = re.compile(r"\d{6,}")
+
+_SELF_CLUSTER_TERM_STOPWORDS = frozenset(
+    {
+        *_SELF_HOMING_CORE_ENTITIES,
+        "bilibili",
+        "bilibili_surf",
+        "b站",
+        "b站看片",
+        "b站冲浪",
+        "b站视频",
+        "看片",
+        "视频",
+        "up主",
+        "up",
+        "self",
+        "self_personal",
+        "self_social",
+        "experience",
+        "personal",
+        "social",
+        "surf",
+        "patrol",
+        "patrol_diary",
+        "song_studio",
+        "diary",
+        "note",
+        "event",
+        "fact",
+        "记忆",
+        "自身记忆",
+        "个人经历",
+        "场域社交",
+        "公共经历",
+        "公开经历",
+        "日常",
+        "分享",
+        "见闻",
+        "冲浪",
+        "漫游日记",
+        "唱见工坊",
+        "巡游日记",
+        "world",
+        "public",
+        "public_experience",
+        "general",
+        "default",
+        "dialogue",
+        "chat",
+        "record",
+        "log",
+    }
+)
+
+_SELF_EN_STOPWORDS = frozenset(
+    {
+        "vs",
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "this",
+        "that",
+        "what",
+        "why",
+        "how",
+        "are",
+        "was",
+        "were",
+        "has",
+        "have",
+        "not",
+        "but",
+        "can",
+        "all",
+        "its",
+        "you",
+        "your",
+        "our",
+        "out",
+        "off",
+        "into",
+        "over",
+        "about",
+        "more",
+        "most",
+        "just",
+        "only",
+        "very",
+        "also",
+        "here",
+        "there",
+        "when",
+        "where",
+        "which",
+        "who",
+        "http",
+        "https",
+        "www",
+        "com",
+        "net",
+        "org",
+        "html",
+        "video",
+        "part",
+        "vol",
+        "ep",
+        "bv",
+        "av",
+        "up",
+        "pv",
+        "mv",
+        "op",
+        "ed",
+        "hd",
+        "uhd",
+        "live",
+        "new",
+        "top",
+        "one",
+        "two",
+        "none",
+        "null",
+        "true",
+        "false",
+        "ok",
+    }
+)
+
+_SELF_CJK_STOPWORDS = frozenset(
+    {
+        "为什么",
+        "为何",
+        "怎么样",
+        "怎么",
+        "怎样",
+        "如何",
+        "如何评价",
+        "什么",
+        "如果",
+        "假如",
+        "到底",
+        "我们",
+        "你们",
+        "他们",
+        "它们",
+        "大家",
+        "自己",
+        "一个",
+        "这个",
+        "那个",
+        "这些",
+        "那些",
+        "真的",
+        "居然",
+        "竟然",
+        "彻底",
+        "一下",
+        "全球",
+        "世界",
+        "人类",
+        "中国",
+        "今天",
+        "今年",
+        "最近",
+        "现在",
+        "发现",
+        "解析",
+        "盘点",
+        "复盘",
+        "揭秘",
+        "真相",
+        "体验",
+        "版本",
+        "第一",
+        "第二",
+        "第三",
+        "小时",
+        "分钟",
+        "视频",
+        "系列",
+        "原来",
+        "其实",
+        "还是",
+        "就是",
+        "只是",
+        "不是",
+        "可以",
+        "不会",
+        "不能",
+        "没有",
+        "已经",
+        "正在",
+        "开始",
+        "成为",
+        "时候",
+        "方式",
+        "方法",
+        "问题",
+        "故事",
+        "内容",
+        "所有",
+        "全部",
+        "史上",
+        "最强",
+        "最新",
+        "经典",
+        "热门",
+        "震撼",
+        "震惊",
+        "信息量",
+        "爆炸",
+        "夸张",
+        "细节",
+        "预告",
+        "混剪",
+        "汇总",
+        "整理",
+        "首曝",
+        "实拍",
+        "一口气",
+        "看完",
+        "带你",
+        "聊聊",
+        "评价",
+        "挑战",
+        "对比",
+        "标准版",
+        "定制",
+        "特别篇",
+        "深度",
+        "硬核",
+        "全网",
+        "合集",
+        "完整版",
+        "全集",
+        "教程",
+        "攻略",
+        "测评",
+        "评测",
+        "实测",
+        "开箱",
+        "试玩",
+        "解读",
+        "分析",
+        "拆解",
+        "讲解",
+        "介绍",
+        "推荐",
+        "分享",
+        "全程",
+        "高能",
+        "离谱",
+        "恐怖",
+        "吓人",
+        "神奇",
+        "好玩",
+        "好吃",
+        "好看",
+        "终于",
+        "完全",
+        "非常",
+        "特别",
+        "超级",
+        "这么",
+        "那么",
+        "因为",
+        "所以",
+        "虽然",
+        "但是",
+        "而且",
+        "并且",
+        "以及",
+        "或者",
+        "关于",
+        "背后",
+        "原因",
+        "结果",
+        "过程",
+        "干货",
+        "避坑",
+        "指南",
+        "总结",
+        "回顾",
+        "记录",
+        "日记",
+        "随想",
+        "随笔",
+        "片段",
+        "探秘",
+        "探店",
+        "深度解析",
+        "一口气看完",
+    }
+)
+
+_SELF_CJK_EDGE_STOPCHARS = frozenset(
+    "的了着过吗呢吧啊呀哇哦嘛和与及或跟被把将向从在于对给让是就也都还再又很太更最这那个之其以而但却么啥谁哪怎"
+)
+
+_SELF_CJK_SPLIT_RE = re.compile(
+    "|".join(
+        [
+            *[re.escape(w) for w in sorted(_SELF_CJK_STOPWORDS, key=lambda x: (-len(x), x))],
+            r"[的了着过吗呢吧啊呀哇哦嘛和与及或跟被把将向从在于对给让丨]+",
+            r"[^\u4e00-\u9fff]+",
+        ]
+    )
+)
+
+
+def _circular_mean_angle(
+    angles: Sequence[float],
+    weights: Sequence[float] | None = None,
+) -> float | None:
+    sin_sum = 0.0
+    cos_sum = 0.0
+    for idx, ang in enumerate(angles):
+        if not isinstance(ang, (int, float)) or not math.isfinite(ang):
+            continue
+        w = 1.0 if weights is None else float(weights[idx])
+        if not math.isfinite(w) or w <= 0.0:
+            continue
+        sin_sum += w * math.sin(float(ang))
+        cos_sum += w * math.cos(float(ang))
+    if math.hypot(cos_sum, sin_sum) <= 1e-8:
+        return None
+    return round(math.atan2(sin_sum, cos_sum), 4) + 0.0
+
+
+def _clean_self_title(raw: str) -> str:
+    s = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    if not s:
+        return ""
+    for _ in range(2):
+        nxt = _SELF_CHANNEL_PREFIX_RE.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    nxt = _SELF_BRACKET_PREFIX_RE.sub("", s).strip()
+    if len(nxt) >= 2:
+        s = nxt
+    tail_stripped = _SELF_TAIL_AUTHOR_RE.sub("", s).strip()
+    if len(tail_stripped) >= 6:
+        s = tail_stripped
+    return s
+
+
+def _is_valid_cjk_phrase(term: str) -> bool:
+    if len(term) < 2 or len(term) > 8:
+        return False
+    if term in _SELF_CJK_STOPWORDS or term in _SELF_CLUSTER_TERM_STOPWORDS:
+        return False
+    if term[0] in _SELF_CJK_EDGE_STOPCHARS or term[-1] in _SELF_CJK_EDGE_STOPCHARS:
+        return False
+    return True
+
+
+def _extract_structured_self_keys(node: dict[str, Any]) -> dict[str, tuple[str, float]]:
+    """Extract normalized non-core entities and tags from a `self_fact` node."""
+    out: dict[str, tuple[str, float]] = {}
+    for field, weight in (("entities", 1.6), ("tags", 1.4)):
+        for raw in node.get(field) or ():
+            clean = unicodedata.normalize("NFKC", str(raw or "")).strip().lstrip("@#").strip()
+            if not clean or len(clean) < 2 or len(clean) > 20:
+                continue
+            if ":" in clean or "/" in clean or "\\" in clean:
+                continue
+            if _SELF_OPAQUE_DIGITS_RE.search(clean) or _SELF_BVID_RE.match(clean):
+                continue
+            key = clean.casefold()
+            if (
+                key in _SELF_CLUSTER_TERM_STOPWORDS
+                or key in _SELF_CJK_STOPWORDS
+                or key in _SELF_EN_STOPWORDS
+            ):
+                continue
+            prev = out.get(key)
+            if prev is None or weight > prev[1]:
+                out[key] = (clean, weight)
+    return out
+
+
+def _extract_text_terms(
+    raw_text: str,
+    out: dict[str, tuple[str, float]],
+    *,
+    weight_scale: float = 1.0,
+) -> None:
+    cleaned = _URL_SPAN_RE.sub(" ", _clean_self_title(raw_text)).strip()
+    if not cleaned:
+        return
+
+    def _add(term: str, weight: float) -> None:
+        key = term.casefold()
+        if (
+            not key
+            or key in _SELF_CLUSTER_TERM_STOPWORDS
+            or key in _SELF_CJK_STOPWORDS
+            or key in _SELF_EN_STOPWORDS
+        ):
+            return
+        scaled = weight * weight_scale
+        prev = out.get(key)
+        if prev is None or scaled > prev[1]:
+            out[key] = (term, scaled)
+
+    # 1) Quoted spans like 《流浪地球3》 / 「终末地」
+    for m in _SELF_QUOTED_SPAN_RE.finditer(cleaned):
+        span = m.group(1).strip()
+        for part in re.split(r"[:：/｜|·\s]+", span):
+            part = part.strip()
+            if 2 <= len(part) <= 10 and not _SELF_OPAQUE_DIGITS_RE.search(part):
+                if re.fullmatch(r"[\u4e00-\u9fff]+", part) and not _is_valid_cjk_phrase(part):
+                    continue
+                _add(part, 1.5)
+
+    # 2) Case-preserving English / alphanumeric / mixed proper tokens (GPT-6.3, LPL, 3D打印...)
+    for m in _SELF_ALNUM_TOKEN_RE.finditer(cleaned):
+        tok = m.group(0).strip("._+-")
+        if len(tok) < 2 or len(tok) > 20:
+            continue
+        if tok.isdigit() or _SELF_OPAQUE_DIGITS_RE.search(tok) or _SELF_BVID_RE.match(tok):
+            continue
+        # If matched digit+ASCII+2CJK (e.g. 3D打印), drop trailing CJK if stopword/edge-stopchar
+        m_mix = re.fullmatch(r"(\d+[A-Za-z]{1,4})([\u4e00-\u9fff]{2})", tok)
+        if m_mix:
+            cjk_tail = m_mix.group(2)
+            if not _is_valid_cjk_phrase(cjk_tail):
+                tok = m_mix.group(1)
+        _add(tok, 1.35)
+
+    # 3) CJK + short version number tokens (e.g. 流浪地球3, 小米18 — excluding quantifiers/counts)
+    for m in _SELF_CJK_VER_RE.finditer(cleaned):
+        full_tok = m.group(1)
+        m_parts = re.fullmatch(r"([\u4e00-\u9fff]+)(\d{1,2})", full_tok)
+        if m_parts:
+            cjk_head, ver_num = m_parts.group(1), m_parts.group(2)
+            if int(ver_num) <= 0 or int(ver_num) > 20:
+                continue
+            head_segs = [seg for seg in _SELF_CJK_SPLIT_RE.split(cjk_head) if seg]
+            if head_segs:
+                tail_seg = head_segs[-1]
+                if (
+                    2 <= len(tail_seg) <= 6
+                    and tail_seg[0] not in _SELF_VER_BAD_PREFIX_CHARS
+                    and _is_valid_cjk_phrase(tail_seg)
+                ):
+                    _add(f"{tail_seg}{ver_num}", 1.30)
+
+    # 4) Meaningful CJK topic segments and 2-4 char phrases
+    for seg in _SELF_CJK_SPLIT_RE.split(cleaned):
+        seg_len = len(seg)
+        if seg_len < 2:
+            continue
+        if seg_len <= 4:
+            if _is_valid_cjk_phrase(seg):
+                _add(seg, 1.15)
+            for n in range(2, seg_len):
+                for i in range(seg_len - n + 1):
+                    sub = seg[i : i + n]
+                    if _is_valid_cjk_phrase(sub):
+                        _add(sub, 0.72)
+        else:
+            if seg_len <= 6 and _is_valid_cjk_phrase(seg):
+                _add(seg, 0.85)
+            for n in (2, 3, 4):
+                for i in range(seg_len - n + 1):
+                    sub = seg[i : i + n]
+                    if _is_valid_cjk_phrase(sub):
+                        w = 0.88 if (i == 0 or i + n == seg_len) else 0.72
+                        _add(sub, w)
+
+
+def _extract_self_node_terms(node: dict[str, Any]) -> dict[str, tuple[str, float]]:
+    terms = _extract_structured_self_keys(node)
+    _extract_text_terms(str(node.get("label") or ""), terms, weight_scale=1.0)
+    if not terms:
+        fallback_body = str(node.get("text") or node.get("preview") or "")[:120]
+        _extract_text_terms(fallback_body, terms, weight_scale=0.7)
+    return terms
+
+
+def _name_self_cluster(
+    members: Sequence[dict[str, Any]],
+    all_ind_members: Sequence[dict[str, Any]],
+    *,
+    term_cache: dict[str, dict[str, tuple[str, float]]] | None = None,
+    global_df: Counter[str] | None = None,
+) -> tuple[str, list[str]]:
+    """Derive a zero-hardcoding semantic label & top terms for an independent Self cluster."""
+    if not members:
+        return ("哈基米自身记忆", ["独立记忆"])
+
+    def _get_terms(n: dict[str, Any]) -> dict[str, tuple[str, float]]:
+        nid = str(n.get("id") or "")
+        if term_cache is not None and nid in term_cache:
+            return term_cache[nid]
+        extracted = _extract_self_node_terms(n)
+        if term_cache is not None and nid:
+            term_cache[nid] = extracted
+        return extracted
+
+    total_docs = max(1, len(all_ind_members))
+    if global_df is None:
+        g_df: Counter[str] = Counter()
+        for n in all_ind_members:
+            for k in _get_terms(n):
+                g_df[k] += 1
+    else:
+        g_df = global_df
+
+    cluster_df: Counter[str] = Counter()
+    weight_sums: dict[str, float] = {}
+    spellings: dict[str, Counter[str]] = {}
+    for n in members:
+        for key, (disp, w) in _get_terms(n).items():
+            cluster_df[key] += 1
+            weight_sums[key] = weight_sums.get(key, 0.0) + w
+            spellings.setdefault(key, Counter())[disp] += 1
+
+    def _canonical_display(key: str) -> str:
+        counts = spellings.get(key)
+        if not counts:
+            return key
+        return sorted(
+            counts.items(),
+            key=lambda kv: (-kv[1], -sum(1 for ch in kv[0] if "A" <= ch <= "Z"), kv[0]),
+        )[0][0]
+
+    # Pre-ranking exact-coverage substring absorption: e.g. "流浪地球3" suppresses "浪地"/"地球".
+    # First mark CJK n-grams whose 1-2 char edge bleeds out of a strictly higher-support CJK term
+    # (e.g. "伟达显卡"/"达显卡" bleeding from adjacent "英伟达" into "显卡"), so broken splices
+    # neither win nor suppress their clean neighbor word ("显卡").
+    avg_weight = {k: weight_sums[k] / cluster_df[k] for k in cluster_df}
+    all_keys = list(cluster_df)
+    suppressed: set[str] = set()
+    member_cleaned_titles = [_clean_self_title(str(n.get("label") or "")) for n in members]
+    cjk_all = [k for k in all_keys if len(k) >= 2 and all("\u4e00" <= ch <= "\u9fff" for ch in k)]
+    cjk_long = [k for k in cjk_all if len(k) >= 3]
+    for k in cjk_long:
+        df_k = cluster_df[k]
+        head2, tail2 = k[:2], k[-2:]
+        for k_hi in cjk_all:
+            if k_hi == k or cluster_df[k_hi] <= df_k:
+                continue
+            if len(k_hi) >= 3 and (k_hi.endswith(head2) or k_hi.startswith(tail2)):
+                suppressed.add(k)
+                break
+            if (
+                k[0] == k_hi[-1]
+                and cluster_df.get(k[1:], 0) >= df_k
+                and any((k_hi + k[1:]) in t for t in member_cleaned_titles)
+            ):
+                suppressed.add(k)
+                break
+            if (
+                k[-1] == k_hi[0]
+                and cluster_df.get(k[:-1], 0) >= df_k
+                and any((k[:-1] + k_hi) in t for t in member_cleaned_titles)
+            ):
+                suppressed.add(k)
+                break
+
+    for k_short in all_keys:
+        if k_short in suppressed:
+            continue
+        df_s = cluster_df[k_short]
+        w_s = avg_weight[k_short]
+        for k_long in all_keys:
+            if (
+                k_long == k_short
+                or k_long in suppressed
+                or len(k_long) <= len(k_short)
+                or len(k_long) > 8
+            ):
+                continue
+            if k_short not in k_long:
+                continue
+            df_l = cluster_df[k_long]
+            if df_s >= 2:
+                if df_l >= df_s:
+                    suppressed.add(k_short)
+                    break
+            elif df_l >= df_s and avg_weight[k_long] >= w_s - 0.15:
+                suppressed.add(k_short)
+                break
+
+    scored: list[tuple[float, int, int, str, str]] = []
+    has_other_docs = total_docs > len(members)
+    for key in all_keys:
+        if key in suppressed:
+            continue
+        df_c = cluster_df[key]
+        df_g = max(df_c, g_df.get(key, df_c))
+        disp = _canonical_display(key)
+        idf = math.log(1.0 + total_docs / float(df_g))
+        support_mult = 2.5 if df_c >= 2 else 1.0
+        w = avg_weight[key]
+        len_bonus = 1.08 if (3 <= len(disp) <= 5 and not disp.isascii()) else 1.0
+        common_penalty = 0.45 if (has_other_docs and (df_g / float(total_docs)) > 0.65) else 1.0
+        score = float(df_c) * support_mult * idf * w * len_bonus * common_penalty
+        scored.append((score, df_c, len(disp), key, disp))
+
+    scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
+
+    def _shares_cjk_bigram(a: str, b: str) -> bool:
+        if len(a) < 2 or len(b) < 2:
+            return False
+        for i in range(len(a) - 1):
+            bg = a[i : i + 2]
+            if "\u4e00" <= bg[0] <= "\u9fff" and "\u4e00" <= bg[1] <= "\u9fff" and bg in b:
+                return True
+        return False
+
+    picked_keys: list[str] = []
+    picked_terms: list[str] = []
+    for _score, _df_c, _dlen, key, disp in scored:
+        if any(key in pk or pk in key or _shares_cjk_bigram(key, pk) for pk in picked_keys):
+            continue
+        picked_keys.append(key)
+        picked_terms.append(disp)
+        if len(picked_terms) >= 3:
+            break
+
+    if len(picked_terms) >= 2:
+        joined = f"{picked_terms[0]} · {picked_terms[1]}"
+        label = joined if len(joined) <= 18 else picked_terms[0][:18]
+        return (label, picked_terms)
+    if len(picked_terms) == 1:
+        return (picked_terms[0][:18], picked_terms)
+
+    # Fallback: cleaned compact core of brightest member's title (NEVER hardcoded channel names)
+    brightest = sorted(
+        members,
+        key=lambda n: (
+            -int(n.get("heat") or 1),
+            0 if n.get("has_public_lens") else 1,
+            -float(n.get("created_at") or 0.0),
+            str(n.get("raw_id") or n.get("id") or ""),
+        ),
+    )[0]
+    cleaned_title = _clean_self_title(str(brightest.get("label") or ""))
+    compact = _condense_session_title(cleaned_title, max_len=16)
+    if not compact:
+        cleaned_body = _clean_self_title(
+            str(brightest.get("text") or brightest.get("preview") or "")
+        )
+        compact = _condense_session_title(cleaned_body, max_len=16)
+    if compact:
+        return (compact, [compact])
+    return ("独立主题", [])
+
+
+def _cluster_unit_centroid(
+    mat_centered: np.ndarray,
+    mat_raw: np.ndarray,
+    idxs: Sequence[int],
+) -> np.ndarray:
+    v = mat_centered[list(idxs)].sum(axis=0)
+    nrm = float(np.linalg.norm(v))
+    if math.isfinite(nrm) and nrm > 1e-9:
+        return v / nrm
+    v_raw = mat_raw[list(idxs)].sum(axis=0)
+    nrm_raw = float(np.linalg.norm(v_raw))
+    if math.isfinite(nrm_raw) and nrm_raw > 1e-9:
+        return v_raw / nrm_raw
+    return np.zeros(mat_centered.shape[1], dtype=np.float64)
+
+
+def _compute_self_cluster_angle(
+    *,
+    s_raw: np.ndarray,
+    s_centered: np.ndarray | None = None,
+    member_idxs: Sequence[int],
+    ind_dim: int,
+    topic_centroids: np.ndarray | None,
+    fact_mean_vec: np.ndarray | None,
+    centroid_dim: int | None,
+    topic_coords: list[list[float]],
+    basis_2d: np.ndarray | None,
+) -> float | None:
+    if not member_idxs:
+        return None
+    raw_mean = s_raw[list(member_idxs)].mean(axis=0)
+    raw_nrm = float(np.linalg.norm(raw_mean))
+    if not math.isfinite(raw_nrm) or raw_nrm <= 1e-9:
+        return None
+    c_raw = raw_mean / raw_nrm
+
+    # Prefer domain-debiased cluster direction (relative to independent Self mean) so shared
+    # channel style (e.g. Bilibili phrasing) never pulls every thematic cloud into one sector.
+    c_theme: np.ndarray | None = None
+    if s_centered is not None and len(s_centered) == len(s_raw):
+        cent_sum = s_centered[list(member_idxs)].sum(axis=0)
+        cent_nrm = float(np.linalg.norm(cent_sum))
+        if math.isfinite(cent_nrm) and cent_nrm > 1e-8:
+            c_theme = cent_sum / cent_nrm
+
+    if (
+        topic_centroids is not None
+        and fact_mean_vec is not None
+        and topic_coords
+        and centroid_dim == ind_dim
+        and len(topic_centroids) > 0
+    ):
+        u_c = c_theme
+        if u_c is None:
+            shifted = c_raw - fact_mean_vec
+            sn = float(np.linalg.norm(shifted))
+            if math.isfinite(sn) and sn > 1e-8:
+                u_c = shifted / sn
+        if u_c is not None:
+            scores = u_c @ topic_centroids.T
+            order = sorted(range(len(scores)), key=lambda idx: (-float(scores[idx]), idx))
+            best_sc = float(scores[order[0]])
+            if math.isfinite(best_sc) and best_sc > 0.02:
+                cand_angles: list[float] = []
+                cand_weights: list[float] = []
+                for tid in order[:2]:
+                    sc = float(scores[tid])
+                    if not math.isfinite(sc) or sc <= 0.0:
+                        continue
+                    if 0 <= tid < len(topic_coords):
+                        tx = float(topic_coords[tid][0])
+                        ty = float(topic_coords[tid][1])
+                        if math.hypot(tx, ty) > 1e-6:
+                            cand_angles.append(math.atan2(ty, tx))
+                            cand_weights.append(sc)
+                if cand_angles:
+                    ang = _circular_mean_angle(cand_angles, cand_weights)
+                    if ang is not None:
+                        return ang
+                    return round(cand_angles[0], 4) + 0.0
+
+    if basis_2d is not None and basis_2d.ndim == 2 and basis_2d.shape == (2, ind_dim):
+        proj_vec = c_theme if c_theme is not None else c_raw
+        proj = proj_vec @ basis_2d.T
+        px, py = float(proj[0]), float(proj[1])
+        if math.isfinite(px) and math.isfinite(py) and math.hypot(px, py) > 1e-8:
+            return round(math.atan2(py, px), 4) + 0.0
+
+    return None
+
+
+def _cluster_independent_self_nodes(
+    *,
+    nodes_map: dict[str, dict[str, Any]],
+    self_vec_by_node: dict[str, np.ndarray],
+    topic_centroids: np.ndarray | None,
+    fact_mean_vec: np.ndarray | None,
+    centroid_dim: int | None,
+    topic_coords: list[list[float]],
+    basis_2d: np.ndarray | None,
+) -> None:
+    """Cluster independent `self_fact` nodes semantically and auto-name each thematic cloud.
+
+    Strictly read-only w.r.t. Zone-2 `topic_map` and never leaks raw vectors.
+    """
+    ind_nids: list[str] = []
+    for nid in sorted(nodes_map):
+        node = nodes_map[nid]
+        if node.get("kind") != "self_fact":
+            continue
+        meta = node.setdefault("meta", {})
+        if meta.get("homing_mode") == "homed":
+            meta["self_cluster_id"] = None
+            meta["self_cluster_label"] = None
+            meta["self_cluster_terms"] = []
+            meta["self_cluster_angle"] = None
+        else:
+            ind_nids.append(nid)
+
+    if not ind_nids:
+        return
+
+    def _assign_general_fallback(target_nids: Sequence[str]) -> None:
+        if not target_nids:
+            return
+        angles = [
+            float(ang)
+            for nid in target_nids
+            if isinstance((ang := nodes_map[nid]["meta"].get("topic_affinity_angle")), (int, float))
+            and math.isfinite(ang)
+        ]
+        gen_angle = _circular_mean_angle(angles)
+        for nid in target_nids:
+            meta = nodes_map[nid]["meta"]
+            meta["self_cluster_id"] = "self_general"
+            meta["self_cluster_label"] = "哈基米自身记忆"
+            meta["self_cluster_terms"] = ["独立记忆"]
+            meta["self_cluster_angle"] = gen_angle
+
+    valid_ind_vecs: list[tuple[str, np.ndarray]] = []
+    dim_counts: Counter[int] = Counter()
+    for nid in ind_nids:
+        vec = self_vec_by_node.get(nid)
+        if (
+            isinstance(vec, np.ndarray)
+            and vec.ndim == 1
+            and len(vec) > 0
+            and bool(np.all(np.isfinite(vec)))
+        ):
+            v64 = np.asarray(vec, dtype=np.float64)
+            vn = float(np.linalg.norm(v64))
+            if math.isfinite(vn) and vn > 1e-8:
+                u = v64 / vn
+                valid_ind_vecs.append((nid, u))
+                dim_counts[len(u)] += 1
+
+    if not dim_counts:
+        _assign_general_fallback(ind_nids)
+        return
+
+    ind_dim = max(dim_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    ind_vec_pairs = [(nid, u) for nid, u in valid_ind_vecs if len(u) == ind_dim]
+    ind_vec_nids = [nid for nid, _ in ind_vec_pairs]
+    if len(ind_vec_nids) < 6:
+        _assign_general_fallback(ind_nids)
+        return
+
+    s_raw = np.stack([u for _, u in ind_vec_pairs], axis=0)
+    s_mean = s_raw.mean(axis=0, keepdims=True)
+    s_centered = topic_layout.unit(s_raw - s_mean)
+    raw_labels, sub_centers = topic_layout._train(s_centered)
+    if sub_centers is None or len(sub_centers) < 2:
+        _assign_general_fallback(ind_nids)
+        return
+
+    cluster_row_idxs: dict[int, list[int]] = {}
+    for row_i, cid in enumerate(raw_labels.tolist()):
+        cluster_row_idxs.setdefault(int(cid), []).append(row_i)
+
+    # Absorb singletons (min_cluster_size = 2) into highest-cosine sibling cluster
+    while len(cluster_row_idxs) > 1:
+        singletons = sorted(cid for cid, idxs in cluster_row_idxs.items() if len(idxs) < 2)
+        if not singletons:
+            break
+        s_cid = singletons[0]
+        s_cent = _cluster_unit_centroid(s_centered, s_raw, cluster_row_idxs[s_cid])
+        best_target = -1
+        best_key: tuple[float, int, int] = (-math.inf, -1, 0)
+        for o_cid in sorted(cluster_row_idxs):
+            if o_cid == s_cid:
+                continue
+            o_cent = _cluster_unit_centroid(s_centered, s_raw, cluster_row_idxs[o_cid])
+            sim = float(s_cent @ o_cent)
+            if not math.isfinite(sim):
+                sim = -1.0
+            cand_key = (sim, len(cluster_row_idxs[o_cid]), -o_cid)
+            if best_target == -1 or cand_key > best_key:
+                best_key = cand_key
+                best_target = o_cid
+        if best_target == -1:
+            break
+        cluster_row_idxs[best_target].extend(cluster_row_idxs.pop(s_cid))
+
+    if len(cluster_row_idxs) < 2:
+        _assign_general_fallback(ind_nids)
+        return
+
+    # Map semantic clusters -> member node IDs & structured entity/tag vote tables
+    cluster_nids: dict[int, list[str]] = {
+        cid: [ind_vec_nids[i] for i in idxs] for cid, idxs in cluster_row_idxs.items()
+    }
+    cluster_struct_counts: dict[int, Counter[str]] = {}
+    for cid, c_nids in cluster_nids.items():
+        cnt: Counter[str] = Counter()
+        for nid in c_nids:
+            for key in _extract_structured_self_keys(nodes_map[nid]):
+                cnt[key] += 1
+        cluster_struct_counts[cid] = cnt
+
+    # Attach non-vector independent nodes sharing non-core entities/tags; rest -> self_general
+    ind_vec_set = set(ind_vec_nids)
+    general_nids: list[str] = []
+    for nid in ind_nids:
+        if nid in ind_vec_set:
+            continue
+        node_keys = _extract_structured_self_keys(nodes_map[nid])
+        best_cid: int | None = None
+        best_vote_key: tuple[int, int, str] = (0, 0, "")
+        if node_keys:
+            for cid, c_nids in cluster_nids.items():
+                votes = sum(cluster_struct_counts[cid].get(k, 0) for k in node_keys)
+                if votes <= 0:
+                    continue
+                min_raw = min(str(nodes_map[m].get("raw_id") or m) for m in c_nids)
+                vkey = (votes, len(c_nids), min_raw)
+                if (
+                    best_cid is None
+                    or vkey[0] > best_vote_key[0]
+                    or (vkey[0] == best_vote_key[0] and vkey[1] > best_vote_key[1])
+                    or (
+                        vkey[0] == best_vote_key[0]
+                        and vkey[1] == best_vote_key[1]
+                        and vkey[2] < best_vote_key[2]
+                    )
+                ):
+                    best_cid = cid
+                    best_vote_key = vkey
+        if best_cid is not None:
+            cluster_nids[best_cid].append(nid)
+        else:
+            general_nids.append(nid)
+
+    # Canonical stable ordering: (-len(members), min(raw_id for members))
+    ordered_cids = sorted(
+        cluster_nids,
+        key=lambda cid: (
+            -len(cluster_nids[cid]),
+            min(str(nodes_map[m].get("raw_id") or m) for m in cluster_nids[cid]),
+        ),
+    )
+
+    all_ind_nodes = [nodes_map[nid] for nid in ind_nids]
+    term_cache: dict[str, dict[str, tuple[str, float]]] = {}
+    global_df: Counter[str] = Counter()
+    for n in all_ind_nodes:
+        extracted = _extract_self_node_terms(n)
+        term_cache[str(n.get("id") or "")] = extracted
+        for key in extracted:
+            global_df[key] += 1
+
+    named_clusters: list[tuple[str, list[str], str, list[str], float | None]] = []
+    for idx, cid in enumerate(ordered_cids):
+        cluster_id = f"self_topic_{idx}"
+        member_nids = cluster_nids[cid]
+        member_nodes = [nodes_map[m] for m in member_nids]
+        label, terms = _name_self_cluster(
+            member_nodes,
+            all_ind_nodes,
+            term_cache=term_cache,
+            global_df=global_df,
+        )
+        angle = _compute_self_cluster_angle(
+            s_raw=s_raw,
+            s_centered=s_centered,
+            member_idxs=cluster_row_idxs[cid],
+            ind_dim=ind_dim,
+            topic_centroids=topic_centroids,
+            fact_mean_vec=fact_mean_vec,
+            centroid_dim=centroid_dim,
+            topic_coords=topic_coords,
+            basis_2d=basis_2d,
+        )
+        named_clusters.append((cluster_id, member_nids, label, terms, angle))
+
+    # Disambiguate any accidental label collisions across distinct semantic clusters
+    used_labels: set[str] = {item[2].casefold() for item in named_clusters}
+    by_label: dict[str, list[int]] = {}
+    for pos, item in enumerate(named_clusters):
+        by_label.setdefault(item[2].casefold(), []).append(pos)
+    for positions in by_label.values():
+        if len(positions) < 2:
+            continue
+        for dup_idx, pos in enumerate(positions):
+            cid_s, m_nids, lbl, terms, ang = named_clusters[pos]
+            alt_lbl = ""
+            for t in terms:
+                if t.casefold() not in lbl.casefold():
+                    cand = f"{lbl} · {t}"
+                    if len(cand) <= 20 and cand.casefold() not in used_labels:
+                        alt_lbl = cand
+                        break
+            if not alt_lbl:
+                alt_lbl = f"{lbl} {dup_idx + 1}"
+            used_labels.add(alt_lbl.casefold())
+            named_clusters[pos] = (cid_s, m_nids, alt_lbl, terms, ang)
+
+    for cluster_id, member_nids, label, terms, angle in named_clusters:
+        for nid in member_nids:
+            meta = nodes_map[nid]["meta"]
+            meta["self_cluster_id"] = cluster_id
+            meta["self_cluster_label"] = label
+            meta["self_cluster_terms"] = list(terms)
+            meta["self_cluster_angle"] = angle
+
+    _assign_general_fallback(general_nids)
+
+
 def _slice_galaxy_from_full(full_graph: dict[str, Any]) -> dict[str, Any]:
     """Derive a lightweight tier='galaxy' LOD payload from a full constellation graph.
 
@@ -821,7 +2102,11 @@ def _slice_galaxy_from_full(full_graph: dict[str, Any]) -> dict[str, Any]:
             edge_meta = edge.get("meta") if isinstance(edge.get("meta"), dict) else {}
             flags = (
                 (1 if edge_meta.get("conversation_key") else 0)
-                | (2 if edge_kind in ("knowledge_evidence", "knowledge_entity") else 0)
+                | (
+                    2
+                    if edge_kind in ("knowledge_evidence", "knowledge_entity", "knowledge_memory")
+                    else 0
+                )
                 | (4 if edge.get("xray_only") else 0)
             )
             if src in ev_idx_by_id and dst in ev_idx_by_id:
@@ -6228,11 +7513,11 @@ class MemoryDiagnostics:
                     meta=dp,
                 )
 
-        # Build inner-galaxy topic_map BEFORE appending Zone K knowledge nodes.
-        # INVARIANT: Zone K knowledge docs NEVER enter topic_layout.py Spherical K-means!
+        # Build inner-galaxy topic_map BEFORE appending Self / Zone K nodes.
+        # INVARIANT: Self & Zone K nodes NEVER enter topic_layout.py Spherical K-means!
         topic_map_out: dict[str, Any] | None = None
+        cached_fitted: FittedTopicModel | None = None
         if include_topics:
-            cached_fitted: FittedTopicModel | None = None
             if not refresh:
                 with self._cache_lock:
                     cached_fitted = self._topic_model_cache.get(topic_cache_key)
@@ -6247,12 +7532,157 @@ class MemoryDiagnostics:
                         self._topic_model_cache.popitem(last=False)
             topic_map_out = build_topic_map(nodes_map, edges, topic_vectors, fitted=cached_fitted)
 
+        # Shared read-only Zone-2 topic centroid & 2D basis projection context.
+        # Reused by BOTH section 7b (Self Memory Hybrid Homing) and section 8 (Zone K).
+        topic_centroids: np.ndarray | None = None
+        fact_mean_vec: np.ndarray | None = None
+        centroid_dim: int | None = None
+        topic_by_node: dict[str, list[int]] = (
+            dict(topic_map_out.get("by_node") or {}) if topic_map_out is not None else {}
+        )
+        topic_coords: list[list[float]] = (
+            list(topic_map_out.get("topic_coords") or []) if topic_map_out is not None else []
+        )
+        group_count = int(topic_map_out.get("group_count") or 0) if topic_map_out else 0
+        basis_2d: np.ndarray | None = None
+        centroid_mean_vec: np.ndarray | None = None
+        basis_proj_scale: float = 1.0
+        resolver_names = getattr(getattr(self.owner, "entity_resolver", None), "_names", {})
+
+        if (
+            group_count > 0
+            and cached_fitted is not None
+            and cached_fitted.dim > 0
+            and cached_fitted.mean is not None
+            and cached_fitted.group_count == group_count
+        ):
+            centroid_dim = int(cached_fitted.dim)
+            fact_mean_vec = np.asarray(cached_fitted.mean, dtype=np.float64).reshape(-1)
+            if cached_fitted.centers is not None and len(cached_fitted.centers) == group_count:
+                topic_centroids = np.asarray(cached_fitted.centers, dtype=np.float64)
+        elif group_count > 0 and topic_vectors:
+            fact_vecs_by_key: dict[str, np.ndarray] = {}
+            dim_counts: Counter[int] = Counter()
+            for fk, fblob in topic_vectors.items():
+                fnode = nodes_map.get(fk)
+                if not fnode or fnode["kind"] != "fact" or not fnode["is_active"]:
+                    continue
+                if fk not in topic_by_node:
+                    continue
+                arr = semantic_blob_to_numpy(fblob)
+                if arr is not None and bool(np.any(arr)):
+                    nrm = float(np.linalg.norm(arr))
+                    if math.isfinite(nrm) and nrm > 1e-8:
+                        u = (arr / nrm).astype(np.float64)
+                        fact_vecs_by_key[fk] = u
+                        dim_counts[len(u)] += 1
+            if dim_counts:
+                centroid_dim = dim_counts.most_common(1)[0][0]
+                aligned_facts = [
+                    (fk, u) for fk, u in fact_vecs_by_key.items() if len(u) == centroid_dim
+                ]
+                if aligned_facts:
+                    mat = np.stack([u for _, u in aligned_facts], axis=0)
+                    fact_mean_vec = mat.mean(axis=0)
+                    if group_count >= 2:
+                        c_rows = np.zeros((group_count, centroid_dim), dtype=np.float64)
+                        for fk, u in aligned_facts:
+                            gid = int(topic_by_node[fk][0])
+                            if 0 <= gid < group_count:
+                                shifted = u - fact_mean_vec
+                                sn = float(np.linalg.norm(shifted))
+                                if sn > 1e-8:
+                                    c_rows[gid] += shifted / sn
+                        c_norms = np.linalg.norm(c_rows, axis=1, keepdims=True)
+                        valid_c = c_norms.squeeze(axis=1) > 1e-8
+                        if bool(np.any(valid_c)):
+                            topic_centroids = np.where(
+                                c_norms > 1e-8, c_rows / np.maximum(1e-8, c_norms), 0.0
+                            )
+
+        if centroid_dim is not None and fact_mean_vec is not None:
+            centroid_mean_vec = (
+                topic_centroids.mean(axis=0)
+                if topic_centroids is not None and len(topic_centroids) > 0
+                else np.zeros(centroid_dim, dtype=np.float64)
+            )
+            basis_list: list[np.ndarray] = []
+            if cached_fitted is not None and cached_fitted.initial_basis:
+                for b in cached_fitted.initial_basis[:2]:
+                    b_arr = np.asarray(b, dtype=np.float64).reshape(-1)
+                    if len(b_arr) == centroid_dim and bool(np.all(np.isfinite(b_arr))):
+                        bn = float(np.linalg.norm(b_arr))
+                        if bn > 1e-9:
+                            basis_list.append(b_arr / bn)
+            elif topic_centroids is not None and len(topic_centroids) >= 2:
+                c_centered = topic_centroids - centroid_mean_vec[None, :]
+                _u_c, s_c, vt_c = np.linalg.svd(c_centered, full_matrices=False)
+                for j in range(min(2, len(s_c))):
+                    if float(s_c[j]) > 1e-9:
+                        vec = vt_c[j].copy()
+                        idx = int(np.argmax(np.abs(vec)))
+                        if vec[idx] < 0:
+                            vec = -vec
+                        basis_list.append(vec)
+
+            if len(basis_list) == 1 and topic_vectors:
+                sample_centered: list[np.ndarray] = []
+                cand_keys = (
+                    cached_fitted.fact_keys[:256]
+                    if cached_fitted is not None and cached_fitted.fact_keys
+                    else sorted(topic_vectors)[:256]
+                )
+                for fk in cand_keys:
+                    fblob = topic_vectors.get(fk)
+                    if not fblob:
+                        continue
+                    fnode = nodes_map.get(fk)
+                    if not fnode or fnode["kind"] != "fact" or not fnode["is_active"]:
+                        continue
+                    arr = semantic_blob_to_numpy(fblob)
+                    if arr is None or len(arr) != centroid_dim or not bool(np.any(arr)):
+                        continue
+                    arr64 = np.asarray(arr, dtype=np.float64)
+                    nrm = float(np.linalg.norm(arr64))
+                    if not math.isfinite(nrm) or nrm <= 1e-8:
+                        continue
+                    shifted = (arr64 / nrm) - fact_mean_vec
+                    sn = float(np.linalg.norm(shifted))
+                    if sn > 1e-8:
+                        sample_centered.append((shifted / sn) - centroid_mean_vec)
+                if sample_centered:
+                    res_mat = np.stack(sample_centered, axis=0)
+                    b0 = basis_list[0]
+                    res_mat = res_mat - np.outer(res_mat @ b0, b0)
+                    _u_r, s_r, vt_r = np.linalg.svd(res_mat, full_matrices=False)
+                    if len(s_r) > 0 and float(s_r[0]) > 1e-9:
+                        vec = vt_r[0].copy()
+                        vec -= float(vec @ b0) * b0
+                        vn = float(np.linalg.norm(vec))
+                        if vn > 1e-9:
+                            vec = vec / vn
+                            idx = int(np.argmax(np.abs(vec)))
+                            if vec[idx] < 0:
+                                vec = -vec
+                            basis_list.append(vec)
+
+            if basis_list:
+                while len(basis_list) < 2:
+                    basis_list.append(np.zeros(centroid_dim, dtype=np.float64))
+                basis_2d = np.stack(basis_list[:2], axis=0)
+                if topic_centroids is not None and len(topic_centroids) > 0:
+                    c_proj = (topic_centroids - centroid_mean_vec[None, :]) @ basis_2d.T
+                    c_scale = float(np.linalg.norm(c_proj, axis=1).max())
+                    if math.isfinite(c_scale) and c_scale > 1e-6:
+                        basis_proj_scale = c_scale
+
         # 7b. Self Memory Zone (`self.sqlite3`) & Zone 0 Public Experiences (`world.sqlite3`)
         # Appended strictly post-topic_layout so Zone 2 Spherical K-means stays isolated.
         # Single-Star Dual-Lens Folding: public_experiences matching a self_fact lineage_id fold
         # directly onto self:<id> (`has_public_lens`, `public_summary`, `public_experience_id`)
         # instead of emitting a duplicate pubexp:<id> node + self->pubexp edge.
         self_by_lineage: dict[str, list[str]] = {}
+        self_vec_by_node: dict[str, np.ndarray] = {}
         valid_pub_items: list[dict[str, Any]] = []
         pub_item_by_lineage: dict[str, dict[str, Any]] = {}
         pub_ids_by_lineage: dict[str, list[str]] = {}
@@ -6288,14 +7718,25 @@ class MemoryDiagnostics:
         folded_pub_ids: set[str] = set()
         self_with_public_lens = 0
 
-        if self_store_ref is not None and hasattr(self_store_ref, "list_facts"):
+        if self_store_ref is not None and (
+            hasattr(self_store_ref, "load_graph_facts") or hasattr(self_store_ref, "list_facts")
+        ):
             try:
-                raw_self = _call_store_method(
-                    self_store_ref.list_facts,
-                    include_all_domains=True,
-                    include_superseded=include_superseded,
-                    limit=500,
-                )
+                if hasattr(self_store_ref, "load_graph_facts"):
+                    raw_self = _call_store_method(
+                        self_store_ref.load_graph_facts,
+                        include_superseded=include_superseded,
+                        limit=2000,
+                        now=ts,
+                    )
+                else:
+                    raw_self = _call_store_method(
+                        self_store_ref.list_facts,
+                        include_all_domains=True,
+                        include_superseded=include_superseded,
+                        limit=500,
+                        now=ts,
+                    )
                 self_facts = (
                     raw_self.get("items", ()) if isinstance(raw_self, dict) else (raw_self or ())
                 )
@@ -6327,6 +7768,34 @@ class MemoryDiagnostics:
                 sf_topic = str(sf.get("topic") or sf_id)
                 sf_sup = str(sf["superseded_by"]) if sf.get("superseded_by") is not None else None
                 sf_active = bool(sf.get("is_active", sf_sup is None))
+
+                if sf_active and sf_sup is None:
+                    raw_sf_vec = sf.get("vector_np")
+                    if isinstance(raw_sf_vec, np.ndarray) and raw_sf_vec.ndim == 1:
+                        sf_v64 = np.asarray(raw_sf_vec, dtype=np.float64)
+                        if bool(np.all(np.isfinite(sf_v64))):
+                            sf_vn = float(np.linalg.norm(sf_v64))
+                            if math.isfinite(sf_vn) and sf_vn > 1e-8:
+                                self_vec_by_node[sf_nid] = sf_v64 / sf_vn
+
+                homing_meta = _compute_self_homing(
+                    sf=sf,
+                    lid=lid,
+                    vtier=vtier,
+                    nodes_map=nodes_map,
+                    fact_by_lineage=fact_by_lineage,
+                    entity_name_to_node=entity_name_to_node,
+                    resolver_names=resolver_names,
+                    topic_by_node=topic_by_node,
+                    topic_coords=topic_coords,
+                    group_count=group_count,
+                    topic_centroids=topic_centroids,
+                    fact_mean_vec=fact_mean_vec,
+                    centroid_dim=centroid_dim,
+                    basis_2d=basis_2d,
+                    centroid_mean_vec=centroid_mean_vec,
+                    basis_proj_scale=basis_proj_scale,
+                )
 
                 matched_pub = pub_item_by_lineage.get(lid) if lid else None
                 if matched_pub is not None:
@@ -6389,10 +7858,21 @@ class MemoryDiagnostics:
                         "participants": list(sf.get("participants") or ()),
                         "chat_highlights": list(sf.get("chat_highlights") or ()),
                         "raw_summary": str(sf.get("raw_summary") or ""),
+                        **homing_meta,
                     },
                 }
                 if lid:
                     self_by_lineage.setdefault(lid, []).append(sf_nid)
+
+        _cluster_independent_self_nodes(
+            nodes_map=nodes_map,
+            self_vec_by_node=self_vec_by_node,
+            topic_centroids=topic_centroids,
+            fact_mean_vec=fact_mean_vec,
+            centroid_dim=centroid_dim,
+            topic_coords=topic_coords,
+            basis_2d=basis_2d,
+        )
 
         for pitem in valid_pub_items:
             p_id = str(pitem["id"])
@@ -6471,60 +7951,6 @@ class MemoryDiagnostics:
         ):
             k_items = self.svc.knowledge.load_graph_items()
             if k_items:
-                # Reconstruct topic centroids from fitted inner facts for read-only cosine affinity.
-                topic_centroids: np.ndarray | None = None
-                fact_mean_vec: np.ndarray | None = None
-                centroid_dim: int | None = None
-                topic_by_node: dict[str, list[int]] = (
-                    dict(topic_map_out.get("by_node") or {}) if topic_map_out is not None else {}
-                )
-                topic_coords: list[list[float]] = (
-                    list(topic_map_out.get("topic_coords") or [])
-                    if topic_map_out is not None
-                    else []
-                )
-                group_count = int(topic_map_out.get("group_count") or 0) if topic_map_out else 0
-
-                if group_count > 0 and topic_vectors:
-                    fact_vecs_by_key: dict[str, np.ndarray] = {}
-                    dim_counts: Counter[int] = Counter()
-                    for fk, fblob in topic_vectors.items():
-                        fnode = nodes_map.get(fk)
-                        if not fnode or fnode["kind"] != "fact" or not fnode["is_active"]:
-                            continue
-                        if fk not in topic_by_node:
-                            continue
-                        arr = semantic_blob_to_numpy(fblob)
-                        if arr is not None and bool(np.any(arr)):
-                            nrm = float(np.linalg.norm(arr))
-                            if math.isfinite(nrm) and nrm > 1e-8:
-                                u = (arr / nrm).astype(np.float64)
-                                fact_vecs_by_key[fk] = u
-                                dim_counts[len(u)] += 1
-                    if dim_counts:
-                        centroid_dim = dim_counts.most_common(1)[0][0]
-                        aligned_facts = [
-                            (fk, u) for fk, u in fact_vecs_by_key.items() if len(u) == centroid_dim
-                        ]
-                        if aligned_facts:
-                            mat = np.stack([u for _, u in aligned_facts], axis=0)
-                            fact_mean_vec = mat.mean(axis=0)
-                            c_rows = np.zeros((group_count, centroid_dim), dtype=np.float64)
-                            for fk, u in aligned_facts:
-                                gid = int(topic_by_node[fk][0])
-                                if 0 <= gid < group_count:
-                                    shifted = u - fact_mean_vec
-                                    sn = float(np.linalg.norm(shifted))
-                                    if sn > 1e-8:
-                                        c_rows[gid] += shifted / sn
-                            c_norms = np.linalg.norm(c_rows, axis=1, keepdims=True)
-                            valid_c = c_norms.squeeze(axis=1) > 1e-8
-                            if bool(np.any(valid_c)):
-                                topic_centroids = np.where(
-                                    c_norms > 1e-8, c_rows / np.maximum(1e-8, c_norms), 0.0
-                                )
-
-                resolver_names = getattr(getattr(self.owner, "entity_resolver", None), "_names", {})
                 category_angles: dict[str, float] = {
                     "thesis": 0.0,
                     "research": math.pi / 3.0,
@@ -6533,6 +7959,120 @@ class MemoryDiagnostics:
                     "concept": -2.0 * math.pi / 3.0,
                     "idea": -math.pi / 3.0,
                 }
+
+                # Prepare auto entity mention candidates (prefer longer/more specific spellings)
+                auto_entity_candidates: list[tuple[str, str, str]] = []
+                seen_cand_pairs: set[tuple[str, str]] = set()
+
+                def _register_entity_cand(spelling: str, enid_val: str) -> None:
+                    clean_sp = str(spelling or "").strip()
+                    if len(clean_sp) < 2 or enid_val not in nodes_map:
+                        return
+                    sp_cf = clean_sp.casefold()
+                    pair = (sp_cf, enid_val)
+                    if pair in seen_cand_pairs:
+                        return
+                    seen_cand_pairs.add(pair)
+                    auto_entity_candidates.append((clean_sp, sp_cf, enid_val))
+
+                for ecf_k, enid_v in entity_name_to_node.items():
+                    enode_v = nodes_map.get(enid_v)
+                    emeta_v = (
+                        enode_v.get("meta")
+                        if isinstance(enode_v, dict) and isinstance(enode_v.get("meta"), dict)
+                        else {}
+                    )
+                    disp_name = str(emeta_v.get("entity_name") or ecf_k).strip()
+                    _register_entity_cand(disp_name, enid_v)
+
+                if isinstance(resolver_names, dict):
+                    for alias_cf, canon_name in resolver_names.items():
+                        if not isinstance(alias_cf, str) or not isinstance(canon_name, str):
+                            continue
+                        enid_v = entity_name_to_node.get(canon_name.strip().casefold())
+                        if enid_v is not None:
+                            _register_entity_cand(alias_cf, enid_v)
+
+                if "哈基米" in entity_name_to_node:
+                    h_enid = entity_name_to_node["哈基米"]
+                    for h_alias in ("Hakimi", "吉米奈", "Geminy"):
+                        if h_alias.casefold() not in entity_name_to_node:
+                            _register_entity_cand(h_alias, h_enid)
+                elif "hakimi" in entity_name_to_node:
+                    h_enid = entity_name_to_node["hakimi"]
+                    for h_alias in ("哈基米", "吉米奈", "Geminy"):
+                        if h_alias.casefold() not in entity_name_to_node:
+                            _register_entity_cand(h_alias, h_enid)
+
+                auto_entity_candidates.sort(key=lambda item: (-len(item[0]), item[1], item[2]))
+
+                def _resolve_k_entity_node(raw_ent: Any) -> str | None:
+                    ecf = str(raw_ent or "").strip().casefold()
+                    if not ecf:
+                        return None
+                    enid_res = entity_name_to_node.get(ecf)
+                    if enid_res is None and isinstance(resolver_names, dict):
+                        canon = resolver_names.get(ecf)
+                        if isinstance(canon, str):
+                            enid_res = entity_name_to_node.get(canon.strip().casefold())
+                    if enid_res is None and ecf in ("hakimi", "哈基米", "吉米奈", "geminy"):
+                        enid_res = entity_name_to_node.get("哈基米") or entity_name_to_node.get(
+                            "hakimi"
+                        )
+                    return enid_res if enid_res is not None and enid_res in nodes_map else None
+
+                # Collect raw unit float64 semantic vectors for inner candidate memory nodes
+                # (notebook, note, active fact, active self_fact) for unified multimodal cosine.
+                k_cand_buckets: dict[int, tuple[list[str], list[np.ndarray]]] = {}
+                for cand_nid, cand_blob in topic_vectors.items():
+                    cnode = nodes_map.get(cand_nid)
+                    if cnode is None:
+                        continue
+                    ckind = str(cnode.get("kind") or "")
+                    if ckind == "fact":
+                        if (
+                            not bool(cnode.get("is_active"))
+                            or cnode.get("superseded_by") is not None
+                        ):
+                            continue
+                    elif ckind not in ("notebook", "note"):
+                        continue
+                    arr = semantic_blob_to_numpy(cand_blob)
+                    if arr is None or not bool(np.any(arr)):
+                        continue
+                    arr64 = np.asarray(arr, dtype=np.float64)
+                    if not bool(np.all(np.isfinite(arr64))):
+                        continue
+                    nrm = float(np.linalg.norm(arr64))
+                    if math.isfinite(nrm) and nrm > 1e-8:
+                        u_cand = arr64 / nrm
+                        bucket = k_cand_buckets.setdefault(len(u_cand), ([], []))
+                        bucket[0].append(cand_nid)
+                        bucket[1].append(u_cand)
+
+                for cand_nid, u_self in self_vec_by_node.items():
+                    if cand_nid not in nodes_map:
+                        continue
+                    bucket = k_cand_buckets.setdefault(len(u_self), ([], []))
+                    bucket[0].append(cand_nid)
+                    bucket[1].append(u_self)
+
+                k_cand_by_dim: dict[int, tuple[list[str], np.ndarray]] = {
+                    dim_k: (c_ids, np.stack(c_vecs, axis=0))
+                    for dim_k, (c_ids, c_vecs) in k_cand_buckets.items()
+                    if c_vecs
+                }
+
+                # Resolve fallback alias `notebook:main` -> primary pinned (or first) notebook node
+                primary_notebook_nid: str | None = None
+                for cand_nid, cand_node in nodes_map.items():
+                    if cand_node.get("kind") != "notebook":
+                        continue
+                    if bool(cand_node.get("pinned")):
+                        primary_notebook_nid = cand_nid
+                        break
+                    if primary_notebook_nid is None:
+                        primary_notebook_nid = cand_nid
 
                 for kdoc in k_items:
                     if now is not None and float(kdoc.get("created_at") or 0.0) > ts:
@@ -6547,18 +8087,14 @@ class MemoryDiagnostics:
                     k_eids = list(kdoc.get("evidence_event_ids") or ())
                     k_ents = list(kdoc.get("entities") or ())
 
-                    matched_enids: list[str] = []
-                    for raw_ent in k_ents:
-                        ecf = str(raw_ent or "").strip().casefold()
-                        if not ecf:
-                            continue
-                        enid = entity_name_to_node.get(ecf)
-                        if enid is None and isinstance(resolver_names, dict):
-                            canon = resolver_names.get(ecf)
-                            if isinstance(canon, str):
-                                enid = entity_name_to_node.get(canon.strip().casefold())
-                        if enid is not None and enid in nodes_map and enid not in matched_enids:
-                            matched_enids.append(enid)
+                    # Sanitize/deduplicate manual related_memory_ids while preserving order
+                    k_rel_ids: list[str] = []
+                    seen_rel_ids: set[str] = set()
+                    for raw_rid in kdoc.get("related_memory_ids") or ():
+                        rid_clean = str(raw_rid or "").strip()
+                        if rid_clean and rid_clean not in seen_rel_ids:
+                            seen_rel_ids.add(rid_clean)
+                            k_rel_ids.append(rid_clean)
 
                     for eid in k_eids:
                         evnid = f"event:{eid}"
@@ -6571,34 +8107,180 @@ class MemoryDiagnostics:
                                 0.72,
                                 directed=True,
                             )
-                    for enid in matched_enids:
-                        _add_edge(
-                            nid,
-                            enid,
-                            "knowledge_entity",
-                            "references_entity",
-                            0.65,
-                        )
 
-                    # Compute primary_topic_id via vector cosine or evidence/entity votes
-                    primary_topic_id: int | None = None
+                    # 1. Manual related_memory_ids (highest priority for entity & memory bridges)
+                    linked_enids: set[str] = set()
+                    matched_enids: list[str] = []
+                    manual_mem_ids: set[str] = set()
+                    linked_mem_ids: list[str] = []
+
+                    for raw_target_id in k_rel_ids:
+                        target_id = raw_target_id
+                        if (
+                            target_id == "notebook:main"
+                            and target_id not in nodes_map
+                            and primary_notebook_nid is not None
+                        ):
+                            target_id = primary_notebook_nid
+                        if target_id == nid or target_id not in nodes_map:
+                            continue
+                        target_node = nodes_map[target_id]
+                        tkind = str(target_node.get("kind") or "")
+                        if target_id.startswith("entity:") or tkind == "entity":
+                            if target_id not in linked_enids:
+                                linked_enids.add(target_id)
+                                matched_enids.append(target_id)
+                                _add_edge(
+                                    nid,
+                                    target_id,
+                                    "knowledge_entity",
+                                    "references_entity",
+                                    0.85,
+                                    meta={"link_source": "manual"},
+                                )
+                        elif tkind in ("notebook", "note", "fact", "self_fact"):
+                            if target_id not in manual_mem_ids:
+                                manual_mem_ids.add(target_id)
+                                linked_mem_ids.append(target_id)
+                                _add_edge(
+                                    nid,
+                                    target_id,
+                                    "knowledge_memory",
+                                    "手动关联",
+                                    0.88,
+                                    directed=True,
+                                    meta={
+                                        "link_source": "manual",
+                                        "target_kind": tkind,
+                                    },
+                                )
+
+                    # 2. Explicit kdoc["entities"] -> knowledge_entity (weight=0.70)
+                    for raw_ent in k_ents:
+                        enid = _resolve_k_entity_node(raw_ent)
+                        if enid is not None and enid not in linked_enids:
+                            linked_enids.add(enid)
+                            matched_enids.append(enid)
+                            _add_edge(
+                                nid,
+                                enid,
+                                "knowledge_entity",
+                                "references_entity",
+                                0.70,
+                                meta={"link_source": "explicit"},
+                            )
+
+                    # 3. Auto entity mention discovery from title + summary + tags (cap at 6)
+                    if auto_entity_candidates:
+                        k_tags_txt = " ".join(str(t) for t in (kdoc.get("tags") or ()))
+                        scan_parts = (
+                            kdoc.get("title") or "",
+                            kdoc.get("summary") or "",
+                            k_tags_txt,
+                        )
+                        scan_text = " ".join(part for part in scan_parts if part).strip()
+                        if scan_text:
+                            scan_low = scan_text.casefold()
+                            auto_added = 0
+                            for spelling, sp_cf, enid in auto_entity_candidates:
+                                if auto_added >= 6:
+                                    break
+                                if enid in linked_enids or sp_cf not in scan_low:
+                                    continue
+                                if _mentioned(spelling, scan_text):
+                                    linked_enids.add(enid)
+                                    matched_enids.append(enid)
+                                    auto_added += 1
+                                    _add_edge(
+                                        nid,
+                                        enid,
+                                        "knowledge_entity",
+                                        "references_entity",
+                                        0.58,
+                                        meta={"link_source": "auto_mention"},
+                                    )
+
+                    # 4. Cross-modal / semantic unit-cosine memory linking (Top 3, NO mean shift)
                     vec_np = kdoc.get("vector_np")
+                    u_k: np.ndarray | None = None
+                    if isinstance(vec_np, np.ndarray) and vec_np.ndim == 1:
+                        k64 = np.asarray(vec_np, dtype=np.float64)
+                        if bool(np.all(np.isfinite(k64))):
+                            kn = float(np.linalg.norm(k64))
+                            if math.isfinite(kn) and kn > 1e-8:
+                                u_k = k64 / kn
+
+                    if u_k is not None:
+                        cand_entry = k_cand_by_dim.get(len(u_k))
+                        if cand_entry is not None:
+                            cand_ids, cand_mat = cand_entry
+                            sims = cand_mat @ u_k
+                            k_mod = str(kdoc.get("modality") or "").strip().lower()
+                            is_cross_modal = k_mod in ("image", "audio", "video", "pdf")
+                            sim_threshold = 0.52 if is_cross_modal else 0.62
+                            link_src = "cross_modal" if is_cross_modal else "semantic"
+                            scored_mems: list[tuple[float, str]] = []
+                            for idx_c, raw_sim in enumerate(sims):
+                                sv = float(raw_sim)
+                                if not math.isfinite(sv) or sv < sim_threshold:
+                                    continue
+                                cid = cand_ids[idx_c]
+                                if cid in manual_mem_ids or cid == nid:
+                                    continue
+                                scored_mems.append((min(1.0, sv), cid))
+                            scored_mems.sort(key=lambda pair: (-pair[0], pair[1]))
+                            for sim_val, cid in scored_mems[:3]:
+                                target_node = nodes_map.get(cid)
+                                if target_node is None:
+                                    continue
+                                pct = int(round(sim_val * 100))
+                                rel_prefix = "跨模态关联" if is_cross_modal else "语义关联"
+                                rel_lbl = f"{rel_prefix} {pct}%"
+                                edge_w = round(min(0.95, max(0.45, sim_val)), 4)
+                                _add_edge(
+                                    nid,
+                                    cid,
+                                    "knowledge_memory",
+                                    rel_lbl,
+                                    edge_w,
+                                    directed=True,
+                                    meta={
+                                        "link_source": link_src,
+                                        "similarity": round(sim_val, 4),
+                                        "target_kind": str(target_node["kind"]),
+                                    },
+                                )
+                                linked_mem_ids.append(cid)
+
+                    # Compute primary_topic_id via vector cosine or evidence/entity/memory votes
+                    primary_topic_id: int | None = None
                     if (
                         topic_centroids is not None
                         and fact_mean_vec is not None
                         and centroid_dim is not None
-                        and isinstance(vec_np, np.ndarray)
-                        and len(vec_np) == centroid_dim
+                        and u_k is not None
+                        and len(u_k) == centroid_dim
                     ):
-                        shifted_k = vec_np.astype(np.float64) - fact_mean_vec
+                        shifted_k = u_k - fact_mean_vec
                         sn_k = float(np.linalg.norm(shifted_k))
                         if math.isfinite(sn_k) and sn_k > 1e-8:
                             scores_k = (shifted_k / sn_k) @ topic_centroids.T
                             best_tid = int(np.argmax(scores_k))
                             if float(scores_k[best_tid]) > 0.0:
                                 primary_topic_id = best_tid
+                    elif (
+                        group_count == 1
+                        and fact_mean_vec is not None
+                        and centroid_dim is not None
+                        and u_k is not None
+                        and len(u_k) == centroid_dim
+                    ):
+                        mean_nrm = float(np.linalg.norm(fact_mean_vec))
+                        if math.isfinite(mean_nrm) and mean_nrm > 1e-8:
+                            if float(u_k @ (fact_mean_vec / mean_nrm)) > 0.0:
+                                primary_topic_id = 0
 
-                    if primary_topic_id is None and topic_by_node:
+                    if primary_topic_id is None and (topic_by_node or linked_mem_ids):
                         votes: Counter[int] = Counter()
                         for eid in k_eids:
                             for rank, gid in enumerate(topic_by_node.get(f"event:{eid}", ())):
@@ -6606,6 +8288,30 @@ class MemoryDiagnostics:
                         for enid in matched_enids:
                             for rank, gid in enumerate(topic_by_node.get(enid, ())):
                                 votes[int(gid)] += 2 if rank == 0 else 1
+                        for mnid in linked_mem_ids:
+                            tids = topic_by_node.get(mnid)
+                            if tids:
+                                for rank, gid in enumerate(tids):
+                                    votes[int(gid)] += 2 if rank == 0 else 1
+                            else:
+                                mnode = nodes_map.get(mnid)
+                                mmeta = (
+                                    mnode.get("meta")
+                                    if isinstance(mnode, dict)
+                                    and isinstance(mnode.get("meta"), dict)
+                                    else None
+                                )
+                                if mmeta and mmeta.get("homing_mode") == "homed":
+                                    ptid = mmeta.get("primary_topic_id")
+                                    if isinstance(ptid, int) and 0 <= ptid < group_count:
+                                        votes[ptid] += 2
+                                    stid = mmeta.get("secondary_topic_id")
+                                    if (
+                                        isinstance(stid, int)
+                                        and stid != ptid
+                                        and 0 <= stid < group_count
+                                    ):
+                                        votes[stid] += 1
                         if votes:
                             primary_topic_id = sorted(votes, key=lambda g: (-votes[g], g))[0]
 
@@ -6661,6 +8367,7 @@ class MemoryDiagnostics:
                             "has_asset": bool(kdoc.get("has_asset")),
                             "preview_data_url": str(kdoc.get("preview_data_url") or ""),
                             "evidence_event_ids": k_eids,
+                            "related_memory_ids": k_rel_ids,
                             "primary_topic_id": primary_topic_id,
                             "topic_affinity_angle": topic_affinity_angle,
                             "formula_latex": str(kdoc.get("formula_latex") or ""),

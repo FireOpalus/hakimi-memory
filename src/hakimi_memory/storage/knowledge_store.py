@@ -62,6 +62,13 @@ VALID_CATEGORIES: frozenset[str] = frozenset(
 VALID_DOC_MODALITIES: frozenset[str] = frozenset({"markdown", "pdf", "latex", "image", "code"})
 VALID_CHUNK_MODALITIES: frozenset[str] = frozenset({"text", "image", "pdf_page", "formula", "code"})
 VALID_VECTOR_KINDS: frozenset[str] = frozenset({"none", "semantic", "legacy_hash"})
+VALID_RELATED_MEMORY_PREFIXES: tuple[str, ...] = (
+    "notebook:",
+    "note:",
+    "fact:",
+    "self:",
+    "entity:",
+)
 
 MAX_PREVIEW_DATA_URL_LEN = 88000
 PREVIEW_DATA_URL_RE = re.compile(r"^data:image/(png|jpeg|webp|svg\+xml);base64,([A-Za-z0-9+/=]+)\Z")
@@ -228,7 +235,7 @@ def _clean_tags(tags: Sequence[str], secrets: Sequence[str], *, limit: int = 16)
 
 
 def _clean_entities(
-    entities: Sequence[str], secrets: Sequence[str], *, limit: int = 24
+    entities: Sequence[str], secrets: Sequence[str], *, limit: int = 32
 ) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
@@ -253,6 +260,30 @@ def _clean_evidence_ids(ids: Sequence[str], *, limit: int = 64) -> list[str]:
         if s and s not in seen:
             seen.add(s)
             out.append(s)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _clean_related_memory_ids(
+    ids: Sequence[str], secrets: Sequence[str], *, limit: int = 32
+) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    secret_list = list(secrets)
+    for raw in ids:
+        s = clean_text(redact_secrets(str(raw or ""), secret_list)).strip()[:160]
+        if not s or ":" not in s:
+            continue
+        raw_prefix, raw_suffix = s.split(":", 1)
+        norm_prefix = f"{raw_prefix.strip().lower()}:"
+        clean_suffix = raw_suffix.strip()
+        if norm_prefix not in VALID_RELATED_MEMORY_PREFIXES or not clean_suffix:
+            continue
+        normalized = f"{norm_prefix}{clean_suffix}"
+        if normalized not in seen:
+            seen.add(normalized)
+            out.append(normalized)
             if len(out) >= limit:
                 break
     return out
@@ -403,6 +434,7 @@ class KnowledgeStore:
             "tags": list(opened.get("tags") or []),
             "entities": list(opened.get("entities") or []),
             "evidence_event_ids": list(opened.get("evidence_event_ids") or []),
+            "related_memory_ids": list(opened.get("related_memory_ids") or []),
             "preview_data_url": preview_url,
             "has_asset": has_asset,
             "formula_latex": str(opened.get("formula_latex") or ""),
@@ -551,6 +583,7 @@ class KnowledgeStore:
         tags: Sequence[str] = (),
         entities: Sequence[str] = (),
         evidence_event_ids: Sequence[str] = (),
+        related_memory_ids: Sequence[str] = (),
         preview_data_url: str = "",
         formula_latex: str = "",
         dedupe_key: str | None = None,
@@ -585,6 +618,7 @@ class KnowledgeStore:
         clean_tags = _clean_tags(tags, secrets)
         clean_entities = _clean_entities(entities, secrets)
         clean_eids = _clean_evidence_ids(evidence_event_ids)
+        clean_related_mids = _clean_related_memory_ids(related_memory_ids, secrets)
         clean_formula = redact_secrets(str(formula_latex or "").strip(), secrets)[:4000]
         safe_preview = sanitize_preview_data_url(preview_data_url)
         clean_dkey = (
@@ -706,6 +740,7 @@ class KnowledgeStore:
                     "tags": clean_tags,
                     "entities": clean_entities,
                     "evidence_event_ids": clean_eids,
+                    "related_memory_ids": clean_related_mids,
                     "preview_data_url": safe_preview,
                     "formula_latex": clean_formula,
                     "meta": doc_meta,
@@ -958,6 +993,8 @@ class KnowledgeStore:
         archived: bool | None = None,
         category: str | None = None,
         tags: Sequence[str] | None = None,
+        entities: Sequence[str] | None = None,
+        related_memory_ids: Sequence[str] | None = None,
         title: str | None = None,
         summary: str | None = None,
         heat: int | None = None,
@@ -991,6 +1028,14 @@ class KnowledgeStore:
                 payload_changed = False
                 if tags is not None:
                     opened["tags"] = _clean_tags(tags, secrets)
+                    payload_changed = True
+                if entities is not None:
+                    opened["entities"] = _clean_entities(entities, secrets)
+                    payload_changed = True
+                if related_memory_ids is not None:
+                    opened["related_memory_ids"] = _clean_related_memory_ids(
+                        related_memory_ids, secrets
+                    )
                     payload_changed = True
                 if title is not None:
                     new_title = clean_text(redact_secrets(title, secrets))[:200]
@@ -1215,6 +1260,7 @@ class KnowledgeStore:
                     out.append(
                         {
                             **doc,
+                            "related_memory_ids": list(doc["related_memory_ids"]),
                             "vector_np": rep_vec,
                             "vector_kind": "semantic" if rep_vec is not None else "none",
                         }
@@ -1579,6 +1625,7 @@ class KnowledgeStore:
             "tags": list(doc["tags"]),
             "entities": list(doc["entities"]),
             "evidence_event_ids": list(doc["evidence_event_ids"]),
+            "related_memory_ids": list(doc.get("related_memory_ids") or []),
             "preview_data_url": doc["preview_data_url"],
             "has_asset": bool(doc.get("has_asset", False)),
             "rrf_score": round(float(rrf_score), 6),

@@ -40,6 +40,7 @@ from hakimi_memory.pipeline.knowledge_ingestor import (
 from hakimi_memory.pipeline.llm_router import LLMRouter
 from hakimi_memory.storage.knowledge_store import (
     KnowledgeStore,
+    _clean_related_memory_ids,
     sanitize_preview_data_url,
 )
 from hakimi_memory.vault import Vault, is_semantic_blob, pack_semantic_vector
@@ -1609,3 +1610,357 @@ async def test_mcp_limits_and_migrate_knowledge_v2(
     assert ver["knowledge"]["present"] is True
     assert ver["knowledge"]["chunks_valid"] == 1
     assert ver["knowledge"]["embedding_spec_matches"] is True
+
+
+# ---------------------------------------------------------------------------
+# 8. Knowledge <-> Memory Entity & Multimodal Linking (related_memory_ids,
+#    PATCH entities/links, cache invalidation, & GET /api/knowledge/link-targets)
+# ---------------------------------------------------------------------------
+
+
+def test_related_memory_ids_sanitization_persistence_update_and_graph_items(
+    settings: Settings, vault_key: str
+) -> None:
+    secret_val = "sk-super-secret-zonek-token-999"
+    cleaned = _clean_related_memory_ids(
+        [
+            "  NOTEBOOK:main  ",
+            "notebook:main",  # duplicate after normalization
+            "fact:om_123",
+            "self:sf_456",
+            "note:thesis-notes",
+            "entity:e_1",
+            f"fact:leak-{secret_val}",
+            "event:ev_not_allowed",
+            "badprefix:123",
+            "notebook:",
+            "fact:   ",
+            "no_colon_id",
+            "",
+        ],
+        [secret_val],
+        limit=32,
+    )
+    assert cleaned[0] == "notebook:main"
+    assert "fact:om_123" in cleaned
+    assert "self:sf_456" in cleaned
+    assert "note:thesis-notes" in cleaned
+    assert "entity:e_1" in cleaned
+    assert all(secret_val not in item for item in cleaned)
+    assert not any(item.startswith(("event:", "badprefix:")) for item in cleaned)
+    assert len(cleaned) == 6
+
+    # Limit enforcement preserves order
+    many = [f"fact:f_{i}" for i in range(40)]
+    assert len(_clean_related_memory_ids(many, [], limit=32)) == 32
+    assert _clean_related_memory_ids(many, [], limit=32)[0] == "fact:f_0"
+    assert _clean_related_memory_ids(many, [], limit=32)[-1] == "fact:f_31"
+
+    vault = Vault(vault_key)
+    store = KnowledgeStore(settings, vault)
+    created = store.upsert_document_with_chunks(
+        title="哈基米星图立绘",
+        origin="imported_file",
+        category="idea",
+        modality="image",
+        entities=["哈基米"],
+        related_memory_ids=["  Notebook:main ", "fact:om_123", "invalid:dropme", "notebook:main"],
+        chunks=[{"modality": "image", "text": "星形发饰紫发猫耳少女立绘"}],
+    )
+    doc = created["doc"]
+    assert doc["related_memory_ids"] == ["notebook:main", "fact:om_123"]
+
+    # Ciphertext on disk must not leak related_memory_ids in plaintext
+    raw_disk = store.db_path.read_bytes()
+    assert b"notebook:main" not in raw_disk
+    assert b"fact:om_123" not in raw_disk
+
+    # load_graph_items exposes related_memory_ids as a fresh list copy
+    graph_items = store.load_graph_items()
+    assert len(graph_items) == 1
+    assert graph_items[0]["related_memory_ids"] == ["notebook:main", "fact:om_123"]
+
+    # Populate FTS index first so we verify update_document invalidates it cleanly
+    assert store.search("AstralPortraitSentinel") == []
+
+    patched = store.update_document(
+        doc["id"],
+        entities=["哈基米", "AstralPortraitSentinel"],
+        related_memory_ids=["notebook:main", "self:sf_789", "note:n_1", "bad:skip"],
+    )
+    assert patched is not None
+    assert patched["entities"] == ["哈基米", "AstralPortraitSentinel"]
+    assert patched["related_memory_ids"] == ["notebook:main", "self:sf_789", "note:n_1"]
+    assert store._index_fp is None
+
+    # Updated entity is immediately searchable via rebuilt FTS5 index and hit carries links
+    hits = store.search("AstralPortraitSentinel")
+    assert len(hits) == 1
+    assert hits[0]["doc_id"] == doc["id"]
+    assert hits[0]["related_memory_ids"] == ["notebook:main", "self:sf_789", "note:n_1"]
+
+    # Backward compatibility: legacy encrypted doc without related_memory_ids decodes to []
+    conn = store._connect(readonly=False)
+    try:
+        row = conn.execute(
+            "SELECT payload_blob FROM knowledge_docs WHERE id=?", (doc["id"],)
+        ).fetchone()
+        opened = vault.open(f"knowledge:doc:{doc['id']}", row["payload_blob"])
+        opened.pop("related_memory_ids", None)
+        legacy_blob = vault.seal(f"knowledge:doc:{doc['id']}", opened)
+        conn.execute(
+            "UPDATE knowledge_docs SET payload_blob=? WHERE id=?", (legacy_blob, doc["id"])
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    legacy_doc = store.get_document(doc["id"], include_chunks=False)
+    assert legacy_doc is not None
+    assert legacy_doc["related_memory_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_ingestor_and_inspector_knowledge_linking_cache_invalidation_and_link_targets(
+    tmp_path: Path, vault_key: str
+) -> None:
+    # 1. Verify GET /api/knowledge/link-targets is strictly read-only and never creates missing DBs
+    empty_s = Settings(
+        memory_data_dir=tmp_path / "empty_data",
+        memory_encryption_key=vault_key,
+        token_antigravity_mac=OWNER_TOKEN,
+        token_admin=ADMIN_TOKEN,
+        inspector_enabled=True,
+        inspector_token=INSPECTOR_TOKEN,
+        background_workers_enabled=False,
+        sqlite_durable=False,
+    )
+    empty_svc = MemoryService(
+        empty_s,
+        embedder=FakeMultimodalEmbedder(dim=32),
+        llm_router=LLMRouter(
+            empty_s,
+            primary=FakeLLMProvider("hermes", fail_code="offline"),
+            fallback=FakeLLMProvider("vertex", fail_code="offline"),
+        ),
+    )
+    empty_app = create_inspector_app(empty_s, service=empty_svc, manage_service_lifecycle=False)
+    eic = TestClient(empty_app)
+    hdr = auth_header(INSPECTOR_TOKEN)
+    assert eic.get("/api/knowledge/link-targets").status_code == 401
+    r_empty = eic.get("/api/knowledge/link-targets", headers=hdr)
+    assert r_empty.status_code == 200
+    assert r_empty.json() == {"entities": [], "memories": []}
+    assert not empty_svc.owner.db_path.exists()
+    assert empty_svc.self_store is not None
+    assert not empty_svc.self_store.db_path.exists()
+    assert not empty_svc.knowledge.db_path.exists()
+
+    # 2. Full end-to-end Inspector API: upload, ingest-text, patch, distill, delete & link-targets
+    s = Settings(
+        memory_data_dir=tmp_path / "full_data",
+        memory_encryption_key=vault_key,
+        token_antigravity_mac=OWNER_TOKEN,
+        token_admin=ADMIN_TOKEN,
+        inspector_enabled=True,
+        inspector_token=INSPECTOR_TOKEN,
+        background_workers_enabled=False,
+        sqlite_durable=False,
+    )
+    svc = MemoryService(
+        s,
+        embedder=FakeMultimodalEmbedder(dim=32),
+        llm_router=LLMRouter(
+            s,
+            primary=FakeLLMProvider("hermes", fail_code="offline"),
+            fallback=FakeLLMProvider("vertex", fail_code="offline"),
+        ),
+    )
+    svc.initialize()
+
+    # Seed notebook, note, active/superseded facts, and self_fact
+    nb_entry = svc.owner.add_notebook_entry(
+        section="pinned_contract",
+        title="核心约定与人设",
+        content="哈基米是紫发粉金异色瞳猫耳少女，带星形发饰。",
+        tags=["persona"],
+        pinned=True,
+    )["entry"]
+    svc.owner.upsert_note_doc(
+        slug="thesis-chapter4",
+        title="第四章实验记录",
+        category="thesis",
+        content="记录 InSituAVE 消融对比结果。",
+        tags=["thesis"],
+    )
+    active_fact = svc.owner.record_fact(
+        fact_id="om_active_1",
+        source="antigravity_mac",
+        topic="哈基米星形发饰设定",
+        text="哈基米佩戴金色星形发饰并保持猫耳少女形态。",
+        category="fact",
+        tags=("persona",),
+        entities=("哈基米", "BOISER"),
+    )
+    sup_old = svc.owner.record_fact(
+        fact_id="om_sup_old",
+        source="antigravity_mac",
+        topic="旧配色方案",
+        text="已废弃的旧配色方案。",
+        category="fact",
+        entities=("OldUnusedEntity",),
+    )
+    svc.owner.record_fact(
+        fact_id="om_sup_new",
+        source="antigravity_mac",
+        topic="旧配色方案",
+        text="已更新为星空深蓝主题。",
+        category="fact",
+        entities=("哈基米",),
+        supersede_id=sup_old["id"],
+    )
+    assert svc.self_store is not None
+    sf_res = svc.self_store.record_experience(
+        source="minecraft",
+        topic="冰刺平原探险",
+        text="在 Minecraft 冰刺平原发现了极光塔。",
+        visibility_tier="self_personal",
+        entities=("哈基米",),
+    )
+    sf_id = sf_res["fact_id"]
+
+    # Direct ingestor wiring check for ingest_text and ingest_file
+    ing_txt = await svc.knowledge_ingestor.ingest_text(
+        title="Ingestor 直连测试",
+        content="验证 ingest_text 透传 related_memory_ids。",
+        entities=["哈基米"],
+        related_memory_ids=[f"notebook:{nb_entry['id']}", f"fact:{active_fact['id']}"],
+    )
+    assert ing_txt["doc"]["related_memory_ids"] == [
+        f"notebook:{nb_entry['id']}",
+        f"fact:{active_fact['id']}",
+    ]
+    ing_img = await svc.knowledge_ingestor.ingest_file(
+        "portrait.png",
+        TINY_PNG_BYTES,
+        entities=["哈基米"],
+        related_memory_ids=[f"notebook:{nb_entry['id']}", f"self:{sf_id}"],
+    )
+    assert ing_img["doc"]["related_memory_ids"] == [f"notebook:{nb_entry['id']}", f"self:{sf_id}"]
+
+    insp_app = create_inspector_app(s, service=svc, manage_service_lifecycle=False)
+    diag = insp_app.state.diagnostics
+    invalidations = 0
+    orig_invalidate = diag.invalidate_caches
+
+    def _spy_invalidate() -> None:
+        nonlocal invalidations
+        invalidations += 1
+        orig_invalidate()
+
+    diag.invalidate_caches = _spy_invalidate  # type: ignore[method-assign]
+
+    with TestClient(insp_app) as ic:
+        hdr = auth_header(INSPECTOR_TOKEN)
+
+        # GET /api/knowledge/link-targets: notebook MUST appear first when q="" or q="小本本"
+        r_lt = ic.get("/api/knowledge/link-targets", headers=hdr)
+        assert r_lt.status_code == 200
+        lt_data = r_lt.json()
+        assert lt_data["memories"], "expected non-empty memories"
+        assert lt_data["memories"][0]["kind"] == "notebook"
+        assert lt_data["memories"][0]["id"] == f"notebook:{nb_entry['id']}"
+        mem_ids = {m["id"] for m in lt_data["memories"]}
+        assert f"fact:{active_fact['id']}" in mem_ids
+        assert f"self:{sf_id}" in mem_ids
+        assert "note:thesis-chapter4" in mem_ids
+        assert f"fact:{sup_old['id']}" not in mem_ids
+        ent_names = {e["name"] for e in lt_data["entities"]}
+        assert "哈基米" in ent_names
+        assert "OldUnusedEntity" not in ent_names
+
+        # Filtered query q="小本本" keeps notebook first
+        r_nb = ic.get("/api/knowledge/link-targets", headers=hdr, params={"q": "小本本"})
+        assert r_nb.status_code == 200
+        assert r_nb.json()["memories"][0]["id"] == f"notebook:{nb_entry['id']}"
+
+        # Filtered query q="冰刺" matches self_fact
+        r_sf = ic.get("/api/knowledge/link-targets", headers=hdr, params={"q": "冰刺"})
+        assert r_sf.status_code == 200
+        assert any(
+            m["id"] == f"self:{sf_id}" and m["kind"] == "self_fact" for m in r_sf.json()["memories"]
+        )
+
+        # 1) POST /api/knowledge/upload accepts entities + related_memory_ids & invalidates caches
+        before = invalidations
+        r_up = ic.post(
+            "/api/knowledge/upload",
+            headers=hdr,
+            json={
+                "filename": "hakimi_portrait.png",
+                "content_b64": base64.b64encode(TINY_PNG_BYTES).decode("ascii"),
+                "category": "idea",
+                "entities": ["哈基米", "BOISER"],
+                "related_memory_ids": [f"notebook:{nb_entry['id']}", f"self:{sf_id}"],
+                "caption": "哈基米立绘",
+            },
+        )
+        assert r_up.status_code == 200
+        up_doc = r_up.json()["doc"]
+        assert up_doc["entities"] == ["哈基米", "BOISER"]
+        assert up_doc["related_memory_ids"] == [f"notebook:{nb_entry['id']}", f"self:{sf_id}"]
+        assert invalidations == before + 1
+
+        # 2) POST /api/knowledge/ingest-text accepts up to 32 entities + related_memory_ids
+        before = invalidations
+        thirty_entities = [f"Ent_{i:02d}" for i in range(30)]
+        r_txt = ic.post(
+            "/api/knowledge/ingest-text",
+            headers=hdr,
+            json={
+                "title": "手动记忆联动卡片",
+                "content": "测试通过 ingest-text 绑定小本本与事实节点。",
+                "category": "concept",
+                "entities": thirty_entities,
+                "related_memory_ids": [f"notebook:{nb_entry['id']}", f"fact:{active_fact['id']}"],
+            },
+        )
+        assert r_txt.status_code == 200
+        txt_doc = r_txt.json()["doc"]
+        assert len(txt_doc["entities"]) == 30
+        assert txt_doc["related_memory_ids"] == [
+            f"notebook:{nb_entry['id']}",
+            f"fact:{active_fact['id']}",
+        ]
+        assert invalidations == before + 1
+
+        # 3) PATCH /api/knowledge/docs/{doc_id} updates entities & related_memory_ids + invalidates
+        before = invalidations
+        r_patch = ic.patch(
+            f"/api/knowledge/docs/{txt_doc['id']}",
+            headers=hdr,
+            json={
+                "entities": ["哈基米", "DX4600"],
+                "related_memory_ids": ["note:thesis-chapter4", f"self:{sf_id}", "invalid:nope"],
+            },
+        )
+        assert r_patch.status_code == 200
+        patched_doc = r_patch.json()["doc"]
+        assert patched_doc["entities"] == ["哈基米", "DX4600"]
+        assert patched_doc["related_memory_ids"] == ["note:thesis-chapter4", f"self:{sf_id}"]
+        assert invalidations == before + 1
+
+        # 4) POST /api/knowledge/distill invalidates caches
+        before = invalidations
+        r_dist = ic.post(
+            "/api/knowledge/distill",
+            headers=hdr,
+            json={"limit": 5, "dry_run": True},
+        )
+        assert r_dist.status_code == 200
+        assert invalidations == before + 1
+
+        # 5) DELETE /api/knowledge/docs/{doc_id} invalidates caches
+        before = invalidations
+        r_del = ic.delete(f"/api/knowledge/docs/{txt_doc['id']}", headers=hdr)
+        assert r_del.status_code == 200 and r_del.json()["deleted"] is True
+        assert invalidations == before + 1

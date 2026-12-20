@@ -1042,3 +1042,135 @@ test("qq_group Stage-1 guard, superseded fact_count exclusion, core_affinity adj
   // Only the 1 X-Ray duplicate edge (f_pref_ok -> f_active) is visible; core_affinity is excluded
   assert.equal(graph.getVisibleCounts().edges, 1);
 });
+
+test("isKnowledgeEdge, partitionKnowledgeGraph, and layoutKnowledgeRing align knowledge_memory links with strong weights", () => {
+  assert.equal(isKnowledgeEdge({ kind: "knowledge_evidence" }), true);
+  assert.equal(isKnowledgeEdge({ kind: "knowledge_entity" }), true);
+  assert.equal(isKnowledgeEdge({ kind: "knowledge_memory" }), true);
+  assert.equal(isKnowledgeEdge({ kind: "has_entity" }), false);
+
+  const baseA = makeInnerFixture();
+  const baseB = makeInnerFixture();
+
+  const portraitManual = {
+    id: "knowledge:doc_portrait_manual",
+    raw_id: "doc_portrait_manual",
+    kind: "knowledge_doc",
+    zone: 4,
+    label: "哈基米立绘.png",
+    meta: {
+      doc_id: "doc_portrait_manual",
+      origin: "imported_file",
+      category: "idea",
+      modality: "image",
+      primary_topic_id: 2, // Sefa sector, should be overridden by manual knowledge_memory link to thesis fact
+      related_memory_ids: ["fact:th1"],
+    },
+  };
+  const crossModalImg = {
+    id: "knowledge:doc_cross_modal",
+    raw_id: "doc_cross_modal",
+    kind: "knowledge_doc",
+    zone: 4,
+    label: "跨模态关联图.png",
+    meta: {
+      doc_id: "doc_cross_modal",
+      origin: "imported_file",
+      category: "research",
+      modality: "image",
+      primary_topic_id: null,
+    },
+  };
+  const memEdges = [
+    {
+      id: "km_manual",
+      source: "knowledge:doc_portrait_manual",
+      target: "fact:th1",
+      kind: "knowledge_memory",
+      meta: { link_source: "manual", target_kind: "fact" },
+    },
+    {
+      id: "km_cross",
+      source: "knowledge:doc_cross_modal",
+      target: "fact:mem1",
+      kind: "knowledge_memory",
+      meta: { link_source: "cross_modal", target_kind: "fact", similarity: 0.74 },
+    },
+  ];
+
+  // partitionKnowledgeGraph strictly isolates knowledge_memory edges with 0.0000 inner galaxy shift
+  const part = partitionKnowledgeGraph(
+    [...baseB.nodes, portraitManual, crossModalImg],
+    [...baseB.edges, ...memEdges]
+  );
+  assert.equal(part.innerEdges.length, baseA.edges.length);
+  assert.equal(part.knowledgeEdges.length, 2);
+
+  const galaxyWithout = seedSemanticGalaxy(baseA.nodes, baseA.edges, baseA.topicMap);
+  const combinedNodes = [...baseB.nodes, portraitManual, crossModalImg];
+  const combinedEdges = [...baseB.edges, ...memEdges];
+  const galaxyWith = seedSemanticGalaxy(combinedNodes, combinedEdges, baseB.topicMap);
+
+  const mapA = new Map(baseA.nodes.map((n) => [n.id, n]));
+  for (const nb of baseB.nodes) {
+    const na = mapA.get(nb.id);
+    assert.equal(Math.abs(nb.homeX - na.homeX), 0);
+    assert.equal(Math.abs(nb.homeY - na.homeY), 0);
+  }
+  assert.equal(galaxyWith.chartRadius, galaxyWithout.chartRadius);
+
+  // Manual knowledge_memory link (weight 1.55) orbits near fact:th1 sector
+  const th1 = combinedNodes.find((n) => n.id === "fact:th1");
+  const th1Angle = Math.atan2(th1.y, th1.x);
+  assert(
+    angularDiff(portraitManual.ringAngle, th1Angle) < 0.35,
+    `expected manual portrait (${portraitManual.ringAngle.toFixed(2)}) near fact:th1 (${th1Angle.toFixed(2)})`
+  );
+
+  // Cross-modal knowledge_memory link (weight 1.25) orbits near fact:mem1 sector
+  const mem1 = combinedNodes.find((n) => n.id === "fact:mem1");
+  const mem1Angle = Math.atan2(mem1.y, mem1.x);
+  assert(
+    angularDiff(crossModalImg.ringAngle, mem1Angle) < 0.35,
+    `expected cross-modal image (${crossModalImg.ringAngle.toFixed(2)}) near fact:mem1 (${mem1Angle.toFixed(2)})`
+  );
+
+  // Weight comparison: manual knowledge_memory (1.55) outweighs knowledge_entity (1.0)
+  const syntheticInner = [
+    { id: "notebook:main", homeX: 400, homeY: 0 }, // angle 0
+    { id: "entity:other", homeX: 0, homeY: 400 }, // angle pi/2
+  ];
+  const kNode = {
+    id: "knowledge:weight_check",
+    kind: "knowledge_doc",
+    zone: 4,
+    meta: { category: "idea", modality: "image", primary_topic_id: null },
+  };
+  const { positions } = layoutKnowledgeRing(
+    [kNode],
+    [
+      {
+        id: "km_w",
+        source: "knowledge:weight_check",
+        target: "notebook:main",
+        kind: "knowledge_memory",
+        meta: { link_source: "manual" },
+      },
+      {
+        id: "ke_w",
+        source: "knowledge:weight_check",
+        target: "entity:other",
+        kind: "knowledge_entity",
+      },
+    ],
+    { chartRadius: 500, nebulae: [] },
+    { innerNodes: syntheticInner }
+  );
+  const pos = positions.get("knowledge:weight_check");
+  assert(pos, "missing weight_check position");
+  // Expected atan2(1.0, 1.55) ~= 0.573 rad, strictly closer to 0 (notebook:main) than pi/4 (~0.785)
+  assert(
+    pos.angle > 0.3 && pos.angle < Math.PI / 4,
+    `expected manual knowledge_memory weight (1.55) to pull angle closer to 0 than pi/4, got ${pos.angle.toFixed(3)}`
+  );
+});

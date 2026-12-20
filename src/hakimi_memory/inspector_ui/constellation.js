@@ -43,6 +43,10 @@ function nodeHasPublicLens(node) {
   return Boolean(node && (node.has_public_lens || node.meta?.has_public_lens));
 }
 
+function isZoneKEdge(edge) {
+  return Boolean(edge) && (isKnowledgeEdge(edge) || edge.kind === "knowledge_memory");
+}
+
 function nodePublicSummary(node) {
   return String(node?.public_summary || node?.meta?.public_summary || "").trim();
 }
@@ -3518,7 +3522,7 @@ export class ConstellationGraph {
   isEdgeVisible(edge) {
     if (edge.xray_only && !this.xrayMode && !this.onlyIssues) return false;
     if (edge.kind === "core_affinity" && (this.atlas?.enabled || this.onlyIssues)) return false;
-    if (isKnowledgeEdge(edge) && (!this.showKnowledgeRing || this.atlas?.enabled)) return false;
+    if (isZoneKEdge(edge) && (!this.showKnowledgeRing || this.atlas?.enabled)) return false;
     const src = edge.srcNode || this.nodeById?.get(edge.source);
     const dst = edge.dstNode || this.nodeById?.get(edge.target);
     if (!src || !dst || !this.isNodeVisible(src) || !this.isNodeVisible(dst)) return false;
@@ -3664,6 +3668,7 @@ export class ConstellationGraph {
       }
       this.traceLight = null;
     }
+    this._refreshNebulaShownCounts();
     this.atlas?.reveal(this);
     this._bumpVisibilityRev();
     this.wakeAmbient();
@@ -5378,9 +5383,14 @@ export class ConstellationGraph {
           Boolean(this.hoveredNebula?.parentKey && this.hoveredNebula.parentKey === neb.key);
 
         // Single pre-baked multi-lobe volumetric mist / archival watercolor drawImage (zero per-frame gradients or ring outlines)
+        const isContextualHostBackdrop =
+          !neb.isSelfNebula && (this.domainView === "self" || this.domainView === "world");
+        const contextualAlphaMul = isContextualHostBackdrop && !isHov ? 0.78 : 1.0;
         ctx.save();
         ctx.globalAlpha = clamp(
-          quietFactor * (isHov ? 1 : this.hoveredNebula ? .17 : 1 / NEBULA_HOVER_BOOST) *
+          quietFactor *
+            contextualAlphaMul *
+            (isHov ? 1 : this.hoveredNebula ? .17 : 1 / NEBULA_HOVER_BOOST) *
             (isDark && !this.reducedMotion && !this.physicsPaused && !isHov
               ? .96 + .095 * Math.sin(this.clock * .39 + neb.index * 2.4) : 1),
           0,
@@ -6695,12 +6705,18 @@ export class ConstellationGraph {
     const seg = subdivideQuad(kNode.x, kNode.y, cx, cy, innerNode.x, innerNode.y, t0, t1);
 
     const isEvidence = e.kind === "knowledge_evidence";
+    const isMemory = e.kind === "knowledge_memory";
+    const isManualMemory = isMemory && e.meta?.link_source === "manual";
     const grad = ctx.createLinearGradient(seg.x0, seg.y0, seg.x1, seg.y1);
     if (isDark) {
       if (isEvidence) {
         grad.addColorStop(0, "rgba(251, 191, 36, 0.94)");
         grad.addColorStop(0.52, "rgba(56, 189, 248, 0.72)");
         grad.addColorStop(1, "rgba(245, 243, 236, 0.55)");
+      } else if (isMemory) {
+        grad.addColorStop(0, isManualMemory ? "rgba(56, 189, 248, 0.98)" : "rgba(56, 189, 248, 0.92)");
+        grad.addColorStop(0.52, isManualMemory ? "rgba(244, 162, 184, 0.94)" : "rgba(244, 162, 184, 0.84)");
+        grad.addColorStop(1, isManualMemory ? "rgba(251, 191, 36, 0.96)" : "rgba(251, 191, 36, 0.88)");
       } else {
         grad.addColorStop(0, "rgba(192, 132, 252, 0.90)");
         grad.addColorStop(0.55, "rgba(56, 189, 248, 0.65)");
@@ -6710,6 +6726,10 @@ export class ConstellationGraph {
       grad.addColorStop(0, "rgba(180, 83, 9, 0.84)");
       grad.addColorStop(0.55, "rgba(3, 105, 161, 0.66)");
       grad.addColorStop(1, "rgba(70, 66, 58, 0.54)");
+    } else if (isMemory) {
+      grad.addColorStop(0, isManualMemory ? "rgba(2, 132, 199, 0.92)" : "rgba(2, 132, 199, 0.82)");
+      grad.addColorStop(0.52, isManualMemory ? "rgba(190, 24, 93, 0.82)" : "rgba(190, 24, 93, 0.70)");
+      grad.addColorStop(1, isManualMemory ? "rgba(180, 83, 9, 0.90)" : "rgba(180, 83, 9, 0.80)");
     } else {
       grad.addColorStop(0, "rgba(126, 34, 206, 0.80)");
       grad.addColorStop(0.55, "rgba(3, 105, 161, 0.60)");
@@ -6719,18 +6739,24 @@ export class ConstellationGraph {
     ctx.save();
     ctx.lineCap = "round";
     if (isDark) {
-      ctx.globalAlpha = alpha * 0.24;
+      ctx.globalAlpha = alpha * (isManualMemory ? 0.32 : isMemory ? 0.27 : 0.24);
       ctx.strokeStyle = grad;
-      ctx.lineWidth = 4.2 / scaleSqrt;
+      ctx.lineWidth = (isManualMemory ? 5.0 : isMemory ? 4.5 : 4.2) / scaleSqrt;
       ctx.beginPath();
       ctx.moveTo(seg.x0, seg.y0);
       ctx.quadraticCurveTo(seg.cx, seg.cy, seg.x1, seg.y1);
       ctx.stroke();
     }
 
-    ctx.globalAlpha = alpha * 0.92;
+    ctx.globalAlpha = alpha * (isManualMemory ? 0.98 : 0.92);
     ctx.strokeStyle = grad;
-    ctx.lineWidth = (isDark ? 1.55 : 1.38) / scaleSqrt;
+    ctx.lineWidth = (
+      isManualMemory
+        ? isDark ? 1.98 : 1.72
+        : isMemory
+          ? isDark ? 1.68 : 1.48
+          : isDark ? 1.55 : 1.38
+    ) / scaleSqrt;
     if (isEvidence) {
       ctx.setLineDash([5.5 / scaleSqrt, 3.2 / scaleSqrt]);
     }
@@ -6742,10 +6768,10 @@ export class ConstellationGraph {
 
     // Delicate provenance arrowhead pointing toward inner star
     const ang = quadTangentAngle(seg.x0, seg.y0, seg.cx, seg.cy, seg.x1, seg.y1, 1);
-    const arrSize = 6.2 / Math.sqrt(clamp(this.cam.scale, 0.55, 1.4));
+    const arrSize = (isManualMemory ? 6.8 : 6.2) / Math.sqrt(clamp(this.cam.scale, 0.55, 1.4));
     ctx.fillStyle = isDark
-      ? isEvidence ? "#7dd3fc" : "#ffdab1"
-      : isEvidence ? "#0369a1" : "#b45d14";
+      ? isMemory ? (isManualMemory ? "#fde68a" : "#f9a8d4") : isEvidence ? "#7dd3fc" : "#ffdab1"
+      : isMemory ? "#be185d" : isEvidence ? "#0369a1" : "#b45d14";
     ctx.beginPath();
     ctx.moveTo(seg.x1, seg.y1);
     ctx.lineTo(seg.x1 - arrSize * Math.cos(ang - 0.36), seg.y1 - arrSize * Math.sin(ang - 0.36));
@@ -6765,10 +6791,10 @@ export class ConstellationGraph {
         x1: seg.x1,
         y1: seg.y1,
         seed: e.idSeed || 0,
-        color: isEvidence ? "#fef3c7" : "#f5d0fe",
+        color: isMemory ? (isManualMemory ? "#fde68a" : "#bae6fd") : isEvidence ? "#fef3c7" : "#f5d0fe",
         alpha,
-        radius: 1.75 / scaleSqrt,
-        peakMul: 0.85,
+        radius: (isManualMemory ? 2.15 : isMemory ? 1.88 : 1.75) / scaleSqrt,
+        peakMul: isManualMemory ? 0.94 : 0.85,
       });
     }
     ctx.restore();
@@ -7748,7 +7774,7 @@ export class ConstellationGraph {
 
       // Zone K Outer Knowledge Ring provenance & entity filaments:
       // ZERO hairball in idle overview; illuminate graceful arcuate filaments on hover/selection/search!
-      if (isKnowledgeEdge(e) || isKnowledgeNode(src) || isKnowledgeNode(dst)) {
+      if (isZoneKEdge(e) || isKnowledgeNode(src) || isKnowledgeNode(dst)) {
         const kEdgeActive =
           e.source === this.hoveredId ||
           e.target === this.hoveredId ||
@@ -8341,7 +8367,11 @@ export class ConstellationGraph {
           const sprite = this._getNodeSprite(theme, spriteKind, magBucket, variant);
           const isSunOrBright = n.galaxyRole === "sun" || magBucket <= 1;
           const isPlanetOrCorona =
-            n.kind === "fact" || n.kind === "notebook" || n.kind === "note" || n.galaxyRole === "corona";
+            n.kind === "fact" ||
+            n.kind === "self_fact" ||
+            n.kind === "notebook" ||
+            n.kind === "note" ||
+            n.galaxyRole === "corona";
 
           let tw = 0.5;
           let spriteAlpha = alpha;
@@ -8591,10 +8621,11 @@ export class ConstellationGraph {
         ((isSunLandmark && (!this.externalLabels || zoom >= 1.35)) || (zoom >= 1.60 && nodeDeg >= 2) || zoom >= 2.10);
       const planetWantsOverviewLabel =
         isGalaxyPlanet &&
-        (this.externalLabels ? zoom >= 2.1 || (zoom >= 1.8 && (n.heat >= 4 || nodeDeg >= 4 || n.pinned)) :
-          zoom >= 1.65 ||
-          (zoom >= 1.38 && (Number(n.heat || 0) >= 4 || nodeDeg >= 4)) ||
-          (n.galaxyRole === "corona" && n.pinned && zoom >= 1.15));
+        ((n.kind === "self_fact" && (this.domainView === "self" || this.domainView === "world") && zoom >= 1.35) ||
+          (this.externalLabels ? zoom >= 2.1 || (zoom >= 1.8 && (n.heat >= 4 || nodeDeg >= 4 || n.pinned)) :
+            zoom >= 1.65 ||
+            (zoom >= 1.38 && (Number(n.heat || 0) >= 4 || nodeDeg >= 4)) ||
+            (n.galaxyRole === "corona" && n.pinned && zoom >= 1.15)));
       const knowledgeWantsOverviewLabel =
         isGalaxy &&
         isKnowledge &&

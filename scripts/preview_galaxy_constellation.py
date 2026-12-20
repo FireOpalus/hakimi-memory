@@ -477,7 +477,11 @@ def _slice_galaxy_from_full_payload(full_payload: dict[str, Any]) -> dict[str, A
             edge_meta = edge.get("meta") if isinstance(edge.get("meta"), dict) else {}
             flags = (
                 (1 if edge_meta.get("conversation_key") else 0)
-                | (2 if edge_kind in ("knowledge_evidence", "knowledge_entity") else 0)
+                | (
+                    2
+                    if edge_kind in ("knowledge_evidence", "knowledge_entity", "knowledge_memory")
+                    else 0
+                )
                 | (4 if edge.get("xray_only") else 0)
             )
             if src in ev_idx_by_id and dst in ev_idx_by_id:

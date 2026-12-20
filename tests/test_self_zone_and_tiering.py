@@ -645,3 +645,92 @@ def test_self_and_world_never_touch_owner_sqlite_and_backfill_and_backup(
     assert "self.sqlite3" in restored["databases"]
     assert (restore_dir / "self.sqlite3").is_file()
     assert PINNED_SCOPE  # keep conftest import explicitly exercised
+
+
+def test_self_store_load_graph_facts_readonly_uncapped_and_vectors(
+    tmp_path: Path, vault_key: str
+) -> None:
+    """load_graph_facts stays strictly read-only, avoids 200 cap, and decodes unit float64 vecs."""
+    import numpy as np
+
+    from hakimi_memory.storage.self_store import SelfStore
+    from hakimi_memory.vault import pack_semantic_vector
+
+    s = Settings(
+        memory_data_dir=tmp_path / "data_graph_facts",
+        memory_encryption_key=vault_key,
+        token_antigravity_mac=OWNER_TOKEN,
+        background_workers_enabled=False,
+        sqlite_durable=False,
+    )
+    vault = Vault(vault_key)
+    store = SelfStore(s, vault)
+
+    # 1. Missing self.sqlite3 -> returns [] and MUST NOT create DB file
+    assert not store.db_path.exists()
+    assert store.load_graph_facts() == []
+    assert not store.db_path.exists()
+
+    # 2. Seed > 200 facts across personal & social domains (mix of semantic + legacy vectors)
+    sem_blob = pack_semantic_vector([3.0, 4.0, 0.0, 0.0])
+    for i in range(215):
+        tier = "self_social" if i % 5 == 0 else "self_personal"
+        store.record_experience(
+            source="minecraft",
+            topic=f"自经历-{i:03d}",
+            text=f"第 {i} 条自身记忆内容",
+            visibility_tier=tier,
+            domain_scope="minecraft:server:main" if tier == "self_social" else "",
+            embedding=sem_blob if i % 2 == 0 else None,
+            now=BASE_TS + i,
+        )
+
+    # Add a superseded fact pair to verify include_superseded filtering
+    old_res = store.record_experience(
+        source="song_studio",
+        topic="音色版本",
+        text="旧版本音色记录",
+        visibility_tier="self_personal",
+        embedding=sem_blob,
+        now=BASE_TS + 300,
+    )
+    new_res = store.record_experience(
+        source="song_studio",
+        topic="音色版本",
+        text="新版本音色记录",
+        visibility_tier="self_personal",
+        supersedes_topic="音色版本",
+        embedding=sem_blob,
+        now=BASE_TS + 310,
+    )
+
+    # Existing list_facts() contract preserves its 200 hard cap
+    listed = store.list_facts(include_all_domains=True, limit=500, now=BASE_TS + 400)
+    assert listed["total"] == 216
+    assert len(listed["items"]) == 200
+
+    # load_graph_facts() returns all 216 active facts across domains without 200 truncation
+    graph_active = store.load_graph_facts(include_superseded=False, limit=2000, now=BASE_TS + 400)
+    assert len(graph_active) == 216
+    active_ids = {f["id"] for f in graph_active}
+    assert new_res["fact_id"] in active_ids
+    assert old_res["fact_id"] not in active_ids
+
+    # Semantic rows have unit-normalized float64 vector_np; legacy rows have None
+    sem_rows = [f for f in graph_active if f["vector_kind"] == "semantic"]
+    legacy_rows = [f for f in graph_active if f["vector_kind"] != "semantic"]
+    assert len(sem_rows) > 0 and len(legacy_rows) > 0
+    for f in sem_rows:
+        v = f["vector_np"]
+        assert isinstance(v, np.ndarray)
+        assert v.dtype == np.float64
+        assert v.shape == (4,)
+        assert np.isclose(float(np.linalg.norm(v)), 1.0, atol=1e-5)
+        assert np.allclose(v, np.array([0.6, 0.8, 0.0, 0.0]), atol=5e-3)
+    for f in legacy_rows:
+        assert f["vector_np"] is None
+
+    # include_superseded=True returns all 217 rows including the superseded one
+    graph_all = store.load_graph_facts(include_superseded=True, limit=2000, now=BASE_TS + 400)
+    assert len(graph_all) == 217
+    assert any(f["id"] == old_res["fact_id"] for f in graph_all)

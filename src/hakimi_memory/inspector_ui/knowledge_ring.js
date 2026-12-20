@@ -355,11 +355,14 @@ export function isKnowledgeNode(node) {
 }
 
 /**
- * Identify whether a constellation graph edge is a Zone K provenance/entity link.
+ * Identify whether a constellation graph edge is a Zone K provenance/entity/memory link.
  */
 export function isKnowledgeEdge(edge) {
   return Boolean(
-    edge && (edge.kind === "knowledge_evidence" || edge.kind === "knowledge_entity")
+    edge &&
+      (edge.kind === "knowledge_evidence" ||
+        edge.kind === "knowledge_entity" ||
+        edge.kind === "knowledge_memory")
   );
 }
 
@@ -750,13 +753,13 @@ export function layoutKnowledgeRing(knowledgeNodes, knowledgeEdges, innerLayout,
   // Index linked inner targets per knowledge node
   const knowledgeIds = new Set(knowledgeNodes.map((n) => n?.id).filter(Boolean));
   const linksByKnowledge = new Map();
-  const pushLink = (kId, innerId, weight) => {
+  const pushLink = (kId, innerId, weight, isManualMemory = false) => {
     let arr = linksByKnowledge.get(kId);
     if (!arr) {
       arr = [];
       linksByKnowledge.set(kId, arr);
     }
-    arr.push({ innerId, weight });
+    arr.push({ innerId, weight, isManualMemory });
   };
 
   if (Array.isArray(knowledgeEdges)) {
@@ -764,11 +767,21 @@ export function layoutKnowledgeRing(knowledgeNodes, knowledgeEdges, innerLayout,
       if (!e) continue;
       const [srcId, dstId] = resolveEdgeEndpointIds(e);
       if (!srcId || !dstId) continue;
-      const weight = e.kind === "knowledge_evidence" ? 1.45 : 1.0;
+      const linkSource = String(e.meta?.link_source || "").toLowerCase();
+      let weight = 1.0;
+      let isManualMemory = false;
+      if (e.kind === "knowledge_memory") {
+        isManualMemory = linkSource === "manual";
+        weight = isManualMemory ? 1.55 : 1.25;
+      } else if (e.kind === "knowledge_evidence") {
+        weight = 1.45;
+      } else if (e.kind === "knowledge_entity") {
+        weight = linkSource === "manual" ? 1.35 : 1.0;
+      }
       if (knowledgeIds.has(srcId) && !knowledgeIds.has(dstId)) {
-        pushLink(srcId, dstId, weight);
+        pushLink(srcId, dstId, weight, isManualMemory);
       } else if (knowledgeIds.has(dstId) && !knowledgeIds.has(srcId)) {
-        pushLink(dstId, srcId, weight);
+        pushLink(dstId, srcId, weight, isManualMemory);
       }
     }
   }
@@ -782,26 +795,46 @@ export function layoutKnowledgeRing(knowledgeNodes, knowledgeEdges, innerLayout,
     const catMeta = getCategoryMeta(meta.category || node.category);
     const seed = hashString(node.id);
 
+    const links = [...(linksByKnowledge.get(node.id) || [])];
+    const seenLinkIds = new Set(links.map((lk) => lk.innerId));
+    const relatedMemIds = Array.isArray(meta.related_memory_ids)
+      ? meta.related_memory_ids
+      : Array.isArray(node.related_memory_ids)
+        ? node.related_memory_ids
+        : [];
+    for (const mid of relatedMemIds) {
+      if (mid && !seenLinkIds.has(mid)) {
+        seenLinkIds.add(mid);
+        links.push({ innerId: mid, weight: 1.55, isManualMemory: true });
+      }
+    }
+
+    const hasResolvableManualMemory = links.some((lk) => {
+      if (!lk.isManualMemory) return false;
+      const ip = innerPosById.get(lk.innerId);
+      return Boolean(ip && Math.hypot(ip.x, ip.y) > 1e-3);
+    });
+
     // Priority (a): explicit meta.primary_topic_id matched against inner nebulae
+    // (manual knowledge_memory anchors take precedence so user-linked docs orbit near their memory)
     let matchedNeb = nebulaLookup.resolve(meta.primary_topic_id);
     let targetAngle = null;
     let sectorLabel = "";
 
-    if (matchedNeb) {
+    if (matchedNeb && !hasResolvableManualMemory) {
       targetAngle = wrapAngle(matchedNeb.angle + (seed - 0.5) * 0.05);
       sectorLabel = matchedNeb.name;
     }
 
-    // Priority (b): circular mean angle of linked knowledge_evidence / knowledge_entity inner targets
+    // Priority (b): circular mean angle of linked knowledge_memory / knowledge_evidence / knowledge_entity targets
     if (targetAngle === null) {
-      const links = [...(linksByKnowledge.get(node.id) || [])];
       const evIds = Array.isArray(meta.evidence_event_ids)
         ? meta.evidence_event_ids
         : Array.isArray(node.evidence_event_ids)
           ? node.evidence_event_ids
           : [];
       for (const eid of evIds) {
-        if (eid) links.push({ innerId: `event:${eid}`, weight: 1.2 });
+        if (eid) links.push({ innerId: `event:${eid}`, weight: 1.2, isManualMemory: false });
       }
 
       let sumCos = 0;
@@ -825,6 +858,7 @@ export function layoutKnowledgeRing(knowledgeNodes, knowledgeEdges, innerLayout,
 
       if (totalW > 0 && Math.hypot(sumCos, sumSin) > 1e-4) {
         targetAngle = wrapAngle(Math.atan2(sumSin, sumCos));
+        matchedNeb = null;
         if (nebVotes.size > 0) {
           const topNebKey = [...nebVotes.entries()].sort(
             (a, b) => b[1] - a[1] || compareId(a[0], b[0])
@@ -833,6 +867,9 @@ export function layoutKnowledgeRing(knowledgeNodes, knowledgeEdges, innerLayout,
         }
         if (!matchedNeb) matchedNeb = nebulaLookup.nearestToAngle(targetAngle);
         sectorLabel = matchedNeb ? matchedNeb.name : catMeta.label;
+      } else if (matchedNeb) {
+        targetAngle = wrapAngle(matchedNeb.angle + (seed - 0.5) * 0.05);
+        sectorLabel = matchedNeb.name;
       }
     }
 

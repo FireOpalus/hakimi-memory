@@ -24,6 +24,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from ..auth import ApiError, sanitize_text
 from ..config import Settings
 from ..pipeline.embedder import build_titled_doc_text
@@ -32,6 +34,7 @@ from ..vault import (
     hash_vector_192,
     is_semantic_blob,
     seal_vector_blob,
+    semantic_blob_to_numpy,
     try_open_vector_blob,
 )
 from .fact_index_core import FactIndexDoc, HybridFactIndex, contains_coordinate_hint
@@ -906,6 +909,59 @@ class SelfStore:
         bounded = max(1, min(int(limit), 200))
         off = max(0, int(offset))
         return {"items": items[off : off + bounded], "total": total}
+
+    def load_graph_facts(
+        self,
+        *,
+        include_superseded: bool = False,
+        limit: int = 2000,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read-only export of Self facts across all domains with ephemeral unit `vector_np`.
+
+        Never creates `self.sqlite3`, never mutates rows, and honors `limit` up to 5000.
+        """
+        if not self._has_db():
+            return []
+        ts = float(self._now() if now is None else now)
+        bounded = max(1, min(int(limit), 5000))
+        with self._lock:
+            conn = self._connect(readonly=True)
+            try:
+                try:
+                    if include_superseded:
+                        rows = conn.execute(
+                            "SELECT * FROM self_facts ORDER BY updated_at DESC"
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT * FROM self_facts WHERE superseded_by IS NULL "
+                            "ORDER BY updated_at DESC"
+                        ).fetchall()
+                    preloaded_ev = self._preload_evidence(conn)
+                except sqlite3.OperationalError:
+                    return []
+                items: list[dict[str, Any]] = []
+                for r in rows:
+                    fact, raw_vec = self._decode_fact_row(r, ts=ts, preloaded_evidence=preloaded_ev)
+                    if not include_superseded and not fact["is_active"]:
+                        continue
+                    vec_np: np.ndarray | None = None
+                    if fact.get("vector_kind") == "semantic" and raw_vec is not None:
+                        arr = semantic_blob_to_numpy(raw_vec)
+                        if arr is not None and bool(np.any(arr)):
+                            arr64 = np.asarray(arr, dtype=np.float64)
+                            if bool(np.all(np.isfinite(arr64))):
+                                nrm = float(np.linalg.norm(arr64))
+                                if math.isfinite(nrm) and nrm > 1e-8:
+                                    vec_np = arr64 / nrm
+                    fact["vector_np"] = vec_np
+                    items.append(fact)
+                    if len(items) >= bounded:
+                        break
+                return items
+            finally:
+                conn.close()
 
     def stats(self, *, now: float | None = None) -> dict[str, Any]:
         if not self._has_db():

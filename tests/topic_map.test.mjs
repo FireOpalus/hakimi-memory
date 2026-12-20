@@ -171,3 +171,241 @@ test("the fitted topic disks and their caption hit targets do not overlap on wid
     }
   }
 });
+
+test("Plan A topic_map sync: homed self_fact joins target topic group, independent/legacy stays in selfGroup, and empty selfGroup is omitted", () => {
+  const { nodes: baseNodes, topic_map } = chart();
+
+  // Case 1: Mixed homed + independent + unresolved + legacy no-meta self_fact nodes
+  const mixedNodes = [
+    ...baseNodes,
+    {
+      id: "self:homed_0",
+      kind: "self_fact",
+      zone: "self",
+      label: "归巢到话题 0",
+      entities: ["UnrelatedSelfTerm"],
+      meta: { homing_mode: "homed", primary_topic_id: 0, secondary_topic_id: 1, topic_affinity_score: 0.75 },
+    },
+    {
+      id: "self:ind_1",
+      kind: "self_fact",
+      zone: "self",
+      label: "独立自身记忆",
+      meta: { homing_mode: "independent", primary_topic_id: 0 },
+    },
+    {
+      id: "self:unresolved",
+      kind: "self_fact",
+      zone: "self",
+      label: "无效话题索引回退",
+      meta: { homing_mode: "homed", primary_topic_id: 99 },
+    },
+    {
+      id: "self:legacy",
+      kind: "self_fact",
+      zone: "self",
+      label: "旧版无元数据",
+      meta: {},
+    },
+  ];
+
+  const mixedIdx = indexTopics(topic_map, mixedNodes);
+  nameTopics(mixedIdx.groups, () => true);
+  const g0 = mixedIdx.byNode.get("fact:a")[0];
+  const g1 = mixedIdx.byNode.get("fact:b")[0];
+  const selfGroup = mixedIdx.byKey.get("self");
+  assert(selfGroup, "selfGroup should exist when independent/unresolved/legacy self_fact nodes exist");
+
+  // Homed self_fact joins topic 0 as primary and topic 1 as secondary, without polluting facts used for naming
+  const homedGroups = mixedIdx.byNode.get("self:homed_0");
+  assert.equal(homedGroups.length, 2);
+  assert.equal(homedGroups[0], g0);
+  assert.equal(homedGroups[1], g1);
+  assert(g0.members.has("self:homed_0"));
+  assert(g1.members.has("self:homed_0"));
+  assert(!selfGroup.members.has("self:homed_0"));
+  assert(!g0.facts.some((f) => f.id === "self:homed_0"), "homed self_fact must not pollute Zone-2 fact naming list");
+
+  // Independent, unresolved, and legacy self_fact stay in selfGroup
+  for (const sid of ["self:ind_1", "self:unresolved", "self:legacy"]) {
+    assert.equal(mixedIdx.byNode.get(sid)[0], selfGroup, `${sid} should stay in selfGroup`);
+  }
+  assert.equal(selfGroup.primary.length, 3);
+
+  // Case 2: When ALL self_fact nodes are homed, empty selfGroup is omitted cleanly
+  const allHomedNodes = [
+    ...baseNodes,
+    {
+      id: "self:only_homed",
+      kind: "self_fact",
+      zone: "self",
+      label: "全部归巢",
+      meta: { homing_mode: "homed", primary_topic_id: 1 },
+    },
+  ];
+  const allHomedIdx = indexTopics(topic_map, allHomedNodes);
+  assert.equal(allHomedIdx.byKey.get("self"), undefined, "empty selfGroup must be omitted when all self_fact are homed");
+  assert.equal(allHomedIdx.byNode.get("self:only_homed")[0], allHomedIdx.byNode.get("fact:b")[0]);
+});
+
+test("semantic Self clusters produce distinct named Topic Atlas disks while homed join Zone-2 and legacy/self_general stay in selfGroup", () => {
+  const { nodes: baseNodes, topic_map } = chart();
+  const nodes = [
+    ...baseNodes,
+    {
+      id: "self:homed_z2",
+      kind: "self_fact",
+      zone: "self",
+      label: "归巢到 Studio 话题",
+      source: "bilibili_surf",
+      meta: { homing_mode: "homed", primary_topic_id: 0, secondary_topic_id: 1 },
+    },
+    {
+      id: "self:esports_1",
+      kind: "self_fact",
+      zone: "self",
+      label: "LPL 季后赛",
+      source: "bilibili_surf",
+      meta: {
+        homing_mode: "independent",
+        self_cluster_id: "self_topic_0",
+        self_cluster_label: "LPL · 电竞",
+        self_cluster_terms: ["LPL", "BLG", "Faker", "MSI", "ExtraTerm5"],
+      },
+    },
+    {
+      id: "self:esports_2",
+      kind: "self_fact",
+      zone: "self",
+      label: "BLG 团战复盘",
+      source: "bilibili_surf",
+      meta: {
+        homing_mode: "independent",
+        self_cluster_id: "self_topic_0",
+        self_cluster_label: "LPL · 电竞",
+        self_cluster_terms: ["LPL", "BLG"],
+      },
+    },
+    {
+      id: "self:ai_1",
+      kind: "self_fact",
+      zone: "self",
+      label: "GPT-6.3 新特性",
+      source: "bilibili_surf",
+      meta: {
+        homing_mode: "independent",
+        self_cluster_id: "self_topic_1",
+        self_cluster_label: "GPT-6.3 · DeepSeek",
+        self_cluster_terms: ["GPT-6.3", "DeepSeek"],
+      },
+    },
+    {
+      id: "self:unlabeled_sem",
+      kind: "self_fact",
+      zone: "self",
+      label: "无标签语义簇",
+      source: "bilibili_surf",
+      meta: {
+        homing_mode: "independent",
+        self_cluster_id: "self_topic_2",
+        self_cluster_label: "",
+        self_cluster_terms: [],
+      },
+    },
+    {
+      id: "self:general_tagged",
+      kind: "self_fact",
+      zone: "self",
+      label: "常规自身随笔",
+      source: "bilibili_surf",
+      meta: {
+        homing_mode: "independent",
+        self_cluster_id: "self_general",
+        self_cluster_label: "哈基米自身记忆",
+      },
+    },
+    {
+      id: "self:legacy_no_cluster",
+      kind: "self_fact",
+      zone: "self",
+      label: "旧版无聚类字段",
+      source: "minecraft",
+      meta: {},
+    },
+  ];
+
+  const first = indexTopics(topic_map, nodes);
+  assert(first, "indexTopics should succeed");
+  packTopics(first.groups, 1.5);
+  nameTopics(first.groups, () => true);
+
+  // Homed self_fact joins Zone-2 topic 0 (and secondary 1) without polluting Zone-2 topic names
+  const g0 = first.byNode.get("fact:a")[0];
+  const g1 = first.byNode.get("fact:b")[0];
+  assert.equal(g0.name, "Studio");
+  assert.equal(g1.name, "Future");
+  assert.equal(first.byNode.get("self:homed_z2")[0], g0);
+  assert.equal(first.byNode.get("self:homed_z2")[1], g1);
+
+  // Distinct semantic Self topic disks exist with semantic names, capped terms, and distinct Self hues
+  const esportsDisk = first.byKey.get("self:topic_0");
+  const aiDisk = first.byKey.get("self:topic_1");
+  const unlabeledDisk = first.byKey.get("self:topic_2");
+  const selfFallback = first.byKey.get("self");
+  assert(esportsDisk && aiDisk && unlabeledDisk && selfFallback, "expected 3 semantic Self disks + 1 fallback selfGroup");
+  assert.equal(esportsDisk.isSelfSemanticGroup, true);
+  assert.equal(esportsDisk.name, "LPL · 电竞");
+  assert.deepEqual(esportsDisk.terms, ["LPL", "BLG", "Faker", "MSI"]);
+  assert.equal(esportsDisk.highlights.size, 0);
+  assert.equal(esportsDisk.primary.length, 2);
+
+  assert.equal(aiDisk.isSelfSemanticGroup, true);
+  assert.equal(aiDisk.name, "GPT-6.3 · DeepSeek");
+  assert.deepEqual(aiDisk.terms, ["GPT-6.3", "DeepSeek"]);
+  assert.notEqual(esportsDisk.hue, aiDisk.hue);
+
+  // Empty label semantic cluster falls back cleanly to "自身记忆" (NEVER overwritten with "话题 N")
+  assert.equal(unlabeledDisk.name, "自身记忆");
+  assert.deepEqual(unlabeledDisk.terms, []);
+
+  // self_general and legacy nodes stay in selfGroup ("self")
+  assert.equal(first.byNode.get("self:general_tagged")[0], selfFallback);
+  assert.equal(first.byNode.get("self:legacy_no_cluster")[0], selfFallback);
+  assert.equal(selfFallback.primary.length, 2);
+  assert.equal(selfFallback.name, "自身记忆");
+
+  // During historical playback (eligible=false for all facts), semantic Self disk names remain intact
+  nameTopics(first.groups, () => false);
+  assert.equal(esportsDisk.name, "LPL · 电竞");
+  assert.equal(aiDisk.name, "GPT-6.3 · DeepSeek");
+  assert.equal(unlabeledDisk.name, "自身记忆");
+
+  // Also ensure nebula_labels playback shape (`{ neb: { isSelfNebula: true, name, terms } }`) stays protected
+  const nebulaPlaybackItem = {
+    neb: { key: "self:topic_0", isSelfNebula: true, name: "LPL · 电竞", terms: ["LPL", "BLG"] },
+    slot: 4,
+    name: "LPL · 电竞",
+    facts: [],
+  };
+  nameTopics([nebulaPlaybackItem], () => false);
+  assert.equal(nebulaPlaybackItem.name, "LPL · 电竞");
+  assert.deepEqual(nebulaPlaybackItem.terms, ["LPL", "BLG"]);
+
+  // Refresh with reversed node order preserves semantic Self disk key, hue, and packed placement
+  const next = indexTopics(topic_map, nodes.slice().reverse(), first);
+  for (const key of ["self:topic_0", "self:topic_1", "self:topic_2", "self"]) {
+    const before = first.byKey.get(key);
+    const after = next.byKey.get(key);
+    assert(after, `missing ${key} after refresh`);
+    assert.equal(after.hue, before.hue, `hue drifted on ${key}`);
+    assert.equal(after.place, before.place, `place drifted on ${key}`);
+  }
+
+  // All disks pack with zero overlap
+  const disks = first.groups.map((g) => g.place);
+  for (let i = 0; i < disks.length; i += 1) {
+    for (let j = i + 1; j < disks.length; j += 1) {
+      assert(Math.hypot(disks[i].x - disks[j].x, disks[i].y - disks[j].y) > disks[i].r + disks[j].r);
+    }
+  }
+});

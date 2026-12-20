@@ -13,8 +13,13 @@ import {
   formatCategoryMeta,
   formatModalityMeta,
   formatOriginMeta,
+  formatRelatedMemoryMeta,
+  mergeUniqueValues,
+  parseRelatedMemoryIds,
+  pickPrimaryNotebookTarget,
   resolveKnowledgeSearchHit,
   sanitizePreviewDataUrl,
+  splitQuickLinkTokens,
 } from "../src/hakimi_memory/inspector_ui/views_knowledge.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -402,5 +407,453 @@ test("ApiClient attaches X-Hakimi-Inspector: 1 on non-GET/HEAD requests only", a
     assert.equal(calls[4].headers["X-Hakimi-Inspector"], "1");
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+/* ---------- 8. Memory Linking Helpers & Headless DOM Controller Tests ---------- */
+
+test("related memory linking pure helpers parse, format, merge, and pick primary notebook cleanly", () => {
+  assert.deepEqual(
+    parseRelatedMemoryIds(" NOTEBOOK:main, fact:om_1，self:sf_2\nnote:n_1 entity:e_1 bad:x notebook: "),
+    ["notebook:main", "fact:om_1", "self:sf_2", "note:n_1", "entity:e_1"]
+  );
+
+  assert.deepEqual(splitQuickLinkTokens("哈基米, notebook:nb_1, BOISER, self:sf_9"), {
+    entities: ["哈基米", "BOISER"],
+    memoryIds: ["notebook:nb_1", "self:sf_9"],
+  });
+
+  assert.deepEqual(
+    mergeUniqueValues(["哈基米", "DX4600"], ["dx4600", "BOISER"], { caseInsensitive: true }),
+    ["哈基米", "DX4600", "BOISER"]
+  );
+
+  assert.equal(pickPrimaryNotebookTarget(null), "notebook:main");
+  assert.equal(
+    pickPrimaryNotebookTarget({
+      memories: [
+        { id: "fact:f1", kind: "fact", label: "fact 1" },
+        { id: "notebook:nb_real", kind: "notebook", label: "小本本 · 核心约定" },
+      ],
+    }),
+    "notebook:nb_real"
+  );
+
+  const tMap = new Map([
+    ["notebook:nb_real", { id: "notebook:nb_real", kind: "notebook", label: "小本本 · 核心约定" }],
+    ["fact:om_1", { id: "fact:om_1", kind: "fact", label: "星形发饰设定" }],
+    ["self:sf_1", { id: "self:sf_1", kind: "self_fact", label: "冰刺平原探险" }],
+  ]);
+  assert.equal(formatRelatedMemoryMeta("notebook:nb_real", tMap).displayLabel, "📓 小本本 · 核心约定");
+  assert.equal(formatRelatedMemoryMeta("notebook:main").displayLabel, "📓 小本本");
+  assert.equal(formatRelatedMemoryMeta("fact:om_1", tMap).displayLabel, "✨ 事实 · 星形发饰设定");
+  assert.equal(formatRelatedMemoryMeta("self:sf_1", tMap).displayLabel, "🟣 自身记忆 · 冰刺平原探险");
+  assert.match(formatRelatedMemoryMeta("note:thesis-ch4").displayLabel, /^📝 笔记/);
+});
+
+function createMiniDom() {
+  class FakeNode {
+    constructor(nodeName) {
+      this.nodeName = nodeName;
+      this.childNodes = [];
+      this.parentNode = null;
+      this._textContent = "";
+    }
+    get firstChild() {
+      return this.childNodes[0] || null;
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.body || cur === doc.documentElement) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    get textContent() {
+      if (this.childNodes.length === 0) return this._textContent;
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this.childNodes = [];
+      this._textContent = String(v ?? "");
+    }
+    appendChild(child) {
+      if (child.nodeName === "#document-fragment") {
+        for (const sub of [...child.childNodes]) {
+          this.appendChild(sub);
+        }
+        return child;
+      }
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+  }
+
+  class FakeElement extends FakeNode {
+    constructor(tag) {
+      super(String(tag).toUpperCase());
+      this.tagName = this.nodeName;
+      this.attrs = new Map();
+      this.dataset = {};
+      this.style = {};
+      this.listeners = new Map();
+      this.value = "";
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.scrollTop = 0;
+      this.classList = {
+        add: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          cls.forEach((c) => set.add(c));
+          this.className = [...set].join(" ");
+        },
+        remove: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          cls.forEach((c) => set.delete(c));
+          this.className = [...set].join(" ");
+        },
+        toggle: (cls, force) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          const shouldHave = force === undefined ? !set.has(cls) : Boolean(force);
+          if (shouldHave) set.add(cls);
+          else set.delete(cls);
+          this.className = [...set].join(" ");
+          return shouldHave;
+        },
+        contains: (cls) => this.className.split(/\s+/).includes(cls),
+      };
+    }
+    get id() {
+      return this.attrs.get("id") || "";
+    }
+    set id(v) {
+      this.attrs.set("id", String(v));
+    }
+    get className() {
+      return this.attrs.get("class") || "";
+    }
+    set className(v) {
+      this.attrs.set("class", String(v));
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+      if (k === "hidden") this.hidden = true;
+    }
+    getAttribute(k) {
+      return this.attrs.has(k) ? this.attrs.get(k) : null;
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    async dispatch(type, ev = {}) {
+      const eventObj = { target: this, preventDefault() {}, ...ev };
+      const list = this.listeners.get(type) || [];
+      for (const fn of [...list]) {
+        await fn(eventObj);
+      }
+    }
+    focus() {}
+    querySelectorAll(sel) {
+      const out = [];
+      const match = (el) => {
+        if (sel.startsWith("#")) return el.id === sel.slice(1);
+        if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
+        const attrMatch = /^\[([^=\]]+)="([^"]+)"\]$/.exec(sel);
+        if (attrMatch) {
+          const [, k, v] = attrMatch;
+          if (k.startsWith("data-")) {
+            const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+            return el.dataset[camel] === v || el.getAttribute(k) === v;
+          }
+          return el.getAttribute(k) === v;
+        }
+        return el.tagName.toLowerCase() === sel.toLowerCase();
+      };
+      const walk = (node) => {
+        for (const ch of node.childNodes) {
+          if (ch instanceof FakeElement) {
+            if (match(ch)) out.push(ch);
+            walk(ch);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+  }
+
+  const doc = {
+    documentElement: null,
+    body: null,
+    createElement: (tag) => new FakeElement(tag),
+    createElementNS: (_ns, tag) => new FakeElement(tag),
+    createTextNode: (txt) => {
+      const n = new FakeNode("#text");
+      n._textContent = String(txt ?? "");
+      return n;
+    },
+    createDocumentFragment: () => new FakeNode("#document-fragment"),
+    getElementById: (id) => doc.body.querySelector(`#${id}`),
+  };
+  doc.documentElement = new FakeElement("html");
+  doc.body = new FakeElement("body");
+  doc.documentElement.appendChild(doc.body);
+  return { doc, FakeNode, FakeElement };
+}
+
+test("Knowledge Vault UI renders and edits entities + related_memory_ids, and degrades silently without link-targets", async () => {
+  const { doc, FakeNode } = createMiniDom();
+  const prevDocument = globalThis.document;
+  const prevNode = globalThis.Node;
+  globalThis.document = doc;
+  globalThis.Node = FakeNode;
+
+  try {
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    let currentDoc = {
+      id: "kdoc_portrait",
+      node_id: "knowledge:kdoc_portrait",
+      title: "哈基米立绘",
+      summary: "猫耳少女立绘参考图",
+      origin: "imported_file",
+      category: "idea",
+      modality: "image",
+      tags: ["portrait"],
+      entities: ["哈基米", "BOISER"],
+      related_memory_ids: ["fact:om_1"],
+      evidence_event_ids: [],
+      chunk_count: 1,
+      pinned: false,
+      archived: false,
+    };
+
+    const patchCalls = [];
+    const postCalls = [];
+    let mutatedCount = 0;
+    let linkTargetsEnabled = true;
+
+    const mockApi = {
+      async get(url, params) {
+        if (url === "/api/knowledge/docs") {
+          return { stats: { total_docs: 1, total_chunks: 1, vector_coverage: 1 }, items: [currentDoc] };
+        }
+        if (url === "/api/knowledge/docs/kdoc_portrait") {
+          return {
+            doc: { ...currentDoc, entities: [...currentDoc.entities], related_memory_ids: [...currentDoc.related_memory_ids] },
+            chunks: [{ id: "kchk_1", modality: "image", text: "立绘描述", vector_kind: "semantic" }],
+          };
+        }
+        if (url === "/api/knowledge/link-targets") {
+          if (!linkTargetsEnabled) throw new Error("not stubbed");
+          return {
+            entities: [
+              { name: "哈基米", id: "entity:hakimi", kind: "entity" },
+              { name: "DX4600", id: "entity:dx4600", kind: "entity" },
+            ],
+            memories: [
+              { id: "notebook:nb_core", kind: "notebook", label: "小本本 · 核心约定", preview: "人设约定" },
+              { id: "fact:om_1", kind: "fact", label: "星形发饰设定", preview: "金色星形发饰" },
+              { id: "self:sf_1", kind: "self_fact", label: "冰刺平原探险", preview: "极光塔" },
+            ],
+            _q: params?.q || "",
+          };
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      },
+      async patch(url, body) {
+        patchCalls.push({ url, body });
+        currentDoc = { ...currentDoc, ...body };
+        return { status: "ok", doc: { ...currentDoc } };
+      },
+      async post(url, body) {
+        postCalls.push({ url, body });
+        return { status: "ok", doc: currentDoc, chunks_created: 1 };
+      },
+    };
+
+    const ctrl = createKnowledgeController({
+      container,
+      api: mockApi,
+      onDataMutated: () => {
+        mutatedCount += 1;
+      },
+    });
+
+    await ctrl.load("kdoc_portrait");
+    // Allow background link-targets fetch microtasks to settle
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Upload form exposes entities, related_memory_ids, and notebook quick-checkbox
+    const upEntities = container.querySelector("#kv-upload-entities");
+    const upRelMem = container.querySelector("#kv-upload-related-memories");
+    const upLinkNb = container.querySelector("#kv-upload-link-notebook");
+    assert.ok(upEntities);
+    assert.ok(upRelMem);
+    assert.ok(upLinkNb);
+
+    // Submitting upload form passes entities + related_memory_ids (with checked notebook shortcut)
+    const prevFileReader = globalThis.FileReader;
+    globalThis.FileReader = class {
+      constructor() {
+        this._listeners = new Map();
+      }
+      addEventListener(type, fn) {
+        this._listeners.set(type, fn);
+      }
+      readAsDataURL() {
+        this.result = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        setTimeout(() => this._listeners.get("load")?.(), 0);
+      }
+    };
+    try {
+      const fileInput = container.querySelector("#kv-file-input");
+      fileInput.files = [{ name: "portrait.png", size: 68, type: "image/png" }];
+      await fileInput.dispatch("change");
+      await new Promise((r) => setTimeout(r, 10));
+      upEntities.value = "哈基米, BOISER";
+      upRelMem.value = "fact:om_1";
+      upLinkNb.checked = true;
+      await container.querySelector("#kv-upload-form").dispatch("submit");
+      const upPost = postCalls.find((c) => c.url === "/api/knowledge/upload");
+      assert.ok(upPost);
+      assert.deepEqual(upPost.body.entities, ["哈基米", "BOISER"]);
+      assert.deepEqual(upPost.body.related_memory_ids, ["notebook:nb_core", "fact:om_1"]);
+      assert.equal(mutatedCount, 1);
+    } finally {
+      globalThis.FileReader = prevFileReader;
+    }
+
+    // Detail reader renders memory links section with entity and memory chips,
+    // and background link-targets resolution updates quickNotebookBtn tooltip to resolved notebook ID
+    const linksSec = container.querySelector("#kv-memory-links-section");
+    assert.ok(linksSec);
+    assert.match(linksSec.textContent, /记忆关联/);
+    assert.match(container.querySelector("#kv-linked-entities").textContent, /哈基米/);
+    assert.match(container.querySelector("#kv-linked-memories").textContent, /星形发饰设定/);
+    assert.equal(
+      container.querySelector("#kv-link-notebook-btn").getAttribute("title"),
+      "一键锚定到小本本 (notebook:nb_core)"
+    );
+
+    // 1. One-click "关联小本本" anchors primary notebook:nb_core via PATCH
+    await container.querySelector("#kv-link-notebook-btn").dispatch("click");
+    assert.equal(patchCalls.length, 1);
+    assert.equal(patchCalls[0].url, "/api/knowledge/docs/kdoc_portrait");
+    assert.deepEqual(patchCalls[0].body, {
+      related_memory_ids: ["fact:om_1", "notebook:nb_core"],
+    });
+    assert.equal(mutatedCount, 2);
+
+    // 2. Removing an entity chip saves updated entities via PATCH
+    const boiserChip = container.querySelector('[data-entity="BOISER"]');
+    assert.ok(boiserChip);
+    await boiserChip.querySelector(".kv-chip-x").dispatch("click");
+    assert.equal(patchCalls.length, 2);
+    assert.deepEqual(patchCalls[1].body, { entities: ["哈基米"] });
+
+    // 3. Removing a memory chip saves updated related_memory_ids via PATCH
+    const factChip = container.querySelector('[data-memory-id="fact:om_1"]');
+    assert.ok(factChip);
+    await factChip.querySelector(".kv-chip-x").dispatch("click");
+    assert.equal(patchCalls.length, 3);
+    assert.deepEqual(patchCalls[2].body, { related_memory_ids: ["notebook:nb_core"] });
+
+    // 4. Focusing picker shows searchable targets; clicking a self_fact appends it via PATCH
+    const searchInput = container.querySelector("#kv-link-search-input");
+    await searchInput.dispatch("focus");
+    const pickSelfBtn = container.querySelector('[data-pick-memory-id="self:sf_1"]');
+    assert.ok(pickSelfBtn);
+    await pickSelfBtn.dispatch("click");
+    assert.equal(patchCalls.length, 4);
+    assert.deepEqual(patchCalls[3].body, {
+      related_memory_ids: ["notebook:nb_core", "self:sf_1"],
+    });
+
+    // 5. Graceful fallback when /api/knowledge/link-targets is unstubbed/fails silently:
+    //    direct entity addition + notebook:main fallback still work cleanly!
+    ctrl.reset();
+    linkTargetsEnabled = false;
+    currentDoc = { ...currentDoc, entities: [], related_memory_ids: [] };
+    await ctrl.load("kdoc_portrait");
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Direct comma-separated entity addition works without link-targets
+    const fallbackInput = container.querySelector("#kv-link-search-input");
+    fallbackInput.value = "哈基米, InSituAVE";
+    await container.querySelector("#kv-link-add-btn").dispatch("click");
+    assert.equal(patchCalls.length, 5);
+    assert.deepEqual(patchCalls[4].body, { entities: ["哈基米", "InSituAVE"] });
+
+    // One-click notebook button falls back cleanly to "notebook:main"
+    await container.querySelector("#kv-link-notebook-btn").dispatch("click");
+    assert.equal(patchCalls.length, 6);
+    assert.deepEqual(patchCalls[5].body, { related_memory_ids: ["notebook:main"] });
+
+    // 6. Stale-doc race guard: resetting while link-targets is in-flight cancels quickNotebookBtn PATCH
+    let releaseTargets;
+    const raceApi = {
+      async get(url) {
+        if (url === "/api/knowledge/docs") {
+          return { stats: { total_docs: 1, total_chunks: 1, vector_coverage: 1 }, items: [currentDoc] };
+        }
+        if (url === "/api/knowledge/docs/kdoc_portrait") {
+          return {
+            doc: { ...currentDoc, entities: [], related_memory_ids: [] },
+            chunks: [{ id: "kchk_1", modality: "image", text: "立绘描述", vector_kind: "semantic" }],
+          };
+        }
+        if (url === "/api/knowledge/link-targets") {
+          return await new Promise((resolve) => {
+            releaseTargets = () =>
+              resolve({
+                entities: [],
+                memories: [{ id: "notebook:nb_race", kind: "notebook", label: "小本本" }],
+              });
+          });
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      },
+      async patch(url, body) {
+        patchCalls.push({ url, body });
+        return { status: "ok", doc: { ...currentDoc, ...body } };
+      },
+    };
+    const raceCtrl = createKnowledgeController({ container, api: raceApi });
+    await raceCtrl.load("kdoc_portrait");
+    const pendingClick = container.querySelector("#kv-link-notebook-btn").dispatch("click");
+    raceCtrl.reset();
+    releaseTargets?.();
+    await pendingClick;
+    assert.equal(patchCalls.length, 6, "stale doc must NOT be patched after reset()");
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.Node = prevNode;
   }
 });
