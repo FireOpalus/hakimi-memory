@@ -972,6 +972,11 @@ class MemoryDiagnostics:
         self._cache_lock = threading.RLock()
         self._constellation_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._topic_model_cache: OrderedDict[tuple[Any, ...], FittedTopicModel] = OrderedDict()
+        self._galaxy_companion_full: OrderedDict[int, tuple[dict[str, Any], dict[str, Any]]] = (
+            OrderedDict()
+        )
+        self._store_sig_cache: dict[str, tuple[tuple[int, ...], Any]] = {}
+        self._live_expiry_memo: tuple[int, tuple[int, ...], float, int, float | None] | None = None
         self._constellation_cache_max = 12
         self._topic_model_cache_max = 8
 
@@ -980,6 +985,19 @@ class MemoryDiagnostics:
         with self._cache_lock:
             self._constellation_cache.clear()
             self._topic_model_cache.clear()
+            self._galaxy_companion_full.clear()
+            self._store_sig_cache.clear()
+            self._live_expiry_memo = None
+
+    def get_cached_companion_full(self, galaxy_graph: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the cached full constellation paired with ``galaxy_graph``, if present."""
+        key = id(galaxy_graph)
+        with self._cache_lock:
+            entry = self._galaxy_companion_full.get(key)
+            if entry is not None and entry[0] is galaxy_graph:
+                self._galaxy_companion_full.move_to_end(key)
+                return entry[1]
+        return None
 
     @staticmethod
     def _safe_db_fp(path: Path | None) -> tuple[int, ...] | None:
@@ -4960,20 +4978,47 @@ class MemoryDiagnostics:
         if now is not None:
             time_sig: tuple[str, float | int] = ("exact", float(now))
         else:
-            expired_until_count = 0
-            _ts_conn = self.owner._connect(readonly=True)
-            try:
-                row = _ts_conn.execute(
-                    "SELECT COUNT(*) FROM semantic_facts "
-                    "WHERE valid_until IS NOT NULL AND valid_until <= ?",
-                    (ts,),
-                ).fetchone()
-                if row is not None:
-                    expired_until_count = int(row[0] or 0)
-            except sqlite3.OperationalError:
+            expired_until_count: int | None = None
+            if not refresh and owner_fp is not None:
+                with self._cache_lock:
+                    memo = self._live_expiry_memo
+                    if (
+                        memo is not None
+                        and memo[0] == owner_cursor
+                        and memo[1] == owner_fp
+                        and memo[2] <= ts
+                        and (memo[4] is None or ts < memo[4])
+                    ):
+                        expired_until_count = memo[3]
+            if expired_until_count is None:
                 expired_until_count = 0
-            finally:
-                _ts_conn.close()
+                next_expiry: float | None = None
+                _ts_conn = self.owner._connect(readonly=True)
+                try:
+                    row = _ts_conn.execute(
+                        "SELECT "
+                        "COALESCE(SUM(CASE WHEN valid_until <= ? THEN 1 ELSE 0 END), 0), "
+                        "MIN(CASE WHEN valid_until > ? THEN valid_until ELSE NULL END) "
+                        "FROM semantic_facts WHERE valid_until IS NOT NULL",
+                        (ts, ts),
+                    ).fetchone()
+                    if row is not None:
+                        expired_until_count = int(row[0] or 0)
+                        next_expiry = float(row[1]) if row[1] is not None else None
+                except sqlite3.OperationalError:
+                    expired_until_count = 0
+                    next_expiry = None
+                finally:
+                    _ts_conn.close()
+                if owner_fp is not None:
+                    with self._cache_lock:
+                        self._live_expiry_memo = (
+                            owner_cursor,
+                            owner_fp,
+                            ts,
+                            expired_until_count,
+                            next_expiry,
+                        )
             time_sig = ("live", expired_until_count)
         agy_gen = self.svc.agy.view.generation if self.svc.agy is not None else 0
         k_sig: Any = None
@@ -4983,8 +5028,22 @@ class MemoryDiagnostics:
             and getattr(self.svc, "knowledge", None) is not None
         ):
             k_fp = self._safe_db_fp(self.s.knowledge_db_path)
-            k_cursor = int(self.svc.knowledge.stats().get("cursor", 0)) if k_fp is not None else 0
-            k_sig = (k_fp, k_cursor)
+            if k_fp is None:
+                k_sig = (None, 0)
+            else:
+                k_cached: Any = None
+                if not refresh:
+                    with self._cache_lock:
+                        slot = self._store_sig_cache.get("knowledge")
+                        if slot is not None and slot[0] == k_fp:
+                            k_cached = slot[1]
+                if k_cached is not None:
+                    k_sig = k_cached
+                else:
+                    k_cursor = int(self.svc.knowledge.stats().get("cursor", 0))
+                    k_sig = (k_fp, k_cursor)
+                    with self._cache_lock:
+                        self._store_sig_cache["knowledge"] = (k_fp, k_sig)
         self_sig: Any = None
         self_store_ref = getattr(self.svc, "self_store", None)
         if self_store_ref is not None:
@@ -4992,19 +5051,59 @@ class MemoryDiagnostics:
                 self.s, "self_db_path", None
             )
             self_fp = self._safe_db_fp(self_db_p)
-            self_st = self.self_stats(now=ts)
-            self_sig = (
-                self_fp,
-                self_st.get("self_events_count", 0),
-                self_st.get("self_facts_count", 0),
-            )
+            self_cached: Any = None
+            if not refresh and self_fp is not None:
+                with self._cache_lock:
+                    slot = self._store_sig_cache.get("self")
+                    if slot is not None and slot[0] == self_fp:
+                        self_cached = slot[1]
+            if self_cached is not None:
+                self_sig = self_cached
+            else:
+                ev_cnt = 0
+                fact_cnt = 0
+                if hasattr(self_store_ref, "stats"):
+                    try:
+                        raw_self_st = _call_store_method(self_store_ref.stats, now=ts)
+                    except Exception:
+                        raw_self_st = None
+                    if isinstance(raw_self_st, dict):
+                        ev_cnt = int(
+                            raw_self_st.get("self_events_count", raw_self_st.get("events_count", 0))
+                            or 0
+                        )
+                        fact_cnt = int(
+                            raw_self_st.get(
+                                "self_facts_count",
+                                raw_self_st.get(
+                                    "facts_count", raw_self_st.get("active_facts_count", 0)
+                                ),
+                            )
+                            or 0
+                        )
+                self_sig = (self_fp, ev_cnt, fact_cnt)
+                if self_fp is not None:
+                    with self._cache_lock:
+                        self._store_sig_cache["self"] = (self_fp, self_sig)
         world_fp = self._safe_db_fp(getattr(self.world, "db_path", None))
-        world_sig: Any = (
-            world_fp,
-            self.world_stats(now=ts).get("public_experiences_count", 0)
-            if hasattr(self.world, "list_public_experiences")
-            else 0,
-        )
+        world_cached: Any = None
+        if not refresh and world_fp is not None:
+            with self._cache_lock:
+                slot = self._store_sig_cache.get("world")
+                if slot is not None and slot[0] == world_fp:
+                    world_cached = slot[1]
+        if world_cached is not None:
+            world_sig = world_cached
+        else:
+            pub_exp_cnt = (
+                self.world_stats(now=ts).get("public_experiences_count", 0)
+                if hasattr(self.world, "list_public_experiences")
+                else 0
+            )
+            world_sig = (world_fp, pub_exp_cnt)
+            if world_fp is not None:
+                with self._cache_lock:
+                    self._store_sig_cache["world"] = (world_fp, world_sig)
         sessions_sig: Any = None
         if tier in ("full", "galaxy") or include_checkup:
             s_dir = self.sessions.sessions_dir
@@ -5100,11 +5199,16 @@ class MemoryDiagnostics:
                     now=now,
                 )
             galaxy_graph = _slice_galaxy_from_full(full_graph)
+            g_id = id(galaxy_graph)
             with self._cache_lock:
                 self._constellation_cache[constellation_key] = galaxy_graph
                 self._constellation_cache.move_to_end(constellation_key)
                 while len(self._constellation_cache) > self._constellation_cache_max:
                     self._constellation_cache.popitem(last=False)
+                self._galaxy_companion_full[g_id] = (galaxy_graph, full_graph)
+                self._galaxy_companion_full.move_to_end(g_id)
+                while len(self._galaxy_companion_full) > self._constellation_cache_max:
+                    self._galaxy_companion_full.popitem(last=False)
             return galaxy_graph
 
         checkup: dict[str, Any] | None = self.run_checkup(now=ts) if include_checkup else None

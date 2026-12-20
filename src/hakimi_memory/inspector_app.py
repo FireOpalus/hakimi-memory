@@ -787,31 +787,42 @@ def create_inspector_app(
     ) -> Response:
         if refresh:
             _clear_encoded_graph_cache()
-        graph = await asyncio.to_thread(
-            diag.build_constellation_graph,
-            include_superseded=include_superseded,
-            max_facts=max_facts,
-            max_events=max_events,
-            max_episodes=max_episodes,
-            max_notebook=max_notebook,
-            max_notes=max_notes,
-            max_sessions=max_sessions,
-            compact_events=compact_events,
-            include_topics=include_topics,
-            include_knowledge=include_knowledge,
-            tier=tier,
-            include_checkup=include_checkup,
-            refresh=refresh,
-        )
-        return await asyncio.to_thread(
-            _graph_response,
-            graph,
-            request.headers.get("accept-encoding", ""),
-            if_none_match=request.headers.get("if-none-match", ""),
-            refresh=refresh,
-            encoded_cache=_encoded_graph_cache,
-            cache_lock=_encoded_graph_cache_lock,
-        )
+
+        accept_encoding = request.headers.get("accept-encoding", "")
+        if_none_match = request.headers.get("if-none-match", "")
+
+        def _build_and_respond() -> Response:
+            graph = diag.build_constellation_graph(
+                include_superseded=include_superseded,
+                max_facts=max_facts,
+                max_events=max_events,
+                max_episodes=max_episodes,
+                max_notebook=max_notebook,
+                max_notes=max_notes,
+                max_sessions=max_sessions,
+                compact_events=compact_events,
+                include_topics=include_topics,
+                include_knowledge=include_knowledge,
+                tier=tier,
+                include_checkup=include_checkup,
+                refresh=refresh,
+            )
+            if tier == "galaxy":
+                companion_full = diag.get_cached_companion_full(graph)
+                if companion_full is not None:
+                    _encode_graph_cached(
+                        companion_full, _encoded_graph_cache, _encoded_graph_cache_lock
+                    )
+            return _graph_response(
+                graph,
+                accept_encoding,
+                if_none_match=if_none_match,
+                refresh=refresh,
+                encoded_cache=_encoded_graph_cache,
+                cache_lock=_encoded_graph_cache_lock,
+            )
+
+        return await asyncio.to_thread(_build_and_respond)
 
     @app.post("/api/checkup/supersede-fact")
     async def api_supersede_fact(

@@ -1364,3 +1364,212 @@ def test_csp_worker_src_self_and_preview_proxy_tier_galaxy() -> None:
         r_unauth = client.get(GRAPH, params={"tier": "galaxy", "include_topics": "true"})
         assert r_unauth.status_code == 401
         assert "fact:f0" not in r_unauth.text
+
+
+def test_warm_constellation_skips_heavy_self_stats_and_preencodes_companion_full(
+    tmp_path: Path, vault_key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s, svc = _seed_progressive_db(tmp_path, vault_key, episodes_enabled=True)
+    seed_ts = time.time() - 1200.0
+    svc.self_store.record_experience(
+        source="minecraft",
+        topic="预编码测试自身经历",
+        text="验证 warm 命中不触发重型 self_stats 也不重复查库。",
+        visibility_tier="self_personal",
+        domain_scope="minecraft:server:main",
+        now=seed_ts,
+    )
+    svc.world.upsert_public_experience(
+        source="bilibili_surf",
+        topic="预编码测试公共经历",
+        summary="验证 world_fp 缓存与写入失效。",
+        tags=["galaxy"],
+        lineage_id="lin_preencode_pub_1",
+        now=seed_ts + 5.0,
+    )
+    svc.knowledge.upsert_document_with_chunks(
+        title="预编码测试知识卡",
+        summary="验证 knowledge_fp 缓存与写入失效。",
+        origin="manual_note",
+        category="architecture",
+        modality="markdown",
+        tags=["galaxy"],
+        entities=["GalaxyUI"],
+        chunks=[
+            {
+                "modality": "text",
+                "section_heading": "Intro",
+                "text": "预编码测试知识切片。",
+                "vector": pack_semantic_vector([0.0, 1.0, 0.0, 0.0]),
+            }
+        ],
+    )
+
+    app = create_inspector_app(s, service=svc)
+    headers = auth_header(INSPECTOR_TOKEN)
+    common = {
+        "compact_events": "true",
+        "include_topics": "true",
+        "include_checkup": "false",
+    }
+
+    counts = {
+        "self_stats": 0,
+        "self_raw_stats": 0,
+        "k_stats": 0,
+        "world_stats": 0,
+        "gzip": 0,
+        "json_dumps": 0,
+    }
+    orig_self_stats = MemoryDiagnostics.self_stats
+    orig_self_raw = svc.self_store.stats
+    orig_k_stats = svc.knowledge.stats
+    orig_world_stats = MemoryDiagnostics.world_stats
+    orig_compress = inspector_app_mod.gzip.compress
+    orig_dumps = inspector_app_mod.json.dumps
+
+    def _spy_self_stats(self, *args, **kwargs):
+        counts["self_stats"] += 1
+        return orig_self_stats(self, *args, **kwargs)
+
+    def _spy_self_raw(*args, **kwargs):
+        counts["self_raw_stats"] += 1
+        return orig_self_raw(*args, **kwargs)
+
+    def _spy_k_stats(*args, **kwargs):
+        counts["k_stats"] += 1
+        return orig_k_stats(*args, **kwargs)
+
+    def _spy_world_stats(self, *args, **kwargs):
+        counts["world_stats"] += 1
+        return orig_world_stats(self, *args, **kwargs)
+
+    def _spy_compress(*args, **kwargs):
+        counts["gzip"] += 1
+        return orig_compress(*args, **kwargs)
+
+    def _spy_dumps(*args, **kwargs):
+        counts["json_dumps"] += 1
+        return orig_dumps(*args, **kwargs)
+
+    monkeypatch.setattr(MemoryDiagnostics, "self_stats", _spy_self_stats)
+    monkeypatch.setattr(svc.self_store, "stats", _spy_self_raw)
+    monkeypatch.setattr(svc.knowledge, "stats", _spy_k_stats)
+    monkeypatch.setattr(MemoryDiagnostics, "world_stats", _spy_world_stats)
+    monkeypatch.setattr(inspector_app_mod.gzip, "compress", _spy_compress)
+    monkeypatch.setattr(inspector_app_mod.json, "dumps", _spy_dumps)
+
+    with TestClient(app) as client:
+        # 1. Cold tier=galaxy builds & pre-encodes BOTH galaxy and companion full
+        r_cold = client.get(
+            GRAPH,
+            headers={**headers, "Accept-Encoding": "gzip"},
+            params={**common, "tier": "galaxy"},
+        )
+        assert r_cold.status_code == 200
+        assert r_cold.headers.get("content-encoding") == "gzip"
+        etag = r_cold.headers["etag"]
+        assert counts["self_stats"] == 0
+        assert counts["self_raw_stats"] == 1
+        assert counts["k_stats"] == 1
+        assert counts["world_stats"] == 1
+        assert counts["gzip"] == 2
+        assert counts["json_dumps"] == 2
+
+        # 2. Warm tier=galaxy & 304 make ZERO store stats queries and ZERO re-encodes
+        r_warm = client.get(
+            GRAPH,
+            headers={**headers, "Accept-Encoding": "gzip"},
+            params={**common, "tier": "galaxy"},
+        )
+        assert r_warm.status_code == 200
+        assert r_warm.headers["etag"] == etag
+        r_304 = client.get(
+            GRAPH,
+            headers={**headers, "Accept-Encoding": "gzip", "If-None-Match": etag},
+            params={**common, "tier": "galaxy"},
+        )
+        assert r_304.status_code == 304
+        assert counts["self_stats"] == 0
+        assert counts["self_raw_stats"] == 1
+        assert counts["k_stats"] == 1
+        assert counts["world_stats"] == 1
+        assert counts["gzip"] == 2
+        assert counts["json_dumps"] == 2
+
+        # 3. Very first tier=full right after tier=galaxy hits pre-encoded gzip with 0 re-encodes!
+        r_full = client.get(
+            GRAPH,
+            headers={**headers, "Accept-Encoding": "gzip"},
+            params={**common, "tier": "full"},
+        )
+        assert r_full.status_code == 200
+        assert r_full.headers.get("content-encoding") == "gzip"
+        assert r_full.json()["tier"] == "full"
+        assert counts["self_stats"] == 0
+        assert counts["self_raw_stats"] == 1
+        assert counts["k_stats"] == 1
+        assert counts["world_stats"] == 1
+        assert counts["gzip"] == 2
+        assert counts["json_dumps"] == 2
+
+        # 4. Writing to self/world/knowledge immediately invalidates fp-memo & constellation cache
+        svc.self_store.record_experience(
+            source="minecraft",
+            topic="新增自身经历触发失效",
+            text="写入 self.sqlite3 立即刷新缓存。",
+            visibility_tier="self_personal",
+            domain_scope="minecraft:server:main",
+            now=seed_ts + 40.0,
+        )
+        r_after_self = client.get(
+            GRAPH,
+            headers={**headers, "Accept-Encoding": "gzip"},
+            params={**common, "tier": "galaxy"},
+        )
+        assert r_after_self.status_code == 200
+        assert counts["self_stats"] == 0
+        assert counts["self_raw_stats"] == 2
+        assert any(n["label"] == "新增自身经历触发失效" for n in r_after_self.json()["nodes"])
+
+        svc.world.upsert_public_experience(
+            source="bilibili_surf",
+            topic="新增公共经历触发失效",
+            summary="写入 world.sqlite3 立即刷新缓存。",
+            tags=["galaxy"],
+            lineage_id="lin_preencode_pub_2",
+            now=seed_ts + 45.0,
+        )
+        r_after_world = client.get(
+            GRAPH,
+            headers={**headers, "Accept-Encoding": "gzip"},
+            params={**common, "tier": "galaxy"},
+        )
+        assert r_after_world.status_code == 200
+        assert counts["world_stats"] == 2
+        assert any(n["label"] == "新增公共经历触发失效" for n in r_after_world.json()["nodes"])
+
+        svc.knowledge.upsert_document_with_chunks(
+            title="新增知识卡触发失效",
+            summary="写入 knowledge.sqlite3 立即刷新缓存。",
+            origin="manual_note",
+            category="architecture",
+            modality="markdown",
+            tags=["galaxy"],
+            chunks=[
+                {
+                    "modality": "text",
+                    "section_heading": "New",
+                    "text": "新知识切片。",
+                    "vector": pack_semantic_vector([0.0, 1.0, 0.0, 0.0]),
+                }
+            ],
+        )
+        r_after_k = client.get(
+            GRAPH,
+            headers={**headers, "Accept-Encoding": "gzip"},
+            params={**common, "tier": "galaxy"},
+        )
+        assert r_after_k.status_code == 200
+        assert counts["k_stats"] == 2
+        assert any(n["label"] == "新增知识卡触发失效" for n in r_after_k.json()["nodes"])
