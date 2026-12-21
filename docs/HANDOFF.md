@@ -2,6 +2,16 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-21 16:28 DX4600 上线双黑洞星图审查精修 + Zone 1 512 活跃容量硬顶 + 方案 A 漫游日记保真隔离（`binary-core-cap-20261221-ff4fd28`）
+
+**发布**　在 `cdc2b9e` 基线上合入打包提交 `ff4fd28`（12 文件，含双黑洞独立动画及审查 7 项精修：`constellation_core.js`、`constellation.js`、`galaxy_layout.js`、`index.html`、`styles.css`、`scripts/benchmark_constellation.mjs`、`tests/constellation_core.test.mjs`、`tests/knowledge_ring.test.mjs`，以及跨仓同步的 Zone 1 512 活跃容量硬顶：`session_store.py`、`tests/test_session_store_capacity.py`、`tests/test_zone1_evolution_and_capacity.py`）。通过轻量 Overlay 构建镜像 `hakimi-memory:binary-core-cap-20261221-ff4fd28`（`sha256:cdf04ab4c208`），仅更新受影响运行文件及 dist-info `RECORD` 并平滑重建 `hakimi-memory` 容器，未触碰 `.env`、`compose.yaml`、`/run/secrets` 与其余容器。
+
+**方案 A 数据隔离**　对 2026-12-20 混合漫游日记 Self 记录 `sf_9a5fff93f8804ff4af04`（`source='patrol_diary'`，`domain_scope='patrol_diary'`，`private_chat=0`）在线上先行 SQLite 备份（`/volume2/docker/hakimi/memory/rollbacks/plan-a-patrol-diary-20261221/self.sqlite3.bak`，SHA-256 `14f1ce0e64a5...`），经真实 Vault 以新 AAD（`self:fact:self_social:patrol_diary:sf_9a5fff93f8804ff4af04`）无损重封装，将 `visibility_tier` 从 `self_personal` 降级为 `self_social`（原文 `topic`/`text`/`raw_summary` SHA-256 零变动）。
+
+**验证**　本地内存盘全量回归全绿：`ruff check/format --check`（144 文件）、JS `node --test tests/*.test.mjs` **145 passed**、Python `pytest -q` **570 passed**。DX4600 离线只读 UID `10001` 冒烟与 92 条 `RECORD` 校验通过，容器 `(healthy)`（0 重启）；`127.0.0.1` 与 `192.168.50.116` 双端口 `12150/12151` `healthz` 均 `200`，未鉴权星图严格 `401`，`hakimi-bot` `12141/healthz` 保持 `200`；`src/hakimi_memory/` 全部 **92 个**运行文件四端 SHA-256 一致（聚合指纹 `ef85ab6cefdc`）；实库星图 `tier=galaxy` `1,765` 节点、`tier=full` `5,569` 节点 / `7,581` 边（`104.7 ms`）。线上实时 HTTP `/v1/self/recall` 实测：`zone="self"` + `caller_domain="minecraft:server:main"`（含尝试 `include_all_domains=true`）返回 `sf_9a5fff93f8804ff4af04` 为 `false`，`zone="owner"` + `include_all_domains=true` 完整可读且 `visibility_tier="self_social"`。
+
+**回退**　代码与镜像回退包：`/volume2/docker/hakimi/memory/rollbacks/binary-core-cap-20261221-ff4fd28/rollback.sh`（旧镜像 `hakimi-memory:before-binary-core-cap-20261221-ff4fd28`，`sha256:e22114078703`，保留实时数据库）；方案 A 操作前库备份：`/volume2/docker/hakimi/memory/rollbacks/plan-a-patrol-diary-20261221/self.sqlite3.bak`。
+
 ## 2026-12-20 21:09 DX4600 上线星图双黑洞独立动画（`binary-core-20261220-31ab7428`）
 
 **发布**　从 `cdc2b9e` 上的工作区发布，7 个文件的清单见回退目录中的 `release.sha256`（清单摘要 `9820f1967786`）。镜像 `hakimi-memory:binary-core-20261220-31ab7428`（`sha256:e22114078703`）只更新 5 个界面文件及安装清单。其余两个文件为测试和基准脚本。仅重建 `hakimi-memory`，未改配置或迁移数据库。默认仍打开全览，临时近景和绘制计数未发布。
