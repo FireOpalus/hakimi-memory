@@ -2,6 +2,14 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-21 19:04 DX4600 上线重复事实「两条都保留」持久化忽略与 `owner/repo` 切面防护（`dup-keep-both-20261221-3fcb332`）
+
+**发布**　在 `06667d3` 基线上合入提交 `3fcb332`（`3fcb3328aa67364b92ac27dcc9f09fa4302b0184`，12 文件：后端新增 `duplicate_dismissals` 持久化表、`dismiss_duplicate_pair` / `undismiss_duplicate_pair` / `list_dismissed_duplicates` 诊断接口、`_extract_repo_slugs` 不同 `owner/repo` 仓库切面误报防护及 `/api/checkup/{dismiss-duplicate,undismiss-duplicate,dismissed-duplicates}` 路由；前端在总览体检面板与星图 HUD 重复卡片提供「两条都保留（Keep Both）」与「已忽略重复对」恢复列表，同步更新 `docs/API_CONTRACT.md` 与 3 组回归测试）。通过轻量 Overlay 构建镜像 `hakimi-memory:dup-keep-both-20261221-3fcb332`（`sha256:0123469a25b9`），仅更新 8 个运行文件及 dist-info `RECORD`（同步 `docs/API_CONTRACT.md` 至 NAS `app/docs/`）并平滑重建 `hakimi-memory` 容器，未触碰 `.env`、`compose.yaml`、`/run/secrets`、在线数据与其余容器。
+
+**验证**　本地全量回归全绿：`ruff` 洁净、Python `pytest` **575 passed**、JS `node --test` **155 passed**。DX4600 离线只读 UID `10001` 冒烟（`SMOKE_OK`，`101` 条全量 / `92` 条包内 `RECORD` 校验通过），容器 `(healthy)`（0 重启）；`127.0.0.1` 与 `192.168.50.116` 双端口 `12150/12151` `healthz` 均 `200`（`hakimi-bot` `12141/healthz` 保持 `200`），未鉴权 `/api/checkup/dismissed-duplicates` 与 `/api/graph/constellation?tier=galaxy` 严格 `401`；静态资源版本 `dd6ac5ab3fcbde4f` 下 5 个更新 JS/CSS 均返回 `200` 且包含 `btn-keep-both` / `dismiss-duplicate` 新符号；`src/hakimi_memory/` 全部 **92 个**运行文件四端 SHA-256 一致（聚合指纹 `42f5612a5f98`）。只读实库体检确认 `duplicate_dismissals` 表与索引已就绪且保持 `0` 行未改动，`FireOpalus/TRPG-editor` 与 `FireOpalus/lore-chronicle` 不再误报重复；当前体检 **`93 / 100 warn`**（`6/8 ok`，`contradiction_candidates=0`，`storage_security=ok`），保留其余 **2 对**真实待审重复项（`om_0c898d15cdc84b66956c` ↔ `om_c94a592e58a74533ba17`、`om_ce61d06165f241739eff` ↔ `om_3362c699436c466598d5`）供后续人工体验「两条都保留」。
+
+**回退**　`/volume2/docker/hakimi/memory/rollbacks/dup-keep-both-20261221-3fcb332/rollback.sh`（旧镜像 `hakimi-memory:before-dup-keep-both-20261221-3fcb332`，`sha256:cdf04ab4c208`，`0700` 完整备份含 `before/`、`new/`、`manifest.json`，保留实时数据库）。
+
 ## 2026-12-21 16:28 DX4600 上线双黑洞星图审查精修 + Zone 1 512 活跃容量硬顶 + 方案 A 漫游日记保真隔离（`binary-core-cap-20261221-ff4fd28`）
 
 **发布**　在 `cdc2b9e` 基线上合入打包提交 `ff4fd28`（12 文件，含双黑洞独立动画及审查 7 项精修：`constellation_core.js`、`constellation.js`、`galaxy_layout.js`、`index.html`、`styles.css`、`scripts/benchmark_constellation.mjs`、`tests/constellation_core.test.mjs`、`tests/knowledge_ring.test.mjs`，以及跨仓同步的 Zone 1 512 活跃容量硬顶：`session_store.py`、`tests/test_session_store_capacity.py`、`tests/test_zone1_evolution_and_capacity.py`）。通过轻量 Overlay 构建镜像 `hakimi-memory:binary-core-cap-20261221-ff4fd28`（`sha256:cdf04ab4c208`），仅更新受影响运行文件及 dist-info `RECORD` 并平滑重建 `hakimi-memory` 容器，未触碰 `.env`、`compose.yaml`、`/run/secrets` 与其余容器。
