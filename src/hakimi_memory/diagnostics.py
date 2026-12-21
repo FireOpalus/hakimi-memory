@@ -2463,6 +2463,8 @@ def _slice_galaxy_from_full(full_graph: dict[str, Any]) -> dict[str, Any]:
             sliced_tm["topic_coords"] = [
                 list(pt) if isinstance(pt, list) else pt for pt in raw_tm["topic_coords"]
             ]
+        if isinstance(raw_tm.get("topic_z"), list):
+            sliced_tm["topic_z"] = list(raw_tm["topic_z"])
         raw_by_node = raw_tm.get("by_node")
         if isinstance(raw_by_node, dict):
             new_by_node: dict[str, list[int]] = {
@@ -2494,6 +2496,9 @@ def _slice_galaxy_from_full(full_graph: dict[str, Any]) -> dict[str, Any]:
                 for nid, coords in raw_node_coords.items()
                 if nid in kept_ids
             }
+        raw_node_z = raw_tm.get("node_z")
+        if isinstance(raw_node_z, dict):
+            sliced_tm["node_z"] = {nid: zval for nid, zval in raw_node_z.items() if nid in kept_ids}
         out["topic_map"] = sliced_tm
 
     return out

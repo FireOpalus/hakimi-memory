@@ -91,47 +91,14 @@
 
   <!-- 2. Graph-First Full-Viewport Constellation Shell -->
   <div id="app-shell" class="constellation-shell" hidden>
-    <!-- Full-Viewport Interactive Force-Directed Canvas -->
+    <!-- Full-Viewport Interactive Force-Directed 2D / WebGL2 3D Canvas Stack -->
     <canvas id="constellation-canvas" class="constellation-canvas" aria-label="可交互记忆星图画布"></canvas>
-    <canvas id="constellation-overlay-canvas" class="constellation-canvas constellation-overlay-canvas" aria-hidden="true"></canvas>
+    <canvas id="constellation-3d-canvas" class="constellation-canvas constellation-3d-canvas" aria-label="3D 记忆星海画布" hidden></canvas>
     <!-- The orbiting disks and names occlude their incoming rays. -->
     <canvas id="constellation-core-canvas" width="0" height="0" aria-hidden="true" hidden></canvas>
+    <canvas id="constellation-overlay-canvas" class="constellation-canvas constellation-overlay-canvas" aria-hidden="true"></canvas>
     <div id="nebula-labels" role="group" aria-label="放大星系分区" hidden></div>
     <div id="topic-labels" aria-label="展开话题" role="group" hidden></div>
-    <div id="map-layout" class="hud-island map-layout" role="group" aria-label="星图布局">
-      <button id="layout-orbit" type="button" aria-pressed="true" title="双生视界核心 · 按话题语义与实体关联分布">
-        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
-          <path d="M10 10c-2.5-3.2-6.6-2.9-6.6 0s4.1 3.2 6.6 0c2.5-3.2 6.6-2.9 6.6 0s-4.1 3.2-6.6 0Z"/>
-          <circle cx="6.3" cy="10" r="1.4" fill="currentColor" stroke="none"/>
-          <circle cx="13.7" cy="10" r="1.4" fill="currentColor" stroke="none"/>
-        </svg>星系
-      </button>
-      <button id="layout-topics" type="button" aria-pressed="false" title="按已有向量聚类，查看跨话题的引用">
-        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-          <circle cx="6.5" cy="7" r="4.5"/><circle cx="15.5" cy="5" r="2"/><circle cx="13.5" cy="14" r="3.5"/><circle cx="5" cy="15" r="1.4" fill="currentColor"/>
-        </svg>话题
-      </button>
-      <div id="label-tools" role="group" aria-label="星系标注位置">
-        <button id="labels-inline" type="button" aria-pressed="false" title="在星云旁显示名称和关键词">原版</button>
-        <button id="labels-outer" type="button" aria-pressed="true" title="在星系外侧标注各分区">外排</button>
-        <select id="nebula-more" hidden aria-label="定位其余星云"></select>
-      </div>
-      <div id="topic-tools" hidden>
-        <button id="topic-back" type="button" title="返回全部话题 (Esc)" aria-label="返回全部话题" hidden>
-          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M16 10H4m5-5-5 5 5 5"/>
-          </svg>
-        </button>
-        <select id="topic-picker" aria-label="选择话题"></select>
-      </div>
-      <div id="domain-tools" class="hud-domain-group" role="group" aria-label="记忆分区视图">
-        <button type="button" class="hud-domain-btn active" data-domain="all" aria-pressed="true" title="显示全部记忆分区">全部</button>
-        <button type="button" class="hud-domain-btn" data-domain="owner" aria-pressed="false" title="Zone 2 主人私有记忆">主人私有 (Z2)</button>
-        <button type="button" class="hud-domain-btn" data-domain="self" aria-pressed="false" title="Self 独立自身记忆">自身记忆 (Self)</button>
-        <button type="button" class="hud-domain-btn" data-domain="sessions" aria-pressed="false" title="Zone 1 社交会话记忆">会话记忆 (Z1)</button>
-        <button type="button" class="hud-domain-btn" data-domain="world" aria-pressed="false" title="Zone 0 公共世界经历">公共世界 (Z0)</button>
-      </div>
-    </div>
     <div id="topic-info" role="status" aria-live="polite" hidden></div>
 
     <!-- Floating Hover Tooltip -->
@@ -140,125 +107,277 @@
     <!-- On-Canvas Empty / Error Glass State Card -->
     <div id="graph-state-card" class="hud-island graph-state-card" hidden role="status" aria-live="polite"></div>
 
-    <!-- Top Floating Glass HUD Bar -->
-    <header class="hud-topbar" aria-label="顶部悬浮控制栏">
-      <!-- Star atlas signature and current graph counts -->
-      <div class="hud-brand-island">
-        <div class="brand-mark brand-mark--sm" aria-hidden="true">
-          <svg width="32" height="32" viewBox="0 0 32 32"><use href="#memory-mark"/></svg>
-        </div>
-        <div class="hud-brand-meta">
-          <span class="hud-brand-title">Hakimi Memory</span>
-          <div class="hud-brand-sub">
-            <span id="hud-graph-stats" class="mono">加载星图中...</span>
+    <!-- Unified Left Glass Command Sidebar (fuses top bar, view/domain controls, and layer rail) -->
+    <aside id="hud-dock" class="hud-island hud-dock" aria-label="星图主控侧栏">
+      <!-- 1. Header Row (preserves .hud-topbar selector) -->
+      <header class="hud-topbar hud-dock-header" aria-label="星图标题与侧栏控制">
+        <div class="hud-brand-island">
+          <div class="brand-mark brand-mark--sm" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 32 32"><use href="#memory-mark"/></svg>
+          </div>
+          <div class="hud-brand-meta">
+            <span class="hud-brand-title">Hakimi Memory</span>
+            <div class="hud-brand-sub">
+              <span id="hud-graph-stats" class="mono">加载星图中...</span>
+            </div>
           </div>
         </div>
-      </div>
+        <button
+          type="button"
+          id="hud-dock-toggle"
+          class="hud-icon-btn hud-dock-toggle"
+          title="收起左侧控制栏"
+          aria-label="收起左侧控制栏"
+          aria-expanded="true"
+          aria-controls="hud-dock-scroll"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6"></polyline>
+          </svg>
+        </button>
+      </header>
 
-      <!-- Center Spotlight Semantic Search Bar -->
-      <div class="hud-spotlight-wrap">
-        <form id="spotlight-form" class="hud-island hud-spotlight" autocomplete="off">
-          <svg class="spotlight-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <!-- Collapsed Desktop Slim Icon Rail Quick Triggers -->
+      <div class="hud-dock-slim-strip" aria-label="侧栏快捷控制">
+        <button type="button" id="hud-slim-dim-btn" class="hud-slim-btn hud-slim-dim" title="切换 3D 记忆星海 (3)" aria-label="切换 2D / 3D 记忆星海">
+          <span id="hud-slim-dim-badge" class="mono">2D</span>
+        </button>
+        <button type="button" id="hud-slim-search-btn" class="hud-slim-btn" title="搜索记忆或实体 (⌘K)" aria-label="搜索记忆或实体">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="8"></circle>
             <path d="m21 21-4.3-4.3"></path>
           </svg>
-          <input
-            id="spotlight-input"
-            type="text"
-            class="spotlight-input"
-            placeholder="搜索记忆或实体"
-            aria-label="星图语义搜索"
-          >
-          <button type="button" id="spotlight-clear-btn" class="spotlight-clear" hidden aria-label="清除搜索">×</button>
-          <span class="kbd-hint" aria-hidden="true">⌘K</span>
-          <button id="dialogue-toggle" type="button" aria-label="对话链" aria-controls="dialogue-browser" aria-expanded="false" class="dialogue-toggle" title="浏览已关联的对话" hidden>
-            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-              <path d="M4 13 9 6 16 12" /><circle cx="4" cy="14" r="2.25"/><circle cx="9" cy="5" r="2.25"/><circle cx="16" cy="13" r="2.25"/>
-            </svg>
-            <span>对话链</span>
-          </button>
-          <button type="submit" class="btn btn-primary btn-xs spotlight-go">检索</button>
-        </form>
-
-        <section id="dialogue-browser" class="hud-island dialogue-browser" aria-label="浏览对话链" hidden>
-          <div class="dialogue-browser-header">
-            <strong>对话</strong>
-            <span id="dialogue-count" aria-live="polite"></span>
-            <button type="button" id="dialogue-browser-close" class="btn btn-icon btn-xs btn-ghost" aria-label="关闭对话链列表">×</button>
-          </div>
-          <div id="dialogue-modes" role="group" aria-label="对话链类型" hidden>
-            <button type="button" id="conversation-mode" aria-pressed="true">原话会话</button>
-            <button type="button" id="episode-mode" aria-pressed="false">跨归档</button>
-            <button type="button" id="followup-mode" aria-pressed="false">短句跟进</button>
-          </div>
-          <input type="search" id="dialogue-filter" aria-label="筛选对话链" placeholder="按原始问题或跟进内容筛选" autocomplete="off">
-          <div id="dialogue-list" class="dialogue-list"></div>
-        </section>
-
-        <!-- Floating Spotlight Hit Tray -->
-        <div id="spotlight-tray" class="hud-island spotlight-tray" hidden>
-          <div class="spotlight-tray-head">
-            <span class="text-xs font-semibold">检索结果</span>
-            <div class="flex items-center gap-2">
-              <button type="button" id="spotlight-open-lab" class="btn btn-xs">检索实验室</button>
-              <button type="button" id="spotlight-tray-close" class="btn btn-icon btn-xs btn-ghost" aria-label="收起结果">×</button>
-            </div>
-          </div>
-          <div id="spotlight-tray-body" class="spotlight-tray-body"></div>
-        </div>
+        </button>
+        <button type="button" id="hud-slim-xray-btn" class="hud-slim-btn" title="体检透视" aria-label="体检透视">
+          <span id="hud-slim-health-dot" class="status-dot"></span>
+        </button>
       </div>
 
-      <!-- Right Floating Action Pills -->
-      <div class="hud-island hud-actions-island">
-        <button type="button" id="btn-xray-toggle" class="hud-pill-btn hud-xray-btn" title="在星图上实时透视重复事实、断链证据与向量缺口" aria-label="体检透视">
-          <span id="health-dot" class="status-dot"></span>
-          <span class="hud-pill-label">体检透视</span>
-          <span id="xray-score-text" class="mono text-xs">--分</span>
-        </button>
+      <!-- Scrollable Command Body -->
+      <div id="hud-dock-scroll" class="hud-dock-scroll">
+        <!-- 2. Search Block -->
+        <div class="hud-dock-section hud-spotlight-wrap">
+          <form id="spotlight-form" class="hud-island hud-spotlight" autocomplete="off">
+            <svg class="spotlight-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"></circle>
+              <path d="m21 21-4.3-4.3"></path>
+            </svg>
+            <input
+              id="spotlight-input"
+              type="text"
+              class="spotlight-input"
+              placeholder="搜索记忆或实体"
+              aria-label="星图语义搜索"
+            >
+            <button type="button" id="spotlight-clear-btn" class="spotlight-clear" hidden aria-label="清除搜索">×</button>
+            <span class="kbd-hint" aria-hidden="true">⌘K</span>
+            <button id="dialogue-toggle" type="button" aria-label="对话链" aria-controls="dialogue-browser" aria-expanded="false" class="dialogue-toggle" title="浏览已关联的对话" hidden>
+              <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M4 13 9 6 16 12" /><circle cx="4" cy="14" r="2.25"/><circle cx="9" cy="5" r="2.25"/><circle cx="16" cy="13" r="2.25"/>
+              </svg>
+              <span>对话链</span>
+            </button>
+            <button type="submit" class="btn btn-primary btn-xs spotlight-go">检索</button>
+          </form>
+        </div>
 
-        <div class="hud-divider" aria-hidden="true"></div>
+        <!-- 3. Dimension & View Block -->
+        <div class="hud-dock-section hud-view-section">
+          <div class="hud-dock-label">维度与星图</div>
 
-        <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="overview" title="三区总览与安全运维" aria-label="总览">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="3" width="7" height="9" rx="1"></rect>
-            <rect x="14" y="3" width="7" height="5" rx="1"></rect>
-            <rect x="14" y="12" width="7" height="9" rx="1"></rect>
-            <rect x="3" y="16" width="7" height="5" rx="1"></rect>
-          </svg>
-          <span class="hud-pill-label">总览</span>
-        </button>
-        <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="checkup" title="8 维记忆健康体检报告" aria-label="体检">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
-          </svg>
-          <span class="hud-pill-label">体检</span>
-        </button>
-        <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="explorer" title="结构化三区记忆浏览器" aria-label="列表">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
-            <path d="M3 5v14a9 3 0 0 0 18 0V5"></path>
-            <path d="M3 12a9 3 0 0 0 18 0"></path>
-          </svg>
-          <span class="hud-pill-label">列表</span>
-        </button>
-        <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="knowledge" title="Zone K 独立知识舱（严格蒸馏卡 + 多模态文献图表）" aria-label="知识舱">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
-            <path d="M8 7h8M8 11h6"></path>
-          </svg>
-          <span class="hud-pill-label">知识舱</span>
-        </button>
-        <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="benchmark" title="4 模式离线召回消融基准" aria-label="评测">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M3 3v18h18"></path>
-            <path d="M18 17V9M13 17V5M8 17v-3"></path>
-          </svg>
-          <span class="hud-pill-label">评测</span>
-        </button>
+          <!-- 2D / 3D Switcher -->
+          <div id="view-mode-group" class="hud-view-mode" role="group" aria-label="星图维度">
+            <button id="view-mode-2d" type="button" class="hud-view-mode-btn active" aria-pressed="true" title="2D 平面星图视图 (3)">
+              <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <circle cx="10" cy="10" r="7"/><circle cx="10" cy="10" r="2" fill="currentColor" stroke="none"/>
+              </svg>
+              <span>2D 平面</span>
+            </button>
+            <button id="view-mode-3d" type="button" class="hud-view-mode-btn" aria-pressed="false" title="切换 3D 记忆星海 (3)">
+              <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 2.5 17 6.5v7L10 17.5 3 13.5v-7L10 2.5Z"/>
+                <path d="M10 10 17 6.5M10 10 3 6.5M10 10v7.5"/>
+              </svg>
+              <span>3D 星海</span>
+            </button>
+          </div>
 
-        <div class="hud-divider" aria-hidden="true"></div>
+          <!-- 3D Z-Axis Mode Selector (visible in 3D mode) -->
+          <div id="z-mode-tools" class="hud-zmode-group" role="group" aria-label="3D 深度轴模式" hidden>
+            <button type="button" class="hud-zmode-btn active" data-zmode="semantic" aria-pressed="true" title="768d 语义主轴立体分布">语义 3D</button>
+            <button type="button" class="hud-zmode-btn" data-zmode="timeline" aria-pressed="false" title="按时间纵深展开记忆隧道">时空隧道</button>
+            <button type="button" class="hud-zmode-btn" data-zmode="layers" aria-pressed="false" title="按 Layer 1 / Layer 2 / Layer 0 垂直分层">层级全息</button>
+          </div>
 
-        <button type="button" id="theme-toggle-btn" class="hud-icon-btn hud-desktop-only" title="切换星夜 / 瓷白主题" aria-label="切换明暗主题">
+          <!-- Layout & Domain Controls (preserves #map-layout) -->
+          <div id="map-layout" class="map-layout" role="group" aria-label="星图布局">
+            <div class="map-layout-row">
+              <button id="layout-orbit" type="button" aria-pressed="true" title="双生视界核心 · 按话题语义与实体关联分布">
+                <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+                  <path d="M10 10c-2.5-3.2-6.6-2.9-6.6 0s4.1 3.2 6.6 0c2.5-3.2 6.6-2.9 6.6 0s-4.1 3.2-6.6 0Z"/>
+                  <circle cx="6.3" cy="10" r="1.4" fill="currentColor" stroke="none"/>
+                  <circle cx="13.7" cy="10" r="1.4" fill="currentColor" stroke="none"/>
+                </svg>星系
+              </button>
+              <button id="layout-topics" type="button" aria-pressed="false" title="按已有向量聚类，查看跨话题的引用">
+                <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                  <circle cx="6.5" cy="7" r="4.5"/><circle cx="15.5" cy="5" r="2"/><circle cx="13.5" cy="14" r="3.5"/><circle cx="5" cy="15" r="1.4" fill="currentColor"/>
+                </svg>话题
+              </button>
+            </div>
+            <div id="label-tools" role="group" aria-label="星系标注位置">
+              <button id="labels-inline" type="button" aria-pressed="false" title="在星云旁显示名称和关键词">原版</button>
+              <button id="labels-outer" type="button" aria-pressed="true" title="在星系外侧标注各分区">外排</button>
+              <select id="nebula-more" hidden aria-label="定位其余星云"></select>
+            </div>
+            <div id="topic-tools" hidden>
+              <button id="topic-back" type="button" title="返回全部话题 (Esc)" aria-label="返回全部话题" hidden>
+                <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M16 10H4m5-5-5 5 5 5"/>
+                </svg>
+              </button>
+              <select id="topic-picker" aria-label="选择话题"></select>
+            </div>
+            <div id="domain-tools" class="hud-domain-group" role="group" aria-label="记忆分区视图">
+              <button type="button" class="hud-domain-btn active" data-domain="all" aria-pressed="true" title="显示全部记忆分区">全部</button>
+              <button type="button" class="hud-domain-btn" data-domain="owner" aria-pressed="false" title="Zone 2 主人私有记忆">主人私有 (Z2)</button>
+              <button type="button" class="hud-domain-btn" data-domain="self" aria-pressed="false" title="Self 独立自身记忆">自身记忆 (Self)</button>
+              <button type="button" class="hud-domain-btn" data-domain="sessions" aria-pressed="false" title="Zone 1 社交会话记忆">会话记忆 (Z1)</button>
+              <button type="button" class="hud-domain-btn" data-domain="world" aria-pressed="false" title="Zone 0 公共世界经历">公共世界 (Z0)</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. Health X-Ray & Console Navigation Block -->
+        <div class="hud-dock-section hud-actions-island">
+          <div class="hud-dock-label">健康与工作台</div>
+          <button type="button" id="btn-xray-toggle" class="hud-pill-btn hud-xray-btn" title="在星图上实时透视重复事实、断链证据与向量缺口" aria-label="体检透视">
+            <span class="hud-xray-main">
+              <span id="health-dot" class="status-dot"></span>
+              <span class="hud-pill-label">体检透视</span>
+            </span>
+            <span id="xray-score-text" class="mono text-xs">--分</span>
+          </button>
+
+          <div class="hud-console-grid" role="navigation" aria-label="工作台面板">
+            <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="overview" title="三区总览与安全运维" aria-label="总览">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="9" rx="1"></rect>
+                <rect x="14" y="3" width="7" height="5" rx="1"></rect>
+                <rect x="14" y="12" width="7" height="9" rx="1"></rect>
+                <rect x="3" y="16" width="7" height="5" rx="1"></rect>
+              </svg>
+              <span class="hud-pill-label">总览</span>
+            </button>
+            <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="checkup" title="8 维记忆健康体检报告" aria-label="体检">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+              </svg>
+              <span class="hud-pill-label">体检</span>
+            </button>
+            <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="explorer" title="结构化三区记忆浏览器" aria-label="列表">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+                <path d="M3 5v14a9 3 0 0 0 18 0V5"></path>
+                <path d="M3 12a9 3 0 0 0 18 0"></path>
+              </svg>
+              <span class="hud-pill-label">列表</span>
+            </button>
+            <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="knowledge" title="Zone K 独立知识舱（严格蒸馏卡 + 多模态文献图表）" aria-label="知识舱">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
+                <path d="M8 7h8M8 11h6"></path>
+              </svg>
+              <span class="hud-pill-label">知识舱</span>
+            </button>
+            <button type="button" class="hud-pill-btn overlay-trigger" data-overlay="benchmark" title="4 模式离线召回消融基准" aria-label="评测">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 3v18h18"></path>
+                <path d="M18 17V9M13 17V5M8 17v-3"></path>
+              </svg>
+              <span class="hud-pill-label">评测</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 5. Collapsible Layer & Scale Section (preserves #hud-left-rail) -->
+        <section id="hud-left-rail" class="hud-dock-section hud-left-rail collapsed" aria-label="星图图层筛选">
+          <button type="button" id="hud-left-rail-toggle" class="hud-rail-head" aria-controls="hud-rail-body" aria-expanded="false">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/>
+            </svg>
+            <span>图层与规模</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 15 12 9 18 15"></polyline>
+            </svg>
+          </button>
+          <div id="hud-rail-body" class="hud-rail-body">
+            <div class="hud-lens-group" role="group" aria-label="视图预设">
+              <button type="button" class="hud-lens-btn active" data-lens="all" aria-pressed="true">全景</button>
+              <button type="button" class="hud-lens-btn" data-lens="kg" aria-pressed="false">核心图谱</button>
+              <button type="button" class="hud-lens-btn" data-lens="issues" aria-pressed="false">仅异常</button>
+            </div>
+            <div id="hud-layer-filters" class="hud-layer-list"></div>
+            <div class="hud-scale-section">
+              <button
+                type="button"
+                id="hud-scale-toggle"
+                class="hud-scale-toggle"
+                aria-expanded="false"
+                aria-controls="hud-scale-panel"
+              >
+                <span class="hud-scale-toggle-title">星图规模</span>
+                <span id="hud-scale-indicator" class="hud-scale-indicator">不限</span>
+                <span id="hud-scale-caret" class="hud-scale-caret mono" aria-hidden="true">▼</span>
+              </button>
+              <div id="hud-scale-panel" class="hud-scale-panel" hidden>
+                <div class="hud-scale-modes" role="group" aria-label="星图加载范围">
+                  <button id="scale-all" type="button" aria-pressed="true">不限</button>
+                  <button id="scale-custom" type="button" aria-pressed="false" aria-controls="scale-fields">按层设置</button>
+                </div>
+                <div id="scale-fields" class="hud-scale-fields" hidden>
+                  <span class="hud-scale-hint">留空加载该层全部节点</span>
+                  <label class="hud-scale-row" for="scale-max-facts">
+                    <span>语义事实</span>
+                    <input id="scale-max-facts" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="语义事实数量，留空加载全部">
+                  </label>
+                  <label class="hud-scale-row" for="scale-max-events">
+                    <span>原话证据</span>
+                    <input id="scale-max-events" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="原话证据数量，留空加载全部">
+                  </label>
+                  <label class="hud-scale-row" for="scale-max-episodes">
+                    <span>情景归档</span>
+                    <input id="scale-max-episodes" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="情景归档数量，留空加载全部">
+                  </label>
+                  <label class="hud-scale-row" for="scale-max-notebook">
+                    <span>小本本</span>
+                    <input id="scale-max-notebook" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="小本本数量，留空加载全部">
+                  </label>
+                  <label class="hud-scale-row" for="scale-max-notes">
+                    <span>笔记文档</span>
+                    <input id="scale-max-notes" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="笔记文档数量，留空加载全部">
+                  </label>
+                  <label class="hud-scale-row" for="scale-max-sessions">
+                    <span>独立会话</span>
+                    <input id="scale-max-sessions" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="独立会话数量，留空加载全部">
+                  </label>
+                </div>
+                <span id="scale-status" class="hud-scale-hint" role="status"></span>
+                <label class="check-toggle hud-scale-check" for="scale-include-superseded">
+                  <input id="scale-include-superseded" type="checkbox" checked>
+                  <span>包含已过时事实</span>
+                </label>
+                <button type="button" id="hud-scale-reset" class="btn btn-xs w-full hud-scale-reset">恢复默认</button>
+              </div>
+            </div>
+            <div class="hud-rail-tip">拖动平移 · 滚轮缩放 · 双击固定</div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 6. Sticky Sidebar Footer -->
+      <footer class="hud-dock-footer">
+        <button type="button" id="theme-toggle-btn" class="hud-footer-btn hud-desktop-only" title="切换星夜 / 瓷白主题" aria-label="切换明暗主题">
           <svg id="theme-icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"></circle>
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
@@ -266,13 +385,15 @@
           <svg id="theme-icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden aria-hidden="true">
             <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
           </svg>
+          <span id="theme-toggle-label" class="hud-footer-label">星夜 / 瓷白</span>
         </button>
-        <button type="button" id="logout-btn" class="hud-icon-btn hud-desktop-only" title="退出会话" aria-label="退出会话">
+        <button type="button" id="logout-btn" class="hud-footer-btn hud-footer-btn--logout hud-desktop-only" title="退出会话" aria-label="退出会话">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
             <polyline points="16 17 21 12 16 7"></polyline>
             <line x1="21" y1="12" x2="9" y2="12"></line>
           </svg>
+          <span class="hud-footer-label">退出</span>
         </button>
         <button type="button" id="hud-more-btn" class="hud-icon-btn hud-more-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="hud-more-menu" title="更多操作" aria-label="更多操作">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -285,92 +406,45 @@
           <button type="button" id="hud-more-theme" class="hud-more-item" role="menuitem">切换主题</button>
           <button type="button" id="hud-more-logout" class="hud-more-item" role="menuitem">退出会话</button>
         </div>
-      </div>
-    </header>
+      </footer>
+    </aside>
 
-    <!-- X-Ray Active Floating Banner -->
+    <!-- Popouts anchored cleanly to the right of #hud-dock (zero sidebar overlap) -->
+    <section id="dialogue-browser" class="hud-island dialogue-browser" aria-label="浏览对话链" hidden>
+      <div class="dialogue-browser-header">
+        <strong>对话</strong>
+        <span id="dialogue-count" aria-live="polite"></span>
+        <button type="button" id="dialogue-browser-close" class="btn btn-icon btn-xs btn-ghost" aria-label="关闭对话链列表">×</button>
+      </div>
+      <div id="dialogue-modes" role="group" aria-label="对话链类型" hidden>
+        <button type="button" id="conversation-mode" aria-pressed="true">原话会话</button>
+        <button type="button" id="episode-mode" aria-pressed="false">跨归档</button>
+        <button type="button" id="followup-mode" aria-pressed="false">短句跟进</button>
+      </div>
+      <input type="search" id="dialogue-filter" aria-label="筛选对话链" placeholder="按原始问题或跟进内容筛选" autocomplete="off">
+      <div id="dialogue-list" class="dialogue-list"></div>
+    </section>
+
+    <div id="spotlight-tray" class="hud-island spotlight-tray" hidden>
+      <div class="spotlight-tray-head">
+        <span class="text-xs font-semibold">检索结果</span>
+        <div class="flex items-center gap-2">
+          <button type="button" id="spotlight-open-lab" class="btn btn-xs">检索实验室</button>
+          <button type="button" id="spotlight-tray-close" class="btn btn-icon btn-xs btn-ghost" aria-label="收起结果">×</button>
+        </div>
+      </div>
+      <div id="spotlight-tray-body" class="spotlight-tray-body"></div>
+    </div>
+
+    <!-- X-Ray Active Floating Banner (floats cleanly at top center of free sky) -->
     <div id="hud-xray-banner" class="hud-island hud-xray-banner" hidden>
       <span class="xray-pulse-dot" aria-hidden="true"></span>
       <span id="hud-xray-banner-text" class="text-xs"></span>
       <button type="button" id="hud-xray-open-checkup" class="btn btn-xs btn-primary">查看完整体检报告</button>
     </div>
 
-    <!-- Left Floating Compact Layer & Lens Rail -->
-    <aside id="hud-left-rail" class="hud-island hud-left-rail collapsed" aria-label="星图图层筛选">
-      <button type="button" id="hud-left-rail-toggle" class="hud-rail-head" aria-controls="hud-rail-body" aria-expanded="false">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/>
-        </svg>
-        图层
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="6 15 12 9 18 15"></polyline>
-        </svg>
-      </button>
-      <div id="hud-rail-body" class="hud-rail-body">
-        <div class="hud-lens-group" role="group" aria-label="视图预设">
-          <button type="button" class="hud-lens-btn active" data-lens="all" aria-pressed="true">全景</button>
-          <button type="button" class="hud-lens-btn" data-lens="kg" aria-pressed="false">核心图谱</button>
-          <button type="button" class="hud-lens-btn" data-lens="issues" aria-pressed="false">仅异常</button>
-        </div>
-        <div id="hud-layer-filters" class="hud-layer-list"></div>
-        <div class="hud-scale-section">
-          <button
-            type="button"
-            id="hud-scale-toggle"
-            class="hud-scale-toggle"
-            aria-expanded="false"
-            aria-controls="hud-scale-panel"
-          >
-            <span class="hud-scale-toggle-title">星图规模</span>
-            <span id="hud-scale-indicator" class="hud-scale-indicator">不限</span>
-            <span id="hud-scale-caret" class="hud-scale-caret mono" aria-hidden="true">▼</span>
-          </button>
-          <div id="hud-scale-panel" class="hud-scale-panel" hidden>
-            <div class="hud-scale-modes" role="group" aria-label="星图加载范围">
-              <button id="scale-all" type="button" aria-pressed="true">不限</button>
-              <button id="scale-custom" type="button" aria-pressed="false" aria-controls="scale-fields">按层设置</button>
-            </div>
-            <div id="scale-fields" class="hud-scale-fields" hidden>
-              <span class="hud-scale-hint">留空加载该层全部节点</span>
-              <label class="hud-scale-row" for="scale-max-facts">
-                <span>语义事实</span>
-                <input id="scale-max-facts" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="语义事实数量，留空加载全部">
-              </label>
-              <label class="hud-scale-row" for="scale-max-events">
-                <span>原话证据</span>
-                <input id="scale-max-events" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="原话证据数量，留空加载全部">
-              </label>
-              <label class="hud-scale-row" for="scale-max-episodes">
-                <span>情景归档</span>
-                <input id="scale-max-episodes" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="情景归档数量，留空加载全部">
-              </label>
-              <label class="hud-scale-row" for="scale-max-notebook">
-                <span>小本本</span>
-                <input id="scale-max-notebook" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="小本本数量，留空加载全部">
-              </label>
-              <label class="hud-scale-row" for="scale-max-notes">
-                <span>笔记文档</span>
-                <input id="scale-max-notes" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="笔记文档数量，留空加载全部">
-              </label>
-              <label class="hud-scale-row" for="scale-max-sessions">
-                <span>独立会话</span>
-                <input id="scale-max-sessions" class="input mono" type="number" inputmode="numeric" min="1" step="1" placeholder="全部" aria-label="独立会话数量，留空加载全部">
-              </label>
-            </div>
-            <span id="scale-status" class="hud-scale-hint" role="status"></span>
-            <label class="check-toggle hud-scale-check" for="scale-include-superseded">
-              <input id="scale-include-superseded" type="checkbox" checked>
-              <span>包含已过时事实</span>
-            </label>
-            <button type="button" id="hud-scale-reset" class="btn btn-xs w-full hud-scale-reset">恢复默认</button>
-          </div>
-        </div>
-        <div class="hud-rail-tip">拖动平移 · 滚轮缩放 · 双击固定</div>
-      </div>
-    </aside>
-
     <!-- Bottom Floating Dual-Temporal Time-Travel Scrubber -->
-    <div class="hud-island hud-timeline" aria-label="双时态记忆时间轴">
+    <div id="hud-timeline" class="hud-island hud-timeline" aria-label="双时态记忆时间轴">
       <button type="button" id="timeline-live-btn" class="timeline-live-btn active" title="回到实时最新状态">
         <span class="live-dot" aria-hidden="true"></span>
         <span>LIVE</span>
@@ -403,8 +477,8 @@
     </div>
 
     <!-- Bottom-Right Compact Camera & Physics Dock -->
-    <div class="hud-island hud-camera-dock" aria-label="画布视角与物理控制">
-      <button type="button" id="cam-layers" class="hud-icon-btn hud-mobile-only" title="图层筛选" aria-label="图层筛选" aria-expanded="false" aria-controls="hud-left-rail">
+    <div id="hud-camera-dock" class="hud-island hud-camera-dock" aria-label="画布视角与物理控制">
+      <button type="button" id="cam-layers" class="hud-icon-btn hud-mobile-only" title="控制侧栏与图层筛选" aria-label="控制侧栏与图层筛选" aria-expanded="false" aria-controls="hud-dock">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
           <polyline points="2 17 12 22 22 17"></polyline>

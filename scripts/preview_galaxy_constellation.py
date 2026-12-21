@@ -354,13 +354,31 @@ def _slice_core_from_full_payload(
     raw_tm = full_payload.get("topic_map")
     if isinstance(raw_tm, dict):
         sliced_tm = dict(raw_tm)
+        if isinstance(raw_tm.get("topic_affinity"), list):
+            sliced_tm["topic_affinity"] = [
+                list(row) if isinstance(row, list) else row for row in raw_tm["topic_affinity"]
+            ]
+        if isinstance(raw_tm.get("topic_coords"), list):
+            sliced_tm["topic_coords"] = [
+                list(pt) if isinstance(pt, list) else pt for pt in raw_tm["topic_coords"]
+            ]
+        if isinstance(raw_tm.get("topic_z"), list):
+            sliced_tm["topic_z"] = list(raw_tm["topic_z"])
         if isinstance(raw_tm.get("by_node"), dict):
             sliced_tm["by_node"] = {
-                nid: groups for nid, groups in raw_tm["by_node"].items() if nid in core_ids
+                nid: list(groups) if isinstance(groups, list) else groups
+                for nid, groups in raw_tm["by_node"].items()
+                if nid in core_ids
             }
         if isinstance(raw_tm.get("node_coords"), dict):
             sliced_tm["node_coords"] = {
-                nid: coords for nid, coords in raw_tm["node_coords"].items() if nid in core_ids
+                nid: list(coords) if isinstance(coords, list) else coords
+                for nid, coords in raw_tm["node_coords"].items()
+                if nid in core_ids
+            }
+        if isinstance(raw_tm.get("node_z"), dict):
+            sliced_tm["node_z"] = {
+                nid: zval for nid, zval in raw_tm["node_z"].items() if nid in core_ids
             }
         out["topic_map"] = sliced_tm
     return out
@@ -636,6 +654,8 @@ def _slice_galaxy_from_full_payload(full_payload: dict[str, Any]) -> dict[str, A
             sliced_tm["topic_coords"] = [
                 list(pt) if isinstance(pt, list) else pt for pt in raw_tm["topic_coords"]
             ]
+        if isinstance(raw_tm.get("topic_z"), list):
+            sliced_tm["topic_z"] = list(raw_tm["topic_z"])
         raw_by_node = raw_tm.get("by_node")
         if isinstance(raw_by_node, dict):
             new_by_node: dict[str, list[int]] = {
@@ -667,6 +687,9 @@ def _slice_galaxy_from_full_payload(full_payload: dict[str, Any]) -> dict[str, A
                 for nid, coords in raw_node_coords.items()
                 if nid in kept_ids
             }
+        raw_node_z = raw_tm.get("node_z")
+        if isinstance(raw_node_z, dict):
+            sliced_tm["node_z"] = {nid: zval for nid, zval in raw_node_z.items() if nid in kept_ids}
         out["topic_map"] = sliced_tm
     return out
 

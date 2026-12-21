@@ -6,7 +6,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -436,12 +436,47 @@ def _compute_topic_affinity(centers: np.ndarray | None) -> list[list[float]]:
     return [[round(max(0.0, min(1.0, float(v))), 4) + 0.0 for v in row] for row in sim]
 
 
-def _compute_topic_coords(
+def _compute_topic_z_from_svd(
+    u: np.ndarray,
+    s: np.ndarray,
+    vt: np.ndarray,
+    k: int,
+) -> tuple[list[float], np.ndarray | None]:
+    """Deterministic 3rd SVD axis & symmetrically scaled topic_z in [-0.92, 0.92]."""
+    if k >= 3 and len(s) >= 3 and float(s[2]) > 1e-9:
+        z_axis = vt[2].copy()
+        raw_z = u[:, 2] * s[2]
+        raw_z = raw_z - raw_z.mean()
+        max_abs = float(np.max(np.abs(raw_z)))
+        if max_abs > 1e-9:
+            scaled_z = (raw_z / max_abs) * 0.92
+        else:
+            scaled_z = np.zeros(k, dtype=np.float64)
+        return [_round_coord(float(v)) for v in scaled_z], z_axis
+    return [0.0] * k, None
+
+
+def _compute_topic_z(
     centers: np.ndarray | None,
-) -> tuple[np.ndarray, list[np.ndarray]]:
-    """Deterministic 2D SVD/PCA of centered topic centroids on an annular band with repulsion."""
+    group_count: int,
+) -> tuple[list[float], np.ndarray | None]:
+    """Compute topic_z and centroid z_axis from centers (fallback for legacy FittedTopicModel)."""
+    k = max(0, int(group_count))
+    if centers is None or len(centers) < 3:
+        return [0.0] * k, None
+    c = np.asarray(centers, dtype=np.float64)
+    c_centered = c - c.mean(axis=0, keepdims=True)
+    u, s, vt = np.linalg.svd(c_centered, full_matrices=False)
+    u, vt = _svd_flip(u, vt)
+    return _compute_topic_z_from_svd(u, s, vt, len(c))
+
+
+def _compute_topic_geometry(
+    centers: np.ndarray | None,
+) -> tuple[np.ndarray, list[np.ndarray], list[float], np.ndarray | None]:
+    """Deterministic 2D SVD/PCA + 3rd semantic Z-axis of centered topic centroids."""
     if centers is None or len(centers) <= 1:
-        return np.array([[0.0, 0.0]], dtype=np.float64), []
+        return np.array([[0.0, 0.0]], dtype=np.float64), [], [0.0], None
 
     c = np.asarray(centers, dtype=np.float64)
     k = len(c)
@@ -454,6 +489,8 @@ def _compute_topic_coords(
         if s[j] > 1e-9:
             basis.append(vt[j].copy())
 
+    topic_z, z_axis = _compute_topic_z_from_svd(u, s, vt, k)
+
     if k == 2:
         if len(s) >= 1 and s[0] > 1e-9 and abs(float(u[0, 0] - u[1, 0])) > 1e-9:
             signs = np.where(u[:, 0] >= 0.0, 1.0, -1.0)
@@ -462,7 +499,7 @@ def _compute_topic_coords(
             pts = np.column_stack([0.72 * signs, np.zeros(2, dtype=np.float64)])
         else:
             pts = np.array([[0.72, 0.0], [-0.72, 0.0]], dtype=np.float64)
-        return pts, basis
+        return pts, basis, topic_z, z_axis
 
     pts = np.zeros((k, 2), dtype=np.float64)
     if len(s) >= 1 and s[0] > 1e-9:
@@ -540,6 +577,14 @@ def _compute_topic_coords(
                 pts[i] *= _TOPIC_R_MIN / r
             elif r > _TOPIC_R_MAX:
                 pts[i] *= _TOPIC_R_MAX / r
+    return pts, basis, topic_z, z_axis
+
+
+def _compute_topic_coords(
+    centers: np.ndarray | None,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Deterministic 2D SVD/PCA of centered topic centroids on an annular band with repulsion."""
+    pts, basis, _, _ = _compute_topic_geometry(centers)
     return pts, basis
 
 
@@ -659,7 +704,89 @@ def _complete_basis_2d(
     return np.stack(basis[:2])
 
 
-def _compute_node_coords(
+def _complete_z_axis(
+    all_ids: list[str],
+    event_set: set[str],
+    rows,
+    fact_mean: np.ndarray,
+    event_mean: np.ndarray,
+    event_varies: bool,
+    c_mean: np.ndarray,
+    basis_2d: np.ndarray,
+    initial_z_axis: np.ndarray | None,
+) -> np.ndarray:
+    """Return a deterministic unit 3rd axis orthogonal to basis_2d (zeros if degenerate)."""
+    dim = fact_mean.shape[1]
+    if initial_z_axis is not None:
+        z_arr = np.asarray(initial_z_axis, dtype=np.float64).reshape(-1)
+        if len(z_arr) == dim and bool(np.all(np.isfinite(z_arr))):
+            zn = float(np.linalg.norm(z_arr))
+            if zn > 1e-9:
+                return z_arr / zn
+
+    orth_basis: list[np.ndarray] = []
+    for row in basis_2d:
+        rn = float(np.linalg.norm(row))
+        if rn > 1e-9:
+            orth_basis.append(row / rn)
+
+    def iter_residual_blocks():
+        for start in range(0, len(all_ids), _BLOCK_SIZE):
+            block = _centered_node_block(
+                all_ids[start : start + _BLOCK_SIZE],
+                event_set,
+                rows,
+                fact_mean,
+                event_mean,
+                event_varies,
+                c_mean,
+            )
+            for b in orth_basis:
+                block = block - np.outer(block @ b, b)
+            yield block
+
+    if len(all_ids) <= _BLOCK_SIZE:
+        mat = next(iter_residual_blocks(), np.zeros((0, dim), dtype=np.float64))
+        if mat.shape[0] > 0:
+            _, s, vt = np.linalg.svd(mat, full_matrices=False)
+            for j in range(len(s)):
+                if s[j] <= 1e-9:
+                    break
+                vec = vt[j].copy()
+                for b in orth_basis:
+                    vec -= float(vec @ b) * b
+                nrm = float(np.linalg.norm(vec))
+                if nrm > 1e-9:
+                    return _canonicalize_direction(vec / nrm)
+    else:
+        seed_vec: np.ndarray | None = None
+        best_norm = 0.0
+        for block in iter_residual_blocks():
+            rn = np.linalg.norm(block, axis=1)
+            idx = int(np.argmax(rn))
+            if float(rn[idx]) > best_norm:
+                best_norm = float(rn[idx])
+                seed_vec = block[idx].copy()
+        if seed_vec is not None and best_norm > 1e-9:
+            v = seed_vec / best_norm
+            for _ in range(16):
+                acc = np.zeros(dim, dtype=np.float64)
+                for block in iter_residual_blocks():
+                    acc += block.T @ (block @ v)
+                for b in orth_basis:
+                    acc -= float(acc @ b) * b
+                nrm = float(np.linalg.norm(acc))
+                if nrm <= 1e-9:
+                    v = np.zeros(dim, dtype=np.float64)
+                    break
+                v = acc / nrm
+            if float(np.linalg.norm(v)) > 1e-9:
+                return _canonicalize_direction(v)
+
+    return np.zeros(dim, dtype=np.float64)
+
+
+def _compute_node_coords_and_z(
     all_ids: list[str],
     event_set: set[str],
     rows,
@@ -669,10 +796,12 @@ def _compute_node_coords(
     centers: np.ndarray | None,
     topic_pts: np.ndarray,
     initial_basis: list[np.ndarray],
+    topic_z: list[float],
+    initial_z_axis: np.ndarray | None,
     membership: dict[str, list[int]],
-) -> dict[str, list[float]]:
+) -> tuple[dict[str, list[float]], dict[str, float]]:
     if not all_ids:
-        return {}
+        return {}, {}
     dim = fact_mean.shape[1]
     c_mean = (
         np.asarray(centers, dtype=np.float64).mean(axis=0, keepdims=True)
@@ -690,8 +819,20 @@ def _compute_node_coords(
         c_mean,
         initial_basis,
     )
+    z_axis = _complete_z_axis(
+        basis_ids,
+        event_set,
+        rows,
+        fact_mean,
+        event_mean,
+        event_varies,
+        c_mean,
+        basis_2d,
+        initial_z_axis,
+    )
 
     raw_proj = np.empty((len(all_ids), 2), dtype=np.float64)
+    raw_z_proj = np.empty(len(all_ids), dtype=np.float64)
     for start in range(0, len(all_ids), _BLOCK_SIZE):
         chunk_ids = all_ids[start : start + _BLOCK_SIZE]
         block = _centered_node_block(
@@ -704,6 +845,7 @@ def _compute_node_coords(
             c_mean,
         )
         raw_proj[start : start + len(chunk_ids)] = block @ basis_2d.T
+        raw_z_proj[start : start + len(chunk_ids)] = block @ z_axis
 
     norms = np.linalg.norm(raw_proj, axis=1)
     non_event_mask = np.array([nid not in event_set for nid in all_ids], dtype=bool)
@@ -718,17 +860,68 @@ def _compute_node_coords(
     else:
         global_2d = np.zeros_like(raw_proj)
 
+    abs_z = np.abs(raw_z_proj)
+    scale_abs_z = abs_z[non_event_mask] if bool(np.any(non_event_mask)) else abs_z
+    scale_z = (
+        float(np.percentile(scale_abs_z, 95))
+        if len(scale_abs_z) >= 20
+        else float(scale_abs_z.max())
+    )
+    if scale_z > 1e-9:
+        global_z = np.clip((raw_z_proj / scale_z) * 0.92, -1.0, 1.0)
+    else:
+        global_z = np.zeros_like(raw_z_proj)
+
     k = len(topic_pts)
+    topic_z_arr = (
+        np.asarray(topic_z, dtype=np.float64)
+        if len(topic_z) == k
+        else np.zeros(k, dtype=np.float64)
+    )
     coords: dict[str, list[float]] = {}
+    node_z: dict[str, float] = {}
     for i, key in enumerate(all_ids):
         groups = [g for g in membership.get(key, ()) if 0 <= g < k]
         if groups:
             weights = np.array([2.0 if rank == 0 else 1.0 for rank in range(len(groups))])
             topic_part = (weights[:, None] * topic_pts[groups]).sum(axis=0) / weights.sum()
+            topic_z_part = float((weights * topic_z_arr[groups]).sum() / weights.sum())
         else:
             topic_part = np.zeros(2, dtype=np.float64)
+            topic_z_part = 0.0
         blended = _NODE_TOPIC_BLEND * topic_part + _NODE_SVD_BLEND * global_2d[i]
         coords[key] = [_round_coord(float(blended[0])), _round_coord(float(blended[1]))]
+        blended_z = _NODE_TOPIC_BLEND * topic_z_part + _NODE_SVD_BLEND * float(global_z[i])
+        node_z[key] = _round_coord(blended_z)
+    return coords, node_z
+
+
+def _compute_node_coords(
+    all_ids: list[str],
+    event_set: set[str],
+    rows,
+    fact_mean: np.ndarray,
+    event_mean: np.ndarray,
+    event_varies: bool,
+    centers: np.ndarray | None,
+    topic_pts: np.ndarray,
+    initial_basis: list[np.ndarray],
+    membership: dict[str, list[int]],
+) -> dict[str, list[float]]:
+    coords, _ = _compute_node_coords_and_z(
+        all_ids,
+        event_set,
+        rows,
+        fact_mean,
+        event_mean,
+        event_varies,
+        centers,
+        topic_pts,
+        initial_basis,
+        [0.0] * len(topic_pts),
+        None,
+        membership,
+    )
     return coords
 
 
@@ -746,6 +939,8 @@ class FittedTopicModel:
     initial_basis: tuple[np.ndarray, ...]
     topic_affinity: list[list[float]]
     topic_coords: list[list[float]]
+    topic_z: list[float] = field(default_factory=list)
+    z_axis: np.ndarray | None = None
 
 
 def fit_topic_model(
@@ -776,6 +971,8 @@ def fit_topic_model(
             initial_basis=(),
             topic_affinity=[],
             topic_coords=[],
+            topic_z=[],
+            z_axis=None,
         )
     dim = dims.most_common(1)[0][0]
     fact_keys = tuple(key for key, v in valid_facts.items() if len(v) == dim)
@@ -783,7 +980,7 @@ def fit_topic_model(
     mean = x.mean(0, keepdims=True)
     labels, centers = _train(unit(x - mean))
     group_count = 1 if centers is None else len(centers)
-    topic_pts, basis = _compute_topic_coords(centers)
+    topic_pts, basis, topic_z, z_axis = _compute_topic_geometry(centers)
     topic_affinity = _compute_topic_affinity(centers)
     topic_coords = [[_round_coord(float(pt[0])), _round_coord(float(pt[1]))] for pt in topic_pts]
     return FittedTopicModel(
@@ -797,6 +994,8 @@ def fit_topic_model(
         initial_basis=tuple(basis),
         topic_affinity=topic_affinity,
         topic_coords=topic_coords,
+        topic_z=topic_z,
+        z_axis=z_axis,
     )
 
 
@@ -862,12 +1061,17 @@ def build_topic_map(
         topic_affinity = [list(row) for row in fitted.topic_affinity]
         topic_coords = [list(pt) for pt in fitted.topic_coords]
         output["group_count"] = fitted.group_count
+        if len(fitted.topic_z) == fitted.group_count:
+            topic_z = [_round_coord(float(v)) for v in fitted.topic_z]
+            z_axis = fitted.z_axis
+        else:
+            topic_z, z_axis = _compute_topic_z(centers, fitted.group_count)
     else:
         x = rows(facts)
         mean = x.mean(0, keepdims=True)
         labels, centers = _train(unit(x - mean))
         output["group_count"] = 1 if centers is None else len(centers)
-        topic_pts, basis = _compute_topic_coords(centers)
+        topic_pts, basis, topic_z, z_axis = _compute_topic_geometry(centers)
         topic_affinity = _compute_topic_affinity(centers)
         topic_coords = [
             [_round_coord(float(pt[0])), _round_coord(float(pt[1]))] for pt in topic_pts
@@ -942,9 +1146,10 @@ def build_topic_map(
 
     output["topic_affinity"] = topic_affinity
     output["topic_coords"] = topic_coords
+    output["topic_z"] = topic_z
     all_vec_ids = sorted([*facts, *old, *events, *docs])
     event_mean, event_varies = _event_mean_info(events, rows, mean)
-    output["node_coords"] = _compute_node_coords(
+    node_coords, node_z = _compute_node_coords_and_z(
         all_vec_ids,
         set(events),
         rows,
@@ -954,6 +1159,10 @@ def build_topic_map(
         centers,
         topic_pts,
         basis,
+        topic_z,
+        z_axis,
         membership,
     )
+    output["node_coords"] = node_coords
+    output["node_z"] = node_z
     return output

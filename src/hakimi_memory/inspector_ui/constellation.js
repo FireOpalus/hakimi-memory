@@ -2163,7 +2163,9 @@ export class ConstellationGraph {
     this.chartRadius = 0;
     this.fitScale = 1;
     this.atlas = new TopicAtlas();
+    this.topicMap = null;
     this.galaxyState = null;
+    this.externalRendererActive = false;
     this.externalLabels = true;
     this.flight = null;
     this.traceLight = null;
@@ -2298,6 +2300,7 @@ export class ConstellationGraph {
     };
     this._onCanvasWheel = (e) => this._onWheel(e);
     this._onCanvasPointerLeave = () => {
+      if (this.externalRendererActive) return;
       this._cancelHoverMoveRaf();
       if (!this.pointer.down) {
         if (this.hoveredNebula) {
@@ -2342,6 +2345,7 @@ export class ConstellationGraph {
           this._invalidateThemeCaches(nextTheme);
           this.wakeAmbient();
           this._requestRender();
+          this._notifySceneSync("theme", { theme: nextTheme });
         }
       });
       this._themeObserver.observe(document.documentElement, {
@@ -2392,6 +2396,12 @@ export class ConstellationGraph {
     this._dataRev = (this._dataRev || 0) + 1;
     this._positionsDirty = true;
     this._bumpVisibilityRev();
+  }
+
+  _notifySceneSync(reason = "", opts = {}) {
+    if (typeof this.callbacks?.onSceneSync === "function") {
+      this.callbacks.onSceneSync({ reason, ...opts });
+    }
   }
 
   invalidateScene() {
@@ -2521,7 +2531,7 @@ export class ConstellationGraph {
   }
 
   _isLoopActive() {
-    return this.running && !this.suspended && !this._docHidden;
+    return this.running && !this.suspended && !this._docHidden && !this.externalRendererActive;
   }
 
   _cancelCoreFrame() {
@@ -2646,6 +2656,7 @@ export class ConstellationGraph {
       this._lastFrameTime = performance.now();
     }
     this._requestRender();
+    this._notifySceneSync("reduced_motion");
   }
 
   // Keep the initial layout and reduced-motion redraws responsive as the map
@@ -2675,6 +2686,33 @@ export class ConstellationGraph {
       this._cancelHoverMoveRaf();
     } else if (this._isLoopActive()) {
       this._lastFrameTime = performance.now();
+      this.wakeAmbient();
+      this._requestRender();
+    }
+  }
+
+  setExternalRendererActive(flag) {
+    const next = Boolean(flag);
+    if (this.externalRendererActive === next) return;
+    this.externalRendererActive = next;
+    if (next) {
+      this._cancelScheduledFrame();
+      this._cancelHoverMoveRaf();
+      this._coreLayer?.hide();
+      this._setHovered(null, null, 0, 0);
+      if (this.overlayCtx && this.overlayCanvas) {
+        this.overlayCtx.save();
+        this.overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+        this.overlayCtx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
+        this.overlayCtx.restore();
+      }
+      if (this.overlayCanvas?.style) {
+        this.overlayCanvas.style.clipPath = "";
+      }
+      this._overlayDamage = null;
+    } else if (this._isLoopActive()) {
+      this._lastFrameTime = performance.now();
+      this.invalidateScene();
       this.wakeAmbient();
       this._requestRender();
     }
@@ -2740,6 +2778,13 @@ export class ConstellationGraph {
   }
 
   resize() {
+    if (this.externalRendererActive) {
+      if (typeof window !== "undefined") {
+        this.width = Math.max(1, window.innerWidth || this.width || 1);
+        this.height = Math.max(1, window.innerHeight || this.height || 1);
+      }
+      return;
+    }
     const rect = this.canvas.getBoundingClientRect();
     this._cachedCanvasRect = rect;
     const prevW = this.width;
@@ -3160,6 +3205,7 @@ export class ConstellationGraph {
     }
     if (this.reducedMotion) this._settlePhysicsSync();
     this.fitToView(false);
+    this._notifySceneSync("topic_view", { refit: true });
   }
 
   async setDataAsync(payload, opts = {}) {
@@ -3285,6 +3331,7 @@ export class ConstellationGraph {
     const prevPos = preservePositions ? this._positions() : new Map();
 
     this.dataTier = payload.tier;
+    this.topicMap = payload?.topic_map || null;
     this.deferredTelemetry =
       payload?.tier === "galaxy" && payload?.deferred_telemetry
         ? payload.deferred_telemetry
@@ -3700,6 +3747,9 @@ export class ConstellationGraph {
       this.fitToView(false);
     }
     this._requestRender();
+    this._notifySceneSync("data", {
+      refit: this.atlas.key !== oldLayout || !preservePositions || prevPos.size === 0,
+    });
   }
 
   _computeRadius(node) {
@@ -3865,6 +3915,7 @@ export class ConstellationGraph {
     this._bumpVisibilityRev();
     this.wakeAmbient();
     this._requestRender();
+    this._notifySceneSync("episode_focus");
   }
 
   /* ---------- Public Controls ---------- */
@@ -3881,6 +3932,7 @@ export class ConstellationGraph {
     } else {
       this.reheat(0.32);
     }
+    this._notifySceneSync("visible_kinds");
   }
 
   setDomainView(view) {
@@ -3899,6 +3951,7 @@ export class ConstellationGraph {
     this.wakeAmbient();
     if (this.searchHits?.size) this._traceSearch();
     this._requestRender();
+    this._notifySceneSync("domain_view");
   }
 
   setShowKnowledgeRing(flag) {
@@ -3912,6 +3965,7 @@ export class ConstellationGraph {
     this._bumpVisibilityRev();
     this.wakeAmbient();
     this._requestRender();
+    this._notifySceneSync("knowledge_ring");
   }
 
   getKnowledgeCount() {
@@ -3947,6 +4001,7 @@ export class ConstellationGraph {
     } else {
       this.reheat(0.28);
     }
+    this._notifySceneSync("only_issues");
   }
 
   setXrayMode(flag) {
@@ -3954,6 +4009,7 @@ export class ConstellationGraph {
     this._bumpVisibilityRev();
     this.wakeAmbient();
     this._requestRender();
+    this._notifySceneSync("xray_mode");
   }
 
   setAsOfTimestamp(tsOrNull) {
@@ -4005,6 +4061,7 @@ export class ConstellationGraph {
     this._bumpVisibilityRev();
     this.wakeAmbient();
     this._requestRender();
+    this._notifySceneSync("as_of");
   }
 
   setPhysicsPaused(paused) {
@@ -4034,6 +4091,7 @@ export class ConstellationGraph {
       this._seedLayout(new Map());
       this.reheat();
       this.fitToView(false);
+      this._notifySceneSync("relayout", { refit: true });
       return;
     }
     this.setData(
@@ -4043,7 +4101,7 @@ export class ConstellationGraph {
         tier: this.dataTier,
         truncated: this.dataTruncated,
         time_range: this.timeRange,
-        topic_map: this.atlas.data,
+        topic_map: this.topicMap || this.atlas.data,
         expected_node_count: this._expectedNodeCount,
       },
       { preservePositions: false }
@@ -4065,6 +4123,7 @@ export class ConstellationGraph {
     this.callbacks.onNodeSelect?.(node);
     if (fly) this.flyToNode(nodeId);
     this._requestRender();
+    this._notifySceneSync("select", { nodeId, fly });
   }
 
   clearSelection() {
@@ -4081,6 +4140,7 @@ export class ConstellationGraph {
       this._animateCamera(tx, ty, view.scale, 520);
     }
     this._requestRender();
+    this._notifySceneSync("clear_selection");
   }
 
   _traceSearch() {
@@ -4164,6 +4224,7 @@ export class ConstellationGraph {
       }
     }
     this._requestRender();
+    this._notifySceneSync("search");
   }
 
   clearSearchOverlay() {
@@ -4174,6 +4235,7 @@ export class ConstellationGraph {
     this._labelLayoutCache = null;
     this.wakeAmbient();
     this._requestRender();
+    this._notifySceneSync("search_clear");
   }
 
   /**
@@ -4242,6 +4304,7 @@ export class ConstellationGraph {
     } else {
       this._requestRender();
     }
+    this._notifySceneSync("checkup");
     return { issueNodes, duplicateEdges, duplicatePairs };
   }
 
@@ -4516,6 +4579,7 @@ export class ConstellationGraph {
     if (prev.left !== left || prev.right !== right || prev.top !== top || prev.bottom !== bottom) {
       if (this.nodes.length && this.autoFit && !this.camAnim) this.fitToView(false);
       else this._requestRender();
+      this._notifySceneSync("viewport_insets");
     }
   }
 
@@ -5011,6 +5075,7 @@ export class ConstellationGraph {
   }
 
   _onPointerDown(ev) {
+    if (this.externalRendererActive) return;
     const pointer = this.pointer;
     if (ev.button !== 0 || pointer.down) return;
     this._cancelHoverMoveRaf();
@@ -5111,6 +5176,7 @@ export class ConstellationGraph {
   }
 
   _onPointerMove(ev) {
+    if (this.externalRendererActive) return;
     if (!this.pointer.down) {
       this._pendingHoverEvent = {
         clientX: ev.clientX,
@@ -5167,6 +5233,7 @@ export class ConstellationGraph {
   }
 
   _onPointerUp(ev) {
+    if (this.externalRendererActive) return;
     const pointer = this.pointer;
     if (!pointer.down || (ev && ev.pointerId !== pointer.pointerId)) return;
     const cancelled = ev?.type === "pointercancel";
@@ -5223,6 +5290,7 @@ export class ConstellationGraph {
   }
 
   _onWheel(ev) {
+    if (this.externalRendererActive) return;
     ev.preventDefault();
     this.wakeAmbient();
     const rect = this._getCanvasRect();

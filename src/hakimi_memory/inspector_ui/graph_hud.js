@@ -86,6 +86,10 @@ const OWNER_Z2_KINDS = [
 const HUD_PREFS_STORAGE_KEY = "hakimi.inspector.hud.v1";
 const VALID_LENSES = ["all", "kg", "issues"];
 const VALID_DOMAINS = ["all", "owner", "self", "sessions", "world"];
+const VALID_VIEW_MODES = ["2d", "3d"];
+const VALID_Z_MODES = ["semantic", "timeline", "layers"];
+const RAIL_TIP_2D = "拖动平移 · 滚轮缩放 · 双击固定";
+const RAIL_TIP_3D = "左键旋转 · 右键平移 · 滚轮缩放 · 双击飞越";
 const SCALE_KEYS = [
   "max_facts", "max_events", ...(EPISODES ? ["max_episodes"] : []), "max_notebook", "max_notes", "max_sessions",
 ];
@@ -216,6 +220,7 @@ function sanitizeGraphScale(raw) {
 export function createGraphHudController({
   api,
   graph,
+  view3d = null,
   onOpenEvidence,
   onOpenSupersede,
   onDismissDuplicate,
@@ -229,6 +234,16 @@ export function createGraphHudController({
   onFactNotInGraph,
 }) {
   // DOM references
+  const appShellEl = document.getElementById("app-shell");
+  const canvas2d = document.getElementById("constellation-canvas");
+  const canvas3d = document.getElementById("constellation-3d-canvas");
+  const canvasCore = document.getElementById("constellation-core-canvas");
+  const nebulaLabelsEl = document.getElementById("nebula-labels");
+  const topicLabelsEl = document.getElementById("topic-labels");
+  const topicInfoEl = document.getElementById("topic-info");
+  const mapLayoutEl = document.getElementById("map-layout");
+  const labelToolsEl = document.getElementById("label-tools");
+
   const tooltipEl = document.getElementById("graph-tooltip");
   const graphStateCard = document.getElementById("graph-state-card");
   const inspectorEl = document.getElementById("node-inspector");
@@ -238,9 +253,21 @@ export function createGraphHudController({
   const inspectorCloseBtn = document.getElementById("node-inspector-close");
   const inspectorPinBtn = document.getElementById("node-inspector-pin");
 
+  const hudDock = document.getElementById("hud-dock");
+  const hudDockToggle = document.getElementById("hud-dock-toggle");
+  const hudSlimDimBtn = document.getElementById("hud-slim-dim-btn");
+  const hudSlimDimBadge = document.getElementById("hud-slim-dim-badge");
+  const hudSlimSearchBtn = document.getElementById("hud-slim-search-btn");
+  const hudSlimXrayBtn = document.getElementById("hud-slim-xray-btn");
+  const viewMode2dBtn = document.getElementById("view-mode-2d");
+  const viewMode3dBtn = document.getElementById("view-mode-3d");
+  const zModeTools = document.getElementById("z-mode-tools");
+  const zModeBtns = Array.from(document.querySelectorAll(".hud-zmode-btn"));
+  const railTipEl = document.querySelector(".hud-rail-tip");
+
   const hudTopbar = document.querySelector(".hud-topbar");
-  const hudTimeline = document.querySelector(".hud-timeline");
-  const hudCameraDock = document.querySelector(".hud-camera-dock");
+  const hudTimeline = document.getElementById("hud-timeline") || document.querySelector(".hud-timeline");
+  const hudCameraDock = document.getElementById("hud-camera-dock") || document.querySelector(".hud-camera-dock");
 
   const filterListEl = document.getElementById("hud-layer-filters");
   const lensBtns = Array.from(document.querySelectorAll(".hud-lens-btn"));
@@ -322,8 +349,23 @@ export function createGraphHudController({
   let focusNodeSeq = 0;
   let currentNode = null;
   let asOfTs = null;
-  let hudTopBottom = 64;
+  let hudTopBottom = 16;
+  let hudDockRight = 300;
+  let hudDockCollapsed = false;
+  let viewMode = "2d"; // "2d" | "3d"
+  let activeZMode = "semantic"; // "semantic" | "timeline" | "layers"
   let tooltipCache = null;
+
+  function is3DActive() {
+    return (
+      viewMode === "3d" &&
+      Boolean(view3d && (typeof view3d.isActive !== "function" || view3d.isActive()))
+    );
+  }
+
+  function getCurrentTheme() {
+    return document.documentElement?.getAttribute?.("data-theme") === "light" ? "light" : "dark";
+  }
 
   function cancelLensFitTimer() {
     if (lensFitTimer !== null) {
@@ -438,7 +480,16 @@ export function createGraphHudController({
         typeof parsed.domain === "string" && VALID_DOMAINS.includes(parsed.domain)
           ? parsed.domain
           : "all";
-      const railCollapsed = Boolean(parsed.railCollapsed);
+      const railCollapsed = parsed.railCollapsed === undefined ? true : Boolean(parsed.railCollapsed);
+      const dockCollapsed = Boolean(parsed.dockCollapsed);
+      const savedViewMode =
+        typeof parsed.viewMode === "string" && VALID_VIEW_MODES.includes(parsed.viewMode)
+          ? parsed.viewMode
+          : "2d";
+      const savedZMode =
+        typeof parsed.zMode === "string" && VALID_Z_MODES.includes(parsed.zMode)
+          ? parsed.zMode
+          : "semantic";
       const xray = Boolean(parsed.xray);
       const scale = sanitizeGraphScale(parsed.scale);
 
@@ -447,6 +498,9 @@ export function createGraphHudController({
         lens,
         domain,
         railCollapsed,
+        dockCollapsed,
+        viewMode: savedViewMode,
+        zMode: savedZMode,
         xray,
         scale,
         topics: parsed.topics === true,
@@ -472,6 +526,9 @@ export function createGraphHudController({
         lens: storedLens,
         domain: storedDomain,
         railCollapsed: Boolean(leftRail && leftRail.classList.contains("collapsed")),
+        dockCollapsed: Boolean(hudDockCollapsed),
+        viewMode: VALID_VIEW_MODES.includes(viewMode) ? viewMode : "2d",
+        zMode: VALID_Z_MODES.includes(activeZMode) ? activeZMode : "semantic",
         xray: Boolean(xrayActive),
         scale: sanitizeGraphScale(graphScale || existing?.scale),
       };
@@ -479,6 +536,242 @@ export function createGraphHudController({
     } catch {
       // Ignore storage quota or private-mode errors
     }
+  }
+
+  function rememberViewParams() {
+    if (typeof window === "undefined" || !window.location?.href || !window.history?.replaceState) {
+      return;
+    }
+    try {
+      const url = new URL(window.location.href);
+      let changed = false;
+      if (url.searchParams.has("dim") && url.searchParams.get("dim") !== viewMode) {
+        url.searchParams.set("dim", viewMode);
+        changed = true;
+      }
+      if (url.searchParams.has("z") && url.searchParams.get("z") !== activeZMode) {
+        url.searchParams.set("z", activeZMode);
+        changed = true;
+      }
+      if (changed) {
+        window.history.replaceState(window.history.state, "", url);
+      }
+    } catch {
+      // Ignore invalid URL environments in headless tests
+    }
+  }
+
+  function syncViewModeChrome() {
+    const in3d = viewMode === "3d";
+    if (appShellEl) {
+      appShellEl.dataset.viewMode = viewMode;
+    }
+    if (viewMode2dBtn) {
+      viewMode2dBtn.classList.toggle("active", !in3d);
+      viewMode2dBtn.setAttribute("aria-pressed", String(!in3d));
+    }
+    if (viewMode3dBtn) {
+      viewMode3dBtn.classList.toggle("active", in3d);
+      viewMode3dBtn.setAttribute("aria-pressed", String(in3d));
+    }
+    if (hudSlimDimBadge) {
+      hudSlimDimBadge.textContent = in3d ? "3D" : "2D";
+    }
+    if (hudSlimDimBtn) {
+      hudSlimDimBtn.classList.toggle("is-3d", in3d);
+      const label = in3d ? "切换回 2D 平面星图 (3)" : "切换 3D 记忆星海 (3)";
+      hudSlimDimBtn.title = label;
+      hudSlimDimBtn.setAttribute("aria-label", label);
+    }
+    if (zModeTools) {
+      zModeTools.hidden = !in3d;
+    }
+    for (const btn of zModeBtns) {
+      const active = btn.dataset.zmode === activeZMode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+    if (labelToolsEl) {
+      labelToolsEl.hidden = in3d || Boolean(graph.atlas?.enabled || loadingTopics);
+    }
+    if (in3d) {
+      if (nebulaLabelsEl) nebulaLabelsEl.hidden = true;
+      if (topicLabelsEl) topicLabelsEl.hidden = true;
+    }
+    if (railTipEl) {
+      railTipEl.textContent = in3d ? RAIL_TIP_3D : RAIL_TIP_2D;
+    }
+  }
+
+  function setZMode(mode, { persist = true } = {}) {
+    const target = VALID_Z_MODES.includes(mode) ? mode : "semantic";
+    activeZMode = target;
+    syncViewModeChrome();
+    if (is3DActive()) {
+      view3d.setZMode?.(target);
+      view3d.wakeAmbient?.(1800);
+    }
+    if (persist) {
+      saveHudPrefs();
+      rememberViewParams();
+    }
+    return activeZMode;
+  }
+
+  function setViewMode(mode, { persist = true, silentFallback = false } = {}) {
+    const target = mode === "3d" ? "3d" : "2d";
+    if (target === "3d") {
+      if (!view3d || typeof view3d.activate !== "function") {
+        viewMode = "2d";
+        syncViewModeChrome();
+        if (!silentFallback) {
+          showToast("当前浏览器未启用 WebGL2，已保持 2D 星图视图", "warn", 4500);
+        }
+        return false;
+      }
+      if (canvas3d) canvas3d.hidden = false;
+      const activated = Boolean(view3d.activate());
+      if (!activated) {
+        if (canvas3d) canvas3d.hidden = true;
+        viewMode = "2d";
+        syncViewModeChrome();
+        if (!silentFallback) {
+          showToast("当前浏览器未启用 WebGL2，已保持 2D 星图视图", "warn", 4500);
+        }
+        return false;
+      }
+      viewMode = "3d";
+      hideTooltip();
+      graph.setExternalRendererActive?.(true);
+      if (canvas2d) canvas2d.hidden = true;
+      if (canvasCore) canvasCore.hidden = true;
+      if (nebulaLabelsEl) nebulaLabelsEl.hidden = true;
+      if (topicLabelsEl) topicLabelsEl.hidden = true;
+      if (canvas3d) canvas3d.hidden = false;
+      syncViewModeChrome();
+      view3d.setTheme?.(getCurrentTheme());
+      view3d.setZMode?.(activeZMode);
+      view3d.setSuspended?.(Boolean(graph.suspended));
+      syncViewportInsets();
+      view3d.resize?.();
+      view3d.syncFromGraph?.({ refit: true, reason: "activate_3d" });
+      view3d.wakeAmbient?.(1800);
+      if (persist) {
+        saveHudPrefs();
+        rememberViewParams();
+      }
+      return true;
+    }
+
+    const was3D = viewMode === "3d" || Boolean(view3d?.isActive?.());
+    viewMode = "2d";
+    hideTooltip();
+    if (was3D) {
+      view3d?.deactivate?.();
+    }
+    if (canvas3d) canvas3d.hidden = true;
+    if (canvas2d) canvas2d.hidden = false;
+    graph.setExternalRendererActive?.(false);
+    syncViewModeChrome();
+    if (was3D) {
+      graph.resize?.();
+      syncViewportInsets();
+      topicHud.update();
+      nebulaLabels.refresh();
+      graph.invalidateScene?.();
+      graph.wakeAmbient?.();
+      graph._requestRender?.();
+    }
+    if (persist) {
+      saveHudPrefs();
+      rememberViewParams();
+    }
+    return true;
+  }
+
+  function toggleViewMode() {
+    return setViewMode(viewMode === "3d" ? "2d" : "3d");
+  }
+
+  function syncDockToggleA11y() {
+    if (!hudDockToggle) return;
+    if (window.innerWidth <= 760) {
+      const open = Boolean(hudDock && hudDock.classList.contains("mobile-open"));
+      hudDockToggle.setAttribute("aria-expanded", String(open));
+      const label = open ? "收起左侧控制栏" : "展开控制侧栏";
+      hudDockToggle.title = label;
+      hudDockToggle.setAttribute("aria-label", label);
+    } else {
+      hudDockToggle.setAttribute("aria-expanded", String(!hudDockCollapsed));
+      const label = hudDockCollapsed ? "展开左侧控制栏" : "收起左侧控制栏";
+      hudDockToggle.title = label;
+      hudDockToggle.setAttribute("aria-label", label);
+    }
+  }
+
+  function setDockCollapsed(collapsed, { persist = true } = {}) {
+    hudDockCollapsed = Boolean(collapsed);
+    if (hudDock) {
+      hudDock.classList.toggle("collapsed", hudDockCollapsed);
+    }
+    syncDockToggleA11y();
+    if (persist) saveHudPrefs();
+    syncViewportInsets();
+    return hudDockCollapsed;
+  }
+
+  function isDockCollapsed() {
+    return hudDockCollapsed;
+  }
+
+  function setMobileDockOpen(open) {
+    if (!hudDock) return false;
+    const next = Boolean(open);
+    hudDock.classList.toggle("mobile-open", next);
+    syncDockToggleA11y();
+    const camLayers = document.getElementById("cam-layers");
+    if (camLayers) {
+      camLayers.setAttribute("aria-expanded", String(next));
+      camLayers.classList.toggle("active", next);
+    }
+    if (next) hideTooltip();
+    syncViewportInsets();
+    return next;
+  }
+
+  if (hudDockToggle && hudDock) {
+    hudDockToggle.addEventListener("click", () => {
+      if (window.innerWidth <= 760) {
+        setMobileDockOpen(!hudDock.classList.contains("mobile-open"));
+        return;
+      }
+      setDockCollapsed(!hudDockCollapsed);
+    });
+  }
+  if (hudSlimDimBtn) {
+    hudSlimDimBtn.addEventListener("click", () => toggleViewMode());
+  }
+  if (hudSlimSearchBtn) {
+    hudSlimSearchBtn.addEventListener("click", () => focusSpotlightInput());
+  }
+  if (hudSlimXrayBtn) {
+    hudSlimXrayBtn.addEventListener("click", () => {
+      xrayActive = !xrayActive;
+      if (!xrayActive && activeLens === "issues") {
+        applyLens("all");
+      }
+      syncXrayUI();
+      saveHudPrefs();
+    });
+  }
+  if (viewMode2dBtn) {
+    viewMode2dBtn.addEventListener("click", () => setViewMode("2d"));
+  }
+  if (viewMode3dBtn) {
+    viewMode3dBtn.addEventListener("click", () => setViewMode("3d"));
+  }
+  for (const btn of zModeBtns) {
+    btn.addEventListener("click", () => setZMode(btn.dataset.zmode));
   }
 
   const inlineLabels = document.getElementById("labels-inline");
@@ -553,10 +846,30 @@ export function createGraphHudController({
       graphScale = sanitizeGraphScale(prefs.scale);
     }
 
-    const layout = new URLSearchParams(window.location.search).get("layout");
+    const searchParams = new URLSearchParams(window.location?.search || "");
+    const layout = searchParams.get("layout");
     useTopics = layout === "topics" || (layout !== "orbit" && Boolean(prefs?.topics));
     setLabelMode(prefs?.externalLabels !== false);
     setRailCollapsed(prefs?.railCollapsed ?? true);
+    setDockCollapsed(Boolean(prefs?.dockCollapsed), { persist: false });
+    const dimParam = String(searchParams.get("dim") || "").toLowerCase();
+    const zParam = String(searchParams.get("z") || "").toLowerCase();
+    const desiredZMode = VALID_Z_MODES.includes(zParam)
+      ? zParam
+      : prefs?.zMode || "semantic";
+    const desiredViewMode = VALID_VIEW_MODES.includes(dimParam)
+      ? dimParam
+      : prefs?.viewMode || "2d";
+    setZMode(desiredZMode, { persist: false });
+    if (desiredViewMode === "3d" && appShellEl && appShellEl.hidden) {
+      viewMode = "3d";
+      syncViewModeChrome();
+    } else {
+      setViewMode(desiredViewMode, {
+        persist: false,
+        silentFallback: !view3d && !VALID_VIEW_MODES.includes(dimParam),
+      });
+    }
     syncScaleControls();
     syncLensButtons();
     syncDomainButtons();
@@ -662,8 +975,31 @@ export function createGraphHudController({
   /* ---------- Dynamic HUD Metrics & Safe Viewport Insets ---------- */
 
   function updateTopbarHeight() {
-    if (!hudTopbar) return hudTopBottom;
-    const rect = hudTopbar.getBoundingClientRect();
+    const desktop = window.innerWidth > 760;
+    if (hudDock && desktop && !hudDock.hidden) {
+      const rect = hudDock.getBoundingClientRect();
+      if (rect.right > 0) {
+        const rightPx = Math.ceil(rect.right);
+        hudDockRight = rightPx;
+        document.documentElement.style.setProperty("--hud-dock-right", `${rightPx}px`);
+      } else {
+        const fallbackRight = hudDockCollapsed ? 64 : 300;
+        hudDockRight = fallbackRight;
+        document.documentElement.style.setProperty("--hud-dock-right", `${fallbackRight}px`);
+      }
+      hudTopBottom = 16;
+      document.documentElement.style.setProperty("--hud-top-h", "16px");
+      return hudTopBottom;
+    }
+
+    hudDockRight = 0;
+    document.documentElement.style.setProperty("--hud-dock-right", "0px");
+    const topEl =
+      !desktop && hudDock && !hudDock.hidden && !hudDock.classList.contains("mobile-open")
+        ? hudDock
+        : hudTopbar;
+    if (!topEl) return hudTopBottom;
+    const rect = topEl.getBoundingClientRect();
     if (rect.bottom > 0) {
       const bottomPx = Math.ceil(rect.bottom);
       hudTopBottom = bottomPx;
@@ -673,13 +1009,20 @@ export function createGraphHudController({
   }
 
   function syncViewportInsets() {
+    const docked = window.innerWidth > 760;
+    const hasUnifiedDock = Boolean(hudDock && !hudDock.hidden);
+    syncDockToggleA11y();
     const top = updateTopbarHeight();
     let left = 16;
-    if (
+
+    if (hasUnifiedDock && docked) {
+      left = Math.max(16, Math.ceil(hudDockRight + 12));
+    } else if (
+      !hasUnifiedDock &&
       leftRail &&
       !leftRail.hidden &&
       !leftRail.classList.contains("collapsed") &&
-      window.innerWidth > 760
+      docked
     ) {
       const rr = leftRail.getBoundingClientRect();
       if (rr.width > 0 && rr.height > 0 && rr.right > 0) {
@@ -704,17 +1047,51 @@ export function createGraphHudController({
     let right = 16;
     if (inspectorEl && !inspectorEl.hidden) {
       const rect = inspectorEl.getBoundingClientRect();
-      if (window.innerWidth <= 760 && rect.left < 30) {
+      if (!docked && rect.left < 30) {
         bottom = Math.max(bottom, Math.ceil(vh - rect.top + 10));
-      } else {
-        right = Math.ceil(window.innerWidth - rect.left + 10);
+      } else if (rect.width > 0 || rect.left > 0) {
+        right = Math.max(16, Math.ceil(window.innerWidth - rect.left + 10));
       }
     }
     left = dialogues.layout({ top, right, bottom, left });
     const tray = spotlightTray && !spotlightTray.hidden ? spotlightTray.getBoundingClientRect() : null;
-    const docked = window.innerWidth > 760;
-    if (docked && tray) left = Math.ceil(tray.right + 12);
-    const layoutTop = topicHud.inset({ top, left, right }, xrayBanner);
+    if (docked && tray && tray.right > 0) {
+      left = Math.max(left, Math.ceil(tray.right + 12));
+    }
+
+    let layoutTop = top;
+    if (hasUnifiedDock) {
+      if (mapLayoutEl && hudDock.contains(mapLayoutEl)) {
+        mapLayoutEl.style.left = "";
+        mapLayoutEl.style.top = "";
+      }
+      const skyCenter = Math.max(0, (window.innerWidth + left - right) / 2);
+      if (xrayBanner && docked) {
+        xrayBanner.style.left = `${Math.round(skyCenter)}px`;
+        xrayBanner.style.maxWidth = `${Math.max(220, Math.floor(window.innerWidth - left - right - 24))}px`;
+      } else if (xrayBanner && !docked) {
+        xrayBanner.style.left = "";
+        xrayBanner.style.maxWidth = "";
+      }
+      let edge = top;
+      if (xrayBanner && !xrayBanner.hidden) {
+        const br = xrayBanner.getBoundingClientRect();
+        const bannerBottom = br.bottom > 0 ? Math.ceil(br.bottom) : top + 40;
+        edge = Math.max(edge, bannerBottom);
+        layoutTop = Math.max(layoutTop, edge + 8);
+      }
+      if (topicInfoEl) {
+        topicInfoEl.style.left = `${Math.round(skyCenter)}px`;
+        topicInfoEl.style.top = `${edge + 8}px`;
+        if (!topicInfoEl.hidden) {
+          const infoH = topicInfoEl.offsetHeight || 22;
+          layoutTop = Math.max(layoutTop, Math.ceil(edge + 8 + infoH + 6));
+        }
+      }
+    } else {
+      layoutTop = topicHud.inset({ top, left, right }, xrayBanner);
+    }
+
     const sideReader = !docked && right > 16;
     const mapTop = !docked && tray ? Math.max(layoutTop, tray.bottom + 8) : sideReader ? top + 6 : layoutTop;
     graph.setViewportInsets({ top: mapTop, right, bottom, left });
@@ -731,15 +1108,25 @@ export function createGraphHudController({
       const before = graph.viewportInsets;
       const after = syncViewportInsets();
       if (currentNode?.kind === "conversation" && graph.returnView &&
-          Object.keys(after).some(k => before[k] !== after[k])) graph.flyToNode(currentNode.id);
+          Object.keys(after).some(k => before[k] !== after[k])) {
+        if (is3DActive()) view3d.flyToNode?.(currentNode.id);
+        else graph.flyToNode(currentNode.id);
+      }
     });
+    if (hudDock) hudResizeObserver.observe(hudDock);
     if (inspectorEl) hudResizeObserver.observe(inspectorEl);
-    if (hudTopbar) hudResizeObserver.observe(hudTopbar);
-    if (leftRail) hudResizeObserver.observe(leftRail);
+    if (!hudDock && hudTopbar) hudResizeObserver.observe(hudTopbar);
+    if (!hudDock && leftRail) hudResizeObserver.observe(leftRail);
     if (xrayBanner) hudResizeObserver.observe(xrayBanner);
   }
   window.addEventListener("resize", () => {
+    if (window.innerWidth > 760 && hudDock?.classList.contains("mobile-open")) {
+      setMobileDockOpen(false);
+    }
     syncViewportInsets();
+    if (is3DActive()) {
+      view3d.resize?.();
+    }
   });
   syncLayout();
 
@@ -757,11 +1144,34 @@ export function createGraphHudController({
     cancelLensFitTimer();
     showSearchTray(false);
     eventReq.cancel();
+    if (!node) {
+      closeNodeInspector();
+      return;
+    }
     if (node?.kind === "conversation" && constellationData?.tier === "galaxy") {
       void ensureFullEventsLoaded("conversation");
     }
     if (graph.atlas.focus) updateGraphStats();
     openNodeInspector(node);
+  };
+
+  graph.callbacks.onSceneSync = ({
+    reason = "",
+    refit = false,
+    nodeId = null,
+    fly = false,
+    theme = null,
+  } = {}) => {
+    if (!is3DActive()) return;
+    if (reason === "theme") {
+      view3d.setTheme?.(theme || getCurrentTheme());
+      view3d.wakeAmbient?.(1200);
+      return;
+    }
+    view3d.syncFromGraph?.({ refit: Boolean(refit), reason });
+    if (reason === "select" && fly && nodeId) {
+      view3d.flyToNode?.(nodeId);
+    }
   };
 
   graph.callbacks.onNodePinToggle = (node) => {
@@ -815,6 +1225,9 @@ export function createGraphHudController({
 
   if (dialogueToggleBtn) {
     dialogueToggleBtn.addEventListener("click", () => {
+      if (window.innerWidth <= 760 && hudDock?.classList.contains("mobile-open")) {
+        setMobileDockOpen(false);
+      }
       if (constellationData?.tier === "galaxy") {
         void ensureFullEventsLoaded("dialogue_toggle");
       }
@@ -1101,6 +1514,7 @@ export function createGraphHudController({
       // requests topic_map) just to toggle layout — switch target layout cleanly instead.
       loadingTopics = false;
       topicHud.busy(false);
+      syncViewModeChrome();
       if (!constellationData && !loadInFlight) {
         useTopics = false;
         load({ preservePositions: false });
@@ -1144,8 +1558,7 @@ export function createGraphHudController({
     graph.setTopicView(enabled, key);
     updateGraphStats();
     renderTimelineDensity();
-    syncViewportInsets();
-    graph.fitToView(false);
+    fitToView(false);
     rememberLayout();
     if (constellationData?.tier === "core" && !loadInFlight) {
       void load({ preservePositions: true, silent: true, startAtFull: true });
@@ -1193,6 +1606,7 @@ export function createGraphHudController({
     loadingTopics = !isResumeFull && useTopics && !graph.atlas.enabled && !graph.atlas.index;
     orbitLoading = !isResumeFull && !useTopics && !constellationData?.topic_map;
     topicHud.busy(loadingTopics);
+    syncViewModeChrome();
     setTierLoading(true);
     if (scaleStatus) {
       scaleStatus.textContent = isResumeFull
@@ -1240,6 +1654,7 @@ export function createGraphHudController({
         if (graph.atlas.index) {
           loadingTopics = false;
           topicHud.busy(false);
+          syncViewModeChrome();
         }
         if (coreData?.topic_map || graph.atlas.index) {
           orbitLoading = false;
@@ -1254,8 +1669,7 @@ export function createGraphHudController({
           coreNodeCount > 0 &&
           (graph.atlas.enabled !== prevAtlasEnabled || (!silent && !preservePositions))
         ) {
-          syncViewportInsets();
-          graph.fitToView(false);
+          fitToView(false);
         }
       }
 
@@ -1292,8 +1706,7 @@ export function createGraphHudController({
         });
         if (req.isStale() || myLoadGen !== activeLoadGen || applied2 === false) return null;
         if (graph.atlas.enabled !== prevAtlasEnabled2) {
-          syncViewportInsets();
-          graph.fitToView(false);
+          fitToView(false);
         }
       }
 
@@ -1306,6 +1719,7 @@ export function createGraphHudController({
       loadingTopics = false;
       orbitLoading = false;
       topicHud.busy(false);
+      syncViewModeChrome();
       rememberLayout();
       if (lastSearchResponse) graph.setSearchOverlay(lastSearchResponse, { fly: false });
       conversations.update(fullData.conversations, asOfTs);
@@ -1337,8 +1751,7 @@ export function createGraphHudController({
         }
       }
       if (!silent && !preservePositions && coreNodeCount === 0 && totalNodes > 0) {
-        syncViewportInsets();
-        graph.fitToView(false);
+        fitToView(false);
       }
 
       // Stage 3: Health Checkup & X-Ray Overlay (inline if present, else non-blocking background)
@@ -1369,6 +1782,7 @@ export function createGraphHudController({
       orbitLoading = false;
       useTopics = graph.atlas.enabled;
       topicHud.busy(false);
+      syncViewModeChrome();
       setTierLoading(false);
       if (refreshing && constellationData) {
         if (scaleStatus) scaleStatus.textContent = "同步失败，仍在显示上次的星图";
@@ -1390,7 +1804,8 @@ export function createGraphHudController({
   function updateGraphStats({ skipNebulaRefresh = false } = {}) {
     if (!constellationData) return;
     topicHud.update();
-    if (!skipNebulaRefresh) nebulaLabels.refresh();
+    syncViewModeChrome();
+    if (!skipNebulaRefresh && !is3DActive()) nebulaLabels.refresh();
     const vis = graph.getVisibleCounts();
     if (graphStatPill) {
       if (constellationData.tier === "core") {
@@ -1585,12 +2000,22 @@ export function createGraphHudController({
     }
   }
 
-  function renderTooltip(node, edge, sx, sy) {
+  function renderTooltip(node, edgeOrX, sxOrY, syArg) {
     if (!tooltipEl) return;
+    let edge = edgeOrX;
+    let sx = sxOrY;
+    let sy = syArg;
+    if (typeof edgeOrX === "number" && typeof sxOrY === "number" && syArg === undefined) {
+      edge = null;
+      sx = edgeOrX;
+      sy = sxOrY;
+    }
     const inset = graph.viewportInsets;
+    const viewW = graph.width > 1 ? graph.width : window.innerWidth;
+    const viewH = graph.height > 1 ? graph.height : window.innerHeight;
     if ((!node && !edge) || (spotlightTray && !spotlightTray.hidden) ||
-        sx < inset.left || sx > graph.width - inset.right || sy < inset.top || sy > graph.height - inset.bottom ||
-        (currentNode && graph.width <= 760)) {
+        sx < inset.left || sx > viewW - inset.right || sy < inset.top || sy > viewH - inset.bottom ||
+        (currentNode && viewW <= 760)) {
       hideTooltip();
       return;
     }
@@ -1619,11 +2044,12 @@ export function createGraphHudController({
     }
     const rect = tooltipCache;
     const pad = 16;
+    const minLeft = Math.max(pad, window.innerWidth > 760 && hudDockRight > 0 ? hudDockRight + 10 : pad);
     const minTop = Math.max(pad, hudTopBottom + 8);
     let left = sx + 18;
     let top = sy + 16;
     if (left + rect.width + pad > vw) left = sx - rect.width - 18;
-    left = Math.max(pad, Math.min(left, Math.max(pad, vw - rect.width - pad)));
+    left = Math.max(minLeft, Math.min(left, Math.max(minLeft, vw - rect.width - pad)));
     if (top + rect.height + pad > vh) top = sy - rect.height - 16;
     top = Math.max(minTop, Math.min(top, Math.max(minTop, vh - rect.height - pad)));
     const dpr = rect.dpr || 1;
@@ -1763,8 +2189,7 @@ export function createGraphHudController({
     cancelLensFitTimer();
     lensFitTimer = window.setTimeout(() => {
       lensFitTimer = null;
-      syncViewportInsets();
-      graph.fitToView(true);
+      fitToView(true);
     }, 120);
   }
 
@@ -1806,8 +2231,7 @@ export function createGraphHudController({
     cancelLensFitTimer();
     lensFitTimer = window.setTimeout(() => {
       lensFitTimer = null;
-      syncViewportInsets();
-      graph.fitToView(true);
+      fitToView(true);
     }, 120);
   }
 
@@ -1905,8 +2329,10 @@ export function createGraphHudController({
 
   function syncXrayUI() {
     if (xrayBtn) xrayBtn.classList.toggle("active", xrayActive);
+    if (hudSlimXrayBtn) hudSlimXrayBtn.classList.toggle("active", xrayActive);
     graph.setXrayMode(xrayActive);
     updateXrayBanner();
+    syncViewportInsets();
     updateGraphStats();
   }
 
@@ -1956,6 +2382,9 @@ export function createGraphHudController({
 
   function showSearchTray(open) {
     if (!spotlightTray || spotlightTray.hidden === !open) return;
+    if (open && window.innerWidth <= 760 && hudDock?.classList.contains("mobile-open")) {
+      setMobileDockOpen(false);
+    }
     spotlightTray.hidden = !open;
     syncViewportInsets();
   }
@@ -2020,6 +2449,16 @@ export function createGraphHudController({
       }
       renderSpotlightTray(res);
       graph.setSearchOverlay(res);
+      if (is3DActive()) {
+        const first = (res.results || [])[0];
+        if (first) {
+          const pfx = { facts: "fact", episodes: "episode", events: "event", notebook: "notebook", notes: "note", knowledge: "knowledge" }[first.layer] || first.layer;
+          const firstId = `${pfx}:${first.id}`;
+          if (graph.nodeById.has(firstId)) {
+            view3d.flyToNode?.(firstId);
+          }
+        }
+      }
       if (constellationData?.tier === "galaxy") {
         const hasMissingEventHit = (res.results || []).some(
           (r) => r.layer === "events" && !graph.nodeById.has(`event:${r.id}`)
@@ -2291,7 +2730,7 @@ export function createGraphHudController({
     window.cancelAnimationFrame(playbackFrame);
     playbackFrame = null;
     playState(false);
-    nebulaLabels.refresh();
+    if (!is3DActive()) nebulaLabels.refresh();
   }
 
   timelinePlay.addEventListener("click", () => {
@@ -2356,18 +2795,28 @@ export function createGraphHudController({
 
   /* ---------- Bottom-Right Camera & Physics Dock ---------- */
 
-  if (camZoomIn) camZoomIn.addEventListener("click", () => graph.zoomBy(1.24));
-  if (camZoomOut) camZoomOut.addEventListener("click", () => graph.zoomBy(0.8));
+  function zoomBy(factor) {
+    if (is3DActive()) {
+      view3d.zoomBy?.(factor);
+      return;
+    }
+    graph.zoomBy?.(factor);
+  }
+
+  if (camZoomIn) camZoomIn.addEventListener("click", () => zoomBy(1.24));
+  if (camZoomOut) camZoomOut.addEventListener("click", () => zoomBy(0.8));
   if (camFit) {
     camFit.addEventListener("click", () => {
-      syncViewportInsets();
-      graph.fitToView(true);
+      fitToView(true);
     });
   }
   if (camRelayout) {
     camRelayout.addEventListener("click", () => {
       syncViewportInsets();
       graph.relayout();
+      if (is3DActive()) {
+        view3d.syncFromGraph?.({ refit: true, reason: "relayout" });
+      }
       showToast("已重新排布记忆星图力学布局", "info", 1800);
     });
   }
@@ -2375,6 +2824,9 @@ export function createGraphHudController({
     camPause.addEventListener("click", () => {
       const nextPaused = !graph.physicsPaused;
       graph.setPhysicsPaused(nextPaused);
+      if (is3DActive()) {
+        view3d.syncFromGraph?.({ refit: false, reason: "physics_pause" });
+      }
       camPause.classList.toggle("active", nextPaused);
       const label = nextPaused ? "恢复物理模拟" : "暂停物理模拟";
       camPause.title = label;
@@ -2443,7 +2895,9 @@ export function createGraphHudController({
   function openNodeInspector(node) {
     if (!inspectorEl || !inspectorBody || !node) return;
     detailReq.cancel();
-    if (window.innerWidth <= 760 && leftRail && leftRail.classList.contains("mobile-open")) {
+    if (window.innerWidth <= 760 && hudDock && hudDock.classList.contains("mobile-open")) {
+      setMobileDockOpen(false);
+    } else if (window.innerWidth <= 760 && leftRail && leftRail.classList.contains("mobile-open")) {
       leftRail.classList.remove("mobile-open");
       const camLayers = document.getElementById("cam-layers");
       if (camLayers) {
@@ -3395,6 +3849,9 @@ export function createGraphHudController({
     graph._bumpVisibilityRev?.();
     graph.invalidateScene?.();
     graph._requestRender?.();
+    if (is3DActive()) {
+      view3d.syncFromGraph?.({ refit: false, reason: "dismiss_duplicate" });
+    }
     updateXrayBanner();
     updateGraphStats();
     if (currentNode && !constellationData?.checkup_pending) {
@@ -3517,7 +3974,23 @@ export function createGraphHudController({
       updateGraphStats();
     }
     if (graph.atlas.focus && !graph.atlas.contains(nodeId)) chooseTopics(true);
-    graph.selectNode(nodeId, { fly: true });
+    let synced3d = false;
+    const prevSceneSync = graph.callbacks.onSceneSync;
+    if (is3DActive() && typeof prevSceneSync === "function") {
+      graph.callbacks.onSceneSync = (evt) => {
+        if (evt?.reason === "select") synced3d = true;
+        prevSceneSync(evt);
+      };
+    }
+    try {
+      graph.selectNode(nodeId, { fly: true });
+    } finally {
+      graph.callbacks.onSceneSync = prevSceneSync;
+    }
+    if (is3DActive() && !synced3d) {
+      view3d.syncFromGraph?.({ refit: false, reason: "jump_to_node" });
+      view3d.flyToNode?.(nodeId);
+    }
   }
 
   async function focusNodeById(nodeId) {
@@ -3555,6 +4028,11 @@ export function createGraphHudController({
   }
 
   function focusSpotlightInput() {
+    if (window.innerWidth > 760 && hudDockCollapsed) {
+      setDockCollapsed(false);
+    } else if (window.innerWidth <= 760 && hudDock && !hudDock.classList.contains("mobile-open")) {
+      setMobileDockOpen(true);
+    }
     if (spotlightInput) {
       spotlightInput.focus();
       spotlightInput.select();
@@ -3567,7 +4045,18 @@ export function createGraphHudController({
 
   function fitToView(animate = true) {
     syncViewportInsets();
+    if (is3DActive()) {
+      view3d.fitToView?.();
+      return;
+    }
     graph.fitToView(animate);
+  }
+
+  function resize() {
+    syncViewportInsets();
+    if (is3DActive()) {
+      view3d.resize?.();
+    }
   }
 
   // Restore persisted HUD preferences before first graph load
@@ -3595,6 +4084,17 @@ export function createGraphHudController({
     runSpotlightSearch,
     hideTooltip,
     syncLayout,
+    syncViewportInsets,
+    resize,
+    zoomBy,
+    setViewMode,
+    getViewMode: () => viewMode,
+    toggleViewMode,
+    setZMode,
+    getZMode: () => activeZMode,
+    setDockCollapsed,
+    isDockCollapsed,
+    setMobileDockOpen,
     getSelectedNodeId,
     fitToView,
     restorePreferences,
@@ -3630,6 +4130,7 @@ export function createGraphHudController({
       orbitLoading = false;
       topicHud.reset();
       nebulaLabels.reset();
+      syncViewModeChrome();
       graph.setAsOfTimestamp(null);
       graph.setShowKnowledgeRing?.(true);
       xrayActive = false;

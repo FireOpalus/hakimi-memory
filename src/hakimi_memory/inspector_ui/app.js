@@ -6,6 +6,7 @@
  */
 
 import { AmbientStarfield, ConstellationGraph } from "./constellation.js";
+import { Constellation3DView } from "./constellation_3d.js";
 import { createGraphHudController } from "./graph_hud.js";
 import { createRouter, serializeRoute } from "./router.js";
 import {
@@ -54,19 +55,24 @@ const loginThemeToggle = document.getElementById("login-theme-toggle");
 
 const appShell = document.getElementById("app-shell");
 const constellationCanvas = document.getElementById("constellation-canvas");
+const constellation3dCanvas = document.getElementById("constellation-3d-canvas");
+const constellationOverlayCanvas = document.getElementById("constellation-overlay-canvas");
 
 const badgeVersion = document.getElementById("badge-version");
 const badgePort = document.getElementById("badge-port");
 const hudUptime = document.getElementById("hud-uptime");
 const healthDot = document.getElementById("health-dot");
+const slimHealthDot = document.getElementById("hud-slim-health-dot");
 const xrayScoreText = document.getElementById("xray-score-text");
 const themeToggleBtn = document.getElementById("theme-toggle-btn");
+const themeToggleLabel = document.getElementById("theme-toggle-label");
 const logoutBtn = document.getElementById("logout-btn");
 const hudMoreBtn = document.getElementById("hud-more-btn");
 const hudMoreMenu = document.getElementById("hud-more-menu");
 const hudMoreTheme = document.getElementById("hud-more-theme");
 const hudMoreLogout = document.getElementById("hud-more-logout");
 const camLayersBtn = document.getElementById("cam-layers");
+const hudDock = document.getElementById("hud-dock");
 const hudLeftRail = document.getElementById("hud-left-rail");
 
 const studioOverlay = document.getElementById("studio-overlay");
@@ -102,10 +108,20 @@ const loadedOverlays = new Set();
 
 const ambientStarfield = new AmbientStarfield(loginAmbientCanvas);
 const graph = new ConstellationGraph(constellationCanvas);
+const view3d =
+  constellation3dCanvas && typeof Constellation3DView === "function"
+    ? new Constellation3DView(constellation3dCanvas, constellationOverlayCanvas, graph, {
+        theme: document.documentElement.getAttribute("data-theme") || "dark",
+      })
+    : null;
 
 function setGraphSuspended(flag) {
+  const next = Boolean(flag);
   if (typeof graph.setSuspended === "function") {
-    graph.setSuspended(Boolean(flag));
+    graph.setSuspended(next);
+  }
+  if (view3d && typeof view3d.setSuspended === "function") {
+    view3d.setSuspended(next);
   }
 }
 
@@ -251,6 +267,7 @@ const knowledgeCtrl = createKnowledgeController({
 const graphHud = createGraphHudController({
   api,
   graph,
+  view3d,
   onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
   onGraphReady: () => overviewCtrl.updateActivity(),
   onOpenSupersede: (dupId, canonId) => checkupCtrl.openSupersedeDryRun(dupId, canonId),
@@ -449,23 +466,29 @@ function closeMoreMenu() {
 }
 
 function isMobileLeftRailOpen() {
-  return Boolean(hudLeftRail && hudLeftRail.classList.contains("mobile-open"));
+  const target = hudDock || hudLeftRail;
+  return Boolean(target && target.classList.contains("mobile-open"));
 }
 
 function setMobileLeftRailOpen(open) {
-  if (!hudLeftRail) return;
+  const target = hudDock || hudLeftRail;
+  if (!target) return;
   const next = Boolean(open);
-  hudLeftRail.classList.toggle("mobile-open", next);
+  if (hudDock && typeof graphHud.setMobileDockOpen === "function") {
+    graphHud.setMobileDockOpen(next);
+  } else {
+    target.classList.toggle("mobile-open", next);
+    if (camLayersBtn) {
+      camLayersBtn.setAttribute("aria-expanded", String(next));
+      camLayersBtn.classList.toggle("active", next);
+    }
+  }
   if (next) {
     graphHud.hideTooltip();
     if (window.innerWidth <= 760) {
       graph.clearSelection();
       graphHud.closeNodeInspector();
     }
-  }
-  if (camLayersBtn) {
-    camLayersBtn.setAttribute("aria-expanded", String(next));
-    camLayersBtn.classList.toggle("active", next);
   }
 }
 
@@ -474,12 +497,18 @@ function closeMobileLeftRail() {
 }
 
 function updateHealthIndicator(status, score = null) {
-  if (healthDot) {
-    const s = String(status || "").toLowerCase();
-    healthDot.className = "status-dot";
-    if (s === "ok" || s === "healthy") healthDot.classList.add("ok");
-    else if (s === "warn" || s === "degraded") healthDot.classList.add("warn");
-    else if (s === "critical" || s === "error") healthDot.classList.add("error");
+  const s = String(status || "").toLowerCase();
+  const statusCls =
+    s === "ok" || s === "healthy"
+      ? "ok"
+      : s === "warn" || s === "degraded"
+        ? "warn"
+        : s === "critical" || s === "error"
+          ? "error"
+          : "";
+  for (const dot of [healthDot, slimHealthDot]) {
+    if (!dot) continue;
+    dot.className = statusCls ? `status-dot ${statusCls}` : "status-dot";
   }
   if (xrayScoreText && score !== null && score !== undefined) {
     xrayScoreText.textContent = `${score}分`;
@@ -507,6 +536,9 @@ function showLoginGate(errorMessage = "") {
   if (loginGate) loginGate.hidden = false;
   closeMoreMenu();
   closeMobileLeftRail();
+  view3d?.setSuspended?.(true);
+  view3d?.deactivate?.();
+  graph.setExternalRendererActive?.(false);
   withRouteSyncSuppressed(() => {
     overviewCtrl.reset();
     checkupCtrl.reset();
@@ -551,8 +583,12 @@ function enterAppShell() {
     graphHud.restorePreferences();
   }
   graph.resize();
+  graphHud.resize?.();
   graphHud.syncLayout();
-  window.requestAnimationFrame(() => graphHud.syncLayout());
+  window.requestAnimationFrame(() => {
+    graphHud.syncLayout();
+    graphHud.resize?.();
+  });
   graph.start();
   syncGraphSuspended();
   // Load full constellation immediately + refresh overview metadata silently
@@ -690,13 +726,25 @@ function closeOverlay({ updateHistory = true } = {}) {
 
 /* ---------- Event Listeners ---------- */
 
-initTheme();
+function syncThemeButtonCopy(theme) {
+  if (!themeToggleLabel) return;
+  themeToggleLabel.textContent = theme === "light" ? "瓷白 · 切星夜" : "星夜 · 切瓷白";
+}
+
+function handleThemeToggle() {
+  const nextTheme = toggleTheme();
+  syncThemeButtonCopy(nextTheme);
+  view3d?.setTheme?.(nextTheme);
+  return nextTheme;
+}
+
+syncThemeButtonCopy(initTheme());
 
 if (themeToggleBtn) {
-  themeToggleBtn.addEventListener("click", () => toggleTheme());
+  themeToggleBtn.addEventListener("click", () => handleThemeToggle());
 }
 if (loginThemeToggle) {
-  loginThemeToggle.addEventListener("click", () => toggleTheme());
+  loginThemeToggle.addEventListener("click", () => handleThemeToggle());
 }
 
 for (const btn of overlayTriggers) {
@@ -794,7 +842,7 @@ if (hudMoreBtn && hudMoreMenu) {
 
 if (hudMoreTheme) {
   hudMoreTheme.addEventListener("click", () => {
-    toggleTheme();
+    handleThemeToggle();
     closeMoreMenu();
   });
 }
@@ -815,7 +863,7 @@ document.addEventListener("click", (ev) => {
   closeMoreMenu();
 });
 
-if (camLayersBtn && hudLeftRail) {
+if (camLayersBtn && (hudDock || hudLeftRail)) {
   camLayersBtn.addEventListener("click", () => {
     const next = !isMobileLeftRailOpen();
     if (next) closeMoreMenu();
@@ -897,12 +945,18 @@ document.addEventListener("keydown", (ev) => {
     closeMoreMenu();
     closeMobileLeftRail();
     graphHud.focusSpotlightInput();
+  } else if (ev.key === "3") {
+    ev.preventDefault();
+    closeMoreMenu();
+    graphHud.toggleViewMode?.();
   } else if (ev.key === "+" || ev.key === "=") {
     ev.preventDefault();
-    graph.zoomBy(1.24);
+    if (typeof graphHud.zoomBy === "function") graphHud.zoomBy(1.24);
+    else graph.zoomBy(1.24);
   } else if (ev.key === "-") {
     ev.preventDefault();
-    graph.zoomBy(0.8);
+    if (typeof graphHud.zoomBy === "function") graphHud.zoomBy(0.8);
+    else graph.zoomBy(0.8);
   } else if (ev.key === "f" || ev.key === "F") {
     ev.preventDefault();
     if (typeof graphHud.fitToView === "function") {
