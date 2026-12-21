@@ -11,6 +11,7 @@ from hakimi_memory.config import Settings
 from hakimi_memory.diagnostics import (
     MemoryDiagnostics,
     _extract_explicit_dates,
+    _extract_repo_slugs,
     _is_log_or_recap_fact,
     _is_valid_superseded_ref,
 )
@@ -1532,3 +1533,189 @@ def test_standing_rule_vs_episodic_event_facet_disambiguation(
     assert dup_chk["status"] == "ok"
     assert rep["health_score"] == 100
     assert rep["status"] == "healthy"
+
+
+# ---------------------------------------------------------------------------
+# 10. Disjoint owner/repo Slug Guard in Duplicate Facet Disambiguation
+# ---------------------------------------------------------------------------
+
+
+def test_extract_repo_slugs_and_disjoint_owner_repo_facet_guard(
+    tmp_path: Path, vault_key: str
+) -> None:
+    import numpy as np
+
+    from hakimi_memory.vault import pack_semantic_vector
+
+    # Real example: FireOpalus/TRPG-editor vs FireOpalus/lore-chronicle with origin/main & HTTP 404
+    text_trpg = "仓库 FireOpalus/TRPG-editor 同步到 origin/main 时解决冲突并推送成功。"
+    text_lore = "仓库 FireOpalus/lore-chronicle 推送到 origin/main 报错 HTTP 404，需核对权限。"
+    assert _extract_repo_slugs(text_trpg) == {"fireopalus/trpg-editor"}
+    assert _extract_repo_slugs(text_lore) == {"fireopalus/lore-chronicle"}
+
+    # CJK adjacency, trailing period, backticks, and .git suffix normalization
+    assert _extract_repo_slugs("更新仓库FireOpalus/TRPG-editor.git。") == {"fireopalus/trpg-editor"}
+    assert _extract_repo_slugs("Synced `FireOpalus/lore-chronicle`.") == {
+        "fireopalus/lore-chronicle"
+    }
+    # URL followed immediately by CJK punctuation/ideographs must not swallow subsequent repo slug
+    assert _extract_repo_slugs(
+        "参考https://github.com/FireOpalus/TRPG-editor（见仓库FireOpalus/lore-chronicle）"
+    ) == {"fireopalus/lore-chronicle"}
+    assert _extract_repo_slugs("参考https://example.com/foo/bar、FireOpalus/TRPG-editor：说明") == {
+        "fireopalus/trpg-editor"
+    }
+
+    # Strict false-positive exclusions: URLs, paths, dates, MIME, git refs, generic dirs & files
+    noise_samples = (
+        "https://github.com/FireOpalus/TRPG-editor http://example.com/foo/bar",
+        "访问https://api.example.io/org/proj 查看详情",
+        "/Users/boiser/Projects/hakimi-memory ./foo/bar ../baz/qux ~/Projects/demo",
+        "git@github.com:FireOpalus/TRPG-editor tag:foo/bar",
+        "2026/12 100/100 2026/v1 abc/123 a/bc ab/c",
+        "text/plain image/png audio/mpeg video/mp4 application/json",
+        "origin/main upstream/master remotes/origin refs/heads heads/main tags/v1",
+        "src/main tests/unit docs/guide app/server api/health v1/recall v2/sync "
+        "run/docker var/log etc/nginx usr/local tmp/cache opt/app bin/bash lib/python "
+        "dev/null home/boiser users/boiser volume1/docker volume2/data scripts/deploy "
+        "clients/mac data/owner config/default dist/out build/release static/css node_modules/pkg",
+        "hakimi_memory/inspector_ui/app.js myorg/myrepo/subdir",
+        "hakimi_memory/diagnostics.py inspector_ui/app.js",
+        "GET/POST HTTP/HTTPS read/write yes/no true/false owner/admin CI/CD",
+    )
+    for sample in noise_samples:
+        assert _extract_repo_slugs(sample) == set(), f"False positive on: {sample!r}"
+
+    # Direct _has_distinct_facet_conflict checks
+    f_trpg = {
+        "topic": "TRPG-editor 远端推送",
+        "text": text_trpg,
+        "category": "event",
+    }
+    f_lore = {
+        "topic": "lore-chronicle 远端推送异常",
+        "text": text_lore,
+        "category": "event",
+    }
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_trpg, f_lore, 0.92) is True
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_trpg, f_lore, 0.96) is False
+
+    # Same repo (case-insensitive) -> MUST return False (not disjoint)
+    f_trpg_same = {
+        "topic": "TRPG-editor 推送确认",
+        "text": "已确认 fireopalus/trpg-editor 的 origin/main 推送正常。",
+        "category": "event",
+    }
+    assert MemoryDiagnostics._has_distinct_facet_conflict(f_trpg, f_trpg_same, 0.92) is False
+
+    # Same topic -> MUST return False
+    assert (
+        MemoryDiagnostics._has_distinct_facet_conflict(
+            {**f_trpg, "topic": "Git 推送排障"},
+            {**f_lore, "topic": "Git 推送排障"},
+            0.92,
+        )
+        is False
+    )
+
+    # Only one side mentions a repo -> MUST return False
+    assert (
+        MemoryDiagnostics._has_distinct_facet_conflict(
+            f_trpg,
+            {
+                "topic": "Git 推送排障记录",
+                "text": "推送到 origin/main 时遇到冲突并修复。",
+                "category": "event",
+            },
+            0.92,
+        )
+        is False
+    )
+
+    # End-to-end checkup under gemini-embedding-2 (dup_any_topic_cos = 0.87)
+    s_emb2 = Settings(
+        memory_data_dir=tmp_path / "data_repo_guard",
+        memory_encryption_key=vault_key,
+        token_antigravity_mac=OWNER_TOKEN,
+        token_admin=ADMIN_TOKEN,
+        background_workers_enabled=False,
+        sqlite_durable=False,
+        embedding_model="gemini-embedding-2-exp-03-07",
+        local_export_dir=tmp_path / "exports_repo_guard",
+        local_backup_dir=tmp_path / "backups_repo_guard",
+    )
+    router_emb2 = LLMRouter(
+        s_emb2,
+        primary=FakeLLMProvider("hermes", model="hermes-agent"),
+        fallback=FakeLLMProvider("vertex", model="gemini-4-hydrogen"),
+    )
+    svc = MemoryService(s_emb2, embedder=FakeEmbedder(), llm_router=router_emb2)
+    svc.initialize()
+
+    def _near_blob(angle_deg: float, axis: int = 0) -> bytes:
+        rad = np.deg2rad(angle_deg)
+        v = np.zeros(EMBEDDING_DIM, dtype=np.float32)
+        v[axis] = float(np.cos(rad))
+        v[axis + 1] = float(np.sin(rad))
+        return pack_semantic_vector(v.tolist())
+
+    ev = svc.owner.ingest_event(
+        event_id="ev_repo_guard",
+        dedupe_key="repo-guard",
+        user_text="核查不同 GitHub 仓库的推送记录。",
+        assistant_text="已记录。",
+        timestamp_utc=BASE_TS - 2 * DAY,
+        embedding=_near_blob(0.0, axis=40),
+    )
+
+    # Disjoint repos at cos(20 deg) ~= 0.9397 -> NOT duplicate
+    svc.owner.record_fact(
+        fact_id="om_repo_trpg",
+        source="antigravity_mac",
+        topic="TRPG-editor 远端推送",
+        text=text_trpg,
+        category="event",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(0.0, axis=0),
+        valid_from=BASE_TS - 2 * DAY,
+        now=BASE_TS - 2 * DAY,
+    )
+    svc.owner.record_fact(
+        fact_id="om_repo_lore",
+        source="antigravity_mac",
+        topic="lore-chronicle 远端推送异常",
+        text=text_lore,
+        category="event",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(20.0, axis=0),
+        valid_from=BASE_TS - DAY,
+        now=BASE_TS - DAY,
+    )
+
+    diag = MemoryDiagnostics(svc)
+    rep = diag.run_checkup(now=BASE_TS)
+    _assert_ui_schema_contract(rep)
+    dup_chk = next(c for c in rep["checks"] if c["id"] == "duplicate_facts")
+    assert dup_chk["count"] == 0
+    assert dup_chk["status"] == "ok"
+    assert rep["health_score"] == 100
+
+    # Same repo genuine duplicate at cos(-20 deg) ~= 0.9397 (40 deg from lore) -> STILL caught!
+    svc.owner.record_fact(
+        fact_id="om_repo_trpg_dup",
+        source="antigravity_mac",
+        topic="TRPG-editor 推送状态确认",
+        text="已核实 fireopalus/trpg-editor 同步到 origin/main 并推送成功。",
+        category="event",
+        evidence_event_ids=(ev["id"],),
+        embedding=_near_blob(-20.0, axis=0),
+        valid_from=BASE_TS - 12 * 3600,
+        now=BASE_TS - 12 * 3600,
+    )
+    rep2 = diag.run_checkup(now=BASE_TS)
+    dup_chk2 = next(c for c in rep2["checks"] if c["id"] == "duplicate_facts")
+    assert dup_chk2["count"] == 1
+    assert {
+        dup_chk2["items"][0]["duplicate_fact_id"],
+        dup_chk2["items"][0]["canonical_fact_id"],
+    } == {"om_repo_trpg", "om_repo_trpg_dup"}

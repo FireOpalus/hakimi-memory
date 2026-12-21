@@ -305,6 +305,19 @@ OWNER_SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at REAL NOT NULL
     )
     """,
+    # Persistent human-confirmed non-duplicate ("Keep Both") pairs for checkup suppression
+    """
+    CREATE TABLE IF NOT EXISTS duplicate_dismissals (
+        fact_a TEXT NOT NULL,
+        fact_b TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        PRIMARY KEY(fact_a, fact_b),
+        CHECK(fact_a < fact_b)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_duplicate_dismissals_created "
+    "ON duplicate_dismissals(created_at DESC)",
 )
 
 # Indexes on columns added by idempotent ALTER TABLE migrations for pre-existing DBs.

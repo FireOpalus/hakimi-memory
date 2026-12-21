@@ -185,7 +185,7 @@ const checkupCtrl = createCheckupController({
   onDataMutated: () => {
     loadedOverlays.delete("overview");
     loadedOverlays.delete("explorer");
-    graphHud.load({ preservePositions: true, silent: true });
+    graphHud.load({ preservePositions: true, silent: true, forceRefresh: true });
   },
 });
 
@@ -254,6 +254,18 @@ const graphHud = createGraphHudController({
   onOpenEvidence: (eventId) => evidenceDrawer.open(eventId),
   onGraphReady: () => overviewCtrl.updateActivity(),
   onOpenSupersede: (dupId, canonId) => checkupCtrl.openSupersedeDryRun(dupId, canonId),
+  onDismissDuplicate: async (dupId, canonId) => {
+    await api.post("/api/checkup/dismiss-duplicate", {
+      fact_id_a: dupId,
+      fact_id_b: canonId,
+      reason: "user_keep_both",
+    });
+    loadedOverlays.delete("overview");
+    loadedOverlays.delete("checkup");
+    showToast("已确认两条事实均有效（非重复），保持双活跃并清除此告警", "ok", 5000);
+    graphHud.clearDismissedDuplicateLocally?.(dupId, canonId);
+    await graphHud.load({ preservePositions: true, silent: true, forceRefresh: true });
+  },
   onOpenOverlay: (name, subtab = null) => openOverlay(name, { subtab }),
   onOpenKnowledgeDoc: (docId) => openOverlay("knowledge", { docId }),
   onHealthUpdate: (report) => updateHealthIndicator(report.status, report.health_score),

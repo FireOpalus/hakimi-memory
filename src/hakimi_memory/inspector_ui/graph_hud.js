@@ -218,6 +218,8 @@ export function createGraphHudController({
   graph,
   onOpenEvidence,
   onOpenSupersede,
+  onDismissDuplicate,
+  onDataMutated,
   onGraphReady,
   onOpenOverlay,
   onOpenKnowledgeDoc,
@@ -964,6 +966,7 @@ export function createGraphHudController({
       patchConstellationWithCheckup(constellationData, checkup);
       graph.applyCheckupOverlay?.(checkup);
       applyHealthUI(constellationData);
+      respectSelectionFilters();
       updateGraphStats();
       if (currentNode) {
         const refreshed = graph.nodeById.get(currentNode.id);
@@ -1353,7 +1356,7 @@ export function createGraphHudController({
         if (scaleStatus) {
           scaleStatus.textContent = "第 3/3 层 · 星图已载入，后台同步健康体检…";
         }
-        const yieldMs = xrayActive || activeLens === "issues" ? 0 : 950;
+        const yieldMs = forceRefresh || xrayActive || activeLens === "issues" ? 0 : 950;
         void runBackgroundCheckup(req, myLoadGen, yieldMs);
       }
 
@@ -2618,20 +2621,47 @@ export function createGraphHudController({
           )
         );
         if (iss.check === "duplicate_facts" && iss.duplicate_fact_id && iss.canonical_fact_id) {
+          const dupId = iss.duplicate_fact_id;
+          const canonId = iss.canonical_fact_id;
+          const supersedeBtn = el("button", {
+            type: "button",
+            className: "btn btn-primary btn-sm",
+            text: "预览安全合并 (Dry-Run)",
+            onClick: () => {
+              if (typeof onOpenSupersede === "function") {
+                onOpenSupersede(dupId, canonId);
+              }
+            },
+          });
+          const keepBothBtn = el("button", {
+            type: "button",
+            className: "btn btn-keep-both btn-sm",
+            text: "均有效 · 非重复",
+            title: "两条事实均不过时、互不替代：永久保留双活跃状态并忽略此重复告警（可在体检页随时撤销）",
+            onClick: async () => {
+              keepBothBtn.disabled = true;
+              supersedeBtn.disabled = true;
+              keepBothBtn.textContent = "正在标记...";
+              try {
+                await handleDismissDuplicateIssue(dupId, canonId);
+              } catch (err) {
+                showToast(`标记均有效失败：${err?.message || "请稍后重试"}`, "error", 5500);
+                if (keepBothBtn.isConnected) {
+                  keepBothBtn.disabled = false;
+                  keepBothBtn.textContent = "均有效 · 非重复";
+                }
+                if (supersedeBtn.isConnected) {
+                  supersedeBtn.disabled = false;
+                }
+              }
+            },
+          });
           row.appendChild(
             el(
               "div",
-              { className: "flex gap-2 mt-2" },
-              el("button", {
-                type: "button",
-                className: "btn btn-primary btn-sm",
-                text: "预览安全合并 (Dry-Run)",
-                onClick: () => {
-                  if (typeof onOpenSupersede === "function") {
-                    onOpenSupersede(iss.duplicate_fact_id, iss.canonical_fact_id);
-                  }
-                },
-              }),
+              { className: "flex flex-wrap gap-2 mt-2 ni-issue-actions" },
+              supersedeBtn,
+              keepBothBtn,
               iss.partner_id
                 ? el("button", {
                     type: "button",
@@ -3279,6 +3309,124 @@ export function createGraphHudController({
     return out;
   }
 
+  function clearDismissedDuplicateLocally(dupId, canonId) {
+    const aId = String(dupId || "");
+    const bId = String(canonId || "");
+    if (!aId || !bId) return;
+    const pairMatches = (x, y) =>
+      (x === aId && y === bId) || (x === bId && y === aId);
+
+    const stripIssues = (nodes) => {
+      let issueCount = 0;
+      for (const n of nodes || []) {
+        if (!n || !Array.isArray(n.issues)) continue;
+        n.issues = n.issues.filter(
+          (iss) =>
+            !(
+              iss?.check === "duplicate_facts" &&
+              pairMatches(
+                String(iss.duplicate_fact_id || ""),
+                String(iss.canonical_fact_id || "")
+              )
+            )
+        );
+        if (n.issues.length > 0) issueCount += 1;
+      }
+      return issueCount;
+    };
+
+    const stripEdges = (edges) =>
+      (edges || []).filter(
+        (e) =>
+          !(
+            e &&
+            e.kind === "duplicate" &&
+            (pairMatches(
+              String(e.meta?.duplicate_fact_id || ""),
+              String(e.meta?.canonical_fact_id || "")
+            ) ||
+              pairMatches(
+                String(e.source || "").replace(/^fact:/, ""),
+                String(e.target || "").replace(/^fact:/, "")
+              ))
+          )
+      );
+
+    if (constellationData) {
+      const issueNodes = stripIssues(constellationData.nodes);
+      constellationData.edges = stripEdges(constellationData.edges);
+      if (Array.isArray(constellationData.duplicate_pairs)) {
+        constellationData.duplicate_pairs = constellationData.duplicate_pairs.filter(
+          (p) =>
+            !pairMatches(
+              String(p?.duplicate_fact_id || ""),
+              String(p?.canonical_fact_id || "")
+            )
+        );
+      }
+      if (!constellationData.counts || typeof constellationData.counts !== "object") {
+        constellationData.counts = {};
+      }
+      constellationData.counts.issue_nodes = issueNodes;
+      constellationData.counts.edges = constellationData.edges.length;
+      constellationData.counts.duplicate_pairs = Array.isArray(constellationData.duplicate_pairs)
+        ? constellationData.duplicate_pairs.length
+        : constellationData.edges.filter((e) => e.kind === "duplicate").length;
+    }
+
+    if (Array.isArray(graph.nodes)) {
+      stripIssues(graph.nodes);
+    }
+    if (Array.isArray(graph.edges)) {
+      graph.edges = stripEdges(graph.edges);
+      if (graph.duplicateNodes instanceof Set) {
+        graph.duplicateNodes.clear();
+        for (const e of graph.edges) {
+          if (e?.kind === "duplicate") {
+            graph.duplicateNodes.add(e.source);
+            graph.duplicateNodes.add(e.target);
+          }
+        }
+      }
+      if ("_edgeIndex" in graph) graph._edgeIndex = null;
+      if (graph.hoveredEdge?.kind === "duplicate") graph.hoveredEdge = null;
+      if (graph.pointer?.clickedEdge?.kind === "duplicate") graph.pointer.clickedEdge = null;
+    }
+    graph._bumpVisibilityRev?.();
+    graph.invalidateScene?.();
+    graph._requestRender?.();
+    updateXrayBanner();
+    updateGraphStats();
+    if (currentNode && !constellationData?.checkup_pending) {
+      const refreshed = graph.nodeById?.get(currentNode.id) || currentNode;
+      if (typeof graph.isNodeVisible === "function" && !graph.isNodeVisible(refreshed)) {
+        graph.clearSelection?.();
+        closeNodeInspector();
+      } else {
+        openNodeInspector(refreshed);
+      }
+    }
+  }
+
+  async function handleDismissDuplicateIssue(dupId, canonId) {
+    if (typeof onDismissDuplicate === "function") {
+      await onDismissDuplicate(dupId, canonId);
+      clearDismissedDuplicateLocally(dupId, canonId);
+      return;
+    }
+    await api.post("/api/checkup/dismiss-duplicate", {
+      fact_id_a: dupId,
+      fact_id_b: canonId,
+      reason: "user_keep_both",
+    });
+    showToast("已确认两条事实均有效（非重复），保持双活跃并清除此告警", "ok", 5000);
+    clearDismissedDuplicateLocally(dupId, canonId);
+    if (typeof onDataMutated === "function") onDataMutated();
+    if (constellationData) {
+      await load({ preservePositions: true, silent: true, forceRefresh: true });
+    }
+  }
+
   function respectSelectionFilters() {
     if (!visibleKinds.has("event") || graph.onlyIssues) eventReq.cancel();
     if (currentNode && !graph.isNodeVisible(currentNode)) {
@@ -3440,6 +3588,7 @@ export function createGraphHudController({
     },
     focusFactById,
     focusNodeById,
+    clearDismissedDuplicateLocally,
     closeNodeInspector,
     clearSpotlight,
     focusSpotlightInput,

@@ -64,6 +64,158 @@ _ARTIFACT_ATTR_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_SPAN_RE = re.compile(r"\b(?:https?|wss?|ftp|file)://[^\s<>\"'）)】\]，。；;]+", re.IGNORECASE)
+_INLINE_URL_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:https?|wss?|ftp|file)://"
+    r"[^\s<>\"'（）)【】\]「」『』《》，。；;、：！？\u4e00-\u9fff]+",
+    re.IGNORECASE,
+)
+_REPO_SLUG_RE = re.compile(
+    r"(?<![A-Za-z0-9_./~:\\-])"
+    r"([A-Za-z0-9][A-Za-z0-9_-]{1,38})/([A-Za-z0-9][A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])"
+    r"(?![A-Za-z0-9_/\\-])"
+    r"(?!\.[A-Za-z0-9_])"
+)
+_REPO_SLUG_EXCLUDED_PREFIXES = frozenset(
+    {
+        # MIME types
+        "text",
+        "image",
+        "audio",
+        "video",
+        "application",
+        "multipart",
+        "font",
+        # Git remotes / refs
+        "origin",
+        "upstream",
+        "remotes",
+        "refs",
+        "heads",
+        "tags",
+        # Generic directory / protocol prefixes
+        "src",
+        "tests",
+        "docs",
+        "app",
+        "api",
+        "v1",
+        "v2",
+        "run",
+        "var",
+        "etc",
+        "usr",
+        "tmp",
+        "opt",
+        "bin",
+        "lib",
+        "dev",
+        "home",
+        "users",
+        "volume1",
+        "volume2",
+        "scripts",
+        "clients",
+        "data",
+        "config",
+        "dist",
+        "build",
+        "static",
+        "node_modules",
+        # Protocols & HTTP verbs
+        "http",
+        "https",
+        "ws",
+        "wss",
+        "ftp",
+        "ssh",
+        "tcp",
+        "udp",
+        "get",
+        "post",
+        "put",
+        "patch",
+        "delete",
+    }
+)
+_REPO_SLUG_EXCLUDED_PAIRS = frozenset(
+    {
+        "yes/no",
+        "true/false",
+        "on/off",
+        "and/or",
+        "read/write",
+        "input/output",
+        "client/server",
+        "local/remote",
+        "sync/async",
+        "push/pull",
+        "start/stop",
+        "allow/deny",
+        "enable/disable",
+        "pass/fail",
+        "ok/fail",
+        "ci/cd",
+        "ui/ux",
+        "cpu/gpu",
+        "qq/tg",
+        "tg/qq",
+        "owner/admin",
+        "admin/owner",
+        "mac/linux",
+        "macos/linux",
+        "hot/cold",
+        "warm/cold",
+        "fe/be",
+        "pr/issue",
+        "issue/pr",
+    }
+)
+_REPO_SLUG_EXCLUDED_FILE_EXTS = (
+    ".py",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".css",
+    ".html",
+    ".htm",
+    ".md",
+    ".txt",
+    ".json",
+    ".jsonl",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".sql",
+    ".sqlite",
+    ".sqlite3",
+    ".db",
+    ".sh",
+    ".zsh",
+    ".bash",
+    ".log",
+    ".xml",
+    ".csv",
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".svg",
+    ".go",
+    ".rs",
+    ".java",
+    ".rb",
+    ".php",
+    ".lock",
+    ".env",
+)
 _CONVO_DATE_PREFIX_RE = re.compile(
     r"^(?:20\d{2}\s*[年/-]\s*\d{1,2}\s*[月/-]\s*\d{1,2}\s*日?|\d{1,2}月\d{1,2}日)[，,：:\s]*"
 )
@@ -585,6 +737,52 @@ def _dates_are_disjoint(
             if m1 == m2 and d1 == d2 and (y1 is None or y2 is None or y1 == y2):
                 return False
     return True
+
+
+def _extract_repo_slugs(text: str) -> set[str]:
+    """Extract case-folded `owner/repo` identifiers while filtering URL/path/MIME noise."""
+    raw = str(text or "")
+    if "/" not in raw:
+        return set()
+    cleaned = _INLINE_URL_SPAN_RE.sub(" ", raw)
+    slugs: set[str] = set()
+    for m in _REPO_SLUG_RE.finditer(cleaned):
+        owner_cf = m.group(1).casefold()
+        repo_cf = m.group(2).casefold()
+        if owner_cf in _REPO_SLUG_EXCLUDED_PREFIXES:
+            continue
+        if len(owner_cf) < 2 or len(repo_cf) < 2:
+            continue
+        if not any("a" <= ch <= "z" for ch in owner_cf):
+            continue
+        if not any("a" <= ch <= "z" for ch in repo_cf):
+            continue
+        if repo_cf.endswith(".git") and len(repo_cf) > 4:
+            repo_cf = repo_cf[:-4]
+            if len(repo_cf) < 2 or not any("a" <= ch <= "z" for ch in repo_cf):
+                continue
+        if repo_cf.endswith(_REPO_SLUG_EXCLUDED_FILE_EXTS):
+            continue
+        slug = f"{owner_cf}/{repo_cf}"
+        if slug in _REPO_SLUG_EXCLUDED_PAIRS:
+            continue
+        slugs.add(slug)
+    return slugs
+
+
+def _load_dismissed_duplicate_pairs(conn: sqlite3.Connection) -> set[tuple[str, str]]:
+    """Load canonical `(fact_a, fact_b)` dismissed duplicate pairs from `duplicate_dismissals`."""
+    try:
+        rows = conn.execute("SELECT fact_a, fact_b FROM duplicate_dismissals").fetchall()
+    except sqlite3.OperationalError:
+        return set()
+    pairs: set[tuple[str, str]] = set()
+    for r in rows:
+        a = str(r[0] or "").strip()
+        b = str(r[1] or "").strip()
+        if a and b and a != b:
+            pairs.add((a, b) if a < b else (b, a))
+    return pairs
 
 
 def _file_size(path: Path) -> int:
@@ -2522,7 +2720,11 @@ class MemoryDiagnostics:
             facts_by_id = {f["id"]: f for f, _, _ in facts_raw}
             active_facts = [(f, v, td) for f, v, td in facts_raw if f["is_active"]]
 
-            dup_check, all_dup_pairs = self._check_duplicate_facts_with_pairs(active_facts)
+            dup_check, all_dup_pairs = self._check_duplicate_facts_with_pairs(
+                active_facts,
+                owner_conn=conn,
+                now=ts,
+            )
             contradictions = self._detect_contradictions_from_active(
                 active_facts,
                 duplicate_pairs=all_dup_pairs,
@@ -2627,6 +2829,11 @@ class MemoryDiagnostics:
         prs1 = set(_ISSUE_PR_RE.findall(full1))
         prs2 = set(_ISSUE_PR_RE.findall(full2))
         if (prs1 - prs2) and (prs2 - prs1):
+            return True
+
+        repos1 = _extract_repo_slugs(full1)
+        repos2 = _extract_repo_slugs(full2)
+        if repos1 and repos2 and repos1.isdisjoint(repos2):
             return True
 
         src1 = str(f1.get("source") or "").strip()
@@ -2995,10 +3202,14 @@ class MemoryDiagnostics:
                 )
                 if item["is_active"]:
                     active_facts.append((item, vec, str(row["topic_digest"])))
+            _, all_dup_pairs = self._check_duplicate_facts_with_pairs(
+                active_facts,
+                owner_conn=conn,
+                now=ts,
+            )
         finally:
             conn.close()
 
-        _, all_dup_pairs = self._check_duplicate_facts_with_pairs(active_facts)
         return self._detect_contradictions_from_active(
             active_facts,
             duplicate_pairs=all_dup_pairs,
@@ -3144,26 +3355,68 @@ class MemoryDiagnostics:
         )
         return results[:bounded]
 
+    def _load_dismissed_pairs_readonly(
+        self, owner_conn: sqlite3.Connection | None = None
+    ) -> set[tuple[str, str]]:
+        if owner_conn is not None:
+            return _load_dismissed_duplicate_pairs(owner_conn)
+        db_path = getattr(self.owner, "db_path", None)
+        if db_path is not None and (not Path(db_path).exists() or Path(db_path).is_symlink()):
+            return set()
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self.owner._connect(readonly=True)
+            return _load_dismissed_duplicate_pairs(conn)
+        except (sqlite3.Error, OSError, ValueError):
+            return set()
+        finally:
+            if conn is not None:
+                conn.close()
+
     def _check_duplicate_facts(
-        self, active_facts: list[tuple[dict[str, Any], bytes | None, str]]
+        self,
+        active_facts: list[tuple[dict[str, Any], bytes | None, str]],
+        *,
+        dismissed_pairs: set[tuple[str, str]] | None = None,
+        owner_conn: sqlite3.Connection | None = None,
+        now: float | None = None,
     ) -> dict[str, Any]:
-        report, _ = self._check_duplicate_facts_with_pairs(active_facts)
+        report, _ = self._check_duplicate_facts_with_pairs(
+            active_facts,
+            dismissed_pairs=dismissed_pairs,
+            owner_conn=owner_conn,
+            now=now,
+        )
         return report
 
     def _check_duplicate_facts_with_pairs(
-        self, active_facts: list[tuple[dict[str, Any], bytes | None, str]]
+        self,
+        active_facts: list[tuple[dict[str, Any], bytes | None, str]],
+        *,
+        dismissed_pairs: set[tuple[str, str]] | None = None,
+        owner_conn: sqlite3.Connection | None = None,
+        now: float | None = None,
     ) -> tuple[dict[str, Any], set[tuple[str, str]]]:
+        eff_dismissed = (
+            self._load_dismissed_pairs_readonly(owner_conn=owner_conn)
+            if dismissed_pairs is None
+            else {(a, b) if a < b else (b, a) for a, b in dismissed_pairs if a and b and a != b}
+        )
         candidate_facts = [entry for entry in active_facts if not _is_log_or_recap_fact(entry[0])]
         skipped_log_recap = len(active_facts) - len(candidate_facts)
         n = len(candidate_facts)
         # Track best duplicate match per duplicate_fact_id so each dup appears at most once
         best_match: dict[str, tuple[float, str, dict[str, Any], dict[str, Any]]] = {}
         all_dup_pairs: set[tuple[str, str]] = set()
+        skipped_dismissed: set[tuple[str, str]] = set()
 
         def _record_pair(
             f1: dict[str, Any], f2: dict[str, Any], sim: float, match_type: str
         ) -> None:
             pair_key = (f1["id"], f2["id"]) if f1["id"] <= f2["id"] else (f2["id"], f1["id"])
+            if pair_key in eff_dismissed:
+                skipped_dismissed.add(pair_key)
+                return
             all_dup_pairs.add(pair_key)
             canon, dup = self._orient_duplicate_pair(f1, f2)
             prev = best_match.get(dup["id"])
@@ -3279,12 +3532,18 @@ class MemoryDiagnostics:
             )
         ]
 
+        dismissed_items = self.list_dismissed_duplicates(limit=100, owner_conn=owner_conn, now=now)
         cnt = len(items)
         status = "ok" if cnt == 0 else "warn"
         penalty = min(15, cnt * 3)
         skipped_note = (
             f"（已跳过 {skipped_log_recap} 条日志/会话流水记录，不参与去重合并）"
             if skipped_log_recap > 0
+            else ""
+        )
+        dismissed_note = (
+            f"（已忽略 {len(skipped_dismissed)} 对人工确认双有效的事实）"
+            if skipped_dismissed
             else ""
         )
         return {
@@ -3296,19 +3555,23 @@ class MemoryDiagnostics:
             "count": cnt,
             "score_penalty": penalty,
             "summary": (
-                f"未发现重复活跃语义事实。{skipped_note}"
+                f"未发现重复活跃语义事实。{skipped_note}{dismissed_note}"
                 if cnt == 0
                 else (
                     f"发现 {cnt} 条高度相似或完全重复的活跃语义事实，"
-                    f"可安全执行合并标记过时（不触碰 Layer 0 原话）。{skipped_note}"
+                    f"可安全执行合并标记过时（不触碰 Layer 0 原话）。"
+                    f"{skipped_note}{dismissed_note}"
                 )
             ),
             "metrics": {
                 "active_facts_scanned": n,
                 "skipped_log_recap_facts": skipped_log_recap,
                 "duplicate_pairs": cnt,
+                "dismissed_pairs": len(dismissed_items),
+                "dismissed_pairs_skipped": len(skipped_dismissed),
             },
             "items": items[:100],
+            "dismissed_items": dismissed_items,
             "can_autofix": cnt > 0,
         }, all_dup_pairs
 
@@ -5182,6 +5445,252 @@ class MemoryDiagnostics:
             "actions": actions,
             "layer0_untouched": True,
         }
+
+    def dismiss_duplicate_pair(
+        self,
+        *,
+        fact_id_a: str,
+        fact_id_b: str,
+        reason: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Persist a canonical non-duplicate ("Keep Both") pair without mutating any facts."""
+        a = str(fact_id_a or "").strip()
+        b = str(fact_id_b or "").strip()
+        if not a or not b:
+            raise ApiError(
+                422,
+                "validation_error",
+                "Both fact_id_a and fact_id_b are required.",
+            )
+        if a == b:
+            raise ApiError(
+                422,
+                "validation_error",
+                "fact_id_a and fact_id_b must be different.",
+            )
+
+        fa, fb = (a, b) if a < b else (b, a)
+        clean_reason = clean_text(reason or "")[:200]
+        ts = float(self.owner._now() if now is None else now)
+        self.owner.initialize()
+
+        already_dismissed = False
+        saved_reason = clean_reason
+        saved_ts = ts
+        with self.owner._lock:
+            conn = self.owner._connect(readonly=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row_a = conn.execute(
+                    "SELECT id, superseded_by FROM semantic_facts WHERE id=?", (fa,)
+                ).fetchone()
+                row_b = conn.execute(
+                    "SELECT id, superseded_by FROM semantic_facts WHERE id=?", (fb,)
+                ).fetchone()
+                if row_a is None:
+                    raise ApiError(404, "fact_not_found", f"Fact '{fa}' not found.")
+                if row_b is None:
+                    raise ApiError(404, "fact_not_found", f"Fact '{fb}' not found.")
+                if row_a["superseded_by"] is not None:
+                    raise ApiError(
+                        409,
+                        "fact_not_active",
+                        f"Fact '{fa}' is already superseded and not active.",
+                    )
+                if row_b["superseded_by"] is not None:
+                    raise ApiError(
+                        409,
+                        "fact_not_active",
+                        f"Fact '{fb}' is already superseded and not active.",
+                    )
+
+                existing = conn.execute(
+                    "SELECT reason, created_at FROM duplicate_dismissals "
+                    "WHERE fact_a=? AND fact_b=?",
+                    (fa, fb),
+                ).fetchone()
+                if existing is not None:
+                    already_dismissed = True
+                    saved_reason = str(existing["reason"] or "")
+                    saved_ts = float(existing["created_at"])
+                    conn.execute("ROLLBACK")
+                else:
+                    conn.execute(
+                        "INSERT INTO duplicate_dismissals("
+                        "fact_a, fact_b, reason, created_at) VALUES (?,?,?,?)",
+                        (fa, fb, clean_reason, ts),
+                    )
+                    _bump_cursor(conn)
+                    conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        if not already_dismissed:
+            self.invalidate_caches()
+
+        return {
+            "dismissed": True,
+            "already_dismissed": already_dismissed,
+            "fact_a_id": fa,
+            "fact_b_id": fb,
+            "reason": saved_reason,
+            "created_at": float(saved_ts),
+            "layer0_untouched": True,
+            "both_facts_active": True,
+        }
+
+    def undismiss_duplicate_pair(
+        self,
+        *,
+        fact_id_a: str,
+        fact_id_b: str,
+    ) -> dict[str, Any]:
+        """Remove a persisted duplicate-fact dismissal so future checkups re-evaluate the pair."""
+        a = str(fact_id_a or "").strip()
+        b = str(fact_id_b or "").strip()
+        if not a or not b:
+            raise ApiError(
+                422,
+                "validation_error",
+                "Both fact_id_a and fact_id_b are required.",
+            )
+        if a == b:
+            raise ApiError(
+                422,
+                "validation_error",
+                "fact_id_a and fact_id_b must be different.",
+            )
+
+        fa, fb = (a, b) if a < b else (b, a)
+        self.owner.initialize()
+
+        was_dismissed = False
+        with self.owner._lock:
+            conn = self.owner._connect(readonly=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "DELETE FROM duplicate_dismissals WHERE fact_a=? AND fact_b=?",
+                    (fa, fb),
+                )
+                was_dismissed = cur.rowcount > 0
+                if was_dismissed:
+                    _bump_cursor(conn)
+                    conn.execute("COMMIT")
+                else:
+                    conn.execute("ROLLBACK")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        if was_dismissed:
+            self.invalidate_caches()
+
+        return {
+            "undismissed": True,
+            "was_dismissed": was_dismissed,
+            "fact_a_id": fa,
+            "fact_b_id": fb,
+            "layer0_untouched": True,
+        }
+
+    def list_dismissed_duplicates(
+        self,
+        *,
+        limit: int = 100,
+        owner_conn: sqlite3.Connection | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """List persisted non-duplicate pairs enriched with current fact topics and active flags."""
+        eff_limit = max(1, int(limit))
+        ts = float(self.owner._now() if now is None else now)
+        own_conn = owner_conn is None
+        conn = owner_conn
+        if conn is None:
+            db_path = getattr(self.owner, "db_path", None)
+            if db_path is not None and (not Path(db_path).exists() or Path(db_path).is_symlink()):
+                return []
+            try:
+                conn = self.owner._connect(readonly=True)
+            except (sqlite3.Error, OSError, ValueError):
+                return []
+
+        try:
+            try:
+                rows = conn.execute(
+                    "SELECT fact_a, fact_b, reason, created_at "
+                    "FROM duplicate_dismissals "
+                    "ORDER BY created_at DESC, fact_a ASC, fact_b ASC LIMIT ?",
+                    (eff_limit,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+            if not rows:
+                return []
+
+            fact_ids = sorted(
+                {
+                    fid
+                    for r in rows
+                    for fid in (str(r["fact_a"] or "").strip(), str(r["fact_b"] or "").strip())
+                    if fid
+                }
+            )
+            fact_meta: dict[str, tuple[str, bool]] = {}
+            chunk_sz = _sql_var_chunk_size(conn)
+            for idx in range(0, len(fact_ids), chunk_sz):
+                chunk = fact_ids[idx : idx + chunk_sz]
+                placeholders = ",".join("?" for _ in chunk)
+                try:
+                    frows = conn.execute(
+                        f"SELECT * FROM semantic_facts WHERE id IN ({placeholders})",
+                        tuple(chunk),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    frows = []
+                for fr in frows:
+                    fid = str(fr["id"])
+                    try:
+                        decoded, _ = self.owner._decode_fact_row(
+                            conn, fr, ts=ts, preloaded_evidence={}
+                        )
+                        fact_meta[fid] = (
+                            str(decoded.get("topic") or ""),
+                            bool(decoded.get("is_active")),
+                        )
+                    except Exception:
+                        fact_meta[fid] = ("", False)
+
+            items: list[dict[str, Any]] = []
+            for r in rows:
+                fa = str(r["fact_a"] or "").strip()
+                fb = str(r["fact_b"] or "").strip()
+                topic_a, active_a = fact_meta.get(fa, ("", False))
+                topic_b, active_b = fact_meta.get(fb, ("", False))
+                items.append(
+                    {
+                        "fact_a_id": fa,
+                        "fact_b_id": fb,
+                        "fact_a_topic": topic_a,
+                        "fact_b_topic": topic_b,
+                        "fact_a_active": active_a,
+                        "fact_b_active": active_b,
+                        "reason": str(r["reason"] or ""),
+                        "created_at": float(r["created_at"]),
+                    }
+                )
+            return items
+        finally:
+            if own_conn and conn is not None:
+                conn.close()
 
     # ------------------------------------------------------------------
     # Explorer Read-Only Queries (Events + Reverse Links, Facts + Ego Graph, etc.)

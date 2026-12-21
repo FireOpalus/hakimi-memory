@@ -133,6 +133,19 @@ class SupersedeFactRequest(BaseModel):
     dry_run: bool = Field(default=True)
 
 
+class DismissDuplicateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fact_id_a: str = Field(min_length=1, max_length=128)
+    fact_id_b: str = Field(min_length=1, max_length=128)
+    reason: str = Field(default="", max_length=200)
+
+
+class UndismissDuplicateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fact_id_a: str = Field(min_length=1, max_length=128)
+    fact_id_b: str = Field(min_length=1, max_length=128)
+
+
 class DebugSearchRequest(BaseModel):
     query: str = Field(default="", max_length=2000)
     layers: list[str] | None = Field(default=None)
@@ -852,12 +865,52 @@ def create_inspector_app(
         body: SupersedeFactRequest,
         _auth: str = Depends(require_inspector_auth),
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        res = await asyncio.to_thread(
             diag.supersede_fact,
             duplicate_fact_id=body.duplicate_fact_id,
             canonical_fact_id=body.canonical_fact_id,
             dry_run=body.dry_run,
         )
+        if res.get("applied"):
+            _clear_encoded_graph_cache()
+        return res
+
+    @app.post("/api/checkup/dismiss-duplicate")
+    async def api_dismiss_duplicate(
+        body: DismissDuplicateRequest,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        res = await asyncio.to_thread(
+            diag.dismiss_duplicate_pair,
+            fact_id_a=body.fact_id_a,
+            fact_id_b=body.fact_id_b,
+            reason=body.reason,
+        )
+        if not res.get("already_dismissed"):
+            _clear_encoded_graph_cache()
+        return res
+
+    @app.post("/api/checkup/undismiss-duplicate")
+    async def api_undismiss_duplicate(
+        body: UndismissDuplicateRequest,
+        _auth: str = Depends(require_inspector_auth),
+    ) -> dict[str, Any]:
+        res = await asyncio.to_thread(
+            diag.undismiss_duplicate_pair,
+            fact_id_a=body.fact_id_a,
+            fact_id_b=body.fact_id_b,
+        )
+        if res.get("was_dismissed"):
+            _clear_encoded_graph_cache()
+        return res
+
+    @app.get("/api/checkup/dismissed-duplicates")
+    async def api_list_dismissed_duplicates(
+        _auth: str = Depends(require_inspector_auth),
+        limit: int = Query(default=100, ge=1, le=200),
+    ) -> dict[str, Any]:
+        items = await asyncio.to_thread(diag.list_dismissed_duplicates, limit=limit)
+        return {"items": items, "total": len(items)}
 
     @app.post("/api/debug/search")
     async def api_debug_search(

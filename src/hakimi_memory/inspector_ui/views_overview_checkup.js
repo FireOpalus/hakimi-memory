@@ -1041,7 +1041,7 @@ export function createCheckupController({
         className: "btn btn-primary btn-sm",
         disabled: !olderId || !newerId,
         text: "预览裁决 / Supersede 旧事实",
-        onClick: () => openSupersedeDryRun(olderId, newerId),
+        onClick: () => openSupersedeDryRun(olderId, newerId, { allowKeepBoth: false }),
       });
 
       return el(
@@ -1132,6 +1132,10 @@ export function createCheckupController({
 
   function renderCheckCard(chk, idx, firstFlag = false) {
     const isExpanded = expandedChecks.has(chk.id) || firstFlag;
+    const dismissedItems =
+      chk.id === "duplicate_facts" && Array.isArray(chk.dismissed_items)
+        ? chk.dismissed_items
+        : [];
     const safeId = String(chk.id || `check_${idx}`).replace(/[^a-zA-Z0-9_-]/g, "_");
     const bodyId = `check-card-body-${idx}-${safeId}`;
     const body = el("div", { id: bodyId, className: "check-card-body", hidden: !isExpanded });
@@ -1169,7 +1173,8 @@ export function createCheckupController({
         { className: "flex items-center gap-2 flex-wrap" },
         badge(({ ok: "通过", warn: "告警", critical: "严重" })[chk.status] || "待核对", statusToBadgeClass(chk.status)),
         el("strong", { text: chk.title || chk.id, title: chk.id }),
-        chk.can_autofix && chk.count ? badge("可预览合并", "badge-accent") : null
+        chk.can_autofix && chk.count ? badge("可预览合并", "badge-accent") : null,
+        dismissedItems.length > 0 ? badge(`已忽略 ${formatInt(dismissedItems.length)} 对`, "badge-muted") : null
       ),
       el(
         "div",
@@ -1204,7 +1209,96 @@ export function createCheckupController({
       body.appendChild(renderGenericCheckItemsTable(items));
     }
 
+    if (dismissedItems.length > 0) {
+      body.appendChild(renderDismissedDuplicatesDrawer(dismissedItems));
+    }
+
     return el("div", { className: "check-card", dataset: { check: chk.id, status: chk.status } }, header, body);
+  }
+
+  function renderDismissedDuplicatesDrawer(dismissedItems) {
+    const list = el("div", { className: "check-dismissed-list" });
+    for (const item of dismissedItems) {
+      const factAId = String(item.fact_a_id || "");
+      const factBId = String(item.fact_b_id || "");
+      const factATopic = String(item.fact_a_topic || "(无主题)");
+      const factBTopic = String(item.fact_b_topic || "(无主题)");
+
+      const undoBtn = el("button", {
+        type: "button",
+        className: "btn btn-sm check-undismiss-btn",
+        disabled: !factAId || !factBId,
+        text: "撤销忽略",
+        onClick: async () => {
+          undoBtn.disabled = true;
+          undoBtn.textContent = "撤销中...";
+          try {
+            await api.post("/api/checkup/undismiss-duplicate", {
+              fact_id_a: factAId,
+              fact_id_b: factBId,
+            });
+            expandedChecks.add("duplicate_facts");
+            showToast("已撤销忽略，重新纳入重复事实检测", "ok", 4000);
+            await load(false);
+            if (typeof onDataMutated === "function") onDataMutated();
+          } catch (err) {
+            showToast(`撤销忽略失败：${err.message}`, "error", 5500);
+            undoBtn.disabled = false;
+            undoBtn.textContent = "撤销忽略";
+          }
+        },
+      });
+
+      list.appendChild(
+        el(
+          "div",
+          {
+            className: "check-dismissed-row",
+            dataset: { factAId, factBId },
+          },
+          el(
+            "div",
+            { className: "check-dismissed-pair" },
+            el(
+              "div",
+              { className: "check-dismissed-facts" },
+              el(
+                "span",
+                { className: "check-dismissed-fact" },
+                el("strong", { text: factATopic }),
+                el("span", { className: "mono text-xs muted", text: factAId }),
+                item.fact_a_active === false ? badge("已过时", "badge-error") : null
+              ),
+              el("span", { className: "check-dismissed-sep", text: "↔" }),
+              el(
+                "span",
+                { className: "check-dismissed-fact" },
+                el("strong", { text: factBTopic }),
+                el("span", { className: "mono text-xs muted", text: factBId }),
+                item.fact_b_active === false ? badge("已过时", "badge-error") : null
+              )
+            ),
+            el(
+              "div",
+              { className: "check-dismissed-meta mono" },
+              el("span", { text: `确认于 ${formatTimestamp(item.created_at)}` }),
+              item.reason ? el("span", { text: `原因: ${item.reason}` }) : null
+            )
+          ),
+          undoBtn
+        )
+      );
+    }
+
+    return el(
+      "details",
+      { className: "check-dismissed-details" },
+      el("summary", {
+        className: "check-dismissed-summary",
+        text: `已确认均有效 · 非重复 (${dismissedItems.length} 对)`,
+      }),
+      list
+    );
   }
 
   function renderDuplicateFactsTable(items) {
@@ -1219,6 +1313,35 @@ export function createCheckupController({
         className: "btn btn-primary btn-sm",
         text: "预览合并 (Dry-Run)",
         onClick: () => openSupersedeDryRun(dupId, canId),
+      });
+
+      const keepBothBtn = el("button", {
+        type: "button",
+        className: "btn btn-keep-both btn-sm",
+        text: "均有效 (非重复)",
+        title: "两条事实均不过时、互不替代：永久保留双活跃状态并忽略此重复告警（可在体检页随时撤销）",
+        disabled: !dupId || !canId,
+        onClick: async () => {
+          actionBtn.disabled = true;
+          keepBothBtn.disabled = true;
+          keepBothBtn.textContent = "正在标记...";
+          try {
+            await api.post("/api/checkup/dismiss-duplicate", {
+              fact_id_a: dupId,
+              fact_id_b: canId,
+              reason: "user_keep_both",
+            });
+            expandedChecks.add("duplicate_facts");
+            showToast("已确认两条事实均有效（非重复），保持双活跃并清除此告警", "ok", 5000);
+            await load(false);
+            if (typeof onDataMutated === "function") onDataMutated();
+          } catch (err) {
+            showToast(`标记均有效失败：${err.message}`, "error", 5500);
+            actionBtn.disabled = false;
+            keepBothBtn.disabled = false;
+            keepBothBtn.textContent = "均有效 (非重复)";
+          }
+        },
       });
 
       tbody.appendChild(
@@ -1242,7 +1365,7 @@ export function createCheckupController({
             el("div", { className: "text-xs secondary", text: truncateText(item.canonical_text, 120) }),
             el("div", { className: "text-xs muted mt-1", text: `heat=${item.canonical_heat ?? 0} · 证据=${item.canonical_evidence_count ?? 0}` })
           ),
-          el("td", { className: "text-right" }, actionBtn)
+          el("td", { className: "text-right" }, el("div", { className: "dup-actions" }, actionBtn, keepBothBtn))
         )
       );
     }
@@ -1322,7 +1445,7 @@ export function createCheckupController({
     );
   }
 
-  async function openSupersedeDryRun(duplicateFactId, canonicalFactId) {
+  async function openSupersedeDryRun(duplicateFactId, canonicalFactId, { allowKeepBoth = true } = {}) {
     if (!modal || !modalBody || !modalFooter) return;
     const wasOpen = !modal.hidden;
     const req = dryRunReq.begin();
@@ -1351,7 +1474,7 @@ export function createCheckupController({
         { signal: req.signal }
       );
       if (req.isStale()) return;
-      renderSupersedePreview(preview, duplicateFactId, canonicalFactId);
+      renderSupersedePreview(preview, duplicateFactId, canonicalFactId, { allowKeepBoth });
     } catch (err) {
       if (req.isStale() || isAbortError(err)) return;
       clear(modalBody);
@@ -1364,7 +1487,7 @@ export function createCheckupController({
             type: "button",
             className: "btn btn-sm",
             text: "重试",
-            onClick: () => openSupersedeDryRun(duplicateFactId, canonicalFactId),
+            onClick: () => openSupersedeDryRun(duplicateFactId, canonicalFactId, { allowKeepBoth }),
           })
         )
       );
@@ -1374,7 +1497,7 @@ export function createCheckupController({
     }
   }
 
-  function renderSupersedePreview(preview, duplicateFactId, canonicalFactId) {
+  function renderSupersedePreview(preview, duplicateFactId, canonicalFactId, { allowKeepBoth = true } = {}) {
     clear(modalBody);
     clear(modalFooter);
 
@@ -1448,16 +1571,51 @@ export function createCheckupController({
       type: "button",
       className: "btn",
       text: "⇄ 交换保留方向",
-      onClick: () => openSupersedeDryRun(canonicalFactId, duplicateFactId),
+      onClick: () => openSupersedeDryRun(canonicalFactId, duplicateFactId, { allowKeepBoth }),
     });
 
-    const confirmBtn = el("button", {
+    let confirmBtn;
+    const keepBothBtn = allowKeepBoth
+      ? el("button", {
+          type: "button",
+          className: "btn btn-keep-both",
+          text: "✓ 均有效 · 非重复 (Keep Both)",
+          title: "两条事实均不过时、互不替代：永久保留双活跃状态并忽略此重复告警（可在体检页随时撤销）",
+          onClick: async () => {
+            confirmBtn.disabled = true;
+            swapBtn.disabled = true;
+            keepBothBtn.disabled = true;
+            keepBothBtn.textContent = "正在标记...";
+            try {
+              await api.post("/api/checkup/dismiss-duplicate", {
+                fact_id_a: duplicateFactId,
+                fact_id_b: canonicalFactId,
+                reason: "user_keep_both",
+              });
+              expandedChecks.add("duplicate_facts");
+              showToast("已确认两条事实均有效（非重复），保持双活跃并清除此告警", "ok", 5000);
+              closeSupersedeModal();
+              await load(false);
+              if (typeof onDataMutated === "function") onDataMutated();
+            } catch (err) {
+              showToast(`标记均有效失败：${err.message}`, "error", 5500);
+              confirmBtn.disabled = false;
+              swapBtn.disabled = false;
+              keepBothBtn.disabled = false;
+              keepBothBtn.textContent = "✓ 均有效 · 非重复 (Keep Both)";
+            }
+          },
+        })
+      : null;
+
+    confirmBtn = el("button", {
       type: "button",
       className: "btn btn-primary",
       text: "确认标记过时 (Supersede Duplicate)",
       onClick: async () => {
         confirmBtn.disabled = true;
         swapBtn.disabled = true;
+        if (keepBothBtn) keepBothBtn.disabled = true;
         confirmBtn.textContent = "正在提交...";
         try {
           const applied = await api.post("/api/checkup/supersede-fact", {
@@ -1477,6 +1635,7 @@ export function createCheckupController({
           showToast(`合并提交失败：${err.message}`, "error", 5500);
           confirmBtn.disabled = false;
           swapBtn.disabled = false;
+          if (keepBothBtn) keepBothBtn.disabled = false;
           confirmBtn.textContent = "确认标记过时 (Supersede Duplicate)";
         }
       },
@@ -1484,6 +1643,7 @@ export function createCheckupController({
 
     modalFooter.appendChild(cancelBtn);
     modalFooter.appendChild(swapBtn);
+    if (keepBothBtn) modalFooter.appendChild(keepBothBtn);
     modalFooter.appendChild(confirmBtn);
   }
 

@@ -433,5 +433,8 @@
   .check-card[data-check="duplicate_facts"] thead { display: none; }
   .check-card[data-check="duplicate_facts"] tr { padding: 5px 9px 9px; border-top: 1px solid var(--border-default); }
   .check-card[data-check="duplicate_facts"] td { overflow-wrap: anywhere; padding: 7px 0; }
+  .check-card[data-check="duplicate_facts"] td .dup-actions { display: flex; flex-direction: column; gap: 8px; width: 100%; }
   .check-card[data-check="duplicate_facts"] td .btn { width: 100%; min-height: 38px; }
+  .check-dismissed-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .check-dismissed-row .check-undismiss-btn { width: 100%; min-height: 36px; }
 }
