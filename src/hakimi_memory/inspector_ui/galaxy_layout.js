@@ -6496,8 +6496,12 @@ export function shouldPreserveUnpinnedGalaxyPos(node, prev, { requireHomeMeta = 
  * @param {number} clockSeconds
  * @param {boolean} [reducedMotion=false]
  * @param {boolean} [physicsPaused=false]
+ * @param {number} [orbitRadius] Optional display radius at overview zoom. The
+ *   layout's exclusion zone and the worker snapshot stay in world coordinates.
  */
-export function stepBinaryCoreOrbit(galaxyState, clockSeconds, reducedMotion = false, physicsPaused = false) {
+export function stepBinaryCoreOrbit(
+  galaxyState, clockSeconds, reducedMotion = false, physicsPaused = false, orbitRadius = galaxyState?.core?.binaryRadius
+) {
   const core = galaxyState?.core;
   if (!core) return 0;
 
@@ -6505,7 +6509,7 @@ export function stepBinaryCoreOrbit(galaxyState, clockSeconds, reducedMotion = f
   const theta = core.baseAngle + (reducedMotion || physicsPaused ? 0 : t * core.omega);
   core.currentAngle = theta;
 
-  const r = Number.isFinite(core.binaryRadius) ? core.binaryRadius : 0;
+  const r = Number.isFinite(orbitRadius) ? orbitRadius : 0;
   const cos = Math.cos(theta);
   const sin = Math.sin(theta);
 

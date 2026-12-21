@@ -518,6 +518,8 @@ test("sanitizePreviewDataUrl and static CSP security audit enforce ZERO unsafe H
     "knowledge_ring.js",
     "galaxy_layout.js",
     "constellation.js",
+    "constellation_core.js",
+    "constellation_render.js",
     "graph_hud.js",
     "router.js",
     "app.js",

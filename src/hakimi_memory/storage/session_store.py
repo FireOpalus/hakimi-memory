@@ -1131,18 +1131,29 @@ class SessionStoreManager:
     @staticmethod
     def _demote_for_capacity(
         conn: sqlite3.Connection,
-        existing_by_id: dict[str, dict[str, Any]],
+        existing_by_id: dict[str, dict[str, Any]] | None,
         *,
         exclude_id: str,
-    ) -> list[str]:
-        """Auto-archive lowest-utility unlocked active chronicle(s) when active count >= cap."""
+    ) -> bool:
+        """Ensure an active slot (< MAX_ENTRIES) is available for ``exclude_id``.
+
+        Auto-archives lowest-utility unlocked active chronicle(s) when active count >= MAX_ENTRIES.
+        Returns ``True`` if ``exclude_id`` is already active or an active slot was freed; returns
+        ``False`` when all remaining active slots are locked so no space can be freed below cap.
+        """
+        already_active = conn.execute(
+            "SELECT 1 FROM chronicle_events WHERE id=? AND deleted=0 AND archived=0",
+            (exclude_id,),
+        ).fetchone()
+        if already_active is not None:
+            return True
         active_count = int(
             conn.execute(
                 "SELECT COUNT(*) FROM chronicle_events WHERE deleted=0 AND archived=0"
             ).fetchone()[0]
         )
         if active_count < MAX_ENTRIES:
-            return []
+            return True
         need = active_count - MAX_ENTRIES + 1
         demote_rows = conn.execute(
             "SELECT id FROM chronicle_events "
@@ -1150,14 +1161,58 @@ class SessionStoreManager:
             "ORDER BY heat ASC, updated ASC, created ASC, id ASC LIMIT ?",
             (exclude_id, need),
         ).fetchall()
-        demoted: list[str] = []
+        if len(demote_rows) < need:
+            return False
         for dr in demote_rows:
             did = str(dr["id"])
             conn.execute("UPDATE chronicle_events SET archived=1 WHERE id=?", (did,))
-            if did in existing_by_id:
+            if existing_by_id is not None and did in existing_by_id:
                 existing_by_id[did]["archived"] = 1
-            demoted.append(did)
-        return demoted
+        return True
+
+    @staticmethod
+    def _demote_profile_for_capacity(
+        conn: sqlite3.Connection,
+        *,
+        exclude_member_id: str,
+        exclude_slot: str,
+    ) -> bool:
+        """Ensure an active slot (< MAX_ENTRIES) is available in member_profiles.
+
+        Auto-archives oldest unlocked active profile(s) when active count >= MAX_ENTRIES.
+        Returns ``True`` if ``(exclude_member_id, exclude_slot)`` is already active or an active
+        slot was freed; returns ``False`` when all remaining active slots are locked.
+        """
+        already_active = conn.execute(
+            "SELECT 1 FROM member_profiles "
+            "WHERE member_id=? AND slot=? AND deleted=0 AND archived=0",
+            (exclude_member_id, exclude_slot),
+        ).fetchone()
+        if already_active is not None:
+            return True
+        active_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM member_profiles WHERE deleted=0 AND archived=0"
+            ).fetchone()[0]
+        )
+        if active_count < MAX_ENTRIES:
+            return True
+        need = active_count - MAX_ENTRIES + 1
+        demote_rows = conn.execute(
+            "SELECT member_id, slot FROM member_profiles "
+            "WHERE deleted=0 AND archived=0 AND locked=0 "
+            "AND NOT (member_id=? AND slot=?) "
+            "ORDER BY updated ASC, member_id ASC, slot ASC LIMIT ?",
+            (exclude_member_id, exclude_slot, need),
+        ).fetchall()
+        if len(demote_rows) < need:
+            return False
+        for dr in demote_rows:
+            conn.execute(
+                "UPDATE member_profiles SET archived=1 WHERE member_id=? AND slot=?",
+                (str(dr["member_id"]), str(dr["slot"])),
+            )
+        return True
 
     def _upsert_or_evolve_chronicle(
         self,
@@ -1173,8 +1228,17 @@ class SessionStoreManager:
         source_id: str,
         ts: float,
         sem_vec: bytes | None,
+        archive_on_full: bool = False,
     ) -> tuple[bool, str | None, bool]:
-        """Commit one chronicle with tombstone guard, semantic merge, and soft-cap archive."""
+        """Commit one chronicle with tombstone guard, semantic merge, and strict 512 active cap.
+
+        When a new active slot is required and all ``MAX_ENTRIES`` active chronicles are locked:
+        - If ``archive_on_full=False`` (``record_chronicle``): returns ``(False, None, False)``
+          without writing or bumping version so active capacity is never breached.
+        - If ``archive_on_full=True`` (``commit_extraction``): stores the chronicle with
+          ``archived=1`` so LLM extraction work is preserved in cold archive while keeping
+          active count strictly ``<= MAX_ENTRIES``.
+        """
         ident = self.vault.digest("chronicle-topic", shash, category, topic.lower())[:24]
         text_vec = hash_vector_192(text)
         legacy_cand_vec = hash_vector_192(f"{text} {' '.join(tags)}")
@@ -1201,10 +1265,14 @@ class SessionStoreManager:
         if ident in existing_by_id:
             old = existing_by_id[ident]
             if float(old["updated"]) > ts:
-                return True, ident, False
+                return False, None, False
             was_inactive = bool(old["deleted"] or old["archived"])
+            target_archived = 0
             if was_inactive:
-                self._demote_for_capacity(conn, existing_by_id, exclude_id=ident)
+                if not self._demote_for_capacity(conn, existing_by_id, exclude_id=ident):
+                    if not archive_on_full:
+                        return False, None, False
+                    target_archived = 1
             old_data = self._row_data(shash, old) if not old["deleted"] else None
             if old_data is not None and (
                 str(old_data.get("text") or "") != text or str(old_data.get("topic") or "") != topic
@@ -1244,18 +1312,29 @@ class SessionStoreManager:
             sealed_payload = self.vault.seal(self._ctx(shash, f"e:{ident}"), new_data)
             sealed_vec = seal_vector_blob(self.vault, self._ctx(shash, f"v:{ident}"), packed)
             new_heat = 1 if old["deleted"] else min(int(old["heat"]) + 1, 100)
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE chronicle_events SET payload=?, vector=?, heat=?, updated=?, "
-                "deleted=0, archived=0, source_id=? WHERE id=? AND locked=0",
-                (sealed_payload, sealed_vec, new_heat, ts, source_id[:80], ident),
+                "deleted=0, archived=?, source_id=? WHERE id=? AND locked=0 AND updated<=?",
+                (
+                    sealed_payload,
+                    sealed_vec,
+                    new_heat,
+                    ts,
+                    target_archived,
+                    source_id[:80],
+                    ident,
+                    ts,
+                ),
             )
+            if (cur.rowcount or 0) <= 0:
+                return False, None, False
             old.update(
                 payload_blob=sealed_payload,
                 vector_blob=sealed_vec,
                 heat=new_heat,
                 updated=ts,
                 deleted=0,
-                archived=0,
+                archived=target_archived,
                 source_id=source_id[:80],
                 _vec_loaded=True,
                 _vec=packed,
@@ -1355,8 +1434,12 @@ class SessionStoreManager:
             )
             return True, target_id, True
 
-        # 4. Genuine new chronicle: auto-archive lowest-heat unlocked active if at/over soft cap
-        self._demote_for_capacity(conn, existing_by_id, exclude_id=ident)
+        # 4. Genuine new chronicle: auto-archive lowest-heat unlocked active if at/over strict cap
+        target_archived = 0
+        if not self._demote_for_capacity(conn, existing_by_id, exclude_id=ident):
+            if not archive_on_full:
+                return False, None, False
+            target_archived = 1
         new_data = {
             "topic": topic,
             "category": category,
@@ -1370,8 +1453,8 @@ class SessionStoreManager:
         conn.execute(
             "INSERT INTO chronicle_events("
             "id, payload, vector, heat, created, updated, locked, deleted, source_id, archived"
-            ") VALUES (?,?,?,1,?,?,0,0,?,0)",
-            (ident, sealed_payload, sealed_vec, ts, ts, source_id[:80]),
+            ") VALUES (?,?,?,1,?,?,0,0,?,?)",
+            (ident, sealed_payload, sealed_vec, ts, ts, source_id[:80], target_archived),
         )
         existing_by_id[ident] = {
             "id": ident,
@@ -1383,7 +1466,7 @@ class SessionStoreManager:
             "locked": 0,
             "deleted": 0,
             "source_id": source_id[:80],
-            "archived": 0,
+            "archived": target_archived,
             "_vec_loaded": True,
             "_vec": packed,
             "_data_loaded": True,
@@ -1445,6 +1528,7 @@ class SessionStoreManager:
                     source_id=source_id,
                     ts=ts,
                     sem_vec=sem_vec,
+                    archive_on_full=False,
                 )
                 if not recorded or cid is None:
                     conn.execute("COMMIT")
@@ -1759,12 +1843,19 @@ class SessionStoreManager:
                         continue
                     fact_time = float(src.get("created_at") or snapshot["created"])
                     old = conn.execute(
-                        "SELECT payload, expires, locked, deleted, updated, source_id "
+                        "SELECT payload, expires, locked, deleted, archived, updated, source_id "
                         "FROM member_profiles WHERE member_id=? AND slot=?",
                         (uid, slot),
                     ).fetchone()
                     if old and (old["locked"] or float(old["updated"]) > fact_time):
                         continue
+                    needs_new_slot = old is None or bool(old["deleted"]) or bool(old["archived"])
+                    target_archived = 0
+                    if needs_new_slot:
+                        if not self._demote_profile_for_capacity(
+                            conn, exclude_member_id=uid, exclude_slot=slot
+                        ):
+                            target_archived = 1
                     if old and not old["deleted"]:
                         try:
                             old_pdata = self.vault.open(
@@ -1788,14 +1879,14 @@ class SessionStoreManager:
                                 created_at=fact_time,
                             )
                     expires = fact_time + valid_days * 86400.0 if valid_days > 0 else 0.0
-                    conn.execute(
+                    cur = conn.execute(
                         "INSERT INTO member_profiles("
                         "member_id, slot, payload, expires, locked, deleted, updated, "
                         "source_id, archived"
-                        ") VALUES (?,?,?,?,0,0,?,?,0) "
+                        ") VALUES (?,?,?,?,0,0,?,?,?) "
                         "ON CONFLICT(member_id, slot) DO UPDATE SET "
                         "payload=excluded.payload, expires=excluded.expires, "
-                        "deleted=0, archived=0, "
+                        "deleted=0, archived=excluded.archived, "
                         "updated=excluded.updated, source_id=excluded.source_id "
                         "WHERE locked=0 AND updated<=excluded.updated",
                         (
@@ -1808,9 +1899,11 @@ class SessionStoreManager:
                             expires,
                             fact_time,
                             snapshot["id"],
+                            target_archived,
                         ),
                     )
-                    profiles_written += 1
+                    if (cur.rowcount or 0) > 0:
+                        profiles_written += 1
 
                 existing_by_id = self._load_chronicle_rows(conn)
                 for idx, ch in enumerate(chronicles):
@@ -1851,6 +1944,7 @@ class SessionStoreManager:
                         source_id=str(snapshot["id"]),
                         ts=float(snapshot["created"]),
                         sem_vec=sem_vec,
+                        archive_on_full=True,
                     )
                     if recorded:
                         chronicles_written += 1
@@ -2325,6 +2419,33 @@ class SessionStoreManager:
                     }:
                         raise ApiError(422, "validation_error", f"Invalid edit for '{ident}'.")
                     entry = entries[ident]
+                    # Read live flags from SQLite so multi-edit batches (including prior
+                    # auto-archives in the same transaction) compute exact transitions.
+                    if ident.startswith("p:"):
+                        _, uid, slot = ident.split(":", 2)
+                        live_row = conn.execute(
+                            "SELECT locked, deleted, archived, expires FROM member_profiles "
+                            "WHERE member_id=? AND slot=?",
+                            (uid, slot),
+                        ).fetchone()
+                        if live_row is None:
+                            raise ApiError(422, "validation_error", f"Invalid edit for '{ident}'.")
+                        cur_locked = bool(live_row["locked"])
+                        cur_deleted = bool(live_row["deleted"])
+                        cur_archived = bool(live_row["archived"])
+                        cur_expires = float(live_row["expires"])
+                    else:
+                        cid = ident[2:]
+                        live_row = conn.execute(
+                            "SELECT locked, deleted, archived FROM chronicle_events WHERE id=?",
+                            (cid,),
+                        ).fetchone()
+                        if live_row is None:
+                            raise ApiError(422, "validation_error", f"Invalid edit for '{ident}'.")
+                        cur_locked = bool(live_row["locked"])
+                        cur_deleted = bool(live_row["deleted"])
+                        cur_archived = bool(live_row["archived"])
+                        cur_expires = 0.0
                     data = {
                         k: v
                         for k, v in entry.items()
@@ -2354,17 +2475,17 @@ class SessionStoreManager:
                         data["text"] = ""
 
                     if action == "archive":
-                        locked = int(entry["locked"])
-                        deleted = int(entry["deleted"])
+                        locked = int(cur_locked)
+                        deleted = int(cur_deleted)
                         archived = 1
                     elif action == "unarchive":
-                        locked = int(entry["locked"])
-                        deleted = int(entry["deleted"])
+                        locked = int(cur_locked)
+                        deleted = int(cur_deleted)
                         archived = 0
                     elif action == "unlock":
                         locked = 0
-                        deleted = int(entry["deleted"])
-                        archived = int(entry.get("archived", False))
+                        deleted = int(cur_deleted)
+                        archived = int(cur_archived)
                     elif action == "delete":
                         locked = 1
                         deleted = 1
@@ -2372,16 +2493,13 @@ class SessionStoreManager:
                     else:  # edit
                         locked = 1
                         deleted = 0
-                        archived = int(entry.get("archived", False))
+                        archived = 0
 
+                    was_active = (not cur_deleted) and (not cur_archived)
+                    will_be_active = (not deleted) and (not archived)
                     payload = self.vault.seal(self._ctx(shash, ident), data)
                     if ident.startswith("p:"):
-                        _, uid, slot = ident.split(":", 2)
-                        expiry = (
-                            float(edit.get("expires", 0))
-                            if action == "edit"
-                            else float(entry["expires"])
-                        )
+                        expiry = float(edit.get("expires", 0)) if action == "edit" else cur_expires
                         if (
                             slot == "state"
                             and action == "edit"
@@ -2392,7 +2510,16 @@ class SessionStoreManager:
                                 "validation_error",
                                 "State slot requires expiry within 14 days.",
                             )
-                        if action == "edit" and not entry["deleted"] and prev_text != data["text"]:
+                        if will_be_active and not was_active:
+                            if not self._demote_profile_for_capacity(
+                                conn, exclude_member_id=uid, exclude_slot=slot
+                            ):
+                                raise ApiError(
+                                    409,
+                                    "memory_capacity_full",
+                                    "Active memory capacity is full with locked entries.",
+                                )
+                        if action == "edit" and not cur_deleted and prev_text != data["text"]:
                             old_meta = conn.execute(
                                 "SELECT expires, updated, source_id FROM member_profiles "
                                 "WHERE member_id=? AND slot=?",
@@ -2416,10 +2543,17 @@ class SessionStoreManager:
                             "WHERE member_id=? AND slot=?",
                             (payload, expiry, locked, deleted, archived, now, uid, slot),
                         )
+                        entry["expires"] = expiry
                     else:
-                        cid = ident[2:]
+                        if will_be_active and not was_active:
+                            if not self._demote_for_capacity(conn, None, exclude_id=cid):
+                                raise ApiError(
+                                    409,
+                                    "memory_capacity_full",
+                                    "Active memory capacity is full with locked entries.",
+                                )
                         if action == "edit":
-                            if not entry["deleted"] and prev_text != data["text"]:
+                            if not cur_deleted and prev_text != data["text"]:
                                 old_meta = conn.execute(
                                     "SELECT heat, updated, source_id FROM chronicle_events "
                                     "WHERE id=?",

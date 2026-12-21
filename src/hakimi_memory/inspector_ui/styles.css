@@ -1906,6 +1906,14 @@ code, pre, .mono {
   z-index: var(--z-canvas);
 }
 
+#constellation-core-canvas {
+  position: fixed;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 1;
+}
+
 .constellation-overlay-canvas {
   pointer-events: none;
   z-index: 1;

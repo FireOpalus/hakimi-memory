@@ -94,6 +94,8 @@
     <!-- Full-Viewport Interactive Force-Directed Canvas -->
     <canvas id="constellation-canvas" class="constellation-canvas" aria-label="可交互记忆星图画布"></canvas>
     <canvas id="constellation-overlay-canvas" class="constellation-canvas constellation-overlay-canvas" aria-hidden="true"></canvas>
+    <!-- The orbiting disks and names occlude their incoming rays. -->
+    <canvas id="constellation-core-canvas" width="0" height="0" aria-hidden="true" hidden></canvas>
     <div id="nebula-labels" role="group" aria-label="放大星系分区" hidden></div>
     <div id="topic-labels" aria-label="展开话题" role="group" hidden></div>
     <div id="map-layout" class="hud-island map-layout" role="group" aria-label="星图布局">

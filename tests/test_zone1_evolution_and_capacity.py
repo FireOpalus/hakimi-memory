@@ -376,20 +376,21 @@ async def test_zone1_512_cap_auto_archives_instead_of_silent_drop(settings: Sett
         e.get("topic") == "全服首通里程碑" and not e.get("archived") for e in all_entries.values()
     )
 
-    # 3. Edge case: ALL 512 active chronicles are locked=1 -> exceed soft cap instead of dropping!
+    # 3. Edge case: ALL 512 active chronicles are locked=1 -> strict 512 active cap enforced!
+    # Direct record_chronicle refuses active insert (recorded=False) without breaching 512.
     scope_locked = "home:onebot:10001:group:51203"
     _seed_chronicles_raw(mgr, scope_locked, active_count=MAX_ENTRIES, all_locked=True)
     rec_over = mgr.record_chronicle(
         scope_locked,
-        topic="全锁溢出保护",
-        text="当512条全部锁定时允许超过软上限而不是静默丢弃",
+        topic="全锁上限保护",
+        text="当512条全部锁定时严格维持512活跃上限不突破",
         category="consensus",
         tags=["保护"],
         embedding=_basis_vec(64, 62),
         created_at=1_792_000_100.0,
     )
-    assert rec_over["recorded"] is True
-    assert mgr.stats(scope_locked)["dual_entries_count"] == MAX_ENTRIES + 1
+    assert rec_over["recorded"] is False
+    assert mgr.stats(scope_locked)["dual_entries_count"] == MAX_ENTRIES
 
 
 @pytest.mark.asyncio

@@ -5,7 +5,7 @@
  * world-locked RA/Dec celestial graticule, offscreen magnitude-bucketed star sprites with
  * diffraction spikes (dark) and knockout archival ink discs (light), desaturated constellation
  * lines with star gaps, plain star-name typography, planetarium target reticles, staggered
- * entrance bloom, adaptive 60fps / 24fps ambient / 0fps reduced-motion scheduling,
+ * entrance bloom, full-speed interaction, 30fps idle binary orbit and reduced-motion scheduling,
  * drag-to-pan & cursor-centered zoom, Spotlight Search path
  * ignition with meteor streaks, Checkup X-Ray duplicate arcs, and bi-temporal playback.
  */
@@ -25,6 +25,7 @@ import { activityLift, paintFlight, searchTrace, startFlight } from "./sky_motio
 import { SpatialNodeGrid, ScreenOccupancyGrid, computeAdaptiveDpr } from "./spatial_index.js";
 import { GalaxyLayoutWorkerClient, hydrateGalaxyLayoutSnapshot } from "./galaxy_worker_client.js";
 import { GalaxyEdgeIndex, labelsByPriority, OverlayDamage } from "./constellation_render.js";
+import { BinaryCoreLayer, DISK_EXTENT, drawDiskFlow, drawEngravedLensing, paintDiskTexture } from "./constellation_core.js";
 
 const KIND_ORDER = [
   "entity",
@@ -347,7 +348,8 @@ const PARALLAX_LAYERS = [
 ];
 
 const AMBIENT_DELAY_MS = 42; // ~24fps ambient pacing
-const IDLE_SLEEP_AFTER_MS = 1800; // Auto-sleep to 0 FPS after brief post-interaction ambient window
+const IDLE_SLEEP_AFTER_MS = 1800; // Ordinary ambient accents sleep after a brief interaction window.
+const CORE_FRAME_MS = 1000 / 30;
 const MAX_SECONDARY_CORE_RAYS = 64;
 
 function releaseCanvasBackingStore(canvas) {
@@ -2138,6 +2140,13 @@ export class ConstellationGraph {
         ? document.getElementById("constellation-overlay-canvas")
         : null;
     this.overlayCtx = this.overlayCanvas?.getContext?.("2d") || null;
+    this._coreLayer = new BinaryCoreLayer(
+      this.overlayCtx ? document.getElementById("constellation-core-canvas") : null
+    );
+    this._coreLabels = [];
+    this._coreRaf = null;
+    this._coreClock = 0;
+    this._boundCoreFrame = (now) => this._onCoreFrame(now);
     this.callbacks = callbacks;
 
     this.width = 1;
@@ -2272,6 +2281,7 @@ export class ConstellationGraph {
       flowOrbs: [],
       searchStreaks: [],
       xrayRings: [],
+      tidalEdges: [],
     };
     this._visibleLayerCache = null;
     this._labelLayoutCache = null;
@@ -2425,7 +2435,8 @@ export class ConstellationGraph {
     off.width = size;
     off.height = size;
     const octx = off.getContext("2d");
-    if (octx) painter(octx, size);
+    if (!octx) return null;
+    painter(octx, size);
     this._coreGlowSpriteCache.set(key, off);
     while (this._coreGlowSpriteCache.size > MAX_CORE_GLOW_SPRITES) {
       const oldestKey = this._coreGlowSpriteCache.keys().next().value;
@@ -2475,6 +2486,7 @@ export class ConstellationGraph {
         flowOrbs: [],
         searchStreaks: [],
         xrayRings: [],
+        tidalEdges: [],
       };
     }
     this._overlayAccents[bucket].push(item);
@@ -2497,6 +2509,7 @@ export class ConstellationGraph {
   }
 
   _cancelScheduledFrame() {
+    this._cancelCoreFrame();
     if (this.rafId !== null) {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -2509,6 +2522,37 @@ export class ConstellationGraph {
 
   _isLoopActive() {
     return this.running && !this.suspended && !this._docHidden;
+  }
+
+  _cancelCoreFrame() {
+    if (this._coreRaf != null) {
+      window.cancelAnimationFrame(this._coreRaf);
+      this._coreRaf = null;
+    }
+  }
+
+  _onCoreFrame(now) {
+    this._coreRaf = null;
+    if (!this._isLoopActive() || this.reducedMotion || this.physicsPaused || !this._coreLayer.visible) return;
+    // The main scheduler hands off to this loop only when the scene settles.
+    // Idle orbit frames do not visit the node list, label layout or base canvas.
+    const elapsed = now - this._lastFrameTime;
+    if (elapsed >= CORE_FRAME_MS - 1) {
+      const dt = Math.min(elapsed * 0.001, 0.08);
+      this._lastFrameTime = now;
+      this._coreClock = (this._coreClock || 0) + dt;
+      this.clock += dt;
+      this._paintCoreLayer();
+      const accents = this._overlayAccents;
+      const ambient = this._coreView?.isDark && now < this._ambientWakeUntil &&
+        (accents?.flowOrbs?.length || accents?.reticles?.some(r => r.isPrimary));
+      if (accents?.tidalEdges?.length || ambient) {
+        this._renderOverlayAccents(this.overlayCtx, now, this.clock, false);
+      }
+    }
+    if (this._coreLayer.visible && this.rafId === null) {
+      this._coreRaf = window.requestAnimationFrame(this._boundCoreFrame);
+    }
   }
 
   _needsHighFps() {
@@ -2529,6 +2573,7 @@ export class ConstellationGraph {
 
   _requestRender() {
     if (!this._isLoopActive()) return;
+    this._cancelCoreFrame();
     if (this._ambientTimer !== null) {
       window.clearTimeout(this._ambientTimer);
       this._ambientTimer = null;
@@ -2551,8 +2596,14 @@ export class ConstellationGraph {
       return;
     }
 
-    // Dark observatory runs brief ~24fps ambient scintillation only while recently active,
-    // then auto-sleeps to 0 FPS quiescent state in BOTH Dark and Light themes.
+    // Only one animation loop owns the clock at a time. An interaction
+    // immediately hands it back to the normal full-speed frame scheduler.
+    if (!this.physicsPaused && this._coreLayer?.visible) {
+      if (this._coreRaf == null) this._coreRaf = window.requestAnimationFrame(this._boundCoreFrame);
+      return;
+    }
+
+    // Without a visible core the scene can still go completely to sleep.
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
     if (!this.physicsPaused && getDocumentTheme() === "dark" && now < (this._ambientWakeUntil || 0)) {
       this._ambientTimer = window.setTimeout(() => {
@@ -2577,6 +2628,7 @@ export class ConstellationGraph {
 
   _handleReducedMotionChange(ev) {
     this.reducedMotion = Boolean(ev.matches);
+    this._labelLayoutCache = null;
     if (this.reducedMotion) {
       if (this.camAnim) {
         this.cam = { ...this.camAnim.to };
@@ -2661,6 +2713,8 @@ export class ConstellationGraph {
       this._layoutWorker.destroy();
       this._layoutWorker = null;
     }
+    this._coreLayer?.destroy();
+    this._coreView = null;
     if (this.overlayCtx && this.overlayCanvas) {
       this.overlayCtx.save();
       this.overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -2699,6 +2753,8 @@ export class ConstellationGraph {
     );
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
+    this._coreLayer?.hide();
+    if (this._coreLabels) this._coreLabels.length = 0;
     if (this.overlayCanvas) {
       this.overlayCanvas.width = this.canvas.width;
       this.overlayCanvas.height = this.canvas.height;
@@ -2752,6 +2808,7 @@ export class ConstellationGraph {
     this._lastFrameTime = now;
     if (!this.reducedMotion) {
       this.clock += dt;
+      if (!this.physicsPaused) this._coreClock = (this._coreClock || 0) + dt;
     }
 
     const camStepped = Boolean(this.camAnim);
@@ -3251,11 +3308,13 @@ export class ConstellationGraph {
     if (!preservePositions || !rawNodes.length) {
       this._setHovered(null, null, 0, 0);
       this.atlasLabels = [];
+      if (this._coreLabels) this._coreLabels.length = 0;
       this.nebulaHitTargets = [];
       this.hoveredNebula = null;
     }
     if (!rawNodes.length) {
       this.galaxyState = null;
+      this._coreLayer?.hide();
     }
 
     for (const rn of rawNodes) {
@@ -3950,7 +4009,9 @@ export class ConstellationGraph {
 
   setPhysicsPaused(paused) {
     this.physicsPaused = Boolean(paused);
-    if (!this.physicsPaused && this.alpha < 0.08) {
+    this._labelLayoutCache = null;
+    // A settled galaxy only needs its two orbiting cores to wake up.
+    if (!this.physicsPaused && this.alpha < 0.08 && (this.atlas?.enabled || !this.galaxyState)) {
       this.alpha = 0.25;
     }
     this.wakeAmbient();
@@ -4870,7 +4931,7 @@ export class ConstellationGraph {
       this.cam.scale,
       (n) => this.isNodeVisible(n),
       coreIds?.size
-        ? (n) => Math.max(28 * coreScale, coreRH * 1.35, n.radius || 22)
+        ? (n) => Math.max(28 * coreScale, (this._coreLabels?.find(l => l.node === n)?.radius ?? coreRH) * 1.35, n.radius || 22)
         : null
     );
   }
@@ -4915,8 +4976,8 @@ export class ConstellationGraph {
   }
 
   _hitTestLabel(sx, sy) {
-    return (this.atlasLabels || []).find(r => sx >= r.bx && sx <= r.bx + r.bw &&
-      sy >= r.by - 3 && sy <= r.by + r.bh + 3)?.node;
+    const contains = r => sx >= r.bx && sx <= r.bx + r.bw && sy >= r.by - 3 && sy <= r.by + r.bh + 3;
+    return this._coreLabels?.find(contains)?.node || this.atlasLabels?.find(contains)?.node;
   }
 
   _hitTestNebula(sx, sy) {
@@ -5135,6 +5196,17 @@ export class ConstellationGraph {
 
         if (isDbl) {
           clickedNode.pinnedPos = !clickedNode.pinnedPos;
+          if (clickedNode.pinnedPos && !this.atlas?.enabled && this.galaxyState?.core?.coreIds?.has(clickedNode.id)) {
+            const coreR = this.galaxyState.core.binaryRadius;
+            if (coreR > 0) {
+              const d = Math.hypot(clickedNode.x, clickedNode.y);
+              if (d > 1e-3) {
+                const k = coreR / d;
+                clickedNode.x *= k;
+                clickedNode.y *= k;
+              }
+            }
+          }
           clickedNode.fx = clickedNode.pinnedPos ? clickedNode.x : null;
           clickedNode.fy = clickedNode.pinnedPos ? clickedNode.y : null;
           this.invalidateScene();
@@ -5801,7 +5873,110 @@ export class ConstellationGraph {
     return { nebulaHeaders, sessionCaption };
   }
 
-  _drawBinaryBlackHoleCore(ctx, pal, isDark, t, reduced, scaleSqrt, focusId, hasSearch) {
+  _advanceCoreOrbit() {
+    const core = this.galaxyState.core;
+    const radius = core.binaryRadius || 0;
+    // Leave room between the two silhouettes at fit-to-view. Fade back to
+    // the unmodified layout radius as soon as each disk has enough pixels.
+    const boost = 1 + 0.4 * (1 - smoothstep(14, 42, radius * this.cam.scale));
+    stepBinaryCoreOrbit(this.galaxyState, this._coreClock, false, false, radius * boost);
+    return radius * boost;
+  }
+
+  _coreStarplateStyle(isDark) {
+    const compact = this.width < 600;
+    const font = isDark
+      ? `550 ${compact ? 10 : 11}px ${FONT_SANS}`
+      : `600 ${compact ? 10.5 : 11.5}px ${FONT_SERIF}`;
+    const spacing = "0.07em";
+    const ph = compact ? 18 : 20;
+    return { compact, font, spacing, ph };
+  }
+
+  _hasAnimatedCoreReticle() {
+    if (this.reducedMotion || this.atlas?.enabled) return false;
+    const core = this.galaxyState?.core;
+    if (!core) return false;
+    for (const n of [core.boiserNode, core.hakimiNode]) {
+      if (!n || !this.isNodeVisible(n)) continue;
+      if (this.selectedId === n.id || this.searchHits?.has(n.id)) return true;
+    }
+    return false;
+  }
+
+  _paintCoreLayer(placedLabelRects = null, starBounds = null) {
+    const layer = this._coreLayer;
+    (this._coreLabels ??= []).length = 0;
+    if (!this._coreView || this.atlas?.enabled || !this.galaxyState?.core?.coreIds?.size) {
+      layer.hide();
+      return;
+    }
+    const { pal, isDark, scaleSqrt, focusId, hasSearch } = this._coreView;
+    const core = this.galaxyState.core;
+    const orbit = this._advanceCoreOrbit();
+    const { x, y, scale } = this.cam;
+    const coreScale = getBinaryCoreScale(core);
+    const { compact, font, spacing } = this._coreStarplateStyle(isDark);
+    const measureCtx = this.ctx || layer.ctx;
+    let reach = orbit;
+    let visible = 0;
+    let unpinnedVisible = 0;
+    let pinned = false;
+    let magnification = 1;
+    let maxTw = 0;
+    for (const [n, label] of [[core.boiserNode, "BOISER"], [core.hakimiNode, "Hakimi"]]) {
+      if (!n || !this.isNodeVisible(n)) continue;
+      visible++;
+      magnification = Math.max(magnification, n.renderScale || 1);
+      if (n.pinnedPos || n.fx != null) {
+        pinned = true;
+        reach = Math.max(reach, Math.hypot(n.x, n.y));
+      } else {
+        unpinnedVisible++;
+      }
+      const tw = measureCtx ? this._measureTextWidth(measureCtx, font, label, spacing) : 60;
+      if (tw > maxTw) maxTw = tw;
+    }
+    // Bound the glow, the two outward facing nameplates and the central
+    // collar for all angles. A pinned or filtered pair need not be symmetric.
+    const r = reach * scale;
+    const centered = visible === 2 && !pinned;
+    const unit = coreScale * scale;
+    const horizon = Math.min(centered ? r * 0.68 : Infinity, Math.max(14, 23 * unit)) * magnification;
+    const collar = (centered ? 0 : r) + Math.max(162 * unit, 2.25 * r);
+    const glow = r + Math.max(1.35 * r, 90 * unit, DISK_EXTENT * horizon);
+    const maxPillW = maxTw + 14;
+    const nameplateReach = r + 2.4 * horizon + (compact ? 4 : 7) + maxPillW + 2;
+    const extent = Math.max(collar, glow, nameplateReach) + 3;
+    if (!visible || x + extent < 0 || y + extent < 0 || x - extent > this.width || y - extent > this.height) {
+      layer.hide();
+      return;
+    }
+    const ctx = layer.begin(this.cam, this.width, this.height, this.dpr, extent);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+    const plates = this._drawBinaryBlackHoleCore(
+      ctx, pal, isDark, this._coreClock || 0, this.reducedMotion, scaleSqrt, focusId, hasSearch, this.clock || 0
+    );
+    ctx.restore();
+    if (!plates.length) {
+      layer.hide();
+      return;
+    }
+    // Reserve the sweep of the moving names once in the static label layout.
+    // This avoids rerunning label placement as the pair changes orientation.
+    const moving = unpinnedVisible > 0 && !this.reducedMotion && !this.physicsPaused;
+    this._drawCoreStarplates(ctx, pal, isDark, plates, moving ? null : placedLabelRects, starBounds);
+    if (moving && placedLabelRects) {
+      const radius = r + 2.4 * horizon;
+      const halfWidth = radius + Math.max(0, ...this._coreLabels.map(l => l.bw)) + 14;
+      const halfHeight = radius + 38;
+      placedLabelRects.push({ x: x - halfWidth, y: y - halfHeight, w: halfWidth * 2, h: halfHeight * 2 });
+    }
+  }
+
+  _drawBinaryBlackHoleCore(ctx, pal, isDark, t, reduced, scaleSqrt, focusId, hasSearch, reticleClock = t) {
     const core = !this.atlas?.enabled ? this.galaxyState?.core : null;
     if (!core?.coreIds?.size) return [];
 
@@ -5846,15 +6021,16 @@ export class ConstellationGraph {
     const halfSep = hasBoth
       ? Math.max(24 * coreScale, Math.hypot(hakimi.x - boiser.x, hakimi.y - boiser.y) * 0.5)
       : 0;
-    const safeMaxRH = hasBoth && halfSep > 0 ? Math.max(23 * coreScale, halfSep * 0.78) : Infinity;
-    const baseHorizonR = Math.min(safeMaxRH, Math.max(23 * coreScale, 13 / Math.max(0.05, this.cam.scale)));
+    const safeMaxRH = hasBoth ? halfSep * 0.68 : Infinity;
+    const baseHorizonR = Math.min(safeMaxRH, Math.max(23 * coreScale, 14 / this.cam.scale));
 
     // Viewport-cull the entire Binary Black Hole centerpiece when completely off-screen
+    const vigR = Math.min(exclR * 1.12, Math.max(160 * coreScale, halfSep * 2.25));
+    const lobeGlowR = Math.max(halfSep * 1.35, 90 * coreScale);
     const maxCoreVisualR = Math.max(
-      exclR * 1.15,
-      158 * coreScale,
-      halfSep + Math.max(halfSep * 1.72, 117 * coreScale),
-      halfSep + baseHorizonR * 3.1
+      vigR, 158 * coreScale,
+      halfSep + lobeGlowR,
+      halfSep + baseHorizonR * DISK_EXTENT * 1.3
     );
     const scCore = this.worldToScreen(mx, my);
     const screenCoreR = maxCoreVisualR * this.cam.scale;
@@ -5870,8 +6046,7 @@ export class ConstellationGraph {
 
     // 0. Event Horizon Gravitational Vignette Collar (Dark mode) for high-contrast central depth
     if (isDark) {
-      const vigR = exclR * 1.12;
-      const innerStop = clamp((exclR * 0.78) / vigR, 0.1, 0.92);
+      const innerStop = 0.69;
       ctx.save();
       ctx.translate(mx, my);
       ctx.globalAlpha = masterAlpha;
@@ -5928,7 +6103,7 @@ export class ConstellationGraph {
       ctx.stroke();
 
       // Distorted relativistic Einstein lensing caustics along the binary axis
-      const breathe = reduced ? 1.0 : 0.88 + 0.12 * Math.sin(t * 1.1);
+      const breathe = reduced ? 1.0 : 0.88 + 0.08 * Math.sin(t * 1.1) + 0.04 * Math.sin(t * 0.43);
       const arcs = [
         { ang: axisAngle + Math.PI, span: 0.62, glow: "rgba(251, 191, 36, 0.16)", core: "rgba(254, 243, 199, 0.44)" },
         { ang: axisAngle, span: 0.62, glow: "rgba(192, 132, 252, 0.16)", core: "rgba(245, 208, 254, 0.44)" },
@@ -5992,23 +6167,19 @@ export class ConstellationGraph {
 
     // 2. Shared Figure-Eight Roche-Lobe Accretion Nebula & L1 Tidal Plasma Bridge (rotated to binary axis)
     if (hasBoth) {
-      const traceFigureEight = (c, aLen, bHeight) => {
-        const steps = 96;
+      const traceFigureEight = (c, a, b) => {
         c.beginPath();
-        for (let i = 0; i <= steps; i += 1) {
-          const u = (i / steps) * Math.PI * 2;
-          const su = Math.sin(u);
-          const px = aLen * su;
-          const py = bHeight * su * Math.cos(u);
-          if (i === 0) c.moveTo(px, py);
-          else c.lineTo(px, py);
+        c.moveTo(0, 0);
+        for (const side of [1, -1]) {
+          const x = a * side;
+          c.bezierCurveTo(x * 0.49, b * side * 0.49, x, b * side * 0.86, x, 0);
+          c.bezierCurveTo(x, -b * side * 0.86, x * 0.49, -b * side * 0.49, 0, 0);
         }
         c.closePath();
       };
 
       const aBase = halfSep * 1.58;
       const bBase = halfSep * 1.40;
-      const lobeGlowR = Math.max(halfSep * 1.72, 117 * coreScale);
 
       ctx.save();
       ctx.translate(mx, my);
@@ -6078,7 +6249,7 @@ export class ConstellationGraph {
 
         // Outer soft plasma sheath
         ctx.save();
-        ctx.globalAlpha = masterAlpha * 0.17;
+        ctx.globalAlpha = masterAlpha * 0.08;
         ctx.strokeStyle = figGrad;
         ctx.lineWidth = (8.5 * coreScale) / scaleSqrt;
         traceFigureEight(ctx, aBase * 1.04, bBase * 1.04);
@@ -6087,20 +6258,18 @@ export class ConstellationGraph {
 
         // Mid glowing Roche ribbon
         ctx.save();
-        ctx.globalAlpha = masterAlpha * 0.36;
+        ctx.globalAlpha = masterAlpha * 0.19;
         ctx.strokeStyle = figGrad;
         ctx.lineWidth = (2.6 * coreScale) / scaleSqrt;
         traceFigureEight(ctx, aBase, bBase);
         ctx.stroke();
         ctx.restore();
 
-        // Animated inner ionized filament flowing along the figure-eight
+        // Fine, faint inner filament. Keep the moving highlights in the bridge.
         ctx.save();
-        ctx.globalAlpha = masterAlpha * 0.56;
+        ctx.globalAlpha = masterAlpha * 0.22;
         ctx.strokeStyle = figGrad;
-        ctx.lineWidth = (1.15 * coreScale) / scaleSqrt;
-        ctx.setLineDash([(14 * coreScale) / scaleSqrt, (9 * coreScale) / scaleSqrt]);
-        if (!reduced) ctx.lineDashOffset = -t * 16 * coreScale;
+        ctx.lineWidth = (0.82 * coreScale) / scaleSqrt;
         traceFigureEight(ctx, aBase * 0.93, bBase * 0.92);
         ctx.stroke();
         ctx.restore();
@@ -6124,25 +6293,29 @@ export class ConstellationGraph {
         ]) {
           ctx.save();
           ctx.strokeStyle = grad;
-          ctx.globalAlpha = masterAlpha * 0.28;
+          ctx.globalAlpha = masterAlpha * 0.16;
           ctx.lineWidth = (5.4 * lwMul * coreScale) / scaleSqrt;
           ctx.beginPath();
           ctx.moveTo(-bridgeSpan, -amp * 0.45);
           ctx.bezierCurveTo(-bridgeSpan * 0.35, -amp, bridgeSpan * 0.35, amp, bridgeSpan, amp * 0.45);
           ctx.stroke();
 
-          ctx.globalAlpha = masterAlpha * 0.78;
-          ctx.lineWidth = (1.55 * lwMul * coreScale) / scaleSqrt;
-          ctx.beginPath();
-          ctx.moveTo(-bridgeSpan, -amp * 0.45);
-          ctx.bezierCurveTo(-bridgeSpan * 0.35, -amp, bridgeSpan * 0.35, amp, bridgeSpan, amp * 0.45);
+          ctx.globalAlpha = masterAlpha * 0.52;
+          ctx.lineWidth = (1.12 * lwMul * coreScale) / scaleSqrt;
           ctx.stroke();
+          if (!reduced) {
+            ctx.setLineDash([2.5 * coreScale, 19 * coreScale]);
+            ctx.lineDashOffset = (amp > 0 ? -1 : 1) * t * 8 * coreScale;
+            ctx.lineWidth = 1.55 * coreScale / scaleSqrt;
+            ctx.strokeStyle = "#fff6e7";
+            ctx.stroke();
+          }
           ctx.restore();
         }
 
         // L1 Saddle Point luminous pinch flare (pre-baked radial glow sprite)
         const l1Pulse = reduced ? 1.0 : 0.86 + 0.14 * Math.sin(t * 2.1);
-        const l1R = 18 * coreScale * l1Pulse;
+        const l1R = 14 * coreScale * l1Pulse;
         const l1Sprite = this._getCoreGlowSprite("dark:l1_flare", 128, (octx, sz) => {
           const half = sz * 0.5;
           const g = octx.createRadialGradient(half, half, 0, half, half, half);
@@ -6172,7 +6345,7 @@ export class ConstellationGraph {
         printGrad.addColorStop(0, "#b45d14");
         printGrad.addColorStop(0.5, "#6b385f");
         printGrad.addColorStop(1, "#7e22ce");
-        const washR = Math.max(halfSep * 1.45, 98 * coreScale);
+        const washR = lobeGlowR;
 
         // Delicate archival wash inside lobes (pre-baked radial wash sprites)
         const washBSprite = this._getCoreGlowSprite("light:wash_boiser", 192, (octx, sz) => {
@@ -6266,7 +6439,10 @@ export class ConstellationGraph {
           : hasSearch && !anyCoreActive && !searchHit
             ? 0.45
             : 1.0) * (n.bloomAlpha ?? 1);
-      const diskTilt = m.isBoiser ? axisAngle + 0.34 : axisAngle - 0.34;
+      // Mild precession keeps each disk legible through a full revolution.
+      const diskTilt = m.isBoiser
+        ? 0.16 + 0.14 * Math.sin(axisAngle + 0.5)
+        : -0.2 + 0.12 * Math.sin(axisAngle - 0.6);
       const diskRx = rH * 2.18;
       const diskRy = rH * 0.56;
 
@@ -6275,203 +6451,22 @@ export class ConstellationGraph {
       ctx.globalAlpha = nodeAlpha;
 
       if (isDark) {
-        const diskPrimary = m.isBoiser ? "#fbbf24" : "#c084fc";
-        const diskSecondary = m.isBoiser ? "#38bdf8" : "#f472b6";
-        const diskAccent = m.isBoiser ? "#fde68a" : "#fde68a";
-        const photonHot = m.isBoiser ? "#fef3c7" : "#fae8ff";
-        const photonRim = m.isBoiser ? "#f59e0b" : "#e879f9";
-
-        // (a) Ambient outer accretion glow (pre-baked radial glow sprite)
-        const haloKey = `dark:halo_${m.isBoiser ? "boiser" : "hakimi"}_${isHovered || isSelected ? 1 : 0}`;
-        const haloR = rH * 2.9;
-        const haloSprite = this._getCoreGlowSprite(haloKey, 256, (octx, sz) => {
-          const half = sz * 0.5;
-          const g = octx.createRadialGradient(half, half, half * (0.85 / 2.9), half, half, half);
-          g.addColorStop(0, hexToRgba(diskPrimary, isHovered || isSelected ? 0.44 : 0.32));
-          g.addColorStop(0.45, hexToRgba(diskSecondary, 0.14));
-          g.addColorStop(1, hexToRgba(diskSecondary, 0));
-          octx.fillStyle = g;
-          octx.fillRect(0, 0, sz, sz);
-        });
-        if (haloSprite) {
-          ctx.drawImage(haloSprite, -haloR, -haloR, haloR * 2, haloR * 2);
-        } else {
-          const haloG = ctx.createRadialGradient(0, 0, rH * 0.85, 0, 0, haloR);
-          haloG.addColorStop(0, hexToRgba(diskPrimary, isHovered || isSelected ? 0.44 : 0.32));
-          haloG.addColorStop(0.45, hexToRgba(diskSecondary, 0.14));
-          haloG.addColorStop(1, hexToRgba(diskSecondary, 0));
-          ctx.fillStyle = haloG;
-          ctx.beginPath();
-          ctx.arc(0, 0, haloR, 0, Math.PI * 2);
-          ctx.fill();
-        }
-
-        // (b) Back half of tilted relativistic accretion disk + gravitational lensing upper arch (behind shadow)
+        const size = rH * this.cam.scale * this.dpr > 20 ? 512 : 128;
+        const texture = this._getCoreGlowSprite("disk:" + m.isBoiser + ":" + size, size,
+          (c, dim) => paintDiskTexture(c, dim, m.isBoiser));
         ctx.save();
         ctx.rotate(diskTilt);
-
-        // Gravitational lensing bent-light upper arch
-        ctx.strokeStyle = hexToRgba(diskPrimary, 0.46);
-        ctx.lineWidth = rH * 0.24;
-        ctx.lineCap = "round";
-        ctx.beginPath();
-        ctx.arc(0, 0, rH * 1.15, Math.PI * 1.06, Math.PI * 1.94);
-        ctx.stroke();
-
-        ctx.strokeStyle = hexToRgba(photonHot, 0.72);
-        ctx.lineWidth = Math.max(1.2 * rScale, rH * 0.07);
-        ctx.beginPath();
-        ctx.arc(0, 0, rH * 1.11, Math.PI * 1.12, Math.PI * 1.88);
-        ctx.stroke();
-
-        // Back disk outer band
-        ctx.strokeStyle = hexToRgba(diskSecondary, 0.34);
-        ctx.lineWidth = rH * 0.36;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, diskRx, diskRy, 0, Math.PI * 1.02, Math.PI * 1.98);
-        ctx.stroke();
-
-        // Back disk bright inner band
-        ctx.strokeStyle = hexToRgba(diskPrimary, 0.62);
-        ctx.lineWidth = rH * 0.18;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, diskRx * 0.90, diskRy * 0.88, 0, Math.PI * 1.04, Math.PI * 1.96);
-        ctx.stroke();
-        ctx.restore();
-
-        // (c) Deep pitch-black Event Horizon shadow disc (#010206) occluding background & back disk
-        const ehSprite = this._getCoreGlowSprite("dark:eh_shadow", 128, (octx, sz) => {
-          const half = sz * 0.5;
-          const g = octx.createRadialGradient(
-            half - half * 0.15,
-            half - half * 0.15,
-            0,
-            half,
-            half,
-            half
-          );
-          g.addColorStop(0, "#000003");
-          g.addColorStop(0.84, "#010206");
-          g.addColorStop(1, "#030714");
-          octx.fillStyle = g;
-          octx.beginPath();
-          octx.arc(half, half, half, 0, Math.PI * 2);
-          octx.fill();
-        });
-        if (ehSprite) {
-          ctx.drawImage(ehSprite, -rH, -rH, rH * 2, rH * 2);
+        ctx.scale(rH, rH);
+        if (texture) {
+          ctx.drawImage(texture, -DISK_EXTENT, -DISK_EXTENT, DISK_EXTENT * 2, DISK_EXTENT * 2);
         } else {
-          const ehGrad = ctx.createRadialGradient(-rH * 0.15, -rH * 0.15, 0, 0, 0, rH);
-          ehGrad.addColorStop(0, "#000003");
-          ehGrad.addColorStop(0.84, "#010206");
-          ehGrad.addColorStop(1, "#030714");
-          ctx.fillStyle = ehGrad;
-          ctx.beginPath();
-          ctx.arc(0, 0, rH, 0, Math.PI * 2);
-          ctx.fill();
+          ctx.save();
+          ctx.translate(-DISK_EXTENT, -DISK_EXTENT);
+          paintDiskTexture(ctx, DISK_EXTENT * 2, m.isBoiser);
+          ctx.restore();
         }
-
-        // (d) Razor-sharp Doppler-Asymmetric Relativistic Photon Ring (scaled with rH / 23)
-        ctx.strokeStyle = hexToRgba(photonRim, 0.68);
-        ctx.lineWidth = (1.55 * rScale) / scaleSqrt;
-        ctx.beginPath();
-        ctx.arc(0, 0, rH * 1.02, 0, Math.PI * 2);
-        ctx.stroke();
-
-        const dopplerAngle = diskTilt + (m.isBoiser ? -0.45 : Math.PI - 0.45) + (reduced ? 0 : t * 0.18);
-        ctx.lineCap = "round";
-        ctx.strokeStyle = hexToRgba(diskPrimary, 0.45);
-        ctx.lineWidth = (4.2 * rScale) / scaleSqrt;
-        ctx.beginPath();
-        ctx.arc(0, 0, rH * 1.03, dopplerAngle - 1.15, dopplerAngle + 1.15);
-        ctx.stroke();
-
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = (1.65 * rScale) / scaleSqrt;
-        ctx.beginPath();
-        ctx.arc(0, 0, rH * 1.01, dopplerAngle - 0.82, dopplerAngle + 0.82);
-        ctx.stroke();
-
-        // (e) Front luminous arc of relativistic accretion disk crossing IN FRONT of shadow
-        ctx.save();
-        ctx.rotate(diskTilt);
-        const frontGrad = ctx.createLinearGradient(-diskRx, 0, diskRx, 0);
-        frontGrad.addColorStop(0, hexToRgba(diskSecondary, 0.68));
-        frontGrad.addColorStop(0.28, hexToRgba(diskPrimary, 0.92));
-        frontGrad.addColorStop(0.55, hexToRgba(photonHot, 0.98));
-        frontGrad.addColorStop(0.80, hexToRgba(diskAccent, 0.86));
-        frontGrad.addColorStop(1, hexToRgba(diskSecondary, 0.62));
-
-        ctx.lineCap = "round";
-        ctx.strokeStyle = hexToRgba(diskSecondary, 0.28);
-        ctx.lineWidth = rH * 0.34;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, diskRx, diskRy, 0, 0.04 * Math.PI, 0.96 * Math.PI);
-        ctx.stroke();
-
-        ctx.strokeStyle = frontGrad;
-        ctx.lineWidth = rH * 0.18;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, diskRx * 0.92, diskRy * 0.90, 0, 0.05 * Math.PI, 0.95 * Math.PI);
-        ctx.stroke();
-
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
-        ctx.lineWidth = (1.25 * rScale) / scaleSqrt;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, diskRx * 0.86, diskRy * 0.84, 0, 0.14 * Math.PI, 0.84 * Math.PI);
-        ctx.stroke();
-
-        // Subtle relativistic plasma spark glint along front disk (queued to overlay layer)
-        if (!reduced) {
-          this._queueOverlayAccent("flowOrbs", {
-            kind: "core_spark",
-            cx: n.x,
-            cy: n.y,
-            diskTilt,
-            diskRx: diskRx * 0.90,
-            diskRy: diskRy * 0.90,
-            phaseOffset: m.isBoiser ? 0 : 0.5,
-            alpha: nodeAlpha * 0.88,
-            radius: (1.8 * rScale) / scaleSqrt,
-          });
-        }
+        if (!reduced) drawDiskFlow(ctx, t, m.isBoiser, false, nodeAlpha);
         ctx.restore();
-
-        // (f) Hover / Select / Search luminous reticle ring (queued to overlay layer)
-        const reticleR = rH * 1.72;
-        const ringLw = (1.45 * rScale) / Math.sqrt(clamp(this.cam.scale, 0.6, 1.6));
-        if (searchHit) {
-          this._queueOverlayAccent("searchReticles", {
-            x: n.x,
-            y: n.y,
-            radius: reticleR * 1.08,
-            color: pal.searchRing,
-            lineWidth: ringLw,
-            alpha: nodeAlpha,
-            rank: searchHit.rank,
-          });
-        }
-        if (isSelected) {
-          this._queueOverlayAccent("reticles", {
-            x: n.x,
-            y: n.y,
-            radius: reticleR,
-            color: diskPrimary,
-            lineWidth: ringLw * 1.15,
-            alpha: nodeAlpha,
-            isPrimary: true,
-          });
-        } else if (isHovered) {
-          this._queueOverlayAccent("reticles", {
-            x: n.x,
-            y: n.y,
-            radius: reticleR * 0.94,
-            color: photonHot,
-            lineWidth: ringLw,
-            alpha: nodeAlpha,
-            isPrimary: false,
-          });
-        }
       } else {
         // Light Printed Star Atlas: Museum-grade Engraved Binary Eclipse Astrolabe
         const accent = m.isBoiser ? "#b45d14" : "#7e22ce";
@@ -6482,14 +6477,11 @@ export class ConstellationGraph {
         ctx.arc(0, 0, rH * 1.38, 0, Math.PI * 2);
         ctx.fill();
 
-        // Back orbital disk arc
+        // Lensed rear disk seen above and below the shadow
         ctx.save();
         ctx.rotate(diskTilt);
-        ctx.strokeStyle = hexToRgba(accent, 0.52);
-        ctx.lineWidth = (1.15 * rScale) / scaleSqrt;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, diskRx, diskRy, 0, Math.PI * 1.04, Math.PI * 1.96);
-        ctx.stroke();
+        ctx.scale(rH, rH);
+        drawEngravedLensing(ctx, accent, nodeAlpha);
         ctx.restore();
 
         // Deep archival ink-black eclipse disc (#101828)
@@ -6535,40 +6527,24 @@ export class ConstellationGraph {
         ctx.stroke();
         ctx.restore();
 
-        const reticleR = rH * 1.72;
-        const ringLw = (1.35 * rScale) / Math.sqrt(clamp(this.cam.scale, 0.6, 1.6));
-        if (searchHit) {
-          this._queueOverlayAccent("searchReticles", {
-            x: n.x,
-            y: n.y,
-            radius: reticleR * 1.08,
-            color: pal.searchRing,
-            lineWidth: ringLw,
-            alpha: nodeAlpha,
-            rank: searchHit.rank,
-          });
+        if (!reduced) {
+          ctx.save();
+          ctx.rotate(diskTilt);
+          ctx.scale(rH, rH);
+          drawDiskFlow(ctx, t, m.isBoiser, true, nodeAlpha);
+          ctx.restore();
         }
-        if (isSelected) {
-          this._queueOverlayAccent("reticles", {
-            x: n.x,
-            y: n.y,
-            radius: reticleR,
-            color: accent,
-            lineWidth: ringLw * 1.1,
-            alpha: nodeAlpha,
-            isPrimary: true,
-          });
-        } else if (isHovered) {
-          this._queueOverlayAccent("reticles", {
-            x: n.x,
-            y: n.y,
-            radius: reticleR * 0.94,
-            color: hexToRgba(accent, 0.72),
-            lineWidth: ringLw,
-            alpha: nodeAlpha,
-            isPrimary: false,
-          });
-        }
+      }
+
+      // These targets move with the hole; never enqueue frozen coordinates
+      // on the full-screen effects layer or append them on every idle frame.
+      const ringLw = 1.35 * rScale / Math.sqrt(clamp(this.cam.scale, 0.6, 1.6));
+      if (searchHit) {
+        drawSearchReticle(ctx, 0, 0, rH * 1.86, pal.searchRing, ringLw, reticleClock, reduced, searchHit.rank);
+      }
+      if (isHovered || isSelected) {
+        const color = isDark ? (m.isBoiser ? "#fbbf24" : "#dfacff") : (m.isBoiser ? "#b45d14" : "#7e22ce");
+        drawTargetReticle(ctx, 0, 0, rH * 1.72, color, ringLw, reticleClock, reduced || !isSelected, isSelected);
       }
 
       if (n.pinnedPos) {
@@ -6609,12 +6585,13 @@ export class ConstellationGraph {
     return starplates;
   }
 
-  _drawTidalCoreEdge(ctx, e, coreEnd, starEnd, isBoiserCore, isDark, scaleSqrt, alpha, t, reduced, viewBounds = null) {
+  _drawTidalCoreEdge(ctx, e, coreEnd, starEnd, isBoiserCore, isDark, scaleSqrt, alpha, t, reduced, viewBounds = null, damage = null) {
     const dx = starEnd.x - coreEnd.x;
     const dy = starEnd.y - coreEnd.y;
     const dist = Math.hypot(dx, dy) || 1;
     const coreScale = getBinaryCoreScale(this.galaxyState?.core);
-    const rH = Math.max(23 * coreScale, 13 / Math.max(0.05, this.cam.scale));
+    const rH = this._coreLabels?.find(label => label.node === coreEnd)?.radius
+      ?? Math.max(23 * coreScale, 13 / Math.max(0.05, this.cam.scale));
     const startGap = rH * 1.14;
     const endGap = (starEnd.visualRadius || 4.5) * 1.35 + 5.5;
     if (dist <= startGap + endGap + 6) return false;
@@ -6645,6 +6622,11 @@ export class ConstellationGraph {
     const t1 = clamp(1 - endGap / dist, 0.65, 1);
     if (t1 <= t0 + 0.04) return false;
     const seg = subdivideQuad(coreEnd.x, coreEnd.y, cx, cy, starEnd.x, starEnd.y, t0, t1);
+    const padding = 2.2 / scaleSqrt;
+    damage?.cover(
+      Math.min(seg.x0, seg.x1, seg.cx) - padding, Math.min(seg.y0, seg.y1, seg.cy) - padding,
+      Math.max(seg.x0, seg.x1, seg.cx) + padding, Math.max(seg.y0, seg.y1, seg.cy) + padding
+    );
 
     const grad = ctx.createLinearGradient(seg.x0, seg.y0, seg.x1, seg.y1);
     if (isDark) {
@@ -6708,21 +6690,13 @@ export class ConstellationGraph {
       ? isStarFocused || coreDeg <= 36 || seedBucket % 2 === 0
       : seedBucket % 5 === 0;
     if (isDark && !reduced && showBead && alpha > 0.35) {
-      this._hasActiveFlowOrbs = true;
-      this._queueOverlayAccent("flowOrbs", {
-        kind: "tidal",
-        x0: seg.x0,
-        y0: seg.y0,
-        cx: seg.cx,
-        cy: seg.cy,
-        x1: seg.x1,
-        y1: seg.y1,
-        seed: e.idSeed || 0,
-        color: isBoiserCore ? "#fef3c7" : "#fae8ff",
-        alpha,
-        radius: (isPrimary ? 1.55 : 1.2) / scaleSqrt,
-        peakMul: isPrimary ? 0.75 : 0.52,
-      });
+      const u = 1 - ((t * 0.36 + (e.idSeed || 0)) % 1);
+      const pt = quadPoint(seg.x0, seg.y0, seg.cx, seg.cy, seg.x1, seg.y1, u);
+      ctx.fillStyle = isBoiserCore ? "#fef3c7" : "#fae8ff";
+      ctx.globalAlpha = Math.max(0, alpha * (1 - Math.abs(u - 0.45) * 1.4) * (isPrimary ? 0.75 : 0.52));
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, (isPrimary ? 1.55 : 1.2) / scaleSqrt, 0, Math.PI * 2);
+      ctx.fill();
     }
     ctx.restore();
     return true;
@@ -7472,64 +7446,45 @@ export class ConstellationGraph {
 
   _drawCoreStarplates(ctx, pal, isDark, starplates, placedLabelRects, starBounds) {
     if (!starplates?.length) return;
-    const font = isDark ? `600 12px ${FONT_SANS}` : `600 12.5px ${FONT_SERIF}`;
-    const spacing = "0.05em";
-
+    const labels = this._coreLabels ??= [];
+    const { compact, font, spacing, ph } = this._coreStarplateStyle(isDark);
     for (const sp of starplates) {
       const sc = this.worldToScreen(sp.node.x, sp.node.y);
-      const rScreen = sp.rH * this.cam.scale;
-      if (starBounds) starBounds.push(sc.x, sc.y, rScreen + 10);
+      const r = sp.rH * this.cam.scale;
       const tw = this._measureTextWidth(ctx, font, sp.label, spacing);
-      const pw = tw + 18;
-      const ph = 22;
-      const radialOffset = Math.max(rScreen * 1.48 + 10, 22);
-      const cx = sc.x + sp.ux * (radialOffset + pw * 0.42);
-      const cy = sc.y + sp.uy * (radialOffset + ph * 0.38);
+      const pw = tw + 14;
+      // Distance to the edge of a horizontal rectangle along the radial
+      // normal. The names remain upright, separated even on a diagonal.
+      const clearance = r * (1.6 + 0.8 * Math.abs(sp.ux)) + (compact ? 4 : 7);
+      const offset = clearance + Math.abs(sp.ux) * pw * 0.5 + Math.abs(sp.uy) * ph * 0.5;
+      const cx = sc.x + sp.ux * offset;
+      const cy = sc.y + sp.uy * offset;
       const bx = cx - pw * 0.5;
       const by = cy - ph * 0.5;
+      const active = sp.isHovered || sp.isSelected;
+      const accent = isDark ? (sp.isBoiser ? "#ffcb80" : "#d8afff") : (sp.isBoiser ? "#913f10" : "#6b2da5");
 
       ctx.save();
-      ctx.globalAlpha = clamp(sp.alpha, 0.25, 1.0);
+      ctx.globalAlpha = clamp(sp.alpha, 0.25, 1);
       drawRoundedRect(ctx, bx, by, pw, ph, ph * 0.5);
-      if (isDark) {
-        ctx.fillStyle = sp.isHovered || sp.isSelected ? "rgba(10, 18, 38, 0.94)" : "rgba(4, 9, 22, 0.84)";
-        ctx.fill();
-        ctx.strokeStyle = sp.isBoiser
-          ? sp.isHovered || sp.isSelected
-            ? "rgba(251, 191, 36, 0.92)"
-            : "rgba(251, 191, 36, 0.54)"
-          : sp.isHovered || sp.isSelected
-            ? "rgba(192, 132, 252, 0.94)"
-            : "rgba(192, 132, 252, 0.56)";
-        ctx.lineWidth = sp.isHovered || sp.isSelected ? 1.35 : 1.0;
-        ctx.stroke();
-      } else {
-        ctx.fillStyle = sp.isHovered || sp.isSelected ? "rgba(253, 249, 238, 0.98)" : "rgba(246, 241, 228, 0.93)";
-        ctx.fill();
-        ctx.strokeStyle = sp.isBoiser ? "rgba(180, 93, 20, 0.62)" : "rgba(126, 34, 206, 0.62)";
-        ctx.lineWidth = sp.isHovered || sp.isSelected ? 1.35 : 0.95;
-        ctx.stroke();
-      }
-
+      ctx.fillStyle = isDark
+        ? (active ? "rgba(7,12,27,0.95)" : "rgba(5,11,25,0.61)")
+        : (active ? "rgba(255,251,241,0.98)" : "rgba(252,248,238,0.72)");
+      ctx.fill();
+      ctx.strokeStyle = hexToRgba(accent, active ? 0.82 : 0.17);
+      ctx.lineWidth = active ? 1.15 : 0.8;
+      ctx.stroke();
       ctx.font = font;
       setCtxLetterSpacing(ctx, spacing);
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillStyle = isDark
-        ? sp.isBoiser
-          ? "#fef3c7"
-          : "#f5d0fe"
-        : sp.isBoiser
-          ? "#7c3208"
-          : "#581c87";
+      ctx.fillStyle = isDark ? (sp.isBoiser ? "#ffe3ac" : "#e6d2ff") : accent;
       ctx.fillText(sp.label, cx, cy + 0.5);
-      setCtxLetterSpacing(ctx, "0px");
       ctx.restore();
 
-      this.atlasLabels.push({ node: sp.node, bx, by, bw: pw, bh: ph });
-      if (placedLabelRects) {
-        placedLabelRects.push({ x: bx - 4, y: by - 4, w: pw + 8, h: ph + 8 });
-      }
+      labels.push({ node: sp.node, bx, by, bw: pw, bh: ph, radius: sp.rH });
+      if (starBounds) starBounds.push(sc.x, sc.y, r + 10);
+      if (placedLabelRects) placedLabelRects.push({ x: bx - 4, y: by - 4, w: pw + 8, h: ph + 8 });
     }
   }
 
@@ -7543,6 +7498,7 @@ export class ConstellationGraph {
         (accents.reticles.length > 0 ||
           accents.searchReticles.length > 0 ||
           accents.flowOrbs.length > 0 ||
+          accents.tidalEdges?.length > 0 ||
           accents.searchStreaks.length > 0 ||
           accents.xrayRings.length > 0)
     );
@@ -7569,6 +7525,20 @@ export class ConstellationGraph {
 
     targetCtx.translate(this.cam.x, this.cam.y);
     targetCtx.scale(this.cam.scale, this.cam.scale);
+
+    // Only active links follow the moving horizons outside the small canvas.
+    // Their endpoints stay live; the ordinary edge index remains untouched.
+    if (accents.tidalEdges?.length) {
+      let secondary = 0;
+      for (const ray of accents.tidalEdges) {
+        if (ray.secondary && secondary >= MAX_SECONDARY_CORE_RAYS) continue;
+        const drawn = this._drawTidalCoreEdge(
+          targetCtx, ray.edge, ray.core, ray.star, ray.gold, ray.dark, ray.scaleSqrt,
+          ray.alpha, this._coreClock || 0, reduced, ray.bounds, damage
+        );
+        if (drawn && ray.secondary) secondary++;
+      }
+    }
 
     // 1. Search path meteor streaks
     if (!reduced && !this.physicsPaused && accents.searchStreaks.length > 0) {
@@ -7611,38 +7581,11 @@ export class ConstellationGraph {
       }
     }
 
-    // 2. Flowing tidal / provenance beads & binary core spark glints
+    // 2. Flowing knowledge provenance beads
     if (!reduced && accents.flowOrbs.length > 0) {
-      for (let i = 0; i < accents.flowOrbs.length; i += 1) {
+      for (let i = 0; i < accents.flowOrbs.length; i++) {
         const orb = accents.flowOrbs[i];
-        if (orb.kind === "core_spark") {
-          const spAng = 0.18 * Math.PI + ((t * 0.45 + orb.phaseOffset) % 1) * 0.64 * Math.PI;
-          const lx = Math.cos(spAng) * orb.diskRx;
-          const ly = Math.sin(spAng) * orb.diskRy;
-          const ct = Math.cos(orb.diskTilt);
-          const st = Math.sin(orb.diskTilt);
-          const wx = orb.cx + lx * ct - ly * st;
-          const wy = orb.cy + lx * st + ly * ct;
-          damage?.circle(wx, wy, orb.radius);
-          targetCtx.save();
-          targetCtx.fillStyle = "#ffffff";
-          targetCtx.globalAlpha = orb.alpha;
-          targetCtx.beginPath();
-          targetCtx.arc(wx, wy, orb.radius, 0, Math.PI * 2);
-          targetCtx.fill();
-          targetCtx.restore();
-        } else if (orb.kind === "tidal") {
-          const pT = 1 - ((t * 0.36 + orb.seed) % 1);
-          const pt = quadPoint(orb.x0, orb.y0, orb.cx, orb.cy, orb.x1, orb.y1, pT);
-          damage?.circle(pt.x, pt.y, orb.radius);
-          targetCtx.save();
-          targetCtx.fillStyle = orb.color;
-          targetCtx.globalAlpha = Math.max(0, orb.alpha * (1 - Math.abs(pT - 0.45) * 1.4) * orb.peakMul);
-          targetCtx.beginPath();
-          targetCtx.arc(pt.x, pt.y, orb.radius, 0, Math.PI * 2);
-          targetCtx.fill();
-          targetCtx.restore();
-        } else if (orb.kind === "knowledge") {
+        if (orb.kind === "knowledge") {
           const pT = (t * 0.36 + orb.seed) % 1;
           const pt = quadPoint(orb.x0, orb.y0, orb.cx, orb.cy, orb.x1, orb.y1, pT);
           damage?.circle(pt.x, pt.y, orb.radius);
@@ -7793,6 +7736,9 @@ export class ConstellationGraph {
     );
 
     if (!needsBaseRedraw) {
+      if (this._coreLayer?.ctx && !reduced && (!this.physicsPaused || this._hasAnimatedCoreReticle())) {
+        this._paintCoreLayer();
+      }
       this._renderOverlayAccents(this.overlayCtx, now, t, reduced, { clear: true });
       return;
     }
@@ -7804,15 +7750,14 @@ export class ConstellationGraph {
       flowOrbs: [],
       searchStreaks: [],
       xrayRings: [],
+      tidalEdges: [],
     };
     this._ensureBackdrop(theme);
 
     const isGalaxy = !this.atlas?.enabled && Boolean(this.galaxyState);
-    if (isGalaxy && this.galaxyState?.core?.coreIds?.size) {
-      // SpatialNodeGrid keeps both cores out of its cells and reads their
-      // current coordinates on every hit test. Orbit alone moves no grid entry.
-      stepBinaryCoreOrbit(this.galaxyState, t, Boolean(reduced), Boolean(this.physicsPaused));
-    }
+    const separateCore = Boolean(this._coreLayer?.ctx);
+    if (this._coreLabels) this._coreLabels.length = 0;
+    if (!separateCore && isGalaxy && this.galaxyState.core?.coreIds?.size) this._advanceCoreOrbit();
 
     this.clickableEdgePills = [];
     this.threadLines = [];
@@ -7852,6 +7797,7 @@ export class ConstellationGraph {
     const searchElapsed = reduced || this.physicsPaused ? Infinity : now - this.searchStart;
     const scaleSqrt = Math.sqrt(clamp(this.cam.scale, 0.55, 1.5));
     const overview = !focusId && !hasSearch && !this.xrayMode;
+    this._coreView = separateCore && isGalaxy ? { pal, isDark, scaleSqrt, focusId, hasSearch } : null;
     const zoom = this.cam.scale / Math.max(this.fitScale || 1, 0.01);
     const bounds = { left: ins.left, right: w - ins.right, top: ins.top + 10, bottom: h - ins.bottom };
     const area = Math.max(0, bounds.right - bounds.left) * Math.max(0, bounds.bottom - bounds.top);
@@ -7968,6 +7914,13 @@ export class ConstellationGraph {
         const isBoiserCore = coreEnd.id === this.galaxyState?.core?.boiserNode?.id;
         const edgeBloom = Math.min(src.bloomAlpha ?? 1, dst.bloomAlpha ?? 1) * lightRamp;
         if (edgeBloom > 0.01) {
+          if (separateCore) {
+            this._overlayAccents.tidalEdges.push({
+              edge: e, core: coreEnd, star: starEnd, gold: isBoiserCore, dark: isDark,
+              scaleSqrt, alpha: edgeBloom, bounds: edgeViewBounds, secondary: isSecondaryCoreAffinity,
+            });
+            continue;
+          }
           const drew = this._drawTidalCoreEdge(
             ctx,
             e,
@@ -8364,8 +8317,8 @@ export class ConstellationGraph {
     }
 
     // 4b. Draw Binary Supermassive Black Hole Centerpiece in world space
-    const coreStarplates = isGalaxy
-      ? this._drawBinaryBlackHoleCore(ctx, pal, isDark, t, reduced, scaleSqrt, focusId, hasSearch)
+    const coreStarplates = isGalaxy && !separateCore
+      ? this._drawBinaryBlackHoleCore(ctx, pal, isDark, this._coreClock || 0, reduced, scaleSqrt, focusId, hasSearch, this.clock || 0)
       : [];
 
     // 5. Draw Nodes as Magnitude-Sized Spectral Stars in world space
@@ -8465,7 +8418,7 @@ export class ConstellationGraph {
         this._lerpsActive = true;
       }
 
-      // Binary core nodes are rendered as Supermassive Black Holes + starplates above
+      // Binary core nodes and their names have their own rendering pass.
       if (isCoreNode) {
         n.labelAlpha = 0;
         continue;
@@ -8997,9 +8950,10 @@ export class ConstellationGraph {
     ctx.restore(); // exit world transform -> draw crisp screen-space labels & pills
 
     const placedLabelRects = [];
+    if (separateCore) this._paintCoreLayer(placedLabelRects, starBounds);
     if (isGalaxy) {
       // 5b. Binary Core Dignified Starplates (always crisp, never culled by budget)
-      this._drawCoreStarplates(ctx, pal, isDark, coreStarplates, placedLabelRects, starBounds);
+      if (!separateCore) this._drawCoreStarplates(ctx, pal, isDark, coreStarplates, placedLabelRects, starBounds);
       const hasCompositeSubClusters = Boolean(
         this.galaxyState?.nebulae?.some((neb) => neb.shownCount !== 0 && neb.subClusters?.length >= 2)
       );
@@ -9087,6 +9041,8 @@ export class ConstellationGraph {
       bounds.right,
       bounds.top,
       bounds.bottom,
+      reduced ? 1 : 0,
+      this.physicsPaused ? 1 : 0,
     ].join("|");
 
     const canReuseLabels =

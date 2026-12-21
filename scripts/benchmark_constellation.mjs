@@ -125,6 +125,7 @@ async function exercise({ count, check, large }) {
   g.running = true;
   g._requestRender = g._scheduleNextFrame = () => {};
   g.clock = 0;
+  g._coreClock = 0;
   g._lastFrameTime = 10000;
   g.invalidateScene();
   let tick = 0;
@@ -166,6 +167,13 @@ async function exercise({ count, check, large }) {
     }
     hashes[name] = {
       base: await fp(g.canvas), overlay: await fp(g.overlayCanvas),
+      core: g._coreLayer?.visible ? {
+        hash: await fp(g._coreLayer.canvas),
+        left: g._coreLayer.left,
+        top: g._coreLayer.top,
+        width: g._coreLayer.width,
+        height: g._coreLayer.height,
+      } : null,
       tooltip: box && { text: tip.innerText, x: box.x, y: box.y, width: box.width, height: box.height },
     };
   };
@@ -313,7 +321,9 @@ try {
   assert.deepEqual(after.hits, before.hits, "Pointer hit results changed");
   const mismatches = Object.keys(before.hashes).filter(k => {
     const a = before.hashes[k], b = after.hashes[k];
-    if (a.base !== b.base || a.overlay !== b.overlay || a.tooltip?.text !== b.tooltip?.text) return true;
+    const coreMismatch = Boolean(a.core) !== Boolean(b.core) ||
+      Boolean(a.core && ["hash", "left", "top", "width", "height"].some(key => a.core[key] !== b.core[key]));
+    if (a.base !== b.base || a.overlay !== b.overlay || coreMismatch || a.tooltip?.text !== b.tooltip?.text) return true;
     // Composited tooltips snap to a physical pixel instead of a fractional layout offset.
     return a.tooltip && ["x", "y", "width", "height"].some(dim => Math.abs(a.tooltip[dim] - b.tooltip[dim]) > .5);
   });
