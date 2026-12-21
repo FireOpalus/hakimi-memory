@@ -18,8 +18,11 @@ import {
 } from "../src/hakimi_memory/inspector_ui/constellation_3d_math.js";
 import {
   Constellation3DView,
+  entityMagnitude,
   isWebGL2Supported,
 } from "../src/hakimi_memory/inspector_ui/constellation_3d.js";
+import { chooseStreams, FocusStreams, streamCurve, streamLimit } from "../src/hakimi_memory/inspector_ui/constellation_3d_focus.js";
+import { BinaryCoreLayer } from "../src/hakimi_memory/inspector_ui/constellation_core.js";
 
 /* ---------- Test Fixtures ---------- */
 
@@ -187,6 +190,7 @@ function buildSampleGraph() {
 
   const coreIds = new Set([boiser.id, hakimi.id]);
   const graph = {
+    getNodeSprite(theme, kind, bucket, variant) { return { theme, kind, bucket, variant }; },
     nodes,
     nodeById,
     edges,
@@ -256,6 +260,9 @@ function createMockWebGL2Context() {
     createShader: 0,
     compileShader: 0,
     linkProgram: 0,
+    stamps: [],
+    mipmaps: 0,
+    deleteTexture: 0,
     createBuffer: 0,
     bufferData: 0,
     drawArrays: 0,
@@ -328,6 +335,16 @@ function createMockWebGL2Context() {
     getUniformLocation(_prog, name) {
       return { name };
     },
+    createTexture() { return { id: idSeq++ }; },
+    deleteTexture() { calls.deleteTexture++; },
+    bindTexture() {},
+    texStorage3D() {},
+    texParameteri() {},
+    pixelStorei() {},
+    texSubImage3D(_target, _level, _x, _y, layer, _w, _h, _depth, _fmt, _type, tile) {
+      calls.stamps.push({ layer, ...tile.getContext("2d").sprite });
+    },
+    generateMipmap() { calls.mipmaps++; },
     createBuffer() {
       calls.createBuffer += 1;
       return { id: idSeq++ };
@@ -364,6 +381,7 @@ function createMockWebGL2Context() {
     uniformMatrix4fv() {},
     uniform3f() {},
     uniform1f() {},
+    uniform1i() {},
     drawArrays() {
       calls.drawArrays += 1;
     },
@@ -376,6 +394,7 @@ function createMockCanvas(glContext = null, { width = 1280, height = 760 } = {})
   const ctx2d = {
     save() {},
     restore() {},
+    drawImage(sprite) { this.sprite = sprite; },
     setTransform() {},
     clearRect() {},
     translate() {},
@@ -385,6 +404,11 @@ function createMockCanvas(glContext = null, { width = 1280, height = 760 } = {})
     moveTo() {},
     lineTo() {},
     quadraticCurveTo() {},
+    bezierCurveTo() {},
+    rect() {},
+    clip() {},
+    fillRect() {},
+    createRadialGradient() { return { addColorStop() {} }; },
     closePath() {},
     stroke() {},
     fill() {},
@@ -402,6 +426,7 @@ function createMockCanvas(glContext = null, { width = 1280, height = 760 } = {})
   return {
     width,
     height,
+    ownerDocument: { createElement: () => createMockCanvas() },
     style: {},
     _listeners: listeners,
     getBoundingClientRect() {
@@ -426,6 +451,48 @@ function createMockCanvas(glContext = null, { width = 1280, height = 760 } = {})
 }
 
 /* ---------- 1. computeNode3DCoords Tests ---------- */
+
+describe("WebGL reproduction of the original 2D star atlas", () => {
+  it("uses the chart cache and preserves magnitude, document modality and conditional markers", () => {
+    const graph = buildSampleGraph();
+    const gl = createMockWebGL2Context();
+    const view = new Constellation3DView(createMockCanvas(gl), createMockCanvas(), graph);
+    const doc = graph.nodes.find(n => n.kind === "knowledge_doc");
+    doc.meta = { ...doc.meta, modality: "IMAGE" };
+    const hub = graph.nodeById.get("entity:gpu");
+    hub.magBucket = 0;
+    const notebook = graph.nodes.find(n => n.kind === "notebook");
+    notebook.pinned = true;
+    const self = graph.nodes.find(n => n.kind === "self_fact");
+    self.has_public_lens = true;
+    try {
+      assert.ok(view.activate());
+      view._renderFrame();
+      const { stamps } = gl._calls;
+      assert.ok(stamps.some(s => s.kind === "entity" && s.bucket === 0));
+      assert.ok(stamps.some(s => s.kind === "knowledge_media"));
+      assert.ok(stamps.every(s => s.theme === "dark" && s.variant === "normal"));
+      assert.ok([...view._starAtlas.layers.keys()].some(k => k.endsWith("pin")));
+      assert.ok([...view._starAtlas.layers.keys()].some(k => k.endsWith("lens")));
+      const count = stamps.length;
+      const mipmaps = gl._calls.mipmaps;
+      view.highlightKind("entity");
+      view._renderFrame();
+      view.camera.orbit(38, -20);
+      view._renderFrame();
+      assert.equal(stamps.length, count);
+      assert.equal(gl._calls.mipmaps, mipmaps);
+      view.setTheme("light");
+      view._renderFrame();
+      assert.equal(gl._calls.deleteTexture, 1);
+      assert.equal(stamps.length, 2 * count);
+      assert.ok(stamps.slice(count).every(s => s.theme === "light"));
+    } finally {
+      view.destroy();
+    }
+    assert.equal(gl._calls.deleteTexture, 2);
+  });
+});
 
 describe("computeNode3DCoords (semantic, timeline, layers)", () => {
   it("exports frozen Z_MODES list", () => {
@@ -595,6 +662,43 @@ describe("OrbitCamera3D & 4x4 projection math", () => {
     assert.ok(originProj.sx > width * 0.5 + 100, "target origin must shift clearly into free sky right of sidebar");
   });
 
+  it("fits actual projected points inside the unobscured sky for each mode and aspect", () => {
+    const graph = buildSampleGraph();
+    const camera = new OrbitCamera3D();
+    for (const [width, height, left, right, top, bottom] of [
+      [1440, 900, 300, 16, 72, 81],
+      [1280, 720, 300, 418, 72, 81],
+      [390, 844, 16, 16, 128, 123],
+      [320, 568, 16, 16, 128, 123],
+    ]) {
+      const insets = { left, right, top, bottom };
+      for (const mode of Z_MODES) {
+        const { coords, bounds } = computeNode3DCoords(graph, mode, width < 500 ? 2.6 : 1);
+        camera.fitBounds(bounds, width, height, insets, { immediate: true, mode, coords });
+        assert.equal(camera.getEquivalentZoom(), 1);
+        for (const [id, pt] of coords) {
+          const p = camera.projectPoint(pt.x, pt.y, pt.z, width, height, insets);
+          const desc = mode + " " + width + "px " + id;
+          assert.ok(p.visible && p.sx >= left + 10 && p.sx <= width - right - 10, desc);
+          assert.ok(p.sy >= top + 10 && p.sy <= height - bottom - 10, desc);
+        }
+      }
+    }
+  });
+
+  it("applies portrait spacing to guide planes and their members, preserving the time scale", () => {
+    const graph = buildSampleGraph();
+    for (const mode of Z_MODES) {
+      const base = computeNode3DCoords(graph, mode);
+      const tall = computeNode3DCoords(graph, mode, 2.4);
+      const scale = mode === "semantic" ? 1 : 2.4;
+      for (const [id, { x, y, z }] of base.coords) {
+        assert.deepEqual(tall.coords.get(id), { x, y, z: z * scale });
+      }
+      assert.deepEqual(tall.strata, base.strata.map(s => ({ ...s, z: s.z * scale })));
+    }
+  });
+
   it("clamps pitch to [-1.48, 1.48], clamps distance, pans cleanly, and converges flyTo to idle (step() -> false)", () => {
     const cam = new OrbitCamera3D({ minDist: 20, maxDist: 1000, distance: 300 });
     cam.orbit(100, 99999);
@@ -629,6 +733,15 @@ describe("OrbitCamera3D & 4x4 projection math", () => {
 /* ---------- 3. Picking Tests ---------- */
 
 describe("pickNode3D and pickEdge3D", () => {
+  it("picks the visible black hole over foreground dust, and respects a highlighted type beyond the horizon", () => {
+    const disc = { node: { id: "core" }, sx: 80, sy: 80, depth: 205, radiusPx: 13, isCore: true };
+    const dust = { node: { id: "dust" }, sx: 89, sy: 80, depth: 120, radiusPx: 2.4 };
+    const star = { node: { id: "star" }, sx: 99, sy: 80, depth: 190, radiusPx: 3, highlighted: true };
+    assert.equal(pickNode3D(89, 80, [dust, star, disc]), disc.node);
+    assert.equal(pickNode3D(96, 80, [disc, star, dust]), star.node);
+    assert.equal(pickNode3D(96, 80, [disc, { ...star, highlighted: false }, dust]), dust.node);
+  });
+
   it("prefers closer-to-camera depth on overlapping stars, breaks depth ties by screen distance, and respects hitRadiusPx", () => {
     const front = { id: "front" };
     const back = { id: "back" };
@@ -669,6 +782,242 @@ describe("pickNode3D and pickEdge3D", () => {
 
 /* ---------- 4. Constellation3DView Headless & Mock WebGL2 Lifecycle Tests ---------- */
 
+describe("3D entity magnitude and binary plasma", () => {
+  it("tracks the number of facts rather than document links, with a bounded luminous spread", () => {
+    const magnitude = n => entityMagnitude({ degree: 500, meta: { fact_count: n } });
+    assert.equal(magnitude(0), 0);
+    assert.ok(magnitude(1) < magnitude(10) && magnitude(10) < magnitude(31));
+    assert.ok(magnitude(31) < magnitude(98) && magnitude(98) < magnitude(175));
+    assert.equal(magnitude(100000), 1);
+    assert.equal(entityMagnitude({ meta: { fact_ids: [1, 2] } }), magnitude(2));
+    const graph = buildSampleGraph();
+    graph.adjacency.get("entity:gpu").add("knowledge:doc1");
+    assert.equal(entityMagnitude(graph.nodeById.get("entity:gpu"), graph), magnitude(2));
+  });
+
+  it("keeps the pair compact at rest and eclipses in depth order from either side", () => {
+    const graph = buildSampleGraph();
+    const gl = createMockWebGL2Context();
+    const view = new Constellation3DView(createMockCanvas(gl), createMockCanvas(), graph);
+    try {
+      assert.ok(view.activate());
+      const cam = view.camera;
+      cam.target = [0, 0, 0];
+      const f = 380 / Math.tan(cam.fovDeg * Math.PI / 360);
+      const pose = () => view._projectCores(cam.getViewProjMatrix(1280 / 760), cam.getBasisVectors(), f, 86);
+      const gap = ({ gold, violet }) => Math.hypot(gold.sx - violet.sx, gold.sy - violet.sy) /
+        (gold.radiusPx + violet.radiusPx);
+      const { core } = graph.galaxyState;
+      core.baseAngle = -0.42;
+      const triangles = [];
+      gl.drawArrays = (mode, start, count) => {
+        if (mode === gl.TRIANGLES) triangles.push([start, count]);
+      };
+      for (const d of [58, 270, 480]) {
+        cam.distance = d;
+        cam.pitch = 0.56;
+        cam.yaw = 0.37;
+        view._clockSec = 0;
+        const initial = pose();
+        assert.ok(gap(initial) > 1.22 && gap(initial) < 1.6);
+        for (const p of [initial.gold, initial.violet]) {
+          assert.equal(pickNode3D(p.sx, p.sy, [initial.gold, initial.violet]), p.node);
+        }
+        cam.pitch = 0;
+        const angle = Math.atan2(initial.violet.pos.y, initial.violet.pos.x);
+        for (const sign of [-1, 1]) {
+          cam.yaw = angle + sign * Math.PI / 2;
+          const pair = pose();
+          const { gold, violet, front } = pair;
+          const rear = front === gold ? violet : gold;
+          assert.ok(gap(pair) < 0.001 && rear.occluded && front.depth < rear.depth);
+          assert.equal(front, sign === 1 ? violet : gold);
+          assert.ok(Number.isFinite(pair.axis));
+          for (const list of [[gold, violet], [violet, gold]]) {
+            assert.equal(pickNode3D(rear.sx, rear.sy, list), front.node);
+          }
+          triangles.length = 0;
+          view._renderFrame();
+          const first = view._visibleCoreNodes[0] === front.node;
+          assert.deepEqual(triangles.slice(first ? -2 : -1), first ? [[6, 6], [0, 6]] : [[0, 12]]);
+        }
+        const gaps = [];
+        for (let i = 0; i < 32; i++) {
+          view._clockSec = i / 32 * Math.PI * 2 / core.omega;
+          gaps.push(gap(pose()));
+        }
+        assert.ok(Math.min(...gaps) < 0.001 && Math.max(...gaps) > 1.4 && Math.max(...gaps) < 1.6);
+      }
+    } finally {
+      view.destroy();
+    }
+  });
+
+  it("selects the near disk throughout an eclipse and leaves the far crescent clickable", () => {
+    const near = { id: "near", sx: 55, sy: 50, depth: 80, radiusPx: 12, isCore: true };
+    const far = { id: "far", sx: 64, sy: 50, depth: 90, radiusPx: 11, isCore: true, occluded: true };
+    for (const list of [[near, far], [far, near]]) {
+      assert.equal(pickNode3D(64, 50, list), near);
+      assert.equal(pickNode3D(72, 50, list), far);
+      assert.equal(pickNode3D(78, 50, list), null);
+    }
+  });
+
+  it("runs the weave on the small canvas while WebGL sleeps and releases it for 2D", () => {
+    const oldRaf = globalThis.requestAnimationFrame, oldCancel = globalThis.cancelAnimationFrame;
+    const queue = new Map();
+    let seq = 0;
+    globalThis.requestAnimationFrame = cb => { queue.set(++seq, cb); return seq; };
+    globalThis.cancelAnimationFrame = id => queue.delete(id);
+    const graph = buildSampleGraph();
+    const gl = createMockWebGL2Context();
+    graph._coreLayer = new BinaryCoreLayer(createMockCanvas());
+    graph.externalRendererActive = true;
+    const view = new Constellation3DView(createMockCanvas(gl), createMockCanvas(), graph);
+    try {
+      assert.ok(view.activate());
+      view._cancelFrame();
+      view._ambientRemainingMs = 0;
+      view._tick(performance.now());
+      const weave = view._weave;
+      assert.ok(view._idleSleeping && graph._coreLayer.visible);
+      assert.ok(graph._coreLayer.width < 260);
+      const { drawArrays, bufferData } = gl._calls;
+      const advance = () => {
+        const cb = queue.get(weave.raf);
+        queue.delete(weave.raf);
+        cb(weave.last + 40);
+      };
+      advance();
+      assert.ok(weave.seconds > 0);
+      assert.equal(gl._calls.drawArrays, drawArrays);
+      assert.equal(gl._calls.bufferData, bufferData);
+      graph.physicsPaused = true;
+      advance();
+      assert.equal(queue.size, 0);
+      graph.physicsPaused = false;
+      graph.reducedMotion = true;
+      weave.idle(weave.last + 40);
+      assert.equal(queue.size, 0);
+      graph.reducedMotion = false;
+      weave.idle(weave.last + 40);
+      assert.equal(queue.size, 1);
+      view.setSuspended(true);
+      assert.equal(queue.size, 0);
+      view.deactivate();
+      assert.equal(graph._coreLayer.visible, false);
+      assert.equal(weave.frame, null);
+    } finally {
+      view.destroy();
+      globalThis.requestAnimationFrame = oldRaf;
+      globalThis.cancelAnimationFrame = oldCancel;
+    }
+  });
+});
+
+describe("3D focus streams", () => {
+  const bounds = { left: 0, right: 672, top: 0, bottom: 500 };
+  const origin = { node: { id: "hub", kind: "core_boiser" }, sx: 330, sy: 248,
+    visible: true, radiusPx: 14, isCore: true, depth: 220 };
+  function denseCore() {
+    const projected = new Map([["hub", { ...origin }]]);
+    const links = Array.from({ length: 262 }, (_, i) => {
+      const a = i * 2 * Math.PI / 262;
+      const peer = "p" + i;
+      projected.set(peer, { node: { id: peer, kind: "fact", heat: i % 7 },
+        sx: origin.sx + 142 * Math.cos(a), sy: origin.sy + 142 * Math.sin(a),
+        radiusPx: 3, visible: true, depth: 180 });
+      return { peer, seed: i / 262, edge: { id: "e" + i, kind: i % 10 ? "core_affinity" : "has_entity" } };
+    });
+    return { links, projected };
+  }
+
+  it("allows more translucent strands only on black holes and scales with the available sky", () => {
+    assert.equal(streamLimit(false, true, bounds), 10);
+    assert.equal(streamLimit(true, true, { left: 0, top: 0, right: 670, bottom: 555 }), 44);
+    assert.equal(streamLimit(true, true, { left: 0, top: 0, right: 346, bottom: 222 }), 20);
+    assert.equal(streamLimit(true, true, { ...bounds, right: 4000, bottom: 2500 }), 60);
+    assert.equal(streamLimit(true, false, bounds), 8);
+  });
+
+  it("caps a dense fan, prefers direct connections and excludes hidden or off-screen endpoints", () => {
+    const { links, projected } = denseCore();
+    projected.get("p100").visible = false;
+    projected.get("p120").sx = 1000;
+    const kept = chooseStreams(links, origin, projected, bounds, 10);
+    assert.equal(kept.length, 10);
+    assert.ok(kept.every(k => k.edge.kind === "has_entity" && k.peer !== "p100" && k.peer !== "p120"));
+    assert.deepEqual(chooseStreams([...links].reverse(), origin, projected, bounds, 10), kept);
+    links[1].search = true;
+    assert.equal(chooseStreams(links, origin, projected, bounds, 4)[0], links[1]);
+    assert.equal(links.length, 262);
+  });
+
+  it("bends opposite paths at the two horizons and clips short spans", () => {
+    const p = { sx: 485, sy: origin.sy, radiusPx: 3 };
+    const amber = streamCurve(origin, p, 1, 0.5);
+    const violet = streamCurve(origin, p, -1, 0.5);
+    assert.ok(amber.cy > origin.sy && violet.cy < origin.sy);
+    assert.ok(Math.hypot(amber.x - origin.sx, amber.y - origin.sy) > origin.radiusPx);
+    assert.ok(amber.ex < p.sx);
+    assert.equal(streamCurve(origin, origin, 1, 0.5), null);
+  });
+
+  it("stages a single wave, keeps its endpoints stable and restores the set after a list preview", () => {
+    const { links, projected } = denseCore();
+    const waves = new FocusStreams();
+    const view = { graph: {}, _theme: "dark", _pointer: {}, _visibleCoreNodes: [origin.node],
+      width: 672, height: 500, _screenShift: { x: 0, y: 0, targetX: 0, targetY: 0 } };
+    const ctx = createMockCanvas().getContext("2d");
+    let curves = 0;
+    let peak = 0;
+    ctx.stroke = () => { peak = Math.max(peak, ctx.globalAlpha); };
+    ctx.quadraticCurveTo = () => curves++;
+    const draw = (t, rect = bounds) => {
+      curves = 0;
+      peak = 0;
+      view._effectSec = t;
+      waves.draw(ctx, projected, [], rect, view);
+      return curves;
+    };
+    waves.set("hub", true, links, 0, links);
+    assert.equal(draw(0), 0);
+    const early = draw(0.15);
+    assert.ok(early > 0 && early < 41);
+    const initial = waves.paths.slice();
+    assert.equal(initial.length, 41);
+    projected.get("hub").sy += 17;
+    draw(0.65);
+    assert.deepEqual(waves.paths, initial);
+    assert.equal(draw(1.8), 41);
+    assert.ok(peak <= 0.5 && peak > 0.3);
+    const hidden = links.find(link => !initial.includes(link));
+    view._neighborId = hidden.peer;
+    draw(2);
+    assert.equal(waves.paths.length, 41);
+    assert.ok(waves.paths.includes(hidden));
+    assert.equal(peak, 1, "the individually traced link is still fully visible");
+    view._neighborId = null;
+    draw(2.1);
+    assert.deepEqual(waves.paths, initial);
+    waves.set(null, false, [], 2.15, links);
+    assert.equal(draw(2.25), 41, "old arcs retract instead of disappearing in a single frame");
+    assert.equal(waves.drawn, 0, "decorative remnants are not counted as interactive links");
+    assert.equal(draw(2.4), 0);
+    assert.equal(waves.outgoing, null);
+    view.graph.reducedMotion = true;
+    waves.set("hub", false, links, 3, links);
+    assert.equal(draw(3), 8);
+    view.graph.reducedMotion = false;
+    view.graph.physicsPaused = true;
+    waves.set("hub", true, links, 4, links);
+    assert.equal(draw(4, { ...bounds, left: 160, right: 500 }), 29);
+    assert.equal(waves.links.length, 262);
+    waves.set(null, false, [], 5, links);
+    assert.equal(draw(5), 0, "pause suppresses closing motion too");
+  });
+});
+
 describe("Constellation3DView lifecycle, shaders, Z-morph, interactions & 0-FPS idle sleep", () => {
   it("returns false cleanly in headless Node when WebGL2 is unavailable", () => {
     assert.equal(isWebGL2Supported(), false);
@@ -680,6 +1029,106 @@ describe("Constellation3DView lifecycle, shaders, Z-morph, interactions & 0-FPS 
     assert.equal(view.isActive(), false);
     assert.equal(view.getStats().webgl2, false);
     view.destroy();
+  });
+
+  it("fits on resize until a manual gesture and tracks a clicked cluster through the full-tier upgrade", () => {
+    const graph = buildSampleGraph();
+    graph.reducedMotion = true;
+    const gl = createMockWebGL2Context();
+    const canvas = createMockCanvas(gl);
+    const view = new Constellation3DView(canvas, createMockCanvas(), graph);
+    try {
+      assert.ok(view.activate());
+      const widePitch = view.camera.pitch;
+      const initialUploads = gl._calls.bufferData;
+      graph.viewportInsets = { left: 16, right: 16, top: 128, bottom: 123 };
+      view.syncFromGraph({ reason: "viewport_insets" });
+      canvas.getBoundingClientRect = () => ({ width: 390, height: 844 });
+      view.resize();
+      assert.ok(view.camera.pitch > widePitch);
+      assert.equal(gl._calls.bufferData, initialUploads);
+      let zoom;
+      graph.callbacks.onZoomChange = z => { zoom = z; };
+      const cluster = view._nebulaByKey.get("t0");
+      view._flyToCluster(cluster);
+      assert.ok(zoom > 1.22);
+      assert.deepEqual(view.camera._goalTarget, [cluster.x, cluster.y, cluster.z]);
+      graph.nodeById.get("fact:a").nebulaTopic = "t1";
+      view.syncFromGraph({ reason: "data" });
+      const updated = view._nebulaByKey.get("t0");
+      assert.notEqual(cluster.memberCount, updated.memberCount);
+      assert.deepEqual(view.camera._goalTarget, [updated.x, updated.y, updated.z]);
+      assert.equal(view.camera.getEquivalentZoom(), zoom);
+      view.zoomBy(1.2);
+      const manual = view.camera._goalDist;
+      canvas.getBoundingClientRect = () => ({ width: 1280, height: 760 });
+      view.resize();
+      view.syncFromGraph({ reason: "viewport_insets" });
+      assert.equal(view.camera._goalDist, manual);
+      view.fitToView();
+      assert.equal(view.camera.getEquivalentZoom(), 1);
+      assert.equal(view.camera.pitch, widePitch);
+    } finally {
+      view.destroy();
+    }
+  });
+
+  it("limits cluster labels and glow to visible members during filtering and historical playback", () => {
+    const graph = buildSampleGraph();
+    const view = new Constellation3DView(null, null, graph);
+    graph.galaxyState.nebulae[0].terms = ["未来关键词"];
+    graph.nodeById.get("fact:a").tags = ["未来记忆"];
+    graph.nodeById.get("fact:fallback").tags = ["历史内容"];
+    graph.asOfTs = graph.timeRange.min_ts;
+    graph.isNodeVisible = n => n.nebulaTopic === "t0";
+    graph.getNodeTemporalState = n => ({ activeAtTime: n.id !== "fact:a" });
+    view.syncFromGraph();
+    assert.equal(view._nebulae3D.length, 1);
+    const [neb] = view._nebulae3D;
+    assert.equal(neb.memberCount, 3);
+    assert.equal(neb.name, "历史内容");
+    assert.equal(neb.keywords, "");
+    assert.equal(graph.galaxyState.nebulae[0].name, "WebGL 渲染");
+    graph.isNodeVisible = n => n.id === "fact:fallback";
+    view.syncFromGraph();
+    assert.ok(view._nebulae3D[0].radius < neb.radius);
+    graph.isNodeVisible = () => false;
+    view.syncFromGraph();
+    assert.deepEqual(view._nebulae3D, []);
+    view.destroy();
+  });
+
+  it("omits hidden spokes from picking and restores them on focus, search and X-ray", () => {
+    const graph = buildSampleGraph();
+    graph.xrayMode = false;
+    const edge = graph.edges.find(e => e.kind === "knowledge_memory");
+    edge.meta = { conversation_key: "abc" };
+    const gl = createMockWebGL2Context();
+    const view = new Constellation3DView(createMockCanvas(gl), createMockCanvas(), graph);
+    try {
+      assert.ok(view.activate());
+      const hasSpoke = () => {
+        view._renderFrame();
+        return view._projectedEdges.some(p => p.edge === edge);
+      };
+      assert.equal(hasSpoke(), false);
+      assert.equal(view.getStats().edgeCount, graph.edges.length);
+      graph.selectedId = edge.source;
+      view.syncFromGraph({ reason: "select" });
+      assert.equal(hasSpoke(), true);
+      graph.selectedId = null;
+      graph.searchPathEdges.add(edge.id);
+      view.syncFromGraph({ reason: "search" });
+      assert.equal(hasSpoke(), true);
+      graph.searchPathEdges.clear();
+      view.syncFromGraph({ reason: "search_clear" });
+      assert.equal(hasSpoke(), false);
+      graph.xrayMode = true;
+      view.syncFromGraph({ reason: "xray_mode" });
+      assert.equal(hasSpoke(), true);
+    } finally {
+      view.destroy();
+    }
   });
 
   it("compiles all 5 GLSL programs, avoids VBO churn on orbit, morphs Z-modes, triggers onZoomChange, sleeps at 0-FPS, and destroys cleanly", () => {
@@ -759,13 +1208,13 @@ describe("Constellation3DView lifecycle, shaders, Z-morph, interactions & 0-FPS 
         "pure camera orbit must incur zero VBO bufferData churn"
       );
 
-      // Theme switching updates exact clear colors (#f5f7fc light / #050814 dark)
+      // Theme switching updates exact clear colors (#f4efe1 paper / #050814 dark)
       view.setTheme("light");
       clock += 16;
       flushFrame(clock);
-      assert.ok(Math.abs(gl._calls.clearColor[0] - 0xf5 / 255) < 1e-4);
-      assert.ok(Math.abs(gl._calls.clearColor[1] - 0xf7 / 255) < 1e-4);
-      assert.ok(Math.abs(gl._calls.clearColor[2] - 0xfc / 255) < 1e-4);
+      assert.ok(Math.abs(gl._calls.clearColor[0] - 0xf4 / 255) < 1e-4);
+      assert.ok(Math.abs(gl._calls.clearColor[1] - 0xef / 255) < 1e-4);
+      assert.ok(Math.abs(gl._calls.clearColor[2] - 0xe1 / 255) < 1e-4);
 
       view.setTheme("dark");
       clock += 16;
@@ -1032,8 +1481,8 @@ describe("Constellation3DView lifecycle, shaders, Z-morph, interactions & 0-FPS 
 
       // Force near-coincident edge-on viewing angle where BOISER & 哈基米 project close together
       view.setTheme("light");
-      view.camera.yaw = Math.PI * 0.5;
-      view.camera._goalYaw = Math.PI * 0.5;
+      view.camera.yaw = 1.15;
+      view.camera._goalYaw = 1.15;
       view.camera.pitch = 0.02;
       view.camera._goalPitch = 0.02;
       drawnLabels.length = 0;

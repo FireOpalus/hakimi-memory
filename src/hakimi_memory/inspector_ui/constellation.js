@@ -20,7 +20,7 @@ import {
 } from "./galaxy_layout.js";
 import { isKnowledgeEdge, isKnowledgeNode } from "./knowledge_ring.js";
 import { TopicAtlas, indexTopics, nameTopics } from "./topic_map.js";
-import { fitName, sideLabels } from "./nebula_labels.js";
+import { fitName, nebulaKeywords, nebulaTitle, sideLabels } from "./nebula_labels.js";
 import { activityLift, paintFlight, searchTrace, startFlight } from "./sky_motion.js";
 import { SpatialNodeGrid, ScreenOccupancyGrid, computeAdaptiveDpr } from "./spatial_index.js";
 import { GalaxyLayoutWorkerClient, hydrateGalaxyLayoutSnapshot } from "./galaxy_worker_client.js";
@@ -176,7 +176,7 @@ const PALETTES = {
 const SPRITE_BODY_R = 24;
 const SPRITE_HALF = 180;
 const SPRITE_SIZE = SPRITE_HALF * 2;
-const SPRITE_DRAW_RATIO = SPRITE_HALF / SPRITE_BODY_R; // 7.5
+export const SPRITE_DRAW_RATIO = SPRITE_HALF / SPRITE_BODY_R; // 7.5
 
 const HALO_BODY_R = 24;
 const HALO_HALF = 96;
@@ -537,7 +537,7 @@ function setCtxLetterSpacing(ctx, spacing) {
 
 /* ---------- Star Magnitude & Visual Sizing Profile ---------- */
 
-function computeStarProfile(node) {
+export function computeStarProfile(node) {
   const kind = node.kind || "fact";
   const heat = Number(node.heat || 1);
   const deg = Number(node.degree || 0);
@@ -1232,7 +1232,7 @@ function drawTaperedSpike(ctx, cx, cy, angle, length, halfW, colorHex, peakAlpha
   ctx.restore();
 }
 
-function buildNodeSprite(theme, kind, magBucket = 2, variant = "normal") {
+export function buildNodeSprite(theme, kind, magBucket = 2, variant = "normal") {
   const off = document.createElement("canvas");
   off.width = SPRITE_SIZE;
   off.height = SPRITE_SIZE;
@@ -1377,6 +1377,112 @@ function buildNodeSprite(theme, kind, magBucket = 2, variant = "normal") {
   ctx.fill();
 
   return off;
+}
+
+// Keep the original star atlas authoritative for Canvas, WebGL and the key.
+export function starKind(node, domain) {
+  if (node.kind === "self_fact" && domain === "world" && nodeHasPublicLens(node)) return "public_experience";
+  if (node.kind === "knowledge_doc" && String(node.meta?.modality || "").toLowerCase() === "image") return "knowledge_media";
+  return Object.hasOwn(PALETTES.dark.kinds, node.kind) ? node.kind : "fact";
+}
+
+export function starMarker(node, kind) {
+  if (kind === "notebook" && node.pinned) return "pin";
+  if (kind === "self_fact" && nodeHasPublicLens(node)) return "lens";
+  return "";
+}
+
+export function starStyle(theme, kind) {
+  const kinds = PALETTES[theme].kinds;
+  return kinds[kind] || kinds.fact;
+}
+
+function drawStarMarker(ctx, n, vr, scaleSqrt, alpha, pal, style, isDark, publicLens) {
+  // Atlas-standard secondary markers (distinguish kind even in monochrome!)
+  if (n.kind === "episode") {
+    // Variable star symbol: fine concentric outer ring
+    const varR = vr * 1.95 + 2.2;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.72) : hexToRgba(style.fill, 0.74);
+    ctx.lineWidth = 0.95 / scaleSqrt;
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, varR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  } else if (n.kind === "notebook" && n.pinned) {
+    // Double-star symbol: short crisp bisecting tick line tilted at 26°
+    const barLen = vr * 2.15 + 3.0;
+    const ang = 0.45;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.85) : hexToRgba(style.fill, 0.85);
+    ctx.lineWidth = 1.15 / scaleSqrt;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(n.x - ca * barLen, n.y - sa * barLen);
+    ctx.lineTo(n.x + ca * barLen, n.y + sa * barLen);
+    ctx.stroke();
+    ctx.restore();
+  } else if (n.kind === "session") {
+    // Isolated Zone 1 open-cluster symbol: faint fine dashed circle
+    const sesR = vr * 2.05 + 2.6;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.64) : hexToRgba(style.fill, 0.66);
+    ctx.lineWidth = 0.95 / scaleSqrt;
+    ctx.setLineDash([2.8, 2.8]);
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, sesR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  } else if (n.kind === "knowledge_doc") {
+    // Whisper-delicate concentric astrolabe halo ring around literature/figure guide stars
+    const kRingR = vr * 1.88 + 2.0;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.44) : hexToRgba(style.fill, 0.48);
+    ctx.lineWidth = 0.85 / scaleSqrt;
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, kRingR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  } else if (publicLens) {
+    // Subtle emerald halo ring + pinpoint accent distinguishing public-shareable Self stars
+    const pubStyle = pal.kinds.public_experience;
+    const pubRingR = vr * 1.78 + 2.1;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = isDark ? hexToRgba(pubStyle.ring, 0.72) : hexToRgba(pubStyle.fill, 0.72);
+    ctx.lineWidth = 0.92 / scaleSqrt;
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, pubRingR, 0, Math.PI * 2);
+    ctx.stroke();
+    const dotAng = -Math.PI * 0.25;
+    ctx.fillStyle = pubStyle.fill;
+    ctx.beginPath();
+    ctx.arc(
+      n.x + Math.cos(dotAng) * pubRingR,
+      n.y + Math.sin(dotAng) * pubRingR,
+      Math.max(1.4, 2.0 / scaleSqrt),
+      0,
+      Math.PI * 2
+    );
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// Rasterize at a representative chart scale for projected WebGL points and
+// the small legend swatches. The live 2D chart keeps drawing at its own zoom.
+export function paintStarStamp(ctx, sprite, kind, theme, radius, marker) {
+  const pal = PALETTES[theme];
+  const half = radius * SPRITE_DRAW_RATIO;
+  ctx.drawImage(sprite, -half, -half, half * 2, half * 2);
+  const n = { kind: kind === "knowledge_media" ? "knowledge_doc" : kind, x: 0, y: 0, pinned: marker === "pin" };
+  drawStarMarker(ctx, n, radius, 1, 1, pal, pal.kinds[kind], theme === "dark", marker === "lens");
 }
 
 function buildHaloSprite(theme, kind) {
@@ -4308,19 +4414,33 @@ export class ConstellationGraph {
     return { issueNodes, duplicateEdges, duplicatePairs };
   }
 
-  getVisibleCounts() {
+  highlightKind(kind) {
+    if (this._previewKind === kind) return;
+    this._previewKind = kind;
+    this.wakeAmbient();
+    this._requestRender();
+  }
+
+  getVisibleCounts({ legend = false } = {}) {
     let nodes = 0;
     let edges = 0;
     let active = 0;
     let historical = 0;
+    const kindCounts = legend ? new Map() : null;
+    const coreIds = this.galaxyState?.core?.coreIds;
     const hasDeferred = this.dataTier === "galaxy" && Boolean(this.deferredTelemetry);
     for (const n of this.nodes) {
       if (!this.isNodeVisible(n)) continue;
       nodes += 1;
+      if (kindCounts && !coreIds?.has(n.id)) {
+        const kind = starKind(n, this.domainView);
+        kindCounts.set(kind, (kindCounts.get(kind) || 0) + 1);
+      }
       const st = this.getNodeTemporalState(n);
       if (st.activeAtTime) active += 1;
       if (st.historicalActive) historical += 1;
     }
+    const loaded = nodes;
     for (const e of this.edges) {
       if (hasDeferred && e.meta?.projected_conversation) continue;
       if (this.isEdgeVisible(e)) edges += 1;
@@ -4392,7 +4512,9 @@ export class ConstellationGraph {
         }
       }
     }
-    return { nodes, edges, active, historical };
+    const counts = { nodes, edges, active, historical };
+    if (legend) Object.assign(counts, { loaded, kindCounts });
+    return counts;
   }
 
   /* ---------- Camera Animations ---------- */
@@ -5318,7 +5440,7 @@ export class ConstellationGraph {
     }
   }
 
-  _getNodeSprite(theme, kind, magBucket, variant) {
+  getNodeSprite(theme, kind, magBucket, variant) {
     if (!this._nodeSpriteCache) this._nodeSpriteCache = new Map();
     const key = `${theme}:${kind}:${magBucket}:${variant}`;
     let sp = this._nodeSpriteCache.get(key);
@@ -5992,7 +6114,7 @@ export class ConstellationGraph {
     let pinned = false;
     let magnification = 1;
     let maxTw = 0;
-    for (const [n, label] of [[core.boiserNode, "BOISER"], [core.hakimiNode, "Hakimi"]]) {
+    for (const [n, label] of [[core.boiserNode, "BOISER"], [core.hakimiNode, "哈基米"]]) {
       if (!n || !this.isNodeVisible(n)) continue;
       visible++;
       magnification = Math.max(magnification, n.renderScale || 1);
@@ -6490,7 +6612,7 @@ export class ConstellationGraph {
     const starplates = [];
     const members = [
       boiser ? { node: boiser, isBoiser: true, label: "BOISER" } : null,
-      hakimi ? { node: hakimi, isBoiser: false, label: "Hakimi" } : null,
+      hakimi ? { node: hakimi, isBoiser: false, label: "哈基米" } : null,
     ].filter(Boolean);
 
     for (const m of members) {
@@ -7283,13 +7405,9 @@ export class ConstellationGraph {
         ) {
           return;
         }
-        const titleTxt = fitName(this.asOfTs === null ? neb.name : neb.historicalTitle || "星云",
+        const titleTxt = fitName(this.asOfTs === null ? nebulaTitle(neb.name) : neb.historicalTitle || "星云",
           Math.min(155, bounds.right - bounds.left - 28), text => this._measureTextWidth(ctx, titleFont, text));
-        const nameLower = String(neb.name || "").toLowerCase();
-        const kwList = (Array.isArray(neb.terms) ? neb.terms : [])
-          .filter((term) => term && String(term).toLowerCase() !== nameLower)
-          .slice(0, 2);
-        const subTxt = this.asOfTs === null && zoomRatio < 2.15 && kwList.length ? shortLabel(kwList.join(" · "), 22) : "";
+        const subTxt = this.asOfTs === null && zoomRatio < 2.15 ? shortLabel(nebulaKeywords(neb), 22) : "";
 
         const titleW = this._measureTextWidth(ctx, titleFont, titleTxt);
         const subW = subTxt ? this._measureTextWidth(ctx, subFont, subTxt) : 0;
@@ -7760,6 +7878,7 @@ export class ConstellationGraph {
       this.hoveredId || "",
       this.hoveredEdge?.id || "",
       hoveredNebulaKey,
+      this._previewKind || "",
       this.domainView || "all",
       this.showKnowledgeRing ? 1 : 0,
       this.xrayMode ? 1 : 0,
@@ -8427,9 +8546,12 @@ export class ConstellationGraph {
           (isGalaxy && paths?.raw && this.selectedId && n.kind === "fact" && this.adjacency?.get(this.selectedId)?.has(n.id))
       );
       const hasIssues = Boolean(n.issues && n.issues.length > 0);
+      const spriteKind = starKind(n, this.domainView);
+      const highlighted = this._previewKind === spriteKind && !isCoreNode;
       const isUnfocusedGalaxyMoon =
         isGalaxy &&
         n.galaxyRole === "moon" &&
+        !highlighted &&
         !isHovered &&
         !isSelected &&
         !isNeighbor &&
@@ -8452,7 +8574,10 @@ export class ConstellationGraph {
       if (temporal.supersededGhost && !isHovered && !isSelected && !searchHit) {
         targetAlpha *= 0.52;
       }
-      const targetScale = isHovered ? 1.18 : isSelected ? 1.12 : 1.0;
+      if (this._previewKind && !isCoreNode && !isHovered && !isSelected) {
+        targetAlpha = highlighted ? 1 : targetAlpha * 0.13;
+      }
+      const targetScale = isHovered ? 1.18 : isSelected ? 1.12 : highlighted ? 1.42 : 1.0;
 
       // World-space viewport culling: snap & skip off-screen non-priority stars before sprite/twinkle work
       if (
@@ -8497,11 +8622,6 @@ export class ConstellationGraph {
       const alpha = n.renderAlpha * bloomA;
       const isSelfPublicLens = n.kind === "self_fact" && nodeHasPublicLens(n);
       const isWorldLensSelfStar = isSelfPublicLens && this.domainView === "world";
-      const spriteKind = isWorldLensSelfStar
-        ? "public_experience"
-        : n.kind === "knowledge_doc" && String(n.meta?.modality || "").toLowerCase() === "image"
-          ? "knowledge_media"
-          : n.kind;
       const style = pal.kinds[spriteKind] || pal.kinds[n.kind] || pal.kinds.fact;
       const emphasis = !isGalaxy && n.orbit === 0 && n.isHub && n.magBucket === 0 ? 1 + 0.48 * (1 - detail) : 1;
       const sunMacroBoost = isGalaxy && n.galaxyRole === "sun" ? sunBoost : 1;
@@ -8570,7 +8690,7 @@ export class ConstellationGraph {
             }
             const spriteA = alpha * moonDustBlend;
             if (spriteA > 0.005) {
-              const sprite = star.sprite ??= this._getNodeSprite(theme, n.kind, n.magBucket ?? 2, "normal");
+              const sprite = star.sprite ??= this.getNodeSprite(theme, n.kind, n.magBucket ?? 2, "normal");
               const drawHalf = vr * SPRITE_DRAW_RATIO;
               let tw = 0.5;
               if (canScintillate) {
@@ -8601,8 +8721,8 @@ export class ConstellationGraph {
               : "normal";
           const magBucket = n.magBucket ?? 2;
           const sprite = layers && variant === "normal"
-            ? (star.sprite ??= this._getNodeSprite(theme, spriteKind, magBucket, variant))
-            : this._getNodeSprite(theme, spriteKind, magBucket, variant);
+            ? (star.sprite ??= this.getNodeSprite(theme, spriteKind, magBucket, variant))
+            : this.getNodeSprite(theme, spriteKind, magBucket, variant);
           const isSunOrBright = n.galaxyRole === "sun" || magBucket <= 1;
           const isPlanetOrCorona =
             n.kind === "fact" ||
@@ -8633,81 +8753,7 @@ export class ConstellationGraph {
 
           ctx.globalAlpha = spriteAlpha;
           ctx.drawImage(sprite, n.x - drawHalf, n.y - drawHalf, drawHalf * 2, drawHalf * 2);
-          // Atlas-standard secondary markers (distinguish kind even in monochrome!)
-          if (n.kind === "episode") {
-            // Variable star symbol: fine concentric outer ring
-            const varR = vr * 1.95 + 2.2;
-            ctx.save();
-            ctx.globalAlpha = alpha;
-            ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.72) : hexToRgba(style.fill, 0.74);
-            ctx.lineWidth = 0.95 / scaleSqrt;
-            ctx.beginPath();
-            ctx.arc(n.x, n.y, varR, 0, Math.PI * 2);
-            ctx.stroke();
-            ctx.restore();
-          } else if (n.kind === "notebook" && n.pinned) {
-            // Double-star symbol: short crisp bisecting tick line tilted at 26°
-            const barLen = vr * 2.15 + 3.0;
-            const ang = 0.45;
-            const ca = Math.cos(ang);
-            const sa = Math.sin(ang);
-            ctx.save();
-            ctx.globalAlpha = alpha;
-            ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.85) : hexToRgba(style.fill, 0.85);
-            ctx.lineWidth = 1.15 / scaleSqrt;
-            ctx.lineCap = "round";
-            ctx.beginPath();
-            ctx.moveTo(n.x - ca * barLen, n.y - sa * barLen);
-            ctx.lineTo(n.x + ca * barLen, n.y + sa * barLen);
-            ctx.stroke();
-            ctx.restore();
-          } else if (n.kind === "session") {
-            // Isolated Zone 1 open-cluster symbol: faint fine dashed circle
-            const sesR = vr * 2.05 + 2.6;
-            ctx.save();
-            ctx.globalAlpha = alpha;
-            ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.64) : hexToRgba(style.fill, 0.66);
-            ctx.lineWidth = 0.95 / scaleSqrt;
-            ctx.setLineDash([2.8, 2.8]);
-            ctx.beginPath();
-            ctx.arc(n.x, n.y, sesR, 0, Math.PI * 2);
-            ctx.stroke();
-            ctx.restore();
-          } else if (n.kind === "knowledge_doc") {
-            // Whisper-delicate concentric astrolabe halo ring around literature/figure guide stars
-            const kRingR = vr * 1.88 + 2.0;
-            ctx.save();
-            ctx.globalAlpha = alpha;
-            ctx.strokeStyle = isDark ? hexToRgba(style.ring, 0.44) : hexToRgba(style.fill, 0.48);
-            ctx.lineWidth = 0.85 / scaleSqrt;
-            ctx.beginPath();
-            ctx.arc(n.x, n.y, kRingR, 0, Math.PI * 2);
-            ctx.stroke();
-            ctx.restore();
-          } else if (isSelfPublicLens && !isWorldLensSelfStar) {
-            // Subtle emerald halo ring + pinpoint accent distinguishing public-shareable Self stars
-            const pubStyle = pal.kinds.public_experience;
-            const pubRingR = vr * 1.78 + 2.1;
-            ctx.save();
-            ctx.globalAlpha = alpha;
-            ctx.strokeStyle = isDark ? hexToRgba(pubStyle.ring, 0.72) : hexToRgba(pubStyle.fill, 0.72);
-            ctx.lineWidth = 0.92 / scaleSqrt;
-            ctx.beginPath();
-            ctx.arc(n.x, n.y, pubRingR, 0, Math.PI * 2);
-            ctx.stroke();
-            const dotAng = -Math.PI * 0.25;
-            ctx.fillStyle = pubStyle.fill;
-            ctx.beginPath();
-            ctx.arc(
-              n.x + Math.cos(dotAng) * pubRingR,
-              n.y + Math.sin(dotAng) * pubRingR,
-              Math.max(1.4, 2.0 / scaleSqrt),
-              0,
-              Math.PI * 2
-            );
-            ctx.fill();
-            ctx.restore();
-          }
+          drawStarMarker(ctx, n, vr, scaleSqrt, alpha, pal, style, isDark, isSelfPublicLens && !isWorldLensSelfStar);
 
           // Restrained Observatory Micro-Scintillation glints (dark mode only; off under reduced motion & light theme)
           if (canScintillate) {
@@ -9045,7 +9091,7 @@ export class ConstellationGraph {
         this._drawKnowledgeRingLegend(ctx, pal, isDark, knowledgeRingVisual, bounds);
       }
     }
-    this.callbacks.onNebulaFrame?.(ctx, bounds, zoom, isDark, !overview, placedLabelRects);
+    this.callbacks.onNebulaFrame?.(ctx, bounds, zoom, isDark, !overview || !!this._previewKind, placedLabelRects);
     this._frameVisibleSessions = null;
     this._frameHasVisibleSession = undefined;
     this._frameVisibleKnowledgeCount = undefined;

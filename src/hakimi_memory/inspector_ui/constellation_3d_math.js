@@ -219,6 +219,7 @@ function buildNebulaSourceZMap(graph, topicZArr) {
  *
  * @param {object} graph - ConstellationGraph (or compatible plain object)
  * @param {"semantic"|"timeline"|"layers"} [zMode="semantic"]
+ * @param {number} [depthScale=1] - spacing between timeline/layer planes on tall displays
  * @returns {{
  *   coords: Map<string, {x: number, y: number, z: number}>,
  *   bounds: { minX: number, maxX: number, minY: number, maxY: number, minZ: number, maxZ: number, cx: number, cy: number, cz: number, radius: number },
@@ -229,8 +230,9 @@ function buildNebulaSourceZMap(graph, topicZArr) {
  *   zMode: string,
  * }}
  */
-export function computeNode3DCoords(graph, zMode = "semantic") {
+export function computeNode3DCoords(graph, zMode = "semantic", depthScale = 1) {
   const mode = Z_MODES.includes(zMode) ? zMode : "semantic";
+  const spacing = mode === "semantic" || !Number.isFinite(depthScale) ? 1 : clamp(depthScale, 1, 3);
   const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
   const coords = new Map();
 
@@ -340,6 +342,19 @@ export function computeNode3DCoords(graph, zMode = "semantic") {
   const chartR = Number(graph?.galaxyState?.chartRadius || graph?.chartRadius || 0);
   const refRadius = Math.max(100, maxRawR, Number.isFinite(chartR) && chartR > 0 ? chartR * 0.92 : 0);
   const xyScale = WORLD_TARGET_RADIUS / refRadius;
+  // In a galaxy with an outer knowledge ring the inner disk often occupies
+  // only 2/3 of the radius. Use the empty annulus without crossing the ring.
+  let innerMax = 0, ringMin = Infinity;
+  if (hasGalaxyCore) {
+    for (const node of nodes) {
+      const p = rawXY.get(node?.id);
+      if (!p) continue;
+      const radius = Math.hypot(p.x - originX, p.y - originY);
+      if (isZoneK3D(node)) ringMin = Math.min(ringMin, radius);
+      else innerMax = Math.max(innerMax, radius);
+    }
+  }
+  const spread = innerMax && Number.isFinite(ringMin) ? clamp(0.94 * ringMin / innerMax, 1, 1.28) : 1;
 
   // Map every node to 3D horizontal plane `(wx, wy)`
   const planeXY = new Map();
@@ -347,8 +362,9 @@ export function computeNode3DCoords(graph, zMode = "semantic") {
   for (const n of nodes) {
     if (!n || n.id === undefined || n.id === null) continue;
     const raw = rawXY.get(n.id) || { x: 0, y: 0 };
-    const wx = (raw.x - originX) * xyScale;
-    const wy = -(raw.y - originY) * xyScale;
+    const scale = isZoneK3D(n) || coreIds.has(n.id) ? xyScale : xyScale * spread;
+    const wx = (raw.x - originX) * scale;
+    const wy = -(raw.y - originY) * scale;
     planeXY.set(n.id, { x: wx, y: wy });
     if (isZoneK3D(n)) hasKnowledgeNodes = true;
   }
@@ -675,6 +691,10 @@ export function computeNode3DCoords(graph, zMode = "semantic") {
     ];
   }
 
+  // Stretch only the display axis, keeping raw times, topic depths and the
+  // horizontal scale intact. Guides and picking use these same coordinates.
+  for (const stratum of strata) stratum.z *= spacing;
+
   // 3. Assemble final coords Map and compute tight finite 3D bounds
   let minX = Infinity;
   let maxX = -Infinity;
@@ -689,7 +709,7 @@ export function computeNode3DCoords(graph, zMode = "semantic") {
     const zVal = zById.get(n.id);
     const x = Number.isFinite(p.x) ? p.x : 0;
     const y = Number.isFinite(p.y) ? p.y : 0;
-    const z = Number.isFinite(zVal) ? zVal : 0;
+    const z = Number.isFinite(zVal) ? zVal * spacing : 0;
     coords.set(n.id, { x, y, z });
     if (x < minX) minX = x;
     if (x > maxX) maxX = x;
@@ -1024,11 +1044,8 @@ export class OrbitCamera3D {
     return { sx, sy, depth: clipW, ndcZ, visible, scale };
   }
 
-  /**
-   * Compute hero 3/4 cosmic viewing angle & exact distance so `bounds` fits comfortably
-   * inside the inset-adjusted safe viewport.
-   */
-  fitBounds(bounds, width, height, insets = null, { immediate = false } = {}) {
+  /** Fit a generic bounding sphere, or frame a star map with its actual projected extents. */
+  fitBounds(bounds, width, height, insets = null, { immediate = false, mode, coords } = {}) {
     const w = Math.max(1, Number(width) || 1280);
     const h = Math.max(1, Number(height) || 720);
     const off = computeViewportNdcOffset(w, h, insets);
@@ -1039,18 +1056,52 @@ export class OrbitCamera3D {
     const effTanX = tanHalfY * aspect * (off.safeW / w);
 
     const r = Math.max(18, Number(bounds?.radius) || WORLD_TARGET_RADIUS);
-    const distRaw = (r / Math.max(0.08, Math.min(effTanX, effTanY))) * 1.18;
+    const cx = Number.isFinite(bounds?.cx) ? bounds.cx : 0;
+    const cy = Number.isFinite(bounds?.cy) ? bounds.cy : 0;
+    let cz = Number.isFinite(bounds?.cz) ? bounds.cz : 0;
+    let yaw = DEFAULT_HERO_YAW;
+    let pitch = DEFAULT_HERO_PITCH;
+    let distRaw = (r / Math.max(0.08, Math.min(effTanX, effTanY))) * 1.18;
+    if (coords?.size && Z_MODES.includes(mode)) {
+      const portrait = off.safeW < off.safeH * 0.98;
+      const semantic = mode === "semantic";
+      if (semantic) {
+        // Look down into the disc on phones. On a wide display leave space
+        // below the binary for the foreshortened near rim of the knowledge ring.
+        yaw = portrait ? 0.30 : 0.37;
+        pitch = portrait ? 1.20 : 0.56;
+        if (!portrait) cz -= r * 0.145;
+      } else {
+        yaw = mode === "timeline" ? 0.10 : 0.31;
+        pitch = portrait ? 0.35 : (mode === "timeline" ? 0.25 : 0.22);
+      }
+
+      const co = Math.cos(yaw), si = Math.sin(yaw);
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const focal = h / (2 * tanHalfY);
+      const pad = semantic ? 12 : Math.min(off.safeW * 0.12, mode === "layers" ? 132 : 88);
+      const halfX = Math.max(24, off.safeW / 2 - pad);
+      const halfY = Math.max(24, off.safeH / 2 - 15);
+      // At distance d, a point projects to focal * (right, up) / (d - near).
+      // Solve both inequalities, including depth, instead of fitting an empty
+      // sphere around a thin disc. Keep the resulting zoom baseline at 1.
+      distRaw = focal * WORLD_TARGET_RADIUS / Math.min(halfX, halfY * (semantic && !portrait ? 1.24 : 1));
+      for (const point of coords.values()) {
+        const x = point.x - cx, y = point.y - cy, z = point.z - cz;
+        const forward = si * x - co * y;
+        const near = cp * forward + sp * z;
+        const right = co * x + si * y;
+        const up = cp * z - sp * forward;
+        distRaw = Math.max(distRaw, near + focal * Math.max(Math.abs(right) / halfX, Math.abs(up) / halfY));
+      }
+    }
     if (distRaw * 3.5 > this.maxDist) {
       this.maxDist = Math.ceil(distRaw * 3.5);
     }
     const dist = clamp(distRaw, this.minDist, this.maxDist);
 
-    const cx = Number.isFinite(bounds?.cx) ? bounds.cx : 0;
-    const cy = Number.isFinite(bounds?.cy) ? bounds.cy : 0;
-    const cz = Number.isFinite(bounds?.cz) ? bounds.cz : 0;
-
-    this._goalYaw = DEFAULT_HERO_YAW;
-    this._goalPitch = DEFAULT_HERO_PITCH;
+    this._goalYaw = yaw;
+    this._goalPitch = pitch;
     this._goalDist = dist;
     this._goalTarget = [cx, cy, cz];
     this.baseFitDistance = dist;
@@ -1206,6 +1257,7 @@ export function pickNode3D(screenX, screenY, projectedNodes, hitRadiusPx = 14) {
   }
 
   const baseR = Number.isFinite(hitRadiusPx) && hitRadiusPx > 0 ? hitRadiusPx : 14;
+  let front = null;
   let bestItem = null;
   let bestScore = Infinity;
 
@@ -1223,16 +1275,23 @@ export function pickNode3D(screenX, screenY, projectedNodes, hitRadiusPx = 14) {
     const distPx = Math.hypot(dx, dy);
     if (distPx > effR) continue;
 
-    // Depth-prioritized magnetic score: nearer star wins overlaps, screen closeness breaks depth ties
+    // The opaque horizons are painted last. A closer but obscured speck must
+    // never steal a click inside a disc. Outside it use the usual hit radius.
+    if (item.isCore && distPx <= item.radiusPx) {
+      if (!front || depth < front.depth) front = item;
+      continue;
+    }
+    if (item.occluded) continue;
     const sNorm = distPx / effR;
-    const score = depth * (1 + 0.18 * sNorm);
+    const score = depth * (1 + (item.radiusPx ? 1.4 : 0.18) * sNorm) * (item.highlighted ? 0.22 : 1);
     if (score < bestScore) {
       bestScore = score;
       bestItem = item;
     }
   }
 
-  return bestItem ? (bestItem.node ?? bestItem) : null;
+  const hit = front || bestItem;
+  return hit ? (hit.node ?? hit) : null;
 }
 
 function pointToSegmentDistSq(px, py, x0, y0, x1, y1) {

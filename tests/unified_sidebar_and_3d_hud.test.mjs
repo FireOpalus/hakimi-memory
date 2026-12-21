@@ -8,8 +8,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { ConstellationGraph } from "../src/hakimi_memory/inspector_ui/constellation.js";
-import { createGraphHudController } from "../src/hakimi_memory/inspector_ui/graph_hud.js";
+import { ConstellationGraph, paintStarStamp, starMarker, starStyle } from "../src/hakimi_memory/inspector_ui/constellation.js";
+import { Constellation3DView } from "../src/hakimi_memory/inspector_ui/constellation_3d.js";
+import { createGraphHudController, KIND_META } from "../src/hakimi_memory/inspector_ui/graph_hud.js";
+import { createStarLegend, starKind, STAR_TYPES } from "../src/hakimi_memory/inspector_ui/star_types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(__dirname, "../src/hakimi_memory/inspector_ui");
@@ -176,7 +178,7 @@ test("styles.css and studio.css have balanced braces and dual-theme unified dock
     '[data-theme="light"] .hud-zmode-group',
     '[data-theme="light"] .hud-zmode-btn.active',
     ".hud-dock.mobile-open",
-    '#app-shell[data-view-mode="3d"] :is(#label-tools, #topic-labels, #nebula-labels)',
+    '#app-shell[data-view-mode="3d"] :is(#topic-labels, #nebula-labels)',
     ".hud-dock.collapsed.mobile-open .hud-dock-footer",
     ".hud-dock.collapsed.mobile-open .hud-footer-btn",
     ".hud-dock.collapsed.mobile-open .hud-footer-btn--logout",
@@ -504,6 +506,8 @@ function mountUnifiedHudDom(doc) {
   dom.canvasCore.hidden = true;
   dom.canvasOverlay = mk("canvas", "constellation-overlay-canvas", "constellation-canvas constellation-overlay-canvas");
   dom.nebulaLabels = mk("div", "nebula-labels");
+  dom.skyLabels = mk("div", "sky-labels");
+  dom.skyLabels.hidden = true;
   dom.topicLabels = mk("div", "topic-labels");
   dom.topicInfo = mk("div", "topic-info");
   dom.topicInfo.hidden = true;
@@ -538,7 +542,8 @@ function mountUnifiedHudDom(doc) {
   dom.viewModeGroup = mk("div", "view-mode-group", "hud-view-mode", dom.hudDock);
   dom.viewMode2d = mk("button", "view-mode-2d", "hud-view-mode-btn active", dom.viewModeGroup);
   dom.viewMode3d = mk("button", "view-mode-3d", "hud-view-mode-btn", dom.viewModeGroup);
-  dom.zModeTools = mk("div", "z-mode-tools", "hud-zmode-group", dom.hudDock);
+  dom.zModeTools = mk("div", "z-mode-tools", "hud-zmode-group");
+  dom.zModeTools.offsetHeight = 44;
   dom.zModeTools.hidden = true;
   dom.zModeBtns = {};
   for (const mode of ["semantic", "timeline", "layers"]) {
@@ -753,6 +758,124 @@ function makeMockView3D({ allowActivate = true } = {}) {
 
 /* ---------- 3. Viewport Insets & Unified Sidebar Collapse ---------- */
 
+test("The shared star key previews categories and clears missing pins", async () => {
+  const env = installMiniDom();
+  try {
+    assert.deepEqual(Object.keys(STAR_TYPES).sort(), [...Object.keys(KIND_META), "knowledge_media"].sort());
+    for (const [kind, type] of Object.entries(STAR_TYPES)) {
+      for (const theme of ["dark", "light"]) assert.equal(type[theme], starStyle(theme, kind).fill);
+    }
+    assert.equal(STAR_TYPES.entity.dark, "#ffdab1");
+    assert.equal(STAR_TYPES.fact.light, "#1e3557");
+    assert.equal(STAR_TYPES.knowledge_media.dark, "#d8b4fe");
+    assert.equal(starKind({ kind: "knowledge_doc", meta: { modality: "image" } }), "knowledge_media");
+    const publicSelf = { kind: "self_fact", meta: { has_public_lens: true } };
+    assert.equal(starKind(publicSelf, "world"), "public_experience");
+    assert.equal(starKind(publicSelf, "self"), "self_fact");
+    const root = env.doc.createElement("div");
+    const previews = [];
+    const update = createStarLegend(root, KIND_META, kind => previews.push(kind));
+    update(new Map([["entity", 20], ["conversation", 7]]));
+    const shown = () => root.children.filter(btn => !btn.hidden);
+    const [entity, conversation] = shown();
+    assert.deepEqual(shown().map(btn => btn.textContent), ["实体", "对话"]);
+    assert.equal(entity.getAttribute("aria-label"), "突出显示实体枢纽");
+    assert.equal(entity.querySelector(".sky-glyph").dataset.kind, "entity");
+    assert.match(conversation.title, /7 个/);
+    await entity.dispatch("pointerenter", { pointerType: "mouse" });
+    await entity.dispatch("pointerleave");
+    assert.deepEqual(previews, ["entity", null]);
+    await entity.dispatch("click");
+    await conversation.dispatch("focus");
+    assert.equal(previews.at(-1), "conversation");
+    assert.equal(entity.getAttribute("aria-pressed"), "true");
+    await conversation.dispatch("blur");
+    assert.equal(previews.at(-1), "entity");
+    await entity.dispatch("keydown", { key: "Escape" });
+    assert.equal(previews.at(-1), null);
+    assert.equal(entity.getAttribute("aria-pressed"), "false");
+    await entity.dispatch("click");
+    update(new Map([["conversation", 1]]));
+    assert.deepEqual(shown(), [conversation]);
+    assert.equal(previews.at(-1), null);
+    update(null);
+    assert.equal(root.hidden, true);
+  } finally {
+    env.restore();
+  }
+});
+
+test("The chart stamps keep the original rings, slash, and public lens only on eligible stars", () => {
+  function draw(node, domain) {
+    const kind = starKind(node, domain);
+    const calls = [];
+    const sprite = {};
+    const ctx = {
+      drawImage(image) { assert.equal(image, sprite); calls.push("star"); },
+      save() {}, restore() {}, beginPath() {}, moveTo() {}, stroke() {}, fill() {},
+      lineTo(x, y) { calls.push(x > 0 && y > 0 ? "slash" : "incorrect angle"); },
+      setLineDash(dash) { calls.push(dash); },
+      arc(x, y) { calls.push(x === 0 && y === 0 ? "ring" : "satellite"); },
+    };
+    paintStarStamp(ctx, sprite, kind, "dark", 4, starMarker(node, kind));
+    return calls;
+  }
+  assert.deepEqual(draw({ kind: "session" }), ["star", [2.8, 2.8], "ring"]);
+  assert.deepEqual(draw({ kind: "episode" }), ["star", "ring"]);
+  assert.deepEqual(draw({ kind: "knowledge_doc", meta: { modality: "image" } }), ["star", "ring"]);
+  assert.deepEqual(draw({ kind: "notebook", pinned: true }), ["star", "slash"]);
+  for (const kind of ["notebook", "entity", "note", "public_experience", "event", "conversation", "fact"]) {
+    assert.deepEqual(draw({ kind }), ["star"]);
+  }
+  const lens = { kind: "self_fact", meta: { has_public_lens: true } };
+  assert.deepEqual(draw(lens, "self"), ["star", "ring", "satellite"]);
+  assert.deepEqual(draw(lens, "world"), ["star"]);
+});
+
+test("3D captions reuse accessible targets, refresh counts and release focus when hidden", async () => {
+  const env = installMiniDom();
+  try {
+    const { skyLabels } = mountUnifiedHudDom(env.doc);
+    const view = new Constellation3DView(null, null, {}, { labelRoot: skyLabels });
+    const ctx = {
+      measureText: text => ({ width: text.length * 9 }),
+      createLinearGradient: () => ({ addColorStop() {} }),
+      save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, arc() {}, fill() {},
+    };
+    view.width = 1440;
+    view.height = 900;
+    view._nebulae3D = [{ key: "t0", name: "星轨", memberCount: 14, x: 28, y: 0, z: 0, hue: 210, radius: 18 }];
+    const draw = (zoom, left = 240) => view._drawCaptions(ctx, view.camera.getViewProjMatrix(1.6),
+      { top: 80, bottom: 820, left, right: 1420 }, zoom, false);
+    draw(1);
+    const [btn] = skyLabels.children;
+    assert.equal(skyLabels.hidden, false);
+    assert.equal(btn.getAttribute("aria-label"), "放大 星轨 · 14 个节点");
+    await btn.dispatch("focus");
+    assert.equal(view._previewNebula.key, "t0");
+    view._nebulae3D[0] = { ...view._nebulae3D[0], memberCount: 32, x: 40 };
+    draw(1, 80);
+    assert.equal(skyLabels.children[0], btn);
+    assert.equal(btn.getAttribute("aria-label"), "放大 星轨 · 32 个节点");
+    view.graph.externalLabels = false;
+    view._nebulae3D[0].keywords = "相机 · 旋转";
+    ctx.stroke = () => assert.fail("inline labels have no leaders");
+    draw(1, 80);
+    assert.equal(skyLabels.children[0], btn);
+    assert.equal(btn.dataset.side, "inline");
+    assert.equal(btn.children[1].textContent, "相机 · 旋转");
+    await btn.dispatch("click");
+    assert.equal(view._previewNebula, null);
+    assert.deepEqual(view.camera._goalTarget, [40, 0, 0]);
+    draw(view.camera.getEquivalentZoom());
+    assert.equal(skyLabels.hidden, true);
+    view._clearCaptions();
+    assert.equal(skyLabels.children.length, 0);
+  } finally {
+    env.restore();
+  }
+});
+
 test("syncViewportInsets keeps desktop top sky open (~16px) and tracks #hud-dock expanded vs collapsed width", async () => {
   const env = installMiniDom({ innerWidth: 1440, innerHeight: 900 });
   try {
@@ -868,6 +991,15 @@ test("2D <-> 3D switcher, Z-mode selector, camera delegation, and URL deep param
     assert.equal(dom.canvas2d.hidden, true);
     assert.equal(dom.canvas3d.hidden, false);
     assert.equal(dom.zModeTools.hidden, false);
+    assert.equal(dom.hudDock.contains(dom.zModeTools), false);
+    const inset3D = ctrl.syncViewportInsets();
+    assert.equal(inset3D.top, 72);
+    assert.equal(dom.zModeTools.style.left, "868px");
+    dom.xrayBanner.hidden = false;
+    assert.equal(ctrl.syncViewportInsets().top, 114);
+    assert.equal(dom.zModeTools.style.top, "64px");
+    dom.xrayBanner.hidden = true;
+    ctrl.syncViewportInsets();
     assert.equal(dom.labelTools.hidden, true);
     assert.equal(dom.railTip.textContent, "左键旋转 · 右键平移 · 滚轮缩放 · 双击飞越");
     assert.equal(dom.viewMode3d.getAttribute("aria-pressed"), "true");
@@ -884,6 +1016,16 @@ test("2D <-> 3D switcher, Z-mode selector, camera delegation, and URL deep param
     await dom.zModeBtns.semantic.dispatch("click");
     assert.equal(ctrl.getZMode(), "semantic");
     assert.equal(dom.zModeBtns.semantic.getAttribute("aria-pressed"), "true");
+
+    assert.equal(dom.labelTools.hidden, false);
+    const beforeLabels = view3d.calls.length;
+    await dom.labelsInline.dispatch("click");
+    assert.equal(graph.externalLabels, false);
+    assert.equal(dom.labelsInline.getAttribute("aria-pressed"), "true");
+    assert.equal(dom.labelsOuter.getAttribute("aria-pressed"), "false");
+    assert.ok(view3d.calls.slice(beforeLabels).some(([m]) => m === "wakeAmbient"));
+    assert.ok(!view3d.calls.slice(beforeLabels).some(([m]) => m === "fitToView"));
+    assert.equal(JSON.parse(env.storage.get("hakimi.inspector.hud.v1")).externalLabels, false);
 
     // Camera dock & jumpToNode delegate to 3D when active
     await dom.camZoomIn.dispatch("click");
@@ -913,9 +1055,12 @@ test("2D <-> 3D switcher, Z-mode selector, camera delegation, and URL deep param
     assert.equal(dom.labelTools.hidden, false);
     assert.equal(dom.railTip.textContent, "拖动平移 · 滚轮缩放 · 双击固定");
 
-    // Switching back to 3D and calling load()/reset() keeps #label-tools and #topic-labels hidden
+    assert.equal(dom.labelsInline.getAttribute("aria-pressed"), "true");
+    await dom.labelsOuter.dispatch("click");
     await dom.viewMode3d.dispatch("click");
-    assert.equal(dom.labelTools.hidden, true);
+    assert.equal(graph.externalLabels, true);
+    assert.equal(dom.labelTools.hidden, false);
+    assert.equal(dom.labelsOuter.getAttribute("aria-pressed"), "true");
     const loadCtrl = createGraphHudController({
       api: {
         async get(url) {
@@ -938,10 +1083,10 @@ test("2D <-> 3D switcher, Z-mode selector, camera delegation, and URL deep param
     });
     assert.equal(loadCtrl.getViewMode(), "3d");
     await loadCtrl.load({ preservePositions: false });
-    assert.equal(dom.labelTools.hidden, true, "load() / topicHud.busy() must not unhide #label-tools while in 3D");
+    assert.equal(dom.labelTools.hidden, false, "3D semantic labels stay available after loading");
     assert.equal(dom.topicLabels.hidden, true, "load() / topicHud.busy() must not unhide #topic-labels while in 3D");
     loadCtrl.reset();
-    assert.equal(dom.labelTools.hidden, true, "topicHud.reset() must not unhide #label-tools while in 3D");
+    assert.equal(dom.labelTools.hidden, false, "3D semantic labels stay available after a topic reset");
     assert.equal(dom.topicLabels.hidden, true, "topicHud.reset() must not unhide #topic-labels while in 3D");
 
     // Persistence verified in localStorage

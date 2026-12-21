@@ -112,6 +112,7 @@ const view3d =
   constellation3dCanvas && typeof Constellation3DView === "function"
     ? new Constellation3DView(constellation3dCanvas, constellationOverlayCanvas, graph, {
         theme: document.documentElement.getAttribute("data-theme") || "dark",
+        labelRoot: document.getElementById("sky-labels"),
       })
     : null;
 

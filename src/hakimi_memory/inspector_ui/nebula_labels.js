@@ -69,10 +69,86 @@ export function sideLabels(width, height) {
   return (width >= 704 && width >= height * 1.02) || (width >= 475 && width >= height * 1.55);
 }
 
+export function nebulaKeywords(neb) {
+  const name = String(neb.name || "").toLowerCase();
+  return (Array.isArray(neb.terms) ? neb.terms : [])
+    .filter(term => term && String(term).toLowerCase() !== name)
+    .slice(0, 2).join(" · ");
+}
+
+export const nebulaTitle = name => name === "z1_migrated" ? "Z1 迁移记忆" : name;
+
+// Build this small brightness map once per settled projection. A count of
+// distinct topical centers alone misses bright outliers and elongated arms.
+function starDensity(projected, { left, top, right, bottom }) {
+  const cell = Math.max(12, (right - left) / 320, (bottom - top) / 320);
+  const ix = x => Math.floor((x - left) / cell);
+  const iy = y => Math.floor((y - top) / cell);
+  const stride = ix(right) + 1;
+  const weights = new Float32Array(stride * (iy(bottom) + 1));
+  for (const p of projected || []) {
+    if (!p.visible || p.sx < left || p.sy < top || p.sx > right || p.sy > bottom) continue;
+    const kind = p.node.kind;
+    weights[iy(p.sy) * stride + ix(p.sx)] += kind === "entity" ? 2 : kind === "event" ? 0.1 : 1;
+  }
+  return (x, y, w, h) => {
+    let count = 0;
+    for (let j = iy(y); j <= iy(y + h); j++) {
+      for (let i = ix(x); i <= ix(x + w); i++) count += weights[j * stride + i];
+    }
+    return count;
+  };
+}
+
+// Choose a nearby opening around each projected cluster. The denser side of
+// a cluster, the other centers, and the binary all compete for the same space.
+export function placeInlineLabels(items, bounds, measure, blocked, projected) {
+  const { left, top, right, bottom } = bounds;
+  const width = right - left, height = bottom - top;
+  if (width < 215 || height < 148) return [];
+  const density = starDensity(projected, bounds);
+  const compact = width < 520 || height < 290;
+  const font = compact ? 12 : 13;
+  const maxWidth = Math.min(158, width * (compact ? 0.35 : 0.23));
+  const limit = clamp(Math.floor(width * height / (compact ? 29000 : 51000)), 3, 14);
+  const placed = [];
+  for (const item of [...items].sort(order)) {
+    const { x, y, rx, ry } = item;
+    if (!item.count || x < left || x > right || y < top || y > bottom) continue;
+    const title = fitName(item.name, maxWidth - 12, t => measure(t, font));
+    const subLabel = compact ? "" : fitName(item.keywords || "", maxWidth, t => measure(t, 11));
+    const w = Math.ceil(Math.max(measure(title, font) + 12, measure(subLabel, 11))) + 16;
+    const h = subLabel ? 38 : 26;
+    const sx = x < (left + right) / 2 ? -1 : 1;
+    const sy = y < (top + bottom) / 2 ? -1 : 1;
+    const dx = rx + w / 2, dy = ry + h / 2;
+    let best = null;
+    for (const [u, v] of [[0, sy], [sx, 0], [0.65 * sx, sy], [0, -sy], [0.65 * sx, -sy], [-sx, 0],
+      [-0.65 * sx, sy], [0, 1.45 * sy], [1.25 * sx, 0]]) {
+      const l = Math.round(x + dx * u - w / 2);
+      const t = Math.round(y + dy * v - h / 2);
+      if (l < left || t < top || l + w > right || t + h > bottom || blocked(l, t, w, h)) continue;
+      if (placed.some(p => p.left < l + w + 7 && l < p.left + p.w + 7 &&
+          p.top < t + h + 5 && t < p.top + p.h + 5)) continue;
+      let cost = Math.hypot(u * dx, v * dy) + density(l, t, w, h) * 4;
+      for (const q of items) {
+        if (q === item) continue;
+        const gx = Math.max(0, l - q.x, q.x - l - w) / q.rx;
+        const gy = Math.max(0, t - q.y, q.y - t - h) / q.ry;
+        cost += Math.max(0, 1.5 - Math.hypot(gx, gy)) * Math.sqrt(q.count) * 8;
+      }
+      if (!best || cost < best.cost) best = { left: l, top: t, cost };
+    }
+    if (best) placed.push({ ...item, ...best, title, subLabel, w, h, font, side: "inline", compact: !subLabel });
+    if (placed.length === limit) break;
+  }
+  return placed;
+}
+
 // Rank the *labels* only. Nodes, topic membership and counts are untouched.
 // Distribute by polar angle, so two similarly high clusters don't swap places
 // as the force solver settles. Use the empty caps instead on portrait screens.
-export function placeLabels(items, bounds, center, radius, measure) {
+export function placeLabels(items, bounds, center, radius, measure, limitPerSide = Infinity) {
   const { left, top, right, bottom } = bounds;
   const width = right - left, height = bottom - top;
   if (height < 102 || width < 215) return [];
@@ -111,7 +187,7 @@ export function placeLabels(items, bounds, center, radius, measure) {
     group.sort(order);
     if (sides) {
       const cap = Math.floor(height / (compact ? 48 : 54));
-      const shown = group.slice(0, cap).sort((a, b) => a.angle - b.angle);
+      const shown = group.slice(0, Math.min(cap, limitPerSide)).sort((a, b) => a.angle - b.angle);
       const lane = [];
       const laneWidth = Math.max(...shown.map(p => p.w), 0);
       const spread = height / 2 - Math.min(44, (height - 46 * shown.length) / 2 + 21);
@@ -141,7 +217,7 @@ export function placeLabels(items, bounds, center, radius, measure) {
         if (p.w > room) continue;
         shown.push(p);
         room -= p.w + 4;
-        if (shown.length >= (width < 540 ? 4 : 6)) break;
+        if (shown.length >= Math.min(limitPerSide, width < 540 ? 4 : 6)) break;
       }
       shown.sort((a, b) => a.angle - b.angle);
       const gap = Math.min(32, (room + 4) / (shown.length + 1));
@@ -162,7 +238,7 @@ export function placeLabels(items, bounds, center, radius, measure) {
 
 export function summarizeNebulae(graph, nebulae, zoom = 1) {
   const groups = new Map(nebulae.map((neb, slot) => [neb.key, {
-    neb, slot, name: neb.name, count: 0, facts: [], suns: [],
+    neb, slot, name: nebulaTitle(neb.name), count: 0, facts: [], suns: [],
   }]));
   const expandSubClusters = Number.isFinite(zoom) && zoom >= SUBCLUSTER_EXPAND_ZOOM;
   const subBuckets = new Map();
@@ -283,7 +359,7 @@ export function summarizeNebulae(graph, nebulae, zoom = 1) {
   return result;
 }
 
-function leader(ctx, p, dark, active, opacity) {
+export function drawNebulaLeader(ctx, p, dark, active, opacity) {
   const { pinX, pinY, x, y, sign, side } = p;
   const lateral = side === "left" || side === "right";
   const d = Math.hypot(pinX - x, pinY - y);
@@ -315,20 +391,81 @@ function leader(ctx, p, dark, active, opacity) {
   ctx.restore();
 }
 
+// Keep each button alive across frames so keyboard focus and pointer targets
+// survive a new projection. Both renderers own their own root and camera.
+export function createNebulaCaptions(root, preview, activate) {
+  const buttons = new Map();
+  function ensureButton(neb) {
+    const key = targetKey(neb);
+    const existing = buttons.get(key);
+    if (existing) {
+      existing.target = neb;
+      return existing.btn;
+    }
+    const entry = { btn: null, target: neb };
+    const btn = el("button", {
+      type: "button", className: "nebula-caption",
+      onPointerenter: () => preview(entry.target), onPointerleave: () => preview(null),
+      onFocus: () => preview(entry.target), onBlur: () => preview(null),
+      onClick: () => { preview(null); activate(entry.target); },
+    }, el("span"), el("small"));
+    entry.btn = btn;
+    root.append(btn);
+    buttons.set(key, entry);
+    return btn;
+  }
+
+  function update(placements, active) {
+    const shownKeys = new Set(placements.map(p => targetKey(p.neb)));
+    for (const [k, entry] of buttons) {
+      if (shownKeys.has(k)) continue;
+      if (active && targetKey(active) === k) preview(null);
+      entry.btn.remove();
+      buttons.delete(k);
+    }
+    for (const p of placements) {
+      const btn = ensureButton(p.neb);
+      const countDesc = p.count.toLocaleString("zh-CN") + " 个节点";
+      const fullDesc = p.parentName ? p.parentName + " · " + countDesc : countDesc;
+      const desc = p.side === "inline" ? p.subLabel : p.subLabel || fullDesc;
+      btn.dataset.side = p.side;
+      btn.dataset.lod = p.isSubCluster ? "sub" : "neb";
+      btn.classList.toggle("compact", p.compact);
+      btn.style.setProperty("--topic-hue", p.neb.hue);
+      btn.style.fontSize = p.font + "px";
+      btn.style.width = p.w + "px";
+      btn.style.transform = "translate(" + Math.round(p.left) + "px," + Math.round(p.top) + "px)";
+      btn.children[0].textContent = p.title;
+      btn.children[1].textContent = desc;
+      btn.title = p.name + " · " + fullDesc;
+      btn.setAttribute("aria-label", "放大 " + btn.title);
+    }
+    return shownKeys;
+  }
+
+  function reset() {
+    buttons.clear();
+    root.replaceChildren();
+    root.hidden = true;
+  }
+  return { update, reset };
+}
+
 export function mountNebulaLabels(graph, root, more) {
   let state, items = [], placements = [], frame = "", menuKey = "";
+  let menuItems = [], activate = null;
   let lastZoom = 1, expandedTier = false, hasSubClusters = false;
-  const buttons = new Map();
+  const captions = createNebulaCaptions(root, preview, neb => graph.flyToNebula(neb));
   more.addEventListener("change", () => {
-    const item = items.find(g => String(g.slot) === more.value);
+    const item = menuItems.find(g => String(g.slot) === more.value);
     more.selectedIndex = 0;
-    if (item) {
-      preview(null);
-      graph.flyToNebula(item.neb);
-    }
+    if (item) activate?.(item.neb);
   });
-  function updateMenu(shownKeys) {
-    const rest = items.filter(g => !shownKeys.has(targetKey(g.neb))).sort(order);
+  function updateMenu(all, shownKeys, fly) {
+    const rest = all.filter(g => !shownKeys.has(targetKey(g.neb))).sort(order);
+    menuItems = rest;
+    activate = fly;
+    more.hidden = !rest.length;
     const key = JSON.stringify(rest.map(g => [g.slot, g.name, g.parentName || "", g.count]));
     if (menuKey === key) return;
     menuKey = key;
@@ -344,6 +481,11 @@ export function mountNebulaLabels(graph, root, more) {
         text: (g.parentName ? g.name + " · " + g.parentName : g.name) + " · " + g.count + " 个节点",
       })));
   }
+  // Both projections share the overflow picker, but have different cameras.
+  graph.callbacks.onSkyCaptions = (all, shown, fly) => {
+    if (!all) more.hidden = true;
+    else updateMenu(all, shown, fly);
+  };
   function preview(neb) {
     if (graph.hoveredNebula === neb) return;
     graph.hoveredNebula = neb;
@@ -351,12 +493,13 @@ export function mountNebulaLabels(graph, root, more) {
   }
   function reset() {
     preview(null);
-    buttons.clear();
+    captions.reset();
     menuKey = "";
+    menuItems = [];
+    activate = null;
     more.hidden = true;
     more.replaceChildren();
-    root.replaceChildren();
-    root.hidden = true;
+
     state = null;
     items = placements = [];
     frame = "";
@@ -379,26 +522,6 @@ export function mountNebulaLabels(graph, root, more) {
       else preview(null);
     }
   }
-  function ensureButton(neb) {
-    const key = targetKey(neb);
-    const existing = buttons.get(key);
-    if (existing) {
-      existing.target = neb;
-      return existing.btn;
-    }
-    const entry = { btn: null, target: neb };
-    const btn = el("button", {
-      type: "button", className: "nebula-caption",
-      onPointerenter: () => preview(entry.target), onPointerleave: () => preview(null),
-      onFocus: () => preview(entry.target), onBlur: () => preview(null),
-      onClick: () => { preview(null); graph.flyToNebula(entry.target); },
-    }, el("span"), el("small"));
-    entry.btn = btn;
-    root.append(btn);
-    buttons.set(key, entry);
-    return btn;
-  }
-
   graph.callbacks.onNebulaFrame = (ctx, bounds, zoom, dark, quiet, blocked) => {
     const nextTier = zoom >= SUBCLUSTER_EXPAND_ZOOM;
     if (state !== graph.galaxyState || nextTier !== expandedTier) {
@@ -440,31 +563,10 @@ export function mountNebulaLabels(graph, root, more) {
       const data = items.map(g => ({ ...g, ...graph.worldToScreen(g.wx, g.wy) }));
       const measure = (text, size) => graph._measureTextWidth(ctx, "600 " + size + 'px -apple-system,"PingFang SC",sans-serif', text);
       placements = placeLabels(data, bounds, cam, activeOuterR * cam.scale, measure);
-      const shownKeys = new Set(placements.map(p => targetKey(p.neb)));
-      updateMenu(shownKeys);
-      for (const [k, entry] of buttons) {
-        if (shownKeys.has(k)) continue;
-        if (graph.hoveredNebula && targetKey(graph.hoveredNebula) === k) preview(null);
-        entry.btn.remove();
-        buttons.delete(k);
-      }
-      for (const p of placements) {
-        const btn = ensureButton(p.neb);
-        const countDesc = p.count.toLocaleString("zh-CN") + " 个节点";
-        const fullDesc = p.parentName ? p.parentName + " · " + countDesc : countDesc;
-        const desc = p.subLabel || fullDesc;
-        btn.dataset.side = p.side;
-        btn.dataset.lod = p.isSubCluster ? "sub" : "neb";
-        btn.classList.toggle("compact", p.compact);
-        btn.style.setProperty("--topic-hue", p.neb.hue);
-        btn.style.fontSize = p.font + "px";
-        btn.style.width = p.w + "px";
-        btn.style.transform = "translate(" + Math.round(p.left) + "px," + Math.round(p.top) + "px)";
-        btn.children[0].textContent = p.title;
-        btn.children[1].textContent = desc;
-        btn.title = p.name + " · " + fullDesc;
-        btn.setAttribute("aria-label", "放大 " + btn.title);
-      }
+      updateMenu(items, captions.update(placements, graph.hoveredNebula), neb => {
+        preview(null);
+        graph.flyToNebula(neb);
+      });
     }
     const complete = placements.length === items.length;
     if (more.hidden !== complete) more.hidden = complete;
@@ -476,7 +578,7 @@ export function mountNebulaLabels(graph, root, more) {
     for (const p of placements) {
       const active = hoveredKey !== null && hoveredKey === targetKey(p.neb);
       const opacity = graph.hoveredNebula && !active ? .25 : Number(alpha);
-      leader(ctx, p, dark, active, opacity);
+      drawNebulaLeader(ctx, p, dark, active, opacity);
       blocked.push({ x: p.left, y: p.top, w: p.w, h: p.h });
     }
   };

@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { activityWindow } from "../src/hakimi_memory/inspector_ui/activity_window.js";
-import { fitName, placeLabels, summarizeNebulae } from "../src/hakimi_memory/inspector_ui/nebula_labels.js";
+import { fitName, nebulaKeywords, placeInlineLabels, placeLabels, summarizeNebulae } from "../src/hakimi_memory/inspector_ui/nebula_labels.js";
 import { activityLift, paintFlight, searchTrace, startFlight } from "../src/hakimi_memory/inspector_ui/sky_motion.js";
 import { ConstellationGraph } from "../src/hakimi_memory/inspector_ui/constellation.js";
 import { indexTopics } from "../src/hakimi_memory/inspector_ui/topic_map.js";
@@ -72,6 +72,39 @@ test("short titles retain distinct numeric suffixes and never cut a surrogate pa
   assert.equal(a, "星云🔭…ct 1");
   assert.equal(fitName("天", 8, measure), "");
   assert.equal(fitName("星河", 15, measure), "…");
+});
+
+test("inline labels clear the binary, avoid dense patches, and keep keywords inside the view", () => {
+  const keywords = nebulaKeywords({ name: "Lab", terms: ["lab", "", "实验", "检测", "第三条"] });
+  assert.equal(keywords, "实验 · 检测");
+  for (const [w, h] of [[1060, 640], [330, 530], [650, 260]]) {
+    const bounds = { left: 120, top: 90, right: w + 120, bottom: h + 90 };
+    const cx = 120 + w / 2, cy = 90 + h / 2;
+    const blocked = (x, y, width, height) =>
+      x < cx + 44 && x + width > cx - 44 && y < cy + 26 && y + height > cy - 26;
+    const items = Array.from({ length: 22 }, (_, slot) => ({
+      name: "超长星云名称中文测试💫 " + slot, count: 24 - slot, slot, keywords,
+      x: cx + Math.cos(slot) * w / 4, y: cy + Math.sin(slot) * h / 4, rx: 34, ry: 28,
+    }));
+    const placed = placeInlineLabels(items, bounds, measure, blocked);
+    assert.ok(placed.length >= 3);
+    for (const [i, p] of placed.entries()) {
+      assert.equal(p.side, "inline");
+      assert.equal(Boolean(p.subLabel), w > 520 && h > 290);
+      assert.ok(p.left >= bounds.left && p.left + p.w <= bounds.right);
+      assert.ok(p.top >= bounds.top && p.top + p.h <= bounds.bottom);
+      assert.ok(!blocked(p.left, p.top, p.w, p.h));
+      assert.ok(p.w >= measure(p.title, p.font) + 12);
+      assert.ok(placed.slice(i + 1).every(q => q.left >= p.left + p.w || q.left + q.w <= p.left ||
+        q.top >= p.top + p.h || q.top + q.h <= p.top));
+    }
+    const item = items[0];
+    const [before] = placeInlineLabels([item], bounds, measure, blocked);
+    const stars = Array(30).fill({ visible: true, sx: before.left + before.w / 2,
+      sy: before.top + before.h / 2, node: { kind: "entity" } });
+    const [after] = placeInlineLabels([item], bounds, measure, blocked, stars);
+    assert.notEqual(after.top, before.top);
+  }
 });
 
 test("replay hides inactive clouds, future words and counts while retaining the original region hue", () => {

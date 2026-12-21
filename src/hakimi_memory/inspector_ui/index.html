@@ -98,6 +98,7 @@
     <canvas id="constellation-core-canvas" width="0" height="0" aria-hidden="true" hidden></canvas>
     <canvas id="constellation-overlay-canvas" class="constellation-canvas constellation-overlay-canvas" aria-hidden="true"></canvas>
     <div id="nebula-labels" role="group" aria-label="放大星系分区" hidden></div>
+    <div id="sky-labels" role="group" aria-label="飞入星团" hidden></div>
     <div id="topic-labels" aria-label="展开话题" role="group" hidden></div>
     <div id="topic-info" role="status" aria-live="polite" hidden></div>
 
@@ -202,13 +203,6 @@
             </button>
           </div>
 
-          <!-- 3D Z-Axis Mode Selector (visible in 3D mode) -->
-          <div id="z-mode-tools" class="hud-zmode-group" role="group" aria-label="3D 深度轴模式" hidden>
-            <button type="button" class="hud-zmode-btn active" data-zmode="semantic" aria-pressed="true" title="768d 语义主轴立体分布">语义 3D</button>
-            <button type="button" class="hud-zmode-btn" data-zmode="timeline" aria-pressed="false" title="按时间纵深展开记忆隧道">时空隧道</button>
-            <button type="button" class="hud-zmode-btn" data-zmode="layers" aria-pressed="false" title="按 Layer 1 / Layer 2 / Layer 0 垂直分层">层级全息</button>
-          </div>
-
           <!-- Layout & Domain Controls (preserves #map-layout) -->
           <div id="map-layout" class="map-layout" role="group" aria-label="星图布局">
             <div class="map-layout-row">
@@ -226,7 +220,7 @@
               </button>
             </div>
             <div id="label-tools" role="group" aria-label="星系标注位置">
-              <button id="labels-inline" type="button" aria-pressed="false" title="在星云旁显示名称和关键词">原版</button>
+              <button id="labels-inline" type="button" aria-pressed="false" title="原版内排，在星云旁显示名称和关键词">内排</button>
               <button id="labels-outer" type="button" aria-pressed="true" title="在星系外侧标注各分区">外排</button>
               <select id="nebula-more" hidden aria-label="定位其余星云"></select>
             </div>
@@ -238,12 +232,13 @@
               </button>
               <select id="topic-picker" aria-label="选择话题"></select>
             </div>
+            <div class="hud-dock-label sky-domain-label">记忆分区</div>
             <div id="domain-tools" class="hud-domain-group" role="group" aria-label="记忆分区视图">
               <button type="button" class="hud-domain-btn active" data-domain="all" aria-pressed="true" title="显示全部记忆分区">全部</button>
-              <button type="button" class="hud-domain-btn" data-domain="owner" aria-pressed="false" title="Zone 2 主人私有记忆">主人私有 (Z2)</button>
-              <button type="button" class="hud-domain-btn" data-domain="self" aria-pressed="false" title="Self 独立自身记忆">自身记忆 (Self)</button>
-              <button type="button" class="hud-domain-btn" data-domain="sessions" aria-pressed="false" title="Zone 1 社交会话记忆">会话记忆 (Z1)</button>
-              <button type="button" class="hud-domain-btn" data-domain="world" aria-pressed="false" title="Zone 0 公共世界经历">公共世界 (Z0)</button>
+              <button type="button" class="hud-domain-btn" data-domain="owner" aria-pressed="false" aria-label="主人私有 (Z2)" title="Zone 2 主人私有记忆">主人私有 <span>(Z2)</span></button>
+              <button type="button" class="hud-domain-btn" data-domain="self" aria-pressed="false" aria-label="自身记忆 (Self)" title="Self 独立自身记忆">自身记忆 <span>(Self)</span></button>
+              <button type="button" class="hud-domain-btn" data-domain="sessions" aria-pressed="false" aria-label="会话记忆 (Z1)" title="Zone 1 社交会话记忆">会话记忆 <span>(Z1)</span></button>
+              <button type="button" class="hud-domain-btn" data-domain="world" aria-pressed="false" aria-label="公共世界 (Z0)" title="Zone 0 公共世界经历">公共世界 <span>(Z0)</span></button>
             </div>
           </div>
         </div>
@@ -408,6 +403,28 @@
         </div>
       </footer>
     </aside>
+
+    <!-- Available even with the sidebar collapsed. -->
+    <div id="z-mode-tools" class="hud-zmode-group" role="group" aria-label="3D 深度轴模式" hidden>
+      <button type="button" class="hud-zmode-btn active" data-zmode="semantic" aria-pressed="true" title="语义 3D · 按记忆关联分布">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <ellipse cx="12" cy="12" rx="11" ry="5" transform="rotate(-35 12 12)"/>
+          <circle cx="12" cy="12" r="2" fill="currentColor"/>
+        </svg>语义星海
+      </button>
+      <button type="button" class="hud-zmode-btn" data-zmode="timeline" aria-pressed="false" title="按记忆形成时间排列">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>
+        </svg>时空隧道
+      </button>
+      <button type="button" class="hud-zmode-btn" data-zmode="layers" aria-pressed="false" title="按常青记忆、语义图谱与原话分层">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M2 8l10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5"/>
+        </svg>层级全息
+      </button>
+    </div>
+
+    <div id="sky-legend" role="group" aria-label="节点图例，点击突出同类节点，再次点击恢复" hidden></div>
 
     <!-- Popouts anchored cleanly to the right of #hud-dock (zero sidebar overlap) -->
     <section id="dialogue-browser" class="hud-island dialogue-browser" aria-label="浏览对话链" hidden>

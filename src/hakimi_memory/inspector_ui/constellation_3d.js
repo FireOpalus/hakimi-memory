@@ -1,7 +1,6 @@
 /**
  * Hakimi Memory — Pure WebGL2 3D Constellation Renderer (Route A)
- * Zero external libraries · 100% offline · 6 batched GPU/Overlay passes (<2ms/frame) ·
- * Strict 0-FPS idle sleep for fanless MacBook Air.
+ * Batched WebGL passes with one projected overlay. Sleeps between interactions.
  *
  * Consumes `ConstellationGraph` (2D) as the single source of truth for nodes, edges,
  * visibility, temporal state, selection, search hits, X-Ray issues, nebulae, binary core,
@@ -10,6 +9,14 @@
 
 import { computeAdaptiveDpr, ScreenOccupancyGrid } from "./spatial_index.js";
 import { isKnowledgeNode } from "./knowledge_ring.js";
+import {
+  createNebulaCaptions, drawNebulaLeader, nebulaKeywords, nebulaTitle, placeInlineLabels, placeLabels, sideLabels,
+} from "./nebula_labels.js";
+import { nameTopics } from "./topic_map.js";
+import { BinaryWeave, binaryOffset } from "./constellation_3d_binary.js";
+import { FocusStreams } from "./constellation_3d_focus.js";
+import { STAR_TYPES, starKind } from "./star_types.js";
+import { computeStarProfile, paintStarStamp, SPRITE_DRAW_RATIO, starMarker } from "./constellation.js";
 import {
   computeNode3DCoords,
   computeViewportNdcOffset,
@@ -26,6 +33,7 @@ const TAU = Math.PI * 2;
 const MORPH_DURATION_MS = 480;
 const IDLE_SLEEP_AFTER_MS = 1800;
 const MAX_PHYSICAL_PIXELS = 4_200_000;
+const STAR_STRIDE = 14;
 const FONT_SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif';
 const FONT_SERIF = '"Songti SC", "STSong", Georgia, "Times New Roman", serif';
 
@@ -63,36 +71,17 @@ const THEME_CONFIG = {
     edgeCrossLayer: [0.34, 0.86, 0.82, 0.44],
     edgeCrossLayerTop: [0.98, 0.78, 0.34, 0.46],
     edgeKnowledge: [0.49, 0.83, 0.99, 0.34],
-    kinds: {
-      fact: "#d4e2ff",
-      entity: "#ffdab1",
-      conversation: "#76dfce",
-      episode: "#82bdff",
-      event: "#d8d4c8",
-      notebook: "#d1e5cc",
-      note: "#efa69f",
-      session: "#b3aaf2",
-      self_fact: "#e49cff",
-      public_experience: "#34d399",
-      world_fact: "#34d399",
-      workspace: "#67e8f9",
-      knowledge_card: "#fcd34d",
-      knowledge_doc: "#7dd3fc",
-      knowledge_media: "#d8b4fe",
-      core_boiser: "#fbbf24",
-      core_hakimi: "#d946ef",
-    },
   },
   light: {
-    clearRgba: [0xf5 / 255, 0xf7 / 255, 0xfc / 255, 1.0], // #f5f7fc crisp porcelain observatory
+    clearRgba: [0xf4 / 255, 0xef / 255, 0xe1 / 255, 1.0], // #f4efe1 archival paper
     labelText: "#1c2738",
     labelPriority: "#0a1220",
     labelMuted: "#4b596e",
-    labelHalo: "rgba(245, 247, 252, 0.92)",
+    labelHalo: "rgba(244, 239, 225, 0.94)",
     reticleSelect: "#1b2e4b",
     reticleHover: "rgba(30, 52, 84, 0.56)",
     searchRing: "#0284c7",
-    searchBadgeBg: "rgba(245, 247, 252, 0.96)",
+    searchBadgeBg: "rgba(244, 239, 225, 0.96)",
     searchBadgeBorder: "#0284c7",
     searchBadgeText: "#03537d",
     edgeBase: [0.32, 0.42, 0.56, 0.25],
@@ -105,25 +94,6 @@ const THEME_CONFIG = {
     edgeCrossLayer: [0.05, 0.52, 0.48, 0.44],
     edgeCrossLayerTop: [0.72, 0.42, 0.06, 0.46],
     edgeKnowledge: [0.02, 0.42, 0.64, 0.34],
-    kinds: {
-      fact: "#1e3557",
-      entity: "#b45d14",
-      conversation: "#09695e",
-      episode: "#236e91",
-      event: "#6e6a60",
-      notebook: "#4e7037",
-      note: "#96342c",
-      session: "#58488a",
-      self_fact: "#86198f",
-      public_experience: "#047857",
-      world_fact: "#047857",
-      workspace: "#0e7490",
-      knowledge_card: "#b45309",
-      knowledge_doc: "#0369a1",
-      knowledge_media: "#6d28d9",
-      core_boiser: "#b45d14",
-      core_hakimi: "#86198f",
-    },
   },
 };
 
@@ -201,21 +171,76 @@ function getDocumentThemeFallback() {
   return "dark";
 }
 
-function computeStarSize(node) {
-  if (Number.isFinite(node?.visualRadius) && node.visualRadius > 0) {
-    return node.visualRadius;
+// Degree also includes documents, conversations and display-only affinities.
+// Count semantic facts, keeping size stable across filters and zoom tiers.
+export function entityMagnitude(node, graph) {
+  const meta = node.meta;
+  let facts = meta?.fact_count ?? meta?.fact_ids?.length;
+  if (!Number.isFinite(facts)) {
+    const neighbors = graph?.adjacency?.get(node.id);
+    if (neighbors && graph.nodeById) {
+      facts = 0;
+      for (const id of neighbors) if (graph.nodeById.get(id)?.kind === "fact") facts++;
+    } else facts = node.degree || 0;
   }
-  const kind = node?.kind || "fact";
-  const heat = Number(node?.heat || 1);
-  const deg = Number(node?.degree || 0);
-  if (kind === "entity") return clamp(4.2 + Math.log2(1 + deg) * 1.32, 4.8, 10.4);
-  if (kind === "fact") return clamp(3.3 + Math.min(1, (heat - 1) / 8) * 1.8 + Math.min(1, deg / 6) * 1.2, 3.3, 6.4);
-  if (kind === "knowledge_doc" || kind === "knowledge_card") return node?.pinned ? 6.2 : 5.3;
-  if (kind === "self_fact") return clamp(4.2 + Math.min(heat, 8) * 0.22, 4.2, 5.8);
-  if (kind === "episode" || kind === "conversation") return 4.9;
-  if (kind === "notebook" || kind === "note") return node?.pinned ? 5.6 : 4.5;
-  if (kind === "event") return clamp(2.5 + Math.min(deg, 4) * 0.24, 2.5, 3.6);
-  return 4.0;
+  return Math.min(1, Math.log2(Math.max(1, facts)) / 8);
+}
+
+// Each layer is a copy of one cached Canvas star with its original chart
+// markings. Upload a new stamp only on first use, never on camera motion.
+class StarAtlas {
+  constructor(gl, canvas, theme) {
+    this.gl = gl;
+    this.theme = theme;
+    this.layers = new Map();
+    this.texture = gl.createTexture();
+    const tile = canvas.ownerDocument.createElement("canvas");
+    tile.width = tile.height = 120;
+    this.tile = tile;
+    this.ctx = tile.getContext("2d");
+    const target = gl.TEXTURE_2D_ARRAY;
+    gl.bindTexture(target, this.texture);
+    // Five magnitudes per type, plus the pinned and public-lens variants.
+    const layers = 5 * (Object.keys(STAR_TYPES).length + 2);
+    gl.texStorage3D(target, 5, gl.RGBA8, tile.width, tile.height, layers);
+    gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+
+  layer(graph, node, kind, bucket) {
+    const marker = starMarker(node, kind);
+    const key = kind + ":" + bucket + marker;
+    const cached = this.layers.get(key);
+    if (cached !== undefined) return cached;
+    const index = this.layers.size;
+    const { gl, ctx, tile, theme } = this;
+    const sprite = graph.getNodeSprite(theme, kind, bucket, "normal");
+    const half = tile.width / 2;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, tile.width, tile.height);
+    ctx.setTransform(2, 0, 0, 2, half, half);
+    paintStarStamp(ctx, sprite, kind, theme, half / (2 * SPRITE_DRAW_RATIO), marker);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texture);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, index, tile.width, tile.height, 1, gl.RGBA, gl.UNSIGNED_BYTE, tile);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    this.layers.set(key, index);
+    this.dirty = true;
+    return index;
+  }
+
+  bind() {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texture);
+    if (this.dirty) gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    this.dirty = false;
+  }
+
+  destroy() {
+    this.gl.deleteTexture(this.texture);
+  }
 }
 
 function isInteractiveEdge(edge) {
@@ -321,11 +346,11 @@ void main() {
   vec2 p = gl_PointCoord * 2.0 - 1.0;
   float r2 = dot(p, p);
   if (r2 > 1.0) discard;
-  float soft = exp(-r2 * 4.5) * smoothstep(1.0, 0.2, sqrt(r2));
+  float soft = exp(-r2 * 4.5) * (1.0 - smoothstep(0.2, 1.0, sqrt(r2)));
   float tw = (uIsLight > 0.5 || uReducedMotion > 0.5)
     ? 1.0
     : (0.76 + 0.24 * sin(uTime * 1.15 + vPhase));
-  float alpha = (uIsLight > 0.5 ? 0.24 : 0.62) * soft * tw * clamp(vSize * 0.52, 0.35, 1.0);
+  float alpha = (uIsLight > 0.5 ? 0.12 : 0.81) * soft * tw * clamp(vSize * 0.52, 0.35, 1.0);
   vec3 col = uIsLight > 0.5 ? vec3(0.28, 0.37, 0.52) : vColor;
   fragColor = vec4(col, alpha);
 }
@@ -336,15 +361,19 @@ precision highp float;
 
 in vec3 aPos;
 in vec4 aColor;
+in float aCore;
 
 uniform mat4 uViewProj;
 uniform float uDepthSpan;
+uniform vec3 uBoiserPos;
+uniform vec3 uHakimiPos;
 
 out vec4 vColor;
 out float vDepthFade;
 
 void main() {
-  gl_Position = uViewProj * vec4(aPos, 1.0);
+  vec3 pos = aCore < 0.5 ? aPos : aCore < 1.5 ? uBoiserPos : uHakimiPos;
+  gl_Position = uViewProj * vec4(pos, 1.0);
   float w = max(1.0, gl_Position.w);
   vDepthFade = clamp(1.22 - (w / max(10.0, uDepthSpan)) * 0.62, 0.30, 1.0);
   vColor = aColor;
@@ -410,7 +439,7 @@ void main() {
   float r = sqrt(r2);
   float ang = r > 1e-4 ? atan(uv.y, uv.x) : 0.0;
   float wisp = 0.87 + 0.13 * sin(ang * 3.0 + vSeed * 6.28318) * cos(ang * 2.0 - vSeed * 4.1);
-  float gauss = exp(-r2 * 3.35) * smoothstep(1.0, 0.16, r) * wisp;
+  float gauss = exp(-r2 * 3.35) * (1.0 - smoothstep(0.16, 1.0, r)) * wisp;
   float a = vColor.a * gauss * vNearFade;
   if (a < 0.002) discard;
   fragColor = vec4(vColor.rgb, a);
@@ -426,11 +455,17 @@ in float aAlpha;
 in float aSize;
 in float aRingFlags;
 in float aPhase;
+in float aLayer;
+in float aMinRadius;
+in float aDust;
+in float aMagnitude;
 
 uniform mat4 uViewProj;
 uniform float uFocalPx;
 uniform float uDpr;
 uniform float uDepthSpan;
+uniform vec3 uBinaryScreen;
+uniform float uSpriteRatio;
 
 out vec3 vColor;
 out float vAlpha;
@@ -438,18 +473,32 @@ out float vRingFlags;
 out float vPhase;
 out float vSizeCss;
 out float vDepthTone;
+out float vMagnitude;
+flat out float vLayer;
+out float vDust;
 
 void main() {
   gl_Position = uViewProj * vec4(aPos, 1.0);
   float w = max(12.0, gl_Position.w);
-  float worldR = aSize * 0.56;
-  float boost = aRingFlags > 0.5 ? 1.38 : 1.0;
-  float sz = (worldR * uFocalPx * uDpr * boost) / w;
-  gl_PointSize = clamp(sz, 2.2 * uDpr, 28.0 * uDpr);
+  vLayer = aLayer;
+  vDust = aDust;
+  vMagnitude = aMagnitude;
+  float spread = aMagnitude * aMagnitude;
+  float radius = clamp(aSize * 0.078 * uFocalPx / w, aMinRadius, 4.5 + 2.5 * spread);
+  gl_PointSize = radius * 2.0 * uSpriteRatio * uDpr;
   vSizeCss = gl_PointSize / max(1.0, uDpr);
   vDepthTone = clamp(1.12 - (w / max(10.0, uDepthSpan)) * 0.34, 0.64, 1.08);
   vColor = aColor;
-  vAlpha = aAlpha;
+  // Give the binary room to breathe only at overview scale. A star on a
+  // different sightline, or one with a highlight, keeps its own luminance.
+  float light = 1.0;
+  if (uBinaryScreen.z > 0.0 && aRingFlags < 0.5) {
+    vec4 center = uViewProj * vec4(0.0, 0.0, 0.0, 1.0);
+    vec2 offset = gl_Position.xy / w - center.xy / max(12.0, center.w);
+    float r = length(offset * uBinaryScreen.xy);
+    light = mix(0.08, 1.0, smoothstep(0.35, 1.0, r / uBinaryScreen.z));
+  }
+  vAlpha = aAlpha * light;
   vRingFlags = aRingFlags;
   vPhase = aPhase;
 }
@@ -464,6 +513,12 @@ in float vRingFlags;
 in float vPhase;
 in float vSizeCss;
 in float vDepthTone;
+in float vMagnitude;
+flat in float vLayer;
+in float vDust;
+
+uniform highp sampler2DArray uAtlas;
+uniform float uMoonMix;
 
 uniform float uTime;
 uniform float uIsLight;
@@ -481,54 +536,31 @@ vec3 ringAccentColor(float flag, float isLight) {
 void main() {
   vec2 p = gl_PointCoord * 2.0 - 1.0;
   float r2 = dot(p, p);
-  if (r2 > 1.0) discard;
+  // A premultiplied sample preserves the needle filaments when minified.
+  vec4 stamp = texture(uAtlas, vec3(gl_PointCoord, vLayer));
   float r = sqrt(r2);
-
-  if (uIsLight > 0.5) {
-    // Crisp porcelain observatory archival ink star with knockout halo
-    float discR = vRingFlags > 0.5 ? 0.44 : 0.54;
-    float body = smoothstep(discR + 0.12, discR - 0.08, r);
-    float knockout = smoothstep(discR + 0.32, discR + 0.06, r) * (1.0 - body);
-    vec3 porcelain = vec3(0.961, 0.969, 0.988);
-    vec3 col = mix(porcelain, vColor * vDepthTone, body);
-    float alpha = max(body, knockout * 0.82) * vAlpha;
-
-    if (vRingFlags > 0.5) {
-      float rdLight = (r - 0.82) * 14.0;
-      float ring = exp(-(rdLight * rdLight));
-      vec3 rCol = ringAccentColor(vRingFlags, 1.0);
-      col = mix(col, rCol, ring);
-      alpha = max(alpha, ring * 0.94 * max(vAlpha, 0.85));
-    }
-    if (alpha < 0.01) discard;
-    fragColor = vec4(col, alpha);
-    return;
+  float aa = 1.15 / max(1.0, vSizeCss);
+  if (vDust > 0.0 && uMoonMix < 1.0) {
+    float dust = (1.0 - smoothstep(0.04 - aa, 0.04 + aa, r)) * vDust;
+    stamp = mix(vec4(vColor * dust, dust), stamp, uMoonMix);
   }
-
-  // Dark cosmic mode: incandescent pinpoint core + glowing spectral corona + diffraction glint
-  float tw = uReducedMotion > 0.5 ? 1.0 : (0.91 + 0.09 * sin(uTime * 1.9 + vPhase));
-  float core = exp(-r2 * 40.0);
-  float body = exp(-r2 * 10.8);
-  float corona = exp(-r2 * 3.1) * 0.56 * smoothstep(1.0, 0.24, r);
-  float spikeScale = smoothstep(7.5, 16.0, vSizeCss) * 0.38;
-  float spikeH = exp(-abs(p.y) * 18.0) * exp(-abs(p.x) * 3.0);
-  float spikeV = exp(-abs(p.x) * 18.0) * exp(-abs(p.y) * 3.0);
-  float glint = (spikeH + spikeV) * spikeScale * smoothstep(1.0, 0.12, r);
-
-  vec3 starCol = vColor * (body * 0.95 + corona + glint) * vDepthTone + vec3(1.0) * core * 0.92;
-  float alpha = clamp((core + body * 0.90 + corona * 0.72 + glint) * tw * vAlpha, 0.0, 1.0);
-
+  // A fact-rich hub spreads more light without bleaching the 2D hot core.
+  if (uIsLight < 0.5 && vMagnitude > 0.0) {
+    float halo = exp(-r2 * 7.5) * vMagnitude * 0.18 * (1.0 - stamp.a);
+    stamp += vec4(vColor * halo, halo);
+  }
+  float tw = uReducedMotion > 0.5 || uIsLight > 0.5 ? 1.0 : 0.94 + 0.06 * sin(uTime * 1.9 + vPhase);
+  vec3 col = stamp.rgb / max(0.001, stamp.a);
+  if (uIsLight < 0.5) col *= 0.78 + 0.22 * vDepthTone;
+  float alpha = stamp.a * vAlpha * tw;
   if (vRingFlags > 0.5) {
-    float ringPulse = uReducedMotion > 0.5 ? 0.82 : (0.80 + 0.04 * sin(uTime * 3.0 + vPhase));
-    float rdDark = (r - ringPulse) * 14.0;
-    float ring = exp(-(rdDark * rdDark));
-    vec3 rCol = ringAccentColor(vRingFlags, 0.0);
-    starCol = mix(starCol, rCol * 1.15, clamp(ring * 0.92, 0.0, 1.0));
+    float ringR = clamp(14.0 / vSizeCss, 0.39, 0.82);
+    float ring = 1.0 - smoothstep(0.0, 1.7 * aa, abs(r - ringR));
+    col = mix(col, ringAccentColor(vRingFlags, uIsLight), ring);
     alpha = max(alpha, ring * 0.92 * max(vAlpha, 0.85));
   }
-
-  if (alpha < 0.008) discard;
-  fragColor = vec4(min(starCol, vec3(1.4)), alpha);
+  if (alpha < 0.005) discard;
+  fragColor = vec4(col, alpha);
 }
 `;
 
@@ -545,6 +577,7 @@ uniform vec3 uBoiserPos;
 uniform vec3 uHakimiPos;
 uniform vec3 uCamRight;
 uniform vec3 uCamUp;
+uniform float uCoreLimit;
 
 out vec2 vUv;
 out float vHoleType;
@@ -552,7 +585,10 @@ out float vAlpha;
 
 void main() {
   vec3 center = aHoleType < 0.5 ? uBoiserPos : uHakimiPos;
-  vec3 worldPos = center + (uCamRight * aCorner.x + uCamUp * aCorner.y) * aRadius;
+  // Bound foreground discs in screen pixels during a close fly-by.
+  float depth = (uViewProj * vec4(center, 1.0)).w;
+  float radius = min(aRadius, max(0.0, depth) * uCoreLimit);
+  vec3 worldPos = center + (uCamRight * aCorner.x + uCamUp * aCorner.y) * radius;
   gl_Position = uViewProj * vec4(worldPos, 1.0);
   vUv = aCorner;
   vHoleType = aHoleType;
@@ -569,6 +605,7 @@ in float vAlpha;
 
 uniform float uTime;
 uniform float uCamPitch;
+uniform float uPairAngle;
 uniform float uIsLight;
 uniform float uReducedMotion;
 
@@ -582,53 +619,55 @@ void main() {
 
   bool isBoiser = vHoleType < 0.5;
   float spinSign = isBoiser ? 1.0 : -1.0;
-  float roll = isBoiser ? 0.24 : -0.24;
+  float roll = uPairAngle + (isBoiser ? 0.41 : -0.12);
   float cr = cos(roll);
   float sr = sin(roll);
   vec2 q = vec2(p.x * cr - p.y * sr, p.x * sr + p.y * cr);
 
-  // Palette: BOISER (cyan-gold) vs Hakimi (violet-rose)
+  // Palette: BOISER (amber) and Hakimi (violet)
   vec3 colHot = isBoiser ? vec3(1.0, 0.985, 0.91) : vec3(1.0, 0.96, 1.0);
-  vec3 colMid = isBoiser ? vec3(1.0, 0.72, 0.24) : vec3(0.79, 0.48, 1.0);
-  vec3 colRim = isBoiser ? vec3(0.22, 0.76, 0.99) : vec3(0.98, 0.44, 0.58);
+  vec3 colMid = isBoiser ? vec3(1.0, 0.55, 0.17) : vec3(0.76, 0.37, 1.0);
+  vec3 colRim = isBoiser ? vec3(0.98, 0.32, 0.10) : vec3(0.36, 0.25, 0.96);
   vec3 shadowCol = uIsLight > 0.5 ? vec3(0.06, 0.09, 0.16) : vec3(0.008, 0.012, 0.032);
 
   // Camera-responsive tilted accretion disk foreshortening
-  float tiltFactor = mix(0.23, 0.52, clamp(abs(sin(uCamPitch)), 0.0, 1.0));
+  float tiltFactor = mix(0.105, 0.245, clamp(abs(sin(uCamPitch)), 0.0, 1.0));
   vec2 dq = vec2(q.x, q.y / tiltFactor);
   float dr = length(dq);
   float dAng = dr > 1e-4 ? atan(dq.y, dq.x) : 0.0;
 
   float flowT = uReducedMotion > 0.5 ? 0.0 : uTime * spinSign * 0.95;
-  float filaments = 0.66 + 0.34 * sin(dr * 9.5 - dAng * 2.0 + flowT * 2.2) * cos(dAng * 3.0 - flowT * 1.4);
+  float filaments = 0.67 + 0.33 * sin(dr * 11.0 - dAng * 2.0 + flowT * 2.2) * cos(dAng * 3.0 - flowT * 1.4);
   // Relativistic Doppler beaming (brighter approaching limb)
   float doppler = 0.76 + 0.36 * clamp((q.x * spinSign) / max(0.9, dr), -1.0, 1.0);
 
   // Tilted accretion disk ring [1.05 .. 2.75]
-  float diskEnv = smoothstep(0.92, 1.24, dr) * smoothstep(2.92, 1.62, dr);
+  float diskEnv = smoothstep(0.92, 1.24, dr) * (1.0 - smoothstep(1.62, 2.92, dr));
   float diskBand = diskEnv * filaments * doppler;
-  vec3 diskCol = mix(colRim, colMid, smoothstep(2.65, 1.55, dr));
-  diskCol = mix(diskCol, colHot, smoothstep(1.55, 1.10, dr) * clamp(doppler, 0.5, 1.15));
+  vec3 diskCol = mix(colRim, colMid, (1.0 - smoothstep(1.55, 2.65, dr)));
+  diskCol = mix(diskCol, colHot, (1.0 - smoothstep(1.10, 1.55, dr)) * clamp(doppler, 0.5, 1.15));
 
   // Upper & lower gravitationally lensed Einstein halo arcs over the shadow
-  float lensR = length(vec2(q.x * 0.90, q.y * 0.96));
-  float lensDelta = (lensR - 1.18) * 3.6;
-  float lensHalo = exp(-(lensDelta * lensDelta)) * (0.45 + 0.55 * smoothstep(0.0, 0.65, abs(q.y)));
+  float lensR = length(vec2(q.x * 0.86, q.y * 0.98));
+  float lensDelta = (lensR - 1.15) * 4.7;
+  float lensHalo = exp(-(lensDelta * lensDelta)) * (0.20 + 0.48 * smoothstep(0.0, 0.65, abs(q.y)));
   float qAng = r > 1e-4 ? atan(q.y, q.x) : 0.0;
-  float lensSwirl = 0.80 + 0.20 * sin(qAng * 3.0 + flowT * 1.6);
+  float arc = lensR - 1.12 + 0.14 * sin(qAng * 2.0 + flowT);
+  float lensSwirl = 0.75 + 0.25 * sin(qAng * 3.0 + flowT * 1.6);
+  lensHalo += 0.5 * exp(-arc * arc * 360.0) * lensSwirl;
   vec3 lensCol = mix(colRim, colMid, 0.62) * lensHalo * lensSwirl;
 
   // Blazing razor-thin photon sphere ring right around horizon edge (r = 0.96)
-  float photonDelta = (r - 0.98) * 14.5;
+  float photonDelta = (r - 0.98) * 19.0;
   float photonRing = exp(-(photonDelta * photonDelta)) * (0.85 + 0.25 * doppler);
   vec3 photonCol = mix(colMid, colHot, 0.72) * photonRing * 1.25;
 
   // Event horizon shadow mask (foreground disk passes in front of lower half!)
-  float horizonMask = smoothstep(0.95, 0.84, r);
+  float horizonMask = (1.0 - smoothstep(0.84, 0.95, r));
   float frontDiskMask = smoothstep(-0.08, 0.22, -q.y) * smoothstep(0.75, 1.15, dr);
 
   // Outer soft relativistic corona fading strictly to 0 before quad edges
-  float outerGlow = exp(-r * r * 0.38) * smoothstep(3.22, 1.15, r) * (uIsLight > 0.5 ? 0.22 : 0.42);
+  float outerGlow = exp(-r * r * 0.38) * (1.0 - smoothstep(1.15, 3.22, r)) * (uIsLight > 0.5 ? 0.22 : 0.42);
   vec3 glowCol = mix(colRim, colMid, 0.45) * outerGlow;
 
   // Composite rear lensing + outer glow -> occlude by dark horizon shadow -> overlay front disk + photon ring
@@ -639,10 +678,20 @@ void main() {
   float alpha = max(rearAlpha, horizonMask);
 
   // Foreground accretion stream & blazing photon ring sit crisp in front of the shadow
-  float frontEnergy = clamp(diskBand * frontDiskMask * 1.12, 0.0, 1.0);
-  col = mix(col, diskCol * 1.18, frontEnergy * 0.88);
-  col += photonCol * (uIsLight > 0.5 ? 0.72 : 1.0);
+  float frontEnergy = clamp(diskBand * frontDiskMask, 0.0, 1.0);
+  col = mix(col, diskCol, frontEnergy * 0.82);
+  // A bright, thin inner stream crosses the near face. Lensing bends it
+  // around the shadow, with a travelling highlight on the approaching limb.
+  float edge = max(0.0, 1.0 - q.x * q.x / 6.25);
+  float band = q.y + tiltFactor * edge * 0.78;
+  float wave = 0.78 + 0.22 * sin(q.x * 2.4 - flowT * 3.6);
+  float ribbon = exp(-band * band * 228.0) * sqrt(edge);
+  float flare = exp(-band * band * 25.0) * edge;
+  col += colMid * flare * 0.52 + colHot * ribbon * wave;
+  col += photonCol * (uIsLight > 0.5 ? 0.70 : 0.92);
+  alpha = max(alpha, max(ribbon, flare * 0.55));
   alpha = clamp(max(alpha, max(frontEnergy * 0.95, photonRing * 0.95)) * vAlpha, 0.0, 1.0);
+  alpha = max(alpha, horizonMask);
 
   if (alpha < 0.008) discard;
   fragColor = vec4(min(col, vec3(1.5)), alpha);
@@ -767,10 +816,21 @@ export class Constellation3DView {
     this.dpr = 1;
 
     this.camera = new OrbitCamera3D({ fovDeg: options.fovDeg || 46 });
+    this._autoFit = true;
+    this._focusNebulaKey = null;
     this._screenGrid = new ScreenOccupancyGrid(28);
+    this._captionFrame = "";
+    this._placements = [];
+    this._previewNebula = null;
+    this._captions = options.labelRoot && createNebulaCaptions(
+      options.labelRoot,
+      neb => this._previewCluster(neb),
+      neb => this._flyToCluster(neb)
+    );
 
     // 3D layout & Z-morph state
     this._layout = null;
+    this._depthScale = 1;
     this._currentCoords = new Map();
     this._morphFrom = null;
     this._morphTo = null;
@@ -781,10 +841,16 @@ export class Constellation3DView {
     this._visibleNodes = [];
     this._visibleCoreNodes = [];
     this._visibleEdges = [];
+    this._pickableEdges = [];
+    this.kindCounts = new Map();
+    this._streams = new FocusStreams();
+    this._weave = new BinaryWeave();
+    this._previewKind = null;
+    this._neighborId = null;
     this._nebulae3D = [];
+    this._nebulaByKey = new Map();
     this._strata = [];
     this._buffersDirty = true;
-    this._hasFittedRealViewport = false;
     this._resizeObserver = null;
 
     // Buffer vertex counts & stats
@@ -808,6 +874,8 @@ export class Constellation3DView {
     this._rafIsTimeout = false;
     this._lastFrameMs = null;
     this._clockSec = 0;
+    this._effectSec = 0;
+    this._screenShift = null;
     this._ambientRemainingMs = 0;
     this._idleSleeping = true;
     this._hoverMoveRaf = null;
@@ -916,10 +984,8 @@ export class Constellation3DView {
 
     this._bindContextEvents();
     this._bindEvents();
-    this._hasFittedRealViewport = false;
     this.resize();
     this.syncFromGraph({ refit: true, reason: "activate" });
-    this._fitCameraInternal(true);
     this._lastFrameMs = null;
     this.wakeAmbient(IDLE_SLEEP_AFTER_MS);
     return true;
@@ -929,6 +995,12 @@ export class Constellation3DView {
     if (!this._active) return;
     this._active = false;
     this._cancelFrame();
+    this._clearCaptions();
+    this._weave.clear();
+    this._streams.set(null, false, [], 0);
+    this._screenShift = null;
+    this._previewKind = null;
+    this._neighborId = null;
     this._cancelHoverRaf();
     this._unbindEvents();
     this._activePointers.clear();
@@ -949,6 +1021,20 @@ export class Constellation3DView {
     return Boolean(this._active);
   }
 
+  _planeSpacing() {
+    if (this._zMode === "semantic") return 1;
+    const { safeW, safeH } = computeViewportNdcOffset(this.width, this.height, this.graph.viewportInsets);
+    // Avoid rebuilding buffers for every single pixel of a sidebar transition.
+    const ratio = safeH / safeW;
+    const layers = this._zMode === "layers";
+    return clamp(Math.round(ratio * (layers ? 8 : 7)) / 5, 1, layers ? 2.8 : 2.4);
+  }
+
+  _computeLayout() {
+    this._depthScale = this._planeSpacing();
+    return computeNode3DCoords(this.graph, this._zMode, this._depthScale);
+  }
+
   setZMode(mode) {
     if (!Z_MODES.includes(mode)) return false;
     if (this._zMode === mode) {
@@ -963,9 +1049,15 @@ export class Constellation3DView {
     }
 
     this._zMode = mode;
-    const nextLayout = computeNode3DCoords(this.graph, this._zMode);
+    const nextLayout = this._computeLayout();
     this._layout = nextLayout;
     this._strata = nextLayout.strata || [];
+    if (this._autoFit || !this.graph.selectedId) {
+      this._fitCameraInternal();
+    } else {
+      const node = nextLayout.coords.get(this.graph.selectedId);
+      if (node) this.camera.flyTo(node.x, node.y, node.z, this.camera._goalDist);
+    }
 
     if (fromMap.size > 0 && !this.graph?.reducedMotion) {
       this._morphFrom = fromMap;
@@ -997,9 +1089,14 @@ export class Constellation3DView {
   }
 
   syncFromGraph({ refit = false, reason = "" } = {}) {
-    void reason;
+    if (!refit && reason === "viewport_insets" && this._layout &&
+        (!this._autoFit || this._planeSpacing() === this._depthScale)) {
+      if (this._autoFit) this._fitCameraInternal(!this._screenShift);
+      this.wakeAmbient();
+      return;
+    }
     const prevEmpty = !this._layout || this._currentCoords.size === 0;
-    const nextLayout = computeNode3DCoords(this.graph, this._zMode);
+    const nextLayout = this._computeLayout();
     this._layout = nextLayout;
     this._strata = nextLayout.strata || [];
 
@@ -1016,8 +1113,12 @@ export class Constellation3DView {
     this._rebuildSceneLists();
     this._buffersDirty = true;
 
-    if (refit || prevEmpty) {
-      this._fitCameraInternal(prevEmpty);
+    if (refit || prevEmpty || (this._autoFit && (reason === "data" || reason === "viewport_insets"))) {
+      this._fitCameraInternal(prevEmpty || reason === "activate");
+    } else if (reason === "data" && this._focusNebulaKey) {
+      // The full tier can shift a cluster when its remaining members arrive.
+      const neb = this._nebulaByKey.get(this._focusNebulaKey);
+      if (neb) this.camera.flyTo(neb.x, neb.y, neb.z, this.camera._goalDist);
     }
 
     if (this._active) {
@@ -1108,10 +1209,7 @@ export class Constellation3DView {
       this.gl.viewport(0, 0, physW, physH);
     }
 
-    if (hasRealRect && !this._hasFittedRealViewport && this._layout) {
-      this._hasFittedRealViewport = true;
-      if (dimsChanged) this._fitCameraInternal(true);
-    }
+    if (dimsChanged && this._layout && this._autoFit) this.syncFromGraph({ reason: "viewport_insets" });
 
     if (this._active && !this._suspended && !this._docHidden) {
       this.wakeAmbient(IDLE_SLEEP_AFTER_MS);
@@ -1119,7 +1217,8 @@ export class Constellation3DView {
   }
 
   fitToView() {
-    this._fitCameraInternal(false);
+    if (this._depthScale !== this._planeSpacing()) this.syncFromGraph({ refit: true });
+    else this._fitCameraInternal(false);
     this._notifyZoomIfNeeded();
     if (this._active) {
       this.wakeAmbient(IDLE_SLEEP_AFTER_MS);
@@ -1134,6 +1233,7 @@ export class Constellation3DView {
   zoomBy(factor) {
     const f = Number(factor);
     if (!Number.isFinite(f) || f <= 0) return;
+    this._manualCamera();
     this.camera.dolly(1 / f);
     this._notifyZoomIfNeeded(true);
     if (this._active) {
@@ -1145,6 +1245,7 @@ export class Constellation3DView {
     if (!nodeId) return false;
     const pt = this._currentCoords.get(nodeId) || this._layout?.coords?.get(nodeId);
     if (!pt) return false;
+    this._manualCamera();
     const coreIds = resolveCoreIds(this.graph);
     const isCore = coreIds.has(nodeId);
     const focusDist = isCore
@@ -1217,8 +1318,8 @@ export class Constellation3DView {
         gl,
         LINE_VS,
         LINE_FS,
-        ["aPos", "aColor"],
-        ["uViewProj", "uDepthSpan"]
+        ["aPos", "aColor", "aCore"],
+        ["uViewProj", "uDepthSpan", "uBoiserPos", "uHakimiPos"]
       ),
       nebula: linkProgram(
         gl,
@@ -1231,15 +1332,16 @@ export class Constellation3DView {
         gl,
         STAR_VS,
         STAR_FS,
-        ["aPos", "aColor", "aAlpha", "aSize", "aRingFlags", "aPhase"],
-        ["uViewProj", "uFocalPx", "uDpr", "uDepthSpan", "uTime", "uIsLight", "uReducedMotion"]
+        ["aPos", "aColor", "aAlpha", "aSize", "aRingFlags", "aPhase", "aLayer", "aMagnitude", "aMinRadius", "aDust"],
+        ["uViewProj", "uFocalPx", "uDpr", "uDepthSpan", "uBinaryScreen", "uSpriteRatio", "uAtlas", "uMoonMix",
+          "uTime", "uIsLight", "uReducedMotion"]
       ),
       core: linkProgram(
         gl,
         CORE_VS,
         CORE_FS,
         ["aCorner", "aRadius", "aHoleType", "aAlpha"],
-        ["uViewProj", "uBoiserPos", "uHakimiPos", "uCamRight", "uCamUp", "uTime", "uCamPitch", "uIsLight", "uReducedMotion"]
+        ["uViewProj", "uBoiserPos", "uHakimiPos", "uCamRight", "uCamUp", "uCoreLimit", "uTime", "uCamPitch", "uPairAngle", "uIsLight", "uReducedMotion"]
       ),
     };
 
@@ -1287,16 +1389,18 @@ export class Constellation3DView {
     setAttrib(this._programs.bgStar.attribs.aSize, 1, 32, 24);
     setAttrib(this._programs.bgStar.attribs.aPhase, 1, 32, 28);
 
-    // 2. Guides & Edges: pos(3), rgba(4) = 7 floats
-    for (const [vao, buf] of [
-      [this._vaos.guides, this._buffers.guides],
-      [this._vaos.edges, this._buffers.edges],
-    ]) {
-      bindVao(vao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      setAttrib(this._programs.line.attribs.aPos, 3, 28, 0);
-      setAttrib(this._programs.line.attribs.aColor, 4, 28, 12);
-    }
+    // Guides use the default 0 for aCore. Edge endpoints follow the same
+    // two animated centers as the discs without uploading new buffers.
+    const line = this._programs.line.attribs;
+    bindVao(this._vaos.guides);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.guides);
+    setAttrib(line.aPos, 3, 28, 0);
+    setAttrib(line.aColor, 4, 28, 12);
+    bindVao(this._vaos.edges);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.edges);
+    setAttrib(line.aPos, 3, 32, 0);
+    setAttrib(line.aColor, 4, 32, 12);
+    setAttrib(line.aCore, 1, 32, 28);
 
     // 3. Volumetric Nebulae: pos(3), rgba(4), radius(1), seed(1) = 9 floats
     bindVao(this._vaos.nebulae);
@@ -1306,15 +1410,21 @@ export class Constellation3DView {
     setAttrib(this._programs.nebula.attribs.aRadius, 1, 36, 28);
     setAttrib(this._programs.nebula.attribs.aSeed, 1, 36, 32);
 
-    // 4. 3D Star Nodes: pos(3), rgb(3), alpha(1), size(1), ringFlags(1), phase(1) = 10 floats
+    // 4. Star identity stays independent of search, selection and X-Ray rings.
     bindVao(this._vaos.stars);
     gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.stars);
-    setAttrib(this._programs.star.attribs.aPos, 3, 40, 0);
-    setAttrib(this._programs.star.attribs.aColor, 3, 40, 12);
-    setAttrib(this._programs.star.attribs.aAlpha, 1, 40, 24);
-    setAttrib(this._programs.star.attribs.aSize, 1, 40, 28);
-    setAttrib(this._programs.star.attribs.aRingFlags, 1, 40, 32);
-    setAttrib(this._programs.star.attribs.aPhase, 1, 40, 36);
+    const star = this._programs.star.attribs;
+    const stride = STAR_STRIDE * 4;
+    setAttrib(star.aPos, 3, stride, 0);
+    setAttrib(star.aColor, 3, stride, 12);
+    setAttrib(star.aAlpha, 1, stride, 24);
+    setAttrib(star.aSize, 1, stride, 28);
+    setAttrib(star.aRingFlags, 1, stride, 32);
+    setAttrib(star.aPhase, 1, stride, 36);
+    setAttrib(star.aLayer, 1, stride, 40);
+    setAttrib(star.aMagnitude, 1, stride, 44);
+    setAttrib(star.aMinRadius, 1, stride, 48);
+    setAttrib(star.aDust, 1, stride, 52);
 
     // 5. 3D Binary Black Hole Core quads: corner(2), radius(1), holeType(1), alpha(1) = 5 floats (positions via uniforms -> 0 VBO churn!)
     bindVao(this._vaos.core);
@@ -1330,7 +1440,7 @@ export class Constellation3DView {
   _buildStaticBackgroundStars() {
     const gl = this.gl;
     if (!gl || !this._buffers?.bgStars) return;
-    const count = 640;
+    const count = 14800;
     const data = new Float32Array(count * 8);
     const rng = mulberry32(0x33445354);
     const palette = [
@@ -1365,7 +1475,7 @@ export class Constellation3DView {
       data[o + 3] = col[0];
       data[o + 4] = col[1];
       data[o + 5] = col[2];
-      data[o + 6] = 1.05 + mag * 2.2;
+      data[o + 6] = 1.16 + mag * 1.94;
       data[o + 7] = rng() * TAU;
     }
 
@@ -1377,6 +1487,8 @@ export class Constellation3DView {
   _releaseGLResources() {
     const gl = this.gl;
     if (!gl) return;
+    this._starAtlas?.destroy();
+    this._starAtlas = null;
     if (this._programs) {
       for (const p of Object.values(this._programs)) {
         if (p?.program) gl.deleteProgram?.(p.program);
@@ -1458,94 +1570,82 @@ export class Constellation3DView {
     this._visibleNodes = visibleNodes;
     this._visibleCoreNodes = visibleCoreNodes;
     this._visibleEdges = visibleEdges;
-    this._nebulae3D = this._extractNebulae3D(visibleNodes);
+    this._knowledgeCount = visibleNodes.filter(isKnowledgeNode).length;
+    this.kindCounts.clear();
+    for (const n of visibleNodes) {
+      const key = starKind(n, this.graph.domainView);
+      this.kindCounts.set(key, (this.kindCounts.get(key) || 0) + 1);
+    }
+    if (!this.kindCounts.has(this._previewKind)) this._previewKind = null;
+    if (!this.graph.selectedId || !visibleIdSet.has(this._neighborId)) this._neighborId = null;
+    this._rebuildClusters(visibleNodes);
   }
 
-  _extractNebulae3D(visibleNodes) {
-    const out = [];
-    const layout = this._layout;
-    if (!layout) return out;
-    const xyScale = layout.xyScale || 1;
-    const ox = layout.originX || 0;
-    const oy = layout.originY || 0;
+  _clusterKey(node) {
+    return this.graph.atlas?.enabled
+      ? node.topicHome || node.nebulaTopic
+      : node.nebulaTopic || node.topicHome;
+  }
 
-    // Group visible nodes by active layout key (Topics atlas `topicHome` vs Galaxy `nebulaTopic`)
-    const isTopics = Boolean(this.graph?.atlas?.enabled);
+  _rebuildClusters(visibleNodes) {
     const membersByKey = new Map();
-    for (const n of visibleNodes) {
-      const key = isTopics ? (n.topicHome || n.nebulaTopic) : (n.nebulaTopic || n.topicHome);
+    for (const node of visibleNodes) {
+      const key = this._clusterKey(node);
       if (!key) continue;
-      let arr = membersByKey.get(key);
-      if (!arr) {
-        arr = [];
-        membersByKey.set(key, arr);
-      }
-      arr.push(n);
+      if (!membersByKey.has(key)) membersByKey.set(key, []);
+      membersByKey.get(key).push(node);
     }
 
-    const sourceList = Array.isArray(this.graph?.galaxyState?.nebulae) && !this.graph?.atlas?.enabled
-      ? this.graph.galaxyState.nebulae
-      : Array.isArray(this.graph?.atlas?.index?.groups)
-        ? this.graph.atlas.index.groups.map((g) => ({
-            key: g.key,
-            name: g.name,
-            hue: g.hue,
-            x: g.place?.x ?? 0,
-            y: g.place?.y ?? 0,
-            rx: g.place?.r ?? 180,
-            ry: g.place?.r ?? 180,
-            isSelfNebula: Boolean(g.isSelfSemanticGroup || g.key === "self"),
-          }))
-        : [];
-
-    for (let i = 0; i < sourceList.length; i += 1) {
-      const neb = sourceList[i];
-      if (!neb) continue;
-      const members = membersByKey.get(neb.key) || [];
-      if (members.length === 0 && (neb.shown === 0 || neb.visible === 0)) continue;
-
-      let cx = ((Number(neb.x) || 0) - ox) * xyScale;
-      let cy = -((Number(neb.y) || 0) - oy) * xyScale;
-      let cz = 0;
-      if (members.length > 0) {
-        let sx = 0, sy = 0, sz = 0;
-        for (const m of members) {
-          const p = this._currentCoords.get(m.id);
-          if (!p) continue;
-          sx += p.x;
-          sy += p.y;
-          sz += p.z;
-        }
-        cx = sx / members.length;
-        cy = sy / members.length;
-        cz = sz / members.length;
-      }
-
-      const rawR = Math.max(Number(neb.rx) || 0, Number(neb.ry) || 0, 110);
-      const radius = clamp(rawR * xyScale * 0.92, 16, 48);
-      const isSelf = Boolean(neb.isSelfNebula);
-      const hue = isSelf && this.graph?.domainView === "world" && Number.isFinite(neb.worldHue)
+    const sources = this.graph.atlas?.enabled
+      ? this.graph.atlas.index?.groups
+      : this.graph.galaxyState?.nebulae;
+    this._nebulae3D = [];
+    this._nebulaByKey.clear();
+    const historical = [];
+    for (const neb of sources || []) {
+      const members = membersByKey.get(neb?.key);
+      if (!members?.length) continue;
+      const isSelf = Boolean(neb.isSelfNebula || neb.isSelfSemanticGroup || neb.key === "self");
+      const hue = isSelf && this.graph.domainView === "world" && Number.isFinite(neb.worldHue)
         ? neb.worldHue
-        : Number.isFinite(neb.hue)
-          ? neb.hue
-          : isSelf
-            ? 296
-            : 210;
-
-      out.push({
-        key: String(neb.key || `neb:${i}`),
-        name: String(neb.name || "").trim(),
-        hue,
-        isSelf,
-        x: cx,
-        y: cy,
-        z: cz,
-        radius,
+        : Number.isFinite(neb.hue) ? neb.hue : isSelf ? 296 : 210;
+      const cluster = {
+        key: neb.key, name: String(neb.name || "").trim(), hue, isSelf, members,
+        keywords: this.graph.asOfTs == null ? nebulaKeywords(neb) : "",
         memberCount: members.length,
-        seed: hashString(String(neb.key || neb.name || i)),
-      });
+        // The 2D layout radii use a different scale. Keep faint topics small
+        // and let the area of the 3D glow grow with the visible population.
+        radius: clamp(10 + 1.75 * Math.sqrt(members.length), 10, 42),
+        seed: hashString(String(neb.key)),
+      };
+      this._nebulae3D.push(cluster);
+      this._nebulaByKey.set(neb.key, cluster);
+      if (this.graph.asOfTs != null) {
+        historical.push({ key: neb.key, slot: historical.length, neb, members, facts: members.filter(n => n.kind === "fact") });
+      }
     }
-    return out;
+    // Follow 2D replay naming without modifying the live graph or its titles.
+    if (historical.length) {
+      nameTopics(historical, node => this._getNodeTemporal(node).activeAtTime);
+      for (const item of historical) this._nebulaByKey.get(item.key).name = item.name;
+    }
+    this._updateClusterCenters();
+  }
+
+  _updateClusterCenters() {
+    this._captionFrame = "";
+    for (const neb of this._nebulae3D) {
+      let x = 0, y = 0, z = 0;
+      for (const node of neb.members) {
+        const pt = this._currentCoords.get(node.id);
+        x += pt.x;
+        y += pt.y;
+        z += pt.z;
+      }
+      neb.x = x / neb.memberCount;
+      neb.y = y / neb.memberCount;
+      neb.z = z / neb.memberCount;
+    }
   }
 
   _uploadAllBuffersIfReady() {
@@ -1563,7 +1663,7 @@ export class Constellation3DView {
     const isLight = this._theme === "light";
     const strata = this._strata || [];
     const bounds = this._layout?.bounds || { radius: WORLD_TARGET_RADIUS, minZ: -SEMANTIC_Z_HALF, maxZ: SEMANTIC_Z_HALF };
-    const baseRingR = clamp(
+    const baseRingR = (this._zMode === "semantic" ? 0.972 : 1) * clamp(
       Math.max(
         Math.abs(bounds.minX || 0),
         Math.abs(bounds.maxX || 0),
@@ -1575,7 +1675,8 @@ export class Constellation3DView {
       148
     );
 
-    const segs = 96;
+    this._ringRadius = baseRingR;
+    const segs = 224;
     const verts = [];
     const pushSeg = (x0, y0, z0, x1, y1, z1, rgb, alpha) => {
       verts.push(x0, y0, z0, rgb[0], rgb[1], rgb[2], alpha);
@@ -1589,8 +1690,9 @@ export class Constellation3DView {
           : s.color || (isLight ? "#475569" : "#94a3b8");
       const rgb = hexToRgb01(ringHex);
       const isK = s.kind === "knowledge_ring";
-      const ringR = isK ? baseRingR * 1.02 : baseRingR;
-      const alpha = isK ? (isLight ? 0.42 : 0.36) : isLight ? 0.33 : 0.22;
+      if (isK && !this._knowledgeCount) continue;
+      const ringR = isK ? baseRingR * 1.01 : baseRingR;
+      const alpha = isK ? 0.32 : isLight ? 0.24 : 0.36;
       const tilt = Number(s.tilt) || 0;
       const phase = Number(s.tiltPhase) || 0;
 
@@ -1606,9 +1708,9 @@ export class Constellation3DView {
         );
       }
 
-      // Delicate inner orbital reference ring + cardinal compass ticks for non-tilted strata
+      // Delicate inner orbital reference ring + graduated scale for non-tilted strata
       if (!isK) {
-        const innerR = ringR * 0.52;
+        const innerR = ringR * 0.645;
         const innerAlpha = alpha * (isLight ? 0.54 : 0.45);
         for (let i = 0; i < 64; i += 1) {
           const a0 = (i / 64) * TAU;
@@ -1619,12 +1721,14 @@ export class Constellation3DView {
             rgb, innerAlpha
           );
         }
-        for (let k = 0; k < 4; k += 1) {
-          const a = (k * Math.PI) / 2;
+        const ticks = this._zMode === "semantic" ? 240 : 120;
+        for (let k = 0; k < ticks; k += 1) {
+          const a = k * TAU / ticks;
+          const tick = k % 20 === 0 ? 1.65 : k % 5 === 0 ? 0.95 : 0.38;
           const ca = Math.cos(a), sa = Math.sin(a);
           pushSeg(
-            ca * (ringR - 4.5), sa * (ringR - 4.5), s.z || 0,
-            ca * (ringR + 4.5), sa * (ringR + 4.5), s.z || 0,
+            ca * (ringR - tick), sa * (ringR - tick), s.z || 0,
+            ca * (ringR + tick), sa * (ringR + tick), s.z || 0,
             rgb, alpha * 1.15
           );
         }
@@ -1632,11 +1736,10 @@ export class Constellation3DView {
     }
 
     // Subtle vertical Z-spine in timeline & layers modes for clear depth reading
-    if (this._zMode === "timeline" || this._zMode === "layers") {
-      const zMin = this._zMode === "layers" ? -LAYER_Z_SPAN : -58;
-      const zMax = this._zMode === "layers" ? LAYER_Z_SPAN : 58;
+    if (strata.length && this._zMode !== "semantic") {
+      const levels = strata.map(s => s.z);
       const spineRgb = isLight ? [0.22, 0.33, 0.48] : [0.58, 0.72, 0.94];
-      pushSeg(0, 0, zMin, 0, 0, zMax, spineRgb, isLight ? 0.30 : 0.20);
+      pushSeg(0, 0, Math.min(...levels), 0, 0, Math.max(...levels), spineRgb, isLight ? 0.30 : 0.20);
     }
 
     const arr = new Float32Array(verts);
@@ -1648,15 +1751,17 @@ export class Constellation3DView {
   _uploadNebulaBuffer() {
     const gl = this.gl;
     const isLight = this._theme === "light";
-    const focusId = this._hoveredId || this.graph?.selectedId || null;
+    const focusId = this.graph?.selectedId || this._hoveredId || null;
     const hasSearch = Boolean(this.graph?.searchHits?.size);
-    const dimMul = focusId || hasSearch ? 0.45 : 1.0;
+    const dimMul = this._previewKind ? 0.23 : focusId || hasSearch ? 0.46 : 0.84;
 
     const verts = [];
     for (const neb of this._nebulae3D) {
       const baseRgb = hslToRgb01(neb.hue, isLight ? 48 : 74, isLight ? 46 : 56);
       const wispRgb = hslToRgb01(neb.hue + (neb.isSelf ? 18 : 14), isLight ? 44 : 72, isLight ? 50 : 58);
-      const baseAlpha = (isLight ? 0.14 : 0.165) * dimMul;
+      const preview = this._previewNebula;
+      const emphasis = !preview ? 1 : preview.key === neb.key ? 1.4 : 0.32;
+      const baseAlpha = (isLight ? 0.105 : 0.235) * dimMul * emphasis;
       const puffs = [
         { dx: 0, dy: 0, dz: 0, rMul: 1.45, aMul: 1.0, rgb: baseRgb, seed: neb.seed },
         { dx: Math.cos(neb.seed * TAU) * neb.radius * 0.46, dy: Math.sin(neb.seed * TAU) * neb.radius * 0.46, dz: neb.radius * 0.16, rMul: 1.08, aMul: 0.72, rgb: wispRgb, seed: neb.seed + 0.31 },
@@ -1686,7 +1791,7 @@ export class Constellation3DView {
   _uploadEdgeBuffer() {
     const gl = this.gl;
     const cfg = THEME_CONFIG[this._theme] || THEME_CONFIG.dark;
-    const focusId = this._hoveredId || this.graph?.selectedId || null;
+    const focusId = this.graph?.selectedId || this._hoveredId || null;
     const searchHits = this.graph?.searchHits;
     const hasSearch = Boolean(searchHits && searchHits.size > 0);
     const searchPathEdges = this.graph?.searchPathEdges;
@@ -1694,10 +1799,17 @@ export class Constellation3DView {
     const nodeById = this.graph?.nodeById;
 
     const verts = [];
-    const pushSeg = (ax, ay, az, bx, by, bz, rgba0, rgba1 = rgba0) => {
-      verts.push(ax, ay, az, rgba0[0], rgba0[1], rgba0[2], rgba0[3]);
-      verts.push(bx, by, bz, rgba1[0], rgba1[1], rgba1[2], rgba1[3]);
+    const coreTypes = new Map(this._visibleCoreNodes.map(n => [
+      n.id, n.id === this.graph.galaxyState?.core?.boiserNode?.id || n.kind === "core_boiser" ? 1 : 2,
+    ]));
+    const pushSeg = (a, b, color, opacity = 1, src = 0, dst = 0) => {
+      const [r, g, blue, alpha] = color;
+      verts.push(a.x, a.y, a.z, r, g, blue, alpha * opacity, src);
+      verts.push(b.x, b.y, b.z, r, g, blue, alpha * opacity, dst);
     };
+    const inspect = this.graph.xrayMode || this.graph.onlyIssues;
+    const links = [];
+    this._pickableEdges = [];
 
     for (let i = 0; i < this._visibleEdges.length; i += 1) {
       const { edge, srcId, dstId } = this._visibleEdges[i];
@@ -1716,6 +1828,26 @@ export class Constellation3DView {
       const isEp = edge.kind === "episode_thread";
       const isHoveredEdge = Boolean(this._hoveredEdge && this._hoveredEdge.id === edge.id);
 
+      // Keep the complete neighbor set available. Focus links are drawn
+      // once, on the overlay, after both moving endpoints are projected.
+      if (isFocusEdge && !isDup) {
+        const peer = srcId === focusId ? dstId : srcId;
+        links.push({
+          edge, peer, search: isSearchEdge, interactive: isInteractiveEdge(edge),
+          seed: Number.isFinite(edge.idSeed) ? edge.idSeed : hashString(peer),
+        });
+        continue;
+      }
+
+      const context = !isDup && !isHoveredEdge && !isSearchEdge;
+      if (context && (coreTypes.has(srcId) || coreTypes.has(dstId))) continue;
+      const long = Math.abs(a.z - b.z) > 25 || Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) > 46;
+      // Mirror the 2D hierarchy. Reserve long spokes through the binary and
+      // knowledge ring for explicit inspection, not the resting star map.
+      if (context && !inspect && this._zMode === "semantic" &&
+          (long || edge.kind === "core_affinity" || edge.kind?.startsWith("knowledge_"))) continue;
+      if (isInteractiveEdge(edge)) this._pickableEdges.push(this._visibleEdges[i]);
+
       // X-Ray duplicate edges arch gracefully in 3D so they pop off the plane and are easy to inspect
       if (isDup) {
         const col = [...cfg.edgeDuplicate];
@@ -1725,24 +1857,23 @@ export class Constellation3DView {
         for (let s = 1; s < archPts.length; s += 1) {
           const prevPt = archPts[s - 1];
           const nextPt = archPts[s];
-          pushSeg(prevPt.x, prevPt.y, prevPt.z, nextPt.x, nextPt.y, nextPt.z, col);
+          pushSeg(prevPt, nextPt, col);
         }
         continue;
       }
 
-      let c0 = cfg.edgeBase;
-      let c1 = c0;
+      let color = cfg.edgeBase;
 
       if (isSearchEdge) {
-        c0 = c1 = cfg.edgeSearch;
-      } else if (isFocusEdge || isHoveredEdge) {
-        c0 = c1 = isSup ? cfg.edgeSupersedes : isProj ? cfg.edgeProjection : cfg.edgeFocus;
+        color = cfg.edgeSearch;
+      } else if (isHoveredEdge) {
+        color = isSup ? cfg.edgeSupersedes : isProj ? cfg.edgeProjection : cfg.edgeFocus;
       } else if (isSup) {
-        c0 = c1 = cfg.edgeSupersedes;
+        color = cfg.edgeSupersedes;
       } else if (isProj) {
-        c0 = c1 = cfg.edgeProjection;
+        color = cfg.edgeProjection;
       } else if (isEp) {
-        c0 = c1 = cfg.edgeEpisode;
+        color = cfg.edgeEpisode;
       } else if (isLayers && Math.abs(a.z - b.z) > LAYER_Z_SPAN * 0.55) {
         // Highlight vertical cross-layer evidence/knowledge beams in Layers mode
         const srcNode = edge.srcNode || nodeById?.get?.(srcId);
@@ -1750,37 +1881,32 @@ export class Constellation3DView {
         const touchesTop =
           (a.z > LAYER_Z_SPAN * 0.5) || (b.z > LAYER_Z_SPAN * 0.5) ||
           isKnowledgeNode(srcNode) || isKnowledgeNode(dstNode);
-        c0 = c1 = touchesTop ? cfg.edgeCrossLayerTop : cfg.edgeCrossLayer;
+        color = touchesTop ? cfg.edgeCrossLayerTop : cfg.edgeCrossLayer;
       } else if (edge.kind === "knowledge_evidence" || edge.kind === "knowledge_entity" || edge.kind === "knowledge_memory") {
-        c0 = c1 = cfg.edgeKnowledge;
+        color = cfg.edgeKnowledge;
       }
 
-      // Dim non-ego / non-search edges cleanly
-      let alphaMul = 1.0;
-      if (focusId && !isFocusEdge && !isHoveredEdge) {
-        alphaMul = 0.24;
-      } else if (hasSearch && !isSearchEdge && !isFocusEdge) {
-        alphaMul = 0.26;
+      let opacity = 1;
+      if (context) {
+        opacity = isLayers ? (long ? 0.11 : 0.28) : long ? 0.04 : 0.23;
+        if (isProj || isEp || isSup) opacity *= 0.4;
+        if (inspect) opacity = this.graph.onlyIssues ? 0.7 : 0.08;
+        if (focusId || hasSearch || this._previewNebula || this._previewKind) opacity *= 0.25;
       }
-
-      pushSeg(
-        a.x, a.y, a.z,
-        b.x, b.y, b.z,
-        [c0[0], c0[1], c0[2], c0[3] * alphaMul],
-        [c1[0], c1[1], c1[2], c1[3] * alphaMul]
-      );
+      pushSeg(a, b, color, opacity, coreTypes.get(srcId), coreTypes.get(dstId));
     }
 
     const arr = new Float32Array(verts);
-    this._edgeVertCount = arr.length / 7;
+    this._streams.set(focusId, Boolean(this.graph.selectedId), links, this._effectSec, this._visibleEdges);
+    this._edgeVertCount = arr.length / 8;
     gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.edges);
     gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
   }
 
   _uploadStarBuffer() {
     const gl = this.gl;
-    const cfg = THEME_CONFIG[this._theme] || THEME_CONFIG.dark;
-    const focusId = this._hoveredId || this.graph?.selectedId || null;
+    const colors = new Map();
+    const focusId = this.graph?.selectedId || this._hoveredId || null;
     const focusAdj = focusId ? this.graph?.adjacency?.get?.(focusId) : null;
     const searchHits = this.graph?.searchHits;
     const hasSearch = Boolean(searchHits && searchHits.size > 0);
@@ -1788,7 +1914,13 @@ export class Constellation3DView {
     const dupNodes = this.graph?.duplicateNodes;
 
     const count = this._visibleNodes.length;
-    const data = new Float32Array(count * 10);
+    const data = new Float32Array(count * STAR_STRIDE);
+    if (this._starAtlas?.theme !== this._theme) {
+      this._starAtlas?.destroy();
+      this._starAtlas = new StarAtlas(gl, this.canvas, this._theme);
+    }
+    const total = this.kindCounts.get(this._previewKind) || 0;
+    const previewRadius = total < 110 ? 3.5 : total < 320 ? 2.4 : this._previewKind === "event" ? 1.3 : 1.8;
 
     for (let i = 0; i < count; i += 1) {
       const n = this._visibleNodes[i];
@@ -1796,7 +1928,7 @@ export class Constellation3DView {
       if (!pt) continue;
 
       const temporal = this._getNodeTemporal(n);
-      const isFocused = Boolean(focusId && n.id === focusId);
+      const isFocused = n.id === focusId || n.id === this._neighborId || n.id === this._hoveredId;
       const isSelected = Boolean(this.graph?.selectedId && n.id === this.graph.selectedId);
       const isNeighbor = Boolean(focusAdj && focusAdj.has(n.id));
       const isSearchHit = Boolean(hasSearch && searchHits.has(n.id));
@@ -1817,13 +1949,36 @@ export class Constellation3DView {
       else if (hasIssue) ringFlags = 3;
       else if (temporal.historicalActive) ringFlags = 4;
 
-      const hex = cfg.kinds[n.kind] || cfg.kinds.fact;
-      const rgb = hexToRgb01(hex);
-      const baseSize = computeStarSize(n);
-      const size = isFocused || isSelected ? baseSize * 1.24 : isSearchHit ? baseSize * 1.16 : baseSize;
+      const kind = starKind(n, this.graph.domainView);
+      const type = STAR_TYPES[kind];
+      if (!colors.has(kind)) colors.set(kind, hexToRgb01(type[this._theme]));
+      const rgb = colors.get(kind);
+      const highlighted = kind === this._previewKind;
+      const marked = isFocused || isSelected || isSearchHit || isNeighbor || hasIssue;
+      const preview = this._previewNebula;
+      if (preview && this._clusterKey(n) !== preview.key) alpha *= 0.17;
+      if (xrayOn && !marked && !this.graph.onlyIssues) alpha *= 0.32;
+      if (this._previewKind) {
+        if (highlighted) alpha = temporal.supersededGhost ? 0.54 : 1;
+        else if (!isFocused && !isSelected) alpha *= 0.1;
+      }
+      const entity = kind === "entity";
+      const profile = n.magBucket == null || !n.visualRadius ? computeStarProfile(n) : n;
+      const bucket = clamp(Math.round(n.magBucket ?? profile.magBucket), 0, 4);
+      const magnitude = entity ? entityMagnitude(n, this.graph) : 0;
+      const quiet = !marked && !xrayOn && !highlighted;
+      const moon = quiet && n.galaxyRole === "moon" && !this.graph.atlas?.enabled;
+      const dust = moon ? (kind === "conversation" ? 0.24 : 0.16) + (this._theme === "light" ? 0.02 : 0) : 0;
+      if (quiet && entity && !n.pinned) alpha *= Math.min(1, 0.69 + 0.52 * magnitude);
+      const boost = isFocused || isSelected ? 1.24 : highlighted ? 1.36 : isSearchHit ? 1.16 : 1;
+      const radius = n.visualRadius || profile.visualRadius;
+      const size = radius * (1 + 0.56 * magnitude * magnitude) * boost;
+      let floor = entity ? 1.1 + 2.2 * magnitude * magnitude : kind === "event" ? 0.68 : kind === "fact" ? 0.92 : 1.22;
+      if (highlighted) floor = Math.max(floor, previewRadius);
+      if (ringFlags) floor = Math.max(floor, ringFlags === 1 ? 2.85 : 1.65);
       const phase = Number.isFinite(n.twinklePhase) ? n.twinklePhase : hashString(n.id) * TAU;
 
-      const o = i * 10;
+      const o = i * STAR_STRIDE;
       data[o] = pt.x;
       data[o + 1] = pt.y;
       data[o + 2] = pt.z;
@@ -1834,35 +1989,51 @@ export class Constellation3DView {
       data[o + 7] = size;
       data[o + 8] = ringFlags;
       data[o + 9] = phase;
+      data[o + 10] = this._starAtlas.layer(this.graph, n, kind, bucket);
+      data[o + 11] = magnitude;
+      data[o + 12] = floor;
+      data[o + 13] = dust;
     }
 
+    this._starData = data;
     this._starVertCount = count;
     gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.stars);
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
   }
 
-  _getLiveCorePos(node) {
-    const base = this._currentCoords.get(node.id) || { x: 0, y: 0, z: 0 };
-    const core = this.graph?.galaxyState?.core;
-    if (!core || this._visibleCoreNodes.length < 2 || node.pinnedPos) {
-      return base;
+  // Derive both the shader uniforms and the CPU hit targets from one pose.
+  _projectCores(vp, basis, focalPx, capPx) {
+    const core = this.graph.galaxyState?.core;
+    const paired = core && this._visibleCoreNodes.length === 2 && !this._visibleCoreNodes.some(n => n.pinnedPos);
+    const pose = { gold: null, violet: null };
+    const phase = (core?.baseAngle ?? -0.42) + this._clockSec * (core?.omega ?? 0.24);
+    const focus = this.graph.selectedId || this._hoveredId;
+    for (const node of this._visibleCoreNodes) {
+      const gold = node.id === core?.boiserNode?.id || node.kind === "core_boiser" || /boiser/i.test(node.label || node.id);
+      const base = this._currentCoords.get(node.id);
+      let pos = base;
+      if (paired) {
+        const [x, y, z] = binaryOffset(basis, phase, base.z, focalPx, capPx);
+        const s = gold ? -1 : 1;
+        pos = { x: x * s, y: y * s, z: base.z + z * s };
+      }
+      const pr = this.camera.projectPoint(pos.x, pos.y, pos.z, this.width, this.height, null, vp);
+      const radiusPx = Math.min((node.id === focus ? 13.8 : 12.4) * pr.scale, capPx) / 3.25;
+      pose[gold ? "gold" : "violet"] = { ...pr, pos, node, radiusPx, isCore: true };
     }
-    const isBoiser = node.id === core.boiserNode?.id || node.kind === "core_boiser";
-    const xyScale = this._layout?.xyScale || 1;
-    const rawR = Math.max(24, Number(core.binaryRadius) || 68);
-    const orbitR = clamp(rawR * xyScale * 1.25, 6.8, 16.5);
-    const omega = Number.isFinite(core.omega) ? core.omega : 0.24;
-    const baseAng = Number.isFinite(core.baseAngle) ? core.baseAngle : 0.4;
-    const moving = !this.graph?.reducedMotion && !this.graph?.physicsPaused;
-    const theta = baseAng + (moving ? this._clockSec * omega : 0);
-    const sign = isBoiser ? -1 : 1;
-    const zTilt = this._zMode === "semantic" ? Math.sin(theta) * orbitR * 0.22 * sign : 0;
-
-    return {
-      x: Math.cos(theta) * orbitR * sign,
-      y: Math.sin(theta) * orbitR * sign,
-      z: base.z + zTilt,
-    };
+    const { gold, violet } = pose;
+    if (gold?.visible && violet?.visible) {
+      const front = gold.depth < violet.depth ? gold : violet;
+      const back = front === gold ? violet : gold;
+      const dx = violet.sx - gold.sx, dy = violet.sy - gold.sy;
+      const gap = Math.hypot(dx, dy);
+      // A billboard's axis is undirected. Soften the roll near conjunction
+      // so the discs don't spin through 180 degrees as the centers cross.
+      pose.axis = dx * dy / Math.max(gap * gap, (gold.radiusPx + violet.radiusPx) ** 2, 1);
+      pose.front = front;
+      back.occluded = gap < front.radiusPx;
+    }
+    return pose;
   }
 
   _uploadCoreBuffer() {
@@ -1874,10 +2045,11 @@ export class Constellation3DView {
     }
 
     const core = this.graph?.galaxyState?.core;
-    const focusId = this._hoveredId || this.graph?.selectedId || null;
+    const focusId = this.graph?.selectedId || this._hoveredId || null;
     const coreIds = resolveCoreIds(this.graph);
-    const alpha = focusId && !coreIds.has(focusId) ? 0.56 : 1.0;
+    const alpha = this._previewKind && !coreIds.has(focusId) ? 0.3 : focusId && !coreIds.has(focusId) ? 0.56 : 1.0;
 
+    this._coreAlpha = alpha;
     // 2 triangles (6 vertices) per black hole quad; live 3D centers uploaded via uniforms (0 VBO churn!)
     const corners = [
       [-1, -1], [1, -1], [1, 1],
@@ -1892,7 +2064,7 @@ export class Constellation3DView {
         /boiser/i.test(String(node.label || node.id || ""));
       const holeType = isBoiser ? 0.0 : 1.0;
       const isHoveredOrSelected = focusId === node.id || this.graph?.selectedId === node.id;
-      const radius = isHoveredOrSelected ? 12.6 : 11.2;
+      const radius = isHoveredOrSelected ? 13.8 : 12.4;
 
       for (const [cx, cy] of corners) {
         verts.push(cx, cy, radius, holeType, alpha);
@@ -1922,6 +2094,7 @@ export class Constellation3DView {
   }
 
   _cancelFrame() {
+    this._weave.stop();
     if (this._rafId === null) return;
     if (this._rafIsTimeout) {
       clearTimeout(this._rafId);
@@ -1963,7 +2136,7 @@ export class Constellation3DView {
       cur.z = fromPt.z + (toPt.z - fromPt.z) * ease;
     }
 
-    this._nebulae3D = this._extractNebulae3D(this._visibleNodes);
+    this._updateClusterCenters();
     this._buffersDirty = true;
 
     if (rawT >= 1) {
@@ -1987,6 +2160,7 @@ export class Constellation3DView {
     const rawDeltaMs = this._lastFrameMs === null ? 16 : Math.max(1, now - this._lastFrameMs);
     this._lastFrameMs = now;
     const dt = clamp(rawDeltaMs * 0.001, 0.001, 0.08);
+    this._effectSec += rawDeltaMs * 0.001;
 
     if (!this.graph?.reducedMotion && !this.graph?.physicsPaused) {
       this._clockSec += dt;
@@ -1999,21 +2173,50 @@ export class Constellation3DView {
       this._uploadAllBuffersIfReady();
     }
 
+    this._cameraMoving = camMoving;
     this._renderFrame();
 
     if (this._ambientRemainingMs > 0) {
       this._ambientRemainingMs = Math.max(0, this._ambientRemainingMs - rawDeltaMs);
     }
-    const ambientAwake = !this.graph?.reducedMotion && this._ambientRemainingMs > 0;
+    const ambientAwake = !this.graph?.reducedMotion && !this.graph?.physicsPaused && this._ambientRemainingMs > 0;
     const keepRunning = camMoving || morphing || this._pointer.down || ambientAwake;
     if (keepRunning) {
       this._idleSleeping = false;
       this._requestRender();
     } else {
-      // Strict 0-FPS idle sleep — zero GPU wakeups on fanless MacBook Air!
+      // Stop all WebGL work. Only the small, separate plasma layer can
+      // keep animating while the rest of the galaxy is motionless.
       this._lastFrameMs = null;
       this._idleSleeping = true;
+      if (this._weave.raf === null) this._weave.idle(now);
     }
+  }
+
+  // Move the camera's optical center with the inspector. Picking, halos,
+  // links and stars use this same projection while the viewport changes.
+  _easeViewport(off, width, height) {
+    const prev = this._screenShift;
+    if (!prev || prev.width !== width || prev.height !== height ||
+        this.graph.reducedMotion || this.graph.physicsPaused) {
+      this._screenShift = { width, height, x: off.ndcX, y: off.ndcY, targetX: off.ndcX, targetY: off.ndcY };
+      return off;
+    }
+    if (prev.targetX !== off.ndcX || prev.targetY !== off.ndcY) {
+      prev.start = this._effectSec;
+      prev.fromX = prev.x;
+      prev.fromY = prev.y;
+      prev.targetX = off.ndcX;
+      prev.targetY = off.ndcY;
+    }
+    if (prev.start == null) return off;
+    const t = Math.min(1, (this._effectSec - prev.start) / 0.34);
+    const k = t * t * (3 - 2 * t);
+    prev.x = prev.fromX + (prev.targetX - prev.fromX) * k;
+    prev.y = prev.fromY + (prev.targetY - prev.fromY) * k;
+    if (t >= 1) prev.start = null;
+    else this._cameraMoving = true;
+    return { ndcX: prev.x, ndcY: prev.y };
   }
 
   _renderFrame() {
@@ -2027,7 +2230,8 @@ export class Constellation3DView {
     const h = Math.max(1, this.height);
     const insets = this.graph?.viewportInsets || null;
     const off = computeViewportNdcOffset(w, h, insets);
-    const vp = this.camera.getViewProjMatrix(w / h, off.ndcX, off.ndcY);
+    const center = this._easeViewport(off, w, h);
+    const vp = this.camera.getViewProjMatrix(w / h, center.ndcX, center.ndcY);
     const basis = this.camera.getBasisVectors();
     const focalPx = (h * 0.5) / Math.tan((this.camera.fovDeg * Math.PI) / 360);
     const depthSpan = Math.max(180, this.camera.distance * 2.15);
@@ -2035,6 +2239,11 @@ export class Constellation3DView {
     const bindVao = (vao) => {
       if (vao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(vao);
     };
+
+    const capPx = Math.min(86, off.safeW * 0.17);
+    const { gold, violet, front, axis = -0.24 } = this._projectCores(vp, basis, focalPx, capPx);
+    const boiserPos = gold?.pos || { x: 0, y: 0, z: 0 };
+    const hakimiPos = violet?.pos || { x: 0, y: 0, z: 0 };
 
     let drawCalls = 0;
 
@@ -2101,6 +2310,8 @@ export class Constellation3DView {
       gl.useProgram(p.program);
       gl.uniformMatrix4fv(p.uniforms.uViewProj, false, vp);
       gl.uniform1f(p.uniforms.uDepthSpan, depthSpan);
+      gl.uniform3f(p.uniforms.uBoiserPos, boiserPos.x, boiserPos.y, boiserPos.z);
+      gl.uniform3f(p.uniforms.uHakimiPos, hakimiPos.x, hakimiPos.y, hakimiPos.z);
       bindVao(this._vaos?.edges);
       gl.drawArrays(gl.LINES, 0, this._edgeVertCount);
       drawCalls += 1;
@@ -2119,6 +2330,16 @@ export class Constellation3DView {
       gl.uniform1f(p.uniforms.uTime, this._clockSec);
       gl.uniform1f(p.uniforms.uIsLight, isLight);
       gl.uniform1f(p.uniforms.uReducedMotion, reduced);
+      this._starAtlas.bind();
+      gl.uniform1i(p.uniforms.uAtlas, 0);
+      gl.uniform1f(p.uniforms.uSpriteRatio, SPRITE_DRAW_RATIO);
+      const moon = clamp((this.camera.getEquivalentZoom() - 1.65) / 0.6, 0, 1);
+      gl.uniform1f(p.uniforms.uMoonMix, moon * moon * (3 - 2 * moon));
+      const overview = this._visibleCoreNodes.length === 2 && !this._hoveredId && !this._previewKind &&
+        !this.graph.selectedId && !this.graph.searchHits?.size && !this.graph.xrayMode &&
+        !this.graph.onlyIssues && !this._previewNebula && this.camera.getEquivalentZoom() < 1.75;
+      const radius = Math.min(96, 21 * focalPx / this.camera.distance);
+      gl.uniform3f(p.uniforms.uBinaryScreen, w / 2, h / 2, overview ? radius : 0);
       bindVao(this._vaos?.stars);
       gl.drawArrays(gl.POINTS, 0, this._starVertCount);
       drawCalls += 1;
@@ -2126,19 +2347,6 @@ export class Constellation3DView {
 
     // ---- Pass 5: 3D Binary Black Hole Core (BOISER x Hakimi) ----
     if (this._coreVertCount > 0) {
-      const core = this.graph?.galaxyState?.core;
-      let boiserPos = { x: 0, y: 0, z: 0 };
-      let hakimiPos = { x: 0, y: 0, z: 0 };
-      for (const node of this._visibleCoreNodes) {
-        const pos = this._getLiveCorePos(node);
-        const isBoiser =
-          node.id === core?.boiserNode?.id ||
-          node.kind === "core_boiser" ||
-          /boiser/i.test(String(node.label || node.id || ""));
-        if (isBoiser) boiserPos = pos;
-        else hakimiPos = pos;
-      }
-
       gl.depthMask(false);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       const p = this._programs.core;
@@ -2148,12 +2356,22 @@ export class Constellation3DView {
       gl.uniform3f(p.uniforms.uHakimiPos, hakimiPos.x, hakimiPos.y, hakimiPos.z);
       gl.uniform3f(p.uniforms.uCamRight, basis.right[0], basis.right[1], basis.right[2]);
       gl.uniform3f(p.uniforms.uCamUp, basis.up[0], basis.up[1], basis.up[2]);
+      gl.uniform1f(p.uniforms.uCoreLimit, capPx / focalPx);
+      gl.uniform1f(p.uniforms.uPairAngle, axis);
       gl.uniform1f(p.uniforms.uTime, this._clockSec);
       gl.uniform1f(p.uniforms.uCamPitch, this.camera.pitch);
       gl.uniform1f(p.uniforms.uIsLight, isLight);
       gl.uniform1f(p.uniforms.uReducedMotion, reduced);
       bindVao(this._vaos?.core);
-      gl.drawArrays(gl.TRIANGLES, 0, this._coreVertCount);
+      // Transparent accretion discs composite back-to-front. Reuse both
+      // six-vertex quads and reverse the draw order only when needed.
+      if (front && this._visibleCoreNodes[0] === front.node) {
+        gl.drawArrays(gl.TRIANGLES, 6, 6);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        drawCalls += 1;
+      } else {
+        gl.drawArrays(gl.TRIANGLES, 0, this._coreVertCount);
+      }
       drawCalls += 1;
     }
 
@@ -2161,7 +2379,8 @@ export class Constellation3DView {
     this._lastDrawCalls = drawCalls;
 
     // ---- Pass 6: Crisp 2D Retina Overlay (Labels, Reticles, Projections for Picking) ----
-    this._updateProjectionsAndOverlay(vp, w, h, insets, off);
+    this._weave.update(this, gold, violet, this._coreAlpha);
+    this._updateProjectionsAndOverlay(vp, w, h, insets, off, gold, violet);
   }
 
   /* ---------- Pass 6: Projection Cache + Crisp 2D Retina Overlay ---------- */
@@ -2174,24 +2393,123 @@ export class Constellation3DView {
     this.overlayCtx.restore();
   }
 
-  _updateProjectionsAndOverlay(vp, width, height, insets, off) {
+  highlightKind(kind) {
+    if (kind && !this.kindCounts.has(kind)) kind = null;
+    if (this._previewKind === kind) return;
+    this._previewKind = kind;
+    this._buffersDirty = true;
+    this.wakeAmbient();
+  }
+
+  previewNeighbor(id) {
+    if (this._neighborId === id) return;
+    this._neighborId = id;
+    this._buffersDirty = true;
+    this.wakeAmbient();
+  }
+
+  _previewCluster(neb) {
+    if (this._previewNebula?.key === neb?.key) return;
+    this._previewNebula = neb;
+    this._buffersDirty = true;
+    this.wakeAmbient();
+  }
+
+  _clearCaptions() {
+    this._previewNebula = null;
+    this._placements = [];
+    this._captionFrame = "";
+    this._captions?.reset();
+    this.graph.callbacks?.onSkyCaptions?.();
+  }
+
+  _drawCaptions(ctx, vp, bounds, zoom, quiet, projected) {
+    if (!this._captions) return;
+    const root = this.options.labelRoot;
+    const { left, right, top, bottom } = bounds;
+    const width = right - left, height = bottom - top;
+    const moving = this._cameraMoving || this._morphActive || (this._pointer.down && this._pointer.moved);
+    const inline = this.graph.externalLabels === false && !this.graph.atlas?.enabled;
+    const ceiling = inline ? 2.1 : 1.75;
+    const hidden = moving || this._zMode !== "semantic" || zoom >= ceiling ||
+      !this._nebulae3D.length || this.graph.selectedId || this.graph.xrayMode ||
+      this.graph.onlyIssues || this.graph.atlas?.focus || this.graph.searchHits?.size ||
+      width < 215 || height < 148;
+    if (hidden) {
+      if (!root.hidden) {
+        root.hidden = true;
+        this._captionFrame = "";
+        this.graph.callbacks?.onSkyCaptions?.();
+      }
+      this._previewCluster(null);
+      return;
+    }
+
+    // The binary keeps moving while the camera rests. Reuse title measurements,
+    // DOM nodes and lane assignments until the projection or membership changes.
+    const frame = [inline, left, right, top, bottom, ...vp].join("/");
+    if (frame !== this._captionFrame) {
+      this._captionFrame = frame;
+      const items = [];
+      for (const neb of this._nebulae3D) {
+        if (!neb.name) continue;
+        const pr = this.camera.projectPoint(neb.x, neb.y, neb.z, this.width, this.height, null, vp);
+        if (!pr.visible) continue;
+        const name = nebulaTitle(neb.name);
+        const item = { neb, name, x: pr.sx, y: pr.sy, count: neb.memberCount, slot: items.length };
+        if (inline) {
+          // Estimate the projected footprint from visible members. A flattened
+          // cloud viewed edge-on needs much less vertical room than a sphere.
+          let dx = 0, dy = 0, n = 0;
+          for (const member of neb.members || []) {
+            const p = projected?.get(member.id);
+            if (!p?.visible) continue;
+            dx += Math.abs(p.sx - pr.sx);
+            dy += Math.abs(p.sy - pr.sy);
+            n++;
+          }
+          item.rx = clamp(9 + 1.6 * dx / Math.max(n, 1), 16, 72);
+          item.ry = clamp(9 + 1.6 * dy / Math.max(n, 1), 14, 62);
+          item.keywords = neb.keywords;
+        }
+        items.push(item);
+      }
+      const measure = (name, size) => {
+        ctx.font = "600 " + size + "px " + FONT_SANS;
+        return ctx.measureText(name).width;
+      };
+      if (inline) {
+        this._placements = placeInlineLabels(items, bounds, measure,
+          (x, y, w, h) => this._screenGrid.overlapsRect(x, y, w, h, 10, 7), projected?.values());
+      } else {
+        const sides = sideLabels(width, height);
+        const pad = sides ? Math.min(height * 0.14, 96) : clamp((height - width) * 0.16, 8, 100);
+        const rect = { left, right, top: top + pad, bottom: bottom - pad };
+        const center = { x: (left + right) / 2, y: (top + bottom) / 2 };
+        this._placements = placeLabels(items, rect, center, width * 0.267, measure, sides ? 4 : 2);
+      }
+      const shown = this._captions.update(this._placements, this._previewNebula);
+      if (inline || this.graph.atlas?.enabled) this.graph.callbacks?.onSkyCaptions?.();
+      else this.graph.callbacks?.onSkyCaptions?.(items, shown, neb => this._flyToCluster(neb));
+    }
+    if (root.hidden) root.hidden = false;
+    const opacity = Math.min(1, (ceiling - zoom) / 0.4) * (quiet ? 0.45 : 1);
+    if (root.style.opacity !== String(opacity)) root.style.opacity = String(opacity);
+    root.classList.toggle("previewing", Boolean(this._previewNebula));
+    for (const p of this._placements) {
+      const active = this._previewNebula?.key === p.neb.key;
+      if (!inline) drawNebulaLeader(ctx, p, this._theme === "dark", active, this._previewNebula && !active ? 0.23 : opacity);
+      this._screenGrid.insertRect(p.left, p.top, p.w, p.h);
+    }
+  }
+
+  _updateProjectionsAndOverlay(vp, width, height, insets, off, gold, violet) {
     // 1. Project visible stars & binary cores into cached arrays for instant magnetic picking
     const projectedNodes = [];
     const projById = new Map();
 
-    for (let i = 0; i < this._visibleCoreNodes.length; i += 1) {
-      const n = this._visibleCoreNodes[i];
-      const pos = this._getLiveCorePos(n);
-      const pr = this.camera.projectPoint(pos.x, pos.y, pos.z, width, height, insets, vp);
-      const item = {
-        node: n,
-        sx: pr.sx,
-        sy: pr.sy,
-        depth: pr.depth,
-        visible: pr.visible,
-        radiusPx: clamp(11.5 * pr.scale * 0.42, 12, 30),
-        isCore: true,
-      };
+    for (const n of this._visibleCoreNodes) {
+      const item = n === gold?.node ? gold : violet;
       projectedNodes.push(item);
       projById.set(n.id, item);
     }
@@ -2207,8 +2525,9 @@ export class Constellation3DView {
         sy: pr.sy,
         depth: pr.depth,
         visible: pr.visible,
-        radiusPx: clamp(computeStarSize(n) * 0.56 * pr.scale * 0.5, 2.4, 15),
+        radiusPx: clamp((this._starData?.[i * STAR_STRIDE + 7] || n.visualRadius || 4) * 0.078 * pr.scale, 2.4, 7),
         isCore: false,
+        highlighted: Boolean(this._previewKind && starKind(n, this.graph.domainView) === this._previewKind),
       };
       projectedNodes.push(item);
       projById.set(n.id, item);
@@ -2217,9 +2536,7 @@ export class Constellation3DView {
 
     // Project interactive edges (duplicate / episode_thread / projected_conversation) for picking
     const projectedEdges = [];
-    for (let i = 0; i < this._visibleEdges.length; i += 1) {
-      const { edge, srcId, dstId } = this._visibleEdges[i];
-      if (!isInteractiveEdge(edge)) continue;
+    for (const { edge, srcId, dstId } of this._pickableEdges) {
       if (edge.kind === "duplicate") {
         // Project the exact same 6-segment 3D Bezier arch drawn by `_uploadEdgeBuffer`
         const a = this._currentCoords.get(srcId);
@@ -2286,14 +2603,15 @@ export class Constellation3DView {
       return clamp(1.38 - ratio * 0.44, 0.36, 1.0);
     };
 
-    const drawReticle = (sx, sy, radius, color, primary) => {
-      const r = clamp(radius, 9, 26);
+    const drawReticle = (sx, sy, radius, color, primary, core = false) => {
+      const r = clamp(radius, 9, core ? 36 : 26);
       const rot = primary && !this.graph?.reducedMotion ? this._clockSec * 0.45 : 0;
       ctx.save();
       ctx.translate(sx, sy);
       ctx.rotate(rot);
       ctx.strokeStyle = color;
-      ctx.lineWidth = primary ? 1.5 : 1.15;
+      ctx.lineWidth = core ? 0.95 : primary ? 1.5 : 1.15;
+      if (core) ctx.globalAlpha = primary ? 0.85 : 0.65;
       ctx.lineCap = "round";
       const arcHalf = primary ? 0.32 : 0.25;
       for (let i = 0; i < 4; i += 1) {
@@ -2302,7 +2620,7 @@ export class Constellation3DView {
         ctx.arc(0, 0, r, mid - arcHalf, mid + arcHalf);
         ctx.stroke();
       }
-      if (primary) {
+      if (primary && !core) {
         ctx.beginPath();
         for (let i = 0; i < 4; i += 1) {
           const ang = i * Math.PI * 0.5;
@@ -2345,110 +2663,113 @@ export class Constellation3DView {
       return true;
     };
 
+    const rect = { left: safeMinX, right: safeMaxX, top: safeMinY, bottom: safeMaxY };
+    this._streams.draw(ctx, projById, projectedEdges, rect, this);
+
     // Priority 1: Hovered / Selected star magnetic reticle + label
     const selectedId = this.graph?.selectedId || null;
-    const hoveredId = this._hoveredId || null;
+    const hoveredId = this._neighborId || this._hoveredId || null;
 
-    if (selectedId) {
-      const sp = projById.get(selectedId);
-      if (sp?.visible) {
-        drawReticle(sp.sx, sp.sy, sp.radiusPx + 7, cfg.reticleSelect, true);
-        const lbl = shortLabel(sp.node.label || sp.node.raw_id || sp.node.id, 22);
-        tryPlaceLabel(
-          lbl,
-          sp.sx,
-          sp.sy - sp.radiusPx - 16,
-          `600 12px ${FONT_SANS}`,
-          cfg.labelPriority,
-          1,
-          "center",
-          true
-        );
-      }
-    }
-
-    if (hoveredId && hoveredId !== selectedId) {
-      const hp = projById.get(hoveredId);
-      if (hp?.visible) {
-        drawReticle(hp.sx, hp.sy, hp.radiusPx + 6, cfg.reticleHover, false);
-        const lbl = shortLabel(hp.node.label || hp.node.raw_id || hp.node.id, 22);
-        tryPlaceLabel(
-          lbl,
-          hp.sx,
-          hp.sy - hp.radiusPx - 14,
-          `550 11.5px ${FONT_SANS}`,
-          cfg.labelPriority,
-          0.96,
-          "center",
-          true
-        );
-      }
-    }
-
-    // Priority 2: Binary Black Hole Core Nameplates (BOISER & 哈基米) + subtle tidal arc
     const core = this.graph?.galaxyState?.core;
-    if (this._visibleCoreNodes.length === 2) {
-      const pa = projById.get(this._visibleCoreNodes[0].id);
-      const pb = projById.get(this._visibleCoreNodes[1].id);
-      if (pa?.visible && pb?.visible) {
+    const isGold = n => n.id === core?.boiserNode?.id || n.kind === "core_boiser" || /boiser/i.test(String(n.label || n.id));
+    const coreAccent = n => isGold(n) ? (isLight ? "#b45309" : "#ffd392") : (isLight ? "#86198f" : "#edbcff");
+    // A label on a nearby star must not cover a horizon or another reticle.
+    const horizons = [];
+    for (const node of this._visibleCoreNodes) {
+      const p = projById.get(node.id);
+      if (!p?.visible) continue;
+      horizons.push(p);
+      const r = p.radiusPx + 1;
+      grid.insertRect(p.sx - r, p.sy - r, 2 * r, 2 * r);
+    }
+    // A list preview can refer to a star directly behind either horizon.
+    // Point to the rim instead of drawing a reticle across the black disk.
+    const rimLabel = (hole, text, hw, font, color) => {
+      const other = horizons.find(h => h !== hole);
+      const side = hole.sx < (other?.sx ?? width / 2) ? -1 : 1;
+      const radius = hole.radiusPx + 3;
+      for (const dir of [side, -side]) {
+        const x = hole.sx + dir * (radius + 35);
+        for (const offset of [1, -1, 0]) {
+          const y = hole.sy + offset * (radius + 22);
+          if (!tryPlaceLabel(text, x + dir * (hw + 8), y, font, cfg.labelPriority)) continue;
+          const angle = Math.atan2(y - hole.sy, x - hole.sx);
+          ctx.save();
+          ctx.strokeStyle = ctx.fillStyle = color;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(hole.sx, hole.sy, radius, angle - 0.34, angle + 0.34);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(hole.sx + radius * Math.cos(angle), hole.sy + radius * Math.sin(angle));
+          ctx.quadraticCurveTo(x - 18 * dir, y, x, y);
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(x, y, 2, 0, TAU);
+          ctx.fill();
+          ctx.restore();
+          return true;
+        }
+      }
+      return false;
+    };
+    const focusLabel = (id, primary) => {
+      const p = projById.get(id);
+      if (!p?.visible || p.occluded) return;
+      const { sx, sy, radiusPx, node, isCore } = p;
+      const accent = isCore ? coreAccent(node) : primary ? cfg.reticleSelect : cfg.reticleHover;
+      const r = Math.max(9, radiusPx + (primary ? 7 : 6));
+      const kind = STAR_TYPES[starKind(node, this.graph.domainView)];
+      const text = isCore ? (isGold(node) ? "BOISER" : "哈基米")
+        : kind.label + " · " + shortLabel(node.label || node.raw_id || node.id, 18);
+      const font = (primary ? "600 12px " : "550 11.5px ") + FONT_SANS;
+      ctx.font = font;
+      const hw = Math.ceil(ctx.measureText(text).width / 2) + 1;
+      const hole = !isCore && horizons.find(h => Math.hypot(sx - h.sx, sy - h.sy) < h.radiusPx + r);
+      if (hole && rimLabel(hole, text, hw, font, kind[this._theme])) return;
+      // The rear reticle must also pass behind the nearer event horizon.
+      const nearer = isCore && horizons.find(h => h.depth < p.depth && Math.hypot(sx - h.sx, sy - h.sy) < r + h.radiusPx + 1);
+      if (nearer) {
         ctx.save();
-        let strokeStyle = isLight ? "rgba(134, 25, 143, 0.40)" : "rgba(240, 171, 252, 0.42)";
-        if (typeof ctx.createLinearGradient === "function") {
-          const grad = ctx.createLinearGradient(pa.sx, pa.sy, pb.sx, pb.sy);
-          grad.addColorStop(0, isLight ? "rgba(180, 83, 9, 0.40)" : "rgba(252, 211, 77, 0.42)");
-          grad.addColorStop(0.5, isLight ? "rgba(2, 132, 199, 0.26)" : "rgba(147, 197, 253, 0.28)");
-          grad.addColorStop(1, isLight ? "rgba(134, 25, 143, 0.42)" : "rgba(240, 171, 252, 0.42)");
-          strokeStyle = grad;
-        }
-        ctx.strokeStyle = strokeStyle;
-        ctx.lineWidth = 1.25;
-        ctx.setLineDash?.([4, 4]);
         ctx.beginPath();
-        ctx.moveTo(pa.sx, pa.sy);
-        ctx.lineTo(pb.sx, pb.sy);
-        ctx.stroke();
-        ctx.restore();
+        ctx.rect(0, 0, width, height);
+        ctx.moveTo(nearer.sx + nearer.radiusPx, nearer.sy);
+        ctx.arc(nearer.sx, nearer.sy, nearer.radiusPx, 0, TAU);
+        ctx.clip("evenodd");
       }
-    }
-    const coreLabelEntries = [];
-    for (const cNode of this._visibleCoreNodes) {
-      const cp = projById.get(cNode.id);
-      if (!cp?.visible || !inSafe(cp.sx, cp.sy, 32)) continue;
-      const isBoiser =
-        cNode.id === core?.boiserNode?.id ||
-        cNode.kind === "core_boiser" ||
-        /boiser/i.test(String(cNode.label || cNode.id || ""));
-      coreLabelEntries.push({
-        isBoiser,
-        label: isBoiser ? "BOISER" : "哈基米",
-        accent: isBoiser
-          ? isLight ? "#b45309" : "#fcd34d"
-          : isLight ? "#86198f" : "#f0abfc",
-        font: isLight ? `600 11.5px ${FONT_SERIF}` : `600 11.5px ${FONT_SANS}`,
-        x: cp.sx,
-        y: cp.sy + cp.radiusPx + 14,
-      });
-    }
-    // Separate BOISER / 哈基米 labels cleanly at edge-on angles so they never overlap
-    if (coreLabelEntries.length === 2) {
-      const [e0, e1] = coreLabelEntries;
-      const dx = e1.x - e0.x;
-      const dy = e1.y - e0.y;
-      if (Math.abs(dx) < 68 && Math.abs(dy) < 22) {
-        const leftFirst = Math.abs(dx) >= 2 ? e0.x <= e1.x : e0.isBoiser;
-        const leftEntry = leftFirst ? e0 : e1;
-        const rightEntry = leftFirst ? e1 : e0;
-        const midX = (leftEntry.x + rightEntry.x) * 0.5;
-        leftEntry.x = midX - 38;
-        rightEntry.x = midX + 38;
-        if (Math.abs(dx) < 24) {
-          leftEntry.y -= 4;
-          rightEntry.y += 4;
-        }
+      drawReticle(sx, sy, r, accent, primary, isCore);
+      if (nearer) ctx.restore();
+      const x = clamp(sx, safeMinX + hw, safeMaxX - hw);
+      const color = isCore ? accent : cfg.labelPriority;
+      const places = [[x, sy - r - 12], [x, sy + r + 12], [sx + hw + r + 9, sy], [sx - hw - r - 9, sy]];
+      for (const [tx, ty] of places) {
+        if (tryPlaceLabel(text, tx, ty, font, color)) break;
       }
-    }
-    for (const entry of coreLabelEntries) {
-      tryPlaceLabel(entry.label, entry.x, entry.y, entry.font, entry.accent, 0.96, "center", true);
+      grid.insertRect(sx - r, sy - r, 2 * r, 2 * r);
+    };
+    if (selectedId) focusLabel(selectedId, true);
+    if (hoveredId && hoveredId !== selectedId) focusLabel(hoveredId, false);
+
+    // Keep the accretion discs unobstructed, especially when seen edge-on.
+    const equivZoom = this.camera.getEquivalentZoom();
+    for (const cp of horizons) {
+      const { node, sx, sy, radiusPx } = cp;
+      if (cp.occluded || node.id === selectedId || node.id === hoveredId) continue;
+      if ((safeMaxX - safeMinX < 475 || safeMaxY - safeMinY < 235) && equivZoom < 1.75) continue;
+      if (!inSafe(sx, sy, 32)) continue;
+      // Reserve a separate lane for each name, including near-vertical views
+      // where putting a caption under the upper disk would hide the lower one.
+      const other = horizons.find(h => h !== cp && !h.occluded);
+      const side = !other ? 0 : Math.sign(sx - other.sx) || (isGold(node) ? -1 : 1);
+      const x = !other ? sx : (sx + other.sx) / 2 + side * Math.max(39, Math.abs(sx - other.sx) / 2 + 14);
+      const offset = radiusPx + 16;
+      const y = other && !isGold(node) ? -offset : offset;
+      const label = isGold(node) ? "BOISER" : "哈基米";
+      const font = "600 11.5px " + (isLight ? FONT_SERIF : FONT_SANS);
+      for (const [tx, ty] of [[x, sy + y], [x, sy - y], [sx + side * (radiusPx + 40), sy]]) {
+        if (tryPlaceLabel(label, tx, ty, font, coreAccent(node), this._previewKind ? 0.36 : 0.96)) break;
+      }
     }
 
     // Priority 3: Search Hit Badges & Labels
@@ -2489,51 +2810,85 @@ export class Constellation3DView {
       }
     }
 
-    // Priority 4: Stratum / Timeline / Zone K Guide Ring Labels
-    const bounds = this._layout?.bounds || { maxX: WORLD_TARGET_RADIUS };
-    const ringLabelR = clamp(
-      Math.max(Math.abs(bounds.minX || 0), Math.abs(bounds.maxX || 0), 76) * 1.06,
-      74,
-      152
-    );
-    const camBasis = this.camera.getBasisVectors();
-    for (const s of this._strata) {
-      if (!s?.label) continue;
-      // Place ring label on the camera-right outer edge of the ring so it stays neatly anchored
-      const lx = camBasis.right[0] * ringLabelR;
-      const ly = camBasis.right[1] * ringLabelR;
-      const ang = Math.atan2(ly, lx);
-      const lz = (s.z || 0) + (s.tilt ? Math.sin(ang + (s.tiltPhase || 0)) * s.tilt : 0);
-      const pr = this.camera.projectPoint(lx, ly, lz, width, height, insets, vp);
-      if (!pr.visible) continue;
-      const col = isLight ? cfg.labelMuted : s.color || cfg.labelMuted;
-      const font = `550 10.5px ${FONT_SANS}`;
-      tryPlaceLabel(s.label, pr.sx + 6, pr.sy, font, col, depthAlpha(pr.depth) * 0.88, "left", false);
+    const quiet = Boolean(selectedId || hoveredId || this._previewKind || searchHits?.size);
+    this._drawCaptions(ctx, vp, rect, equivZoom, quiet, projById);
+
+    // Annotations follow the right-hand rim in the time and layer views.
+    // In the semantic sky only the separate knowledge orbit needs a legend.
+    const room = safeMaxX - safeMinX;
+    const compact = room < 600;
+    const { drawn, links } = this._streams;
+    if (this._previewKind && safeMaxY - safeMinY > 148) {
+      const type = STAR_TYPES[this._previewKind];
+      const total = this.kindCounts.get(this._previewKind);
+      const text = (type.detail || type.label) + " · " + total.toLocaleString("zh-CN") + " 个节点";
+      tryPlaceLabel(text, (safeMinX + safeMaxX) / 2, safeMaxY - 16,
+        "550 12px " + FONT_SANS, type[this._theme]);
+    } else if (selectedId && drawn && drawn < links.length && safeMaxY - safeMinY > 210) {
+      const count = "显示 " + drawn + " / " + links.length + " 条关联";
+      tryPlaceLabel(count, (safeMinX + safeMaxX) / 2, safeMaxY - 16,
+        "500 12px " + FONT_SANS, cfg.labelText, 0.86);
+    }
+    if (!this._morphActive && equivZoom < 1.75 && !quiet && !this.graph.xrayMode && this._zMode === "semantic") {
+      if (this._knowledgeCount && !this.graph.atlas?.enabled && !compact && room > 700) {
+        const text = "知识星环   ·   ZONE K   /   " + this._knowledgeCount;
+        tryPlaceLabel(text, (safeMinX + safeMaxX) / 2, safeMaxY - (safeMaxY - safeMinY) * 0.085,
+          "500 11px Menlo, " + FONT_SANS, isLight ? "#334e68" : "#a3c8e9", 0.85);
+      }
+    } else if (this._zMode !== "semantic" && !this._morphActive && !selectedId && equivZoom < 1.75) {
+      const labels = {
+        layer_top: compact ? "常青与知识" : "L1   常青与知识舱",
+        layer_mid: compact ? "语义图谱" : "L2   语义图谱与四区",
+        layer_bottom: compact ? "原话星尘" : "L0   原话星尘",
+      };
+      const { right } = this.camera.getBasisVectors();
+      const r = this._ringRadius || WORLD_TARGET_RADIUS;
+      const font = (compact ? "550 11px " : "550 12px ") + FONT_SANS;
+      ctx.font = font;
+      const maxW = Math.max(0, ...this._strata.map(s => ctx.measureText(labels[s.kind] || s.label).width));
+      for (const s of this._strata) {
+        const pr = this.camera.projectPoint(right[0] * r, right[1] * r, s.z, width, height, insets, vp);
+        if (!pr.visible) continue;
+        const color = isLight ? "#375372" : s.color || cfg.labelMuted;
+        const x = Math.min(safeMaxX - maxW - 1, pr.sx + (compact ? 12 : 38));
+        const y = pr.sy;
+        if (!tryPlaceLabel(labels[s.kind] || s.label, x, y, font, color, quiet ? 0.6 : 0.94, "left")) continue;
+        ctx.save();
+        ctx.fillStyle = ctx.strokeStyle = color;
+        ctx.beginPath();
+        ctx.arc(x - 8, y, 2.1, 0, TAU);
+        ctx.fill();
+        if (x - pr.sx > 13) {
+          ctx.globalAlpha = 0.45;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(pr.sx, y);
+          ctx.lineTo(x - 8, y);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
     }
 
-    // Priority 5: 3D Nebula / Topic Cluster Labels (depth-sorted nearest-first, floated above cluster stars)
-    const quiet = Boolean(selectedId || hoveredId || (searchHits && searchHits.size > 0));
-    const nebCandidates = [];
-    for (const neb of this._nebulae3D) {
-      if (!neb.name) continue;
-      const pr = this.camera.projectPoint(neb.x, neb.y, neb.z + neb.radius * 0.42, width, height, insets, vp);
-      const labelY = pr.sy - 18;
-      if (!pr.visible || !inSafe(pr.sx, labelY, 10)) continue;
-      nebCandidates.push({ neb, pr, labelY });
-    }
-    nebCandidates.sort((a, b) => a.pr.depth - b.pr.depth);
-    for (const { neb, pr, labelY } of nebCandidates) {
-      const col = isLight
-        ? `hsl(${Math.round(neb.hue)}, 46%, 32%)`
-        : `hsl(${Math.round(neb.hue)}, 78%, 78%)`;
-      const alpha = depthAlpha(pr.depth) * (quiet ? 0.42 : 0.86);
-      const font = isLight ? `600 11.5px ${FONT_SERIF}` : `600 11.5px ${FONT_SANS}`;
-      tryPlaceLabel(shortLabel(neb.name, 14), pr.sx, labelY, font, col, alpha, "center", false);
+    // For close inspection, show a few nearby topics and landmarks inline.
+    const inline = !quiet && !this.graph.xrayMode && !this.graph.onlyIssues &&
+      (equivZoom >= 1.75 || (!this._captions && this._zMode === "semantic"));
+    if (inline) {
+      const candidates = [];
+      for (const neb of this._nebulae3D) {
+        if (!neb.name) continue;
+        const pr = this.camera.projectPoint(neb.x, neb.y, neb.z + neb.radius * 0.42, width, height, insets, vp);
+        if (pr.visible && inSafe(pr.sx, pr.sy - 18)) candidates.push({ neb, pr });
+      }
+      candidates.sort((a, b) => a.pr.depth - b.pr.depth);
+      for (const { neb, pr } of candidates.slice(0, compact ? 2 : 5)) {
+        const color = "hsl(" + Math.round(neb.hue) + (isLight ? ", 46%, 32%)" : ", 78%, 78%)");
+        tryPlaceLabel(shortLabel(neb.name, 14), pr.sx, pr.sy - 18, "600 12px " + FONT_SANS,
+          color, depthAlpha(pr.depth) * 0.86);
+      }
     }
 
-    // Priority 6: Prominent Entity / Landmark Star Labels when zoomed in
-    const equivZoom = this.camera.getEquivalentZoom();
-    if (equivZoom >= 1.15 && !quiet) {
+    if (equivZoom >= 1.75 && !quiet) {
       const landmarks = [];
       for (let i = 0; i < projectedNodes.length; i += 1) {
         const item = projectedNodes[i];
@@ -2567,14 +2922,34 @@ export class Constellation3DView {
 
   /* ---------- Camera Fit & Zoom Upgrade Hook ---------- */
 
+  _manualCamera() {
+    this._autoFit = false;
+    this._focusNebulaKey = null;
+  }
+
+  _flyToCluster(neb) {
+    this._autoFit = false;
+    this._focusNebulaKey = neb.key;
+    const zoom = clamp(WORLD_TARGET_RADIUS / neb.radius, 2.1, 3.1);
+    this.camera.flyTo(neb.x, neb.y, neb.z, this.camera.baseFitDistance / zoom);
+    this._notifyZoomIfNeeded(true);
+    this.wakeAmbient();
+  }
+
   _fitCameraInternal(immediate = false) {
+    this._autoFit = true;
+    this._focusNebulaKey = null;
     const bounds = this._layout?.bounds || {
       cx: 0,
       cy: 0,
       cz: 0,
       radius: WORLD_TARGET_RADIUS,
     };
-    this.camera.fitBounds(bounds, this.width, this.height, this.graph?.viewportInsets || null, { immediate });
+    this.camera.fitBounds(bounds, this.width, this.height, this.graph?.viewportInsets || null, {
+      immediate: immediate || this.graph?.reducedMotion,
+      mode: this._zMode,
+      coords: this._layout?.coords,
+    });
     this._lastReportedZoom = this.camera.getEquivalentZoom();
   }
 
@@ -2723,6 +3098,7 @@ export class Constellation3DView {
       const midY = (pts[0].y + pts[1].y) * 0.5;
       const panDx = midX - this._pointer.pinchMidX;
       const panDy = midY - this._pointer.pinchMidY;
+      this._manualCamera();
       if (panDx || panDy) this.camera.pan(panDx, panDy, this.width, this.height);
       const ratio = this._pointer.pinchDist / dist;
       if (Number.isFinite(ratio) && Math.abs(ratio - 1) > 0.002) {
@@ -2746,6 +3122,7 @@ export class Constellation3DView {
         }
       }
       if (this._pointer.moved && (dx || dy)) {
+        this._manualCamera();
         if (this._pointer.mode === "pan") {
           this.camera.pan(dx, dy, this.width, this.height);
         } else {
@@ -2854,6 +3231,9 @@ export class Constellation3DView {
       const clickY = Number.isFinite(sy) ? sy : startY;
       const hitNode = pickNode3D(clickX, clickY, this._projectedNodes, 14);
       if (hitNode) {
+        this._cancelHoverRaf();
+        this._setHovered(null, null, 0, 0, 0, 0);
+        this._neighborId = null;
         this.graph.selectedId = hitNode.id;
         this.graph.callbacks?.onNodeSelect?.(hitNode);
         this._buffersDirty = true;
@@ -2912,9 +3292,12 @@ export class Constellation3DView {
   _handleContextLost(ev) {
     ev?.preventDefault?.();
     this._contextLost = true;
+    this._weave.clear();
+    this._clearCaptions();
     this._cancelFrame();
     this._cancelHoverRaf();
     this._idleSleeping = true;
+    this._starAtlas = null;
     this._programs = null;
     this._buffers = null;
     this._vaos = null;

@@ -6,7 +6,8 @@
  */
 
 import { renderScoreBreakdownBar } from "./charts.js";
-import { CHECKUP_CHECK_IDS, extractCheckupOverlay } from "./constellation.js";
+import { createStarLegend, starIcon, starKind } from "./star_types.js";
+import { CHECKUP_CHECK_IDS, extractCheckupOverlay, starMarker } from "./constellation.js";
 import { createConversationController } from "./conversations.js";
 import { createDialogueController } from "./dialogues.js";
 import { createEpisodeController } from "./episode_threads.js";
@@ -262,6 +263,18 @@ export function createGraphHudController({
   const viewMode2dBtn = document.getElementById("view-mode-2d");
   const viewMode3dBtn = document.getElementById("view-mode-3d");
   const zModeTools = document.getElementById("z-mode-tools");
+  function nodeIcon(node) {
+    const kind = starKind(node, activeDomain);
+    return starIcon(kind, starMarker(node, kind));
+  }
+
+  const skyLegend = document.getElementById("sky-legend");
+  let legendKind = null;
+  const previewKind = kind => {
+    legendKind = kind;
+    (is3DActive() ? view3d : graph).highlightKind?.(kind);
+  };
+  const updateLegend = skyLegend && createStarLegend(skyLegend, KIND_META, previewKind);
   const zModeBtns = Array.from(document.querySelectorAll(".hud-zmode-btn"));
   const railTipEl = document.querySelector(".hud-rail-tip");
 
@@ -592,7 +605,7 @@ export function createGraphHudController({
       btn.setAttribute("aria-pressed", String(active));
     }
     if (labelToolsEl) {
-      labelToolsEl.hidden = in3d || Boolean(graph.atlas?.enabled || loadingTopics);
+      labelToolsEl.hidden = Boolean(graph.atlas?.enabled || loadingTopics || (in3d && activeZMode !== "semantic"));
     }
     if (in3d) {
       if (nebulaLabelsEl) nebulaLabelsEl.hidden = true;
@@ -642,6 +655,7 @@ export function createGraphHudController({
       }
       viewMode = "3d";
       hideTooltip();
+      nebulaLabels.reset();
       graph.setExternalRendererActive?.(true);
       if (canvas2d) canvas2d.hidden = true;
       if (canvasCore) canvasCore.hidden = true;
@@ -655,6 +669,7 @@ export function createGraphHudController({
       syncViewportInsets();
       view3d.resize?.();
       view3d.syncFromGraph?.({ refit: true, reason: "activate_3d" });
+      updateGraphStats();
       view3d.wakeAmbient?.(1800);
       if (persist) {
         saveHudPrefs();
@@ -676,8 +691,7 @@ export function createGraphHudController({
     if (was3D) {
       graph.resize?.();
       syncViewportInsets();
-      topicHud.update();
-      nebulaLabels.refresh();
+      updateGraphStats();
       graph.invalidateScene?.();
       graph.wakeAmbient?.();
       graph._requestRender?.();
@@ -782,7 +796,8 @@ export function createGraphHudController({
     graph.hoveredNebula = null;
     graph.nebulaHitTargets = [];
     graph.invalidateScene?.();
-    graph.wakeAmbient?.();
+    if (is3DActive()) view3d.wakeAmbient?.();
+    else graph.wakeAmbient?.();
     inlineLabels?.setAttribute("aria-pressed", String(!external));
     outerLabels?.setAttribute("aria-pressed", String(external));
     graph._requestRender();
@@ -1088,12 +1103,36 @@ export function createGraphHudController({
           layoutTop = Math.max(layoutTop, Math.ceil(edge + 8 + infoH + 6));
         }
       }
+      if (zModeTools && !zModeTools.hidden) {
+        // In short landscape windows the dock becomes a compact wordmark.
+        // Use the space beside it instead of spending a second row on tabs.
+        const shareRow = !docked && window.innerWidth >= 500 && vh <= 520 &&
+          layoutTop === top && !hudDock.classList.contains("mobile-open");
+        const start = shareRow ? hudDock.getBoundingClientRect().right + 10 : left;
+        const room = Math.max(0, window.innerWidth - start - right);
+        zModeTools.style.left = Math.round(start + room / 2) + "px";
+        zModeTools.style.top = (shareRow ? Math.max(0, top - 46) : layoutTop + 6) + "px";
+        zModeTools.style.width = Math.min(368, room) + "px";
+        zModeTools.classList.toggle("compact", room < 320);
+        zModeTools.style.visibility = room < 144 ? "hidden" : "";
+        if (room >= 144) layoutTop += shareRow ? 6 : (zModeTools.offsetHeight || 44) + 12;
+      }
+      if (skyLegend && !skyLegend.hidden) {
+        const room = Math.max(0, window.innerWidth - left - right);
+        const show = room >= 230 && vh - bottom - layoutTop > 230 && (docked || right <= 16);
+        skyLegend.style.visibility = show ? "" : "hidden";
+        skyLegend.style.top = layoutTop + "px";
+        skyLegend.style.left = Math.round(left + room / 2) + "px";
+        skyLegend.style.width = room + "px";
+        if (show) layoutTop += skyLegend.offsetHeight;
+      }
     } else {
       layoutTop = topicHud.inset({ top, left, right }, xrayBanner);
     }
 
     const sideReader = !docked && right > 16;
-    const mapTop = !docked && tray ? Math.max(layoutTop, tray.bottom + 8) : sideReader ? top + 6 : layoutTop;
+    const mapTop = !docked && tray ? Math.max(layoutTop, tray.bottom + 8) :
+      sideReader && !is3DActive() ? top + 6 : layoutTop;
     graph.setViewportInsets({ top: mapTop, right, bottom, left });
     return { top: mapTop, right, bottom, left };
   }
@@ -1114,10 +1153,13 @@ export function createGraphHudController({
       }
     });
     if (hudDock) hudResizeObserver.observe(hudDock);
+    if (skyLegend) hudResizeObserver.observe(skyLegend);
     if (inspectorEl) hudResizeObserver.observe(inspectorEl);
     if (!hudDock && hudTopbar) hudResizeObserver.observe(hudTopbar);
     if (!hudDock && leftRail) hudResizeObserver.observe(leftRail);
     if (xrayBanner) hudResizeObserver.observe(xrayBanner);
+    if (hudTimeline) hudResizeObserver.observe(hudTimeline);
+    if (hudCameraDock) hudResizeObserver.observe(hudCameraDock);
   }
   window.addEventListener("resize", () => {
     if (window.innerWidth > 760 && hudDock?.classList.contains("mobile-open")) {
@@ -1169,6 +1211,7 @@ export function createGraphHudController({
       return;
     }
     view3d.syncFromGraph?.({ refit: Boolean(refit), reason });
+    if (reason !== "viewport_insets") updateLegend?.(view3d.kindCounts);
     if (reason === "select" && fly && nodeId) {
       view3d.flyToNode?.(nodeId);
     }
@@ -1806,18 +1849,21 @@ export function createGraphHudController({
     topicHud.update();
     syncViewModeChrome();
     if (!skipNebulaRefresh && !is3DActive()) nebulaLabels.refresh();
-    const vis = graph.getVisibleCounts();
+    const vis = graph.getVisibleCounts({ legend: Boolean(skyLegend && !is3DActive()) });
+    updateLegend?.(is3DActive() ? view3d.kindCounts : vis.kindCounts);
+    if (skyLegend) previewKind(legendKind);
     if (graphStatPill) {
       if (constellationData.tier === "core") {
         graphStatPill.textContent = `${vis.nodes} 核心节点 · 载入原话中`;
       } else {
-        graphStatPill.textContent = `${vis.nodes} 节点 · ${vis.edges} 连线`;
+        graphStatPill.textContent = `${vis.nodes.toLocaleString("zh-CN")} 节点 · ${vis.edges.toLocaleString("zh-CN")} 条关联`;
       }
     }
     if (timelineCount) {
       if (asOfTs === null) {
-        timelineCount.textContent = `${vis.nodes} 可见`;
-        timelineCount.title = `${vis.nodes} 可见节点`;
+        const loaded = (is3DActive() ? view3d.getStats?.().nodeCount : vis.loaded) ?? vis.nodes;
+        timelineCount.textContent = "已载入 " + loaded.toLocaleString("zh-CN");
+        timelineCount.title = `当前筛选下已载入 ${loaded} 个节点`;
       } else {
         const shortExtra = vis.historical > 0 ? ` · 旧${vis.historical}` : "";
         const fullExtra = vis.historical > 0 ? ` · 重现历史 ${vis.historical}` : "";
@@ -1934,9 +1980,8 @@ export function createGraphHudController({
         el(
           "div",
           { className: "tooltip-header" },
-          el("span", {
-            className: "kind-dot",
-            style: { background: isSelfWorldLens ? KIND_META.public_experience.color : meta.color },
+          !isCore ? nodeIcon(node) : el("span", {
+            className: "kind-dot", style: { background: isSelfWorldLens ? KIND_META.public_experience.color : meta.color },
           }),
           el("strong", { text: truncateText(node.label, 30) }),
           isCore ? badge("双生视界核心", "badge-binary-core") : null,
@@ -2140,7 +2185,7 @@ export function createGraphHudController({
             }
           },
         },
-        el("span", { className: "kind-dot", style: { background: meta.color } }),
+        el("span", { className: "kind-dot sky-key", style: { background: meta.color } }, starIcon(kind)),
         el("span", { className: "layer-chip-name", text: meta.label }),
         el("span", { className: "layer-chip-count mono", text: String(count) })
       );
@@ -2523,7 +2568,7 @@ export function createGraphHudController({
       for (const r of results) {
         const nid = `${layerToPrefix[r.layer] || r.layer}:${r.id}`;
         const node = graph.nodeById.get(nid);
-        const meta = KIND_META[layerToPrefix[r.layer] || "fact"] || KIND_META.fact;
+        const kind = starKind(node || { kind: layerToPrefix[r.layer] || r.layer }, activeDomain);
         const row = el(
           "button",
           {
@@ -2539,7 +2584,7 @@ export function createGraphHudController({
             },
           },
           el("span", { className: "spotlight-rank mono", text: `#${r.rank}` }),
-          el("span", { className: "kind-dot", style: { background: meta.color } }),
+          node ? nodeIcon(node) : starIcon(kind),
           el(
             "div",
             { className: "spotlight-hit-main" },
@@ -2852,6 +2897,7 @@ export function createGraphHudController({
   }
 
   function closeNodeInspector() {
+    view3d?.previewNeighbor?.(null);
     eventReq.cancel();
     detailReq.cancel();
     currentNode = null;
@@ -2906,6 +2952,7 @@ export function createGraphHudController({
       }
     }
     const changed = node.id !== currentNode?.id;
+    if (changed) view3d?.previewNeighbor?.(null);
     currentNode = node;
     const meta = KIND_META[node.kind] || KIND_META.fact;
     const temporal = graph.getNodeTemporalState(node);
@@ -2923,7 +2970,7 @@ export function createGraphHudController({
         el(
           "span",
           { className: "badge" },
-          el("span", { className: "kind-dot", style: { background: meta.color } }),
+          el("span", { className: "kind-dot sky-key", style: { background: meta.color } }, nodeIcon(node)),
           meta.label
         )
       );
@@ -3258,9 +3305,13 @@ export function createGraphHudController({
               {
                 type: "button",
                 className: "ni-neighbor-btn",
+                onPointerEnter: e => { if (is3DActive() && e.pointerType === "mouse") view3d.previewNeighbor(item.node.id); },
+                onPointerLeave: () => view3d?.previewNeighbor?.(null),
+                onFocus: () => { if (is3DActive()) view3d.previewNeighbor(item.node.id); },
+                onBlur: () => view3d?.previewNeighbor?.(null),
                 onClick: () => jumpToNode(item.node.id),
               },
-              el("span", { className: "kind-dot", style: { background: km.color } }),
+              el("span", { className: "kind-dot sky-key", style: { background: km.color } }, nodeIcon(item.node)),
               el("span", { className: "ni-neighbor-title", text: truncateText(item.node.label, 24) }),
               el("span", { className: "ni-neighbor-rel mono", text: item.relation })
             )
@@ -3381,7 +3432,10 @@ export function createGraphHudController({
       }),
       el("div", {
         className: "text-xs muted",
-        text: hasTidalBridge
+        text: isCore && is3DActive()
+          ? (hasTidalBridge ? `其中 ${explicitCount} 条直接提及该实体，${tidalFactCount} 条按偏好、决策等归入。\n` : "") +
+            "星图优先显示直接关联。悬停下方条目可单独查看连线，点击可定位节点。"
+          : hasTidalBridge
           ? `含 ${explicitCount} 条显式实体绑定、${tidalFactCount} 条偏好/决策/协同潮汐归属${
               nbCount > 0 ? `与 ${nbCount} 则随身小本本` : ""
             }（星图展示层引力桥接，零改库且不稀释 1-Hop 检索精度；悬停或选中时点亮主次分层潮汐流线）。`
