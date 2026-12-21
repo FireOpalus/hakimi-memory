@@ -1061,6 +1061,10 @@ test("2D <-> 3D switcher, Z-mode selector, camera delegation, and URL deep param
     assert.equal(graph.externalLabels, true);
     assert.equal(dom.labelTools.hidden, false);
     assert.equal(dom.labelsOuter.getAttribute("aria-pressed"), "true");
+    // Simulate the first rendered 3D frame owning the shared binary layer.
+    dom.canvasCore.hidden = false;
+    await dom.viewMode3d.dispatch("click");
+    assert.equal(dom.canvasCore.hidden, false);
     const loadCtrl = createGraphHudController({
       api: {
         async get(url) {

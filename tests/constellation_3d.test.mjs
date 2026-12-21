@@ -375,11 +375,13 @@ function createMockWebGL2Context() {
     depthMask() {},
     depthFunc() {},
     blendFunc() {},
+    blendFuncSeparate() {},
     useProgram() {
       calls.useProgram += 1;
     },
     uniformMatrix4fv() {},
     uniform3f() {},
+    uniform2f() {},
     uniform1f() {},
     uniform1i() {},
     drawArrays() {
@@ -810,8 +812,12 @@ describe("3D entity magnitude and binary plasma", () => {
       const { core } = graph.galaxyState;
       core.baseAngle = -0.42;
       const triangles = [];
+      let disk;
+      gl.uniform3f = (loc, x, y, kind) => {
+        if (loc.name === "uCenter") disk = kind;
+      };
       gl.drawArrays = (mode, start, count) => {
-        if (mode === gl.TRIANGLES) triangles.push([start, count]);
+        if (mode === gl.TRIANGLES) triangles.push([disk, start, count]);
       };
       for (const d of [58, 270, 480]) {
         cam.distance = d;
@@ -838,8 +844,8 @@ describe("3D entity magnitude and binary plasma", () => {
           }
           triangles.length = 0;
           view._renderFrame();
-          const first = view._visibleCoreNodes[0] === front.node;
-          assert.deepEqual(triangles.slice(first ? -2 : -1), first ? [[6, 6], [0, 6]] : [[0, 12]]);
+          const kind = front === gold ? 0 : 1;
+          assert.deepEqual(triangles.slice(-2), [[1 - kind, 0, 6], [kind, 0, 6]]);
         }
         const gaps = [];
         for (let i = 0; i < 32; i++) {
@@ -863,54 +869,184 @@ describe("3D entity magnitude and binary plasma", () => {
     }
   });
 
-  it("runs the weave on the small canvas while WebGL sleeps and releases it for 2D", () => {
+  it("keeps orbit, textures, names and picking live without waking the star map, including through an eclipse", () => {
     const oldRaf = globalThis.requestAnimationFrame, oldCancel = globalThis.cancelAnimationFrame;
     const queue = new Map();
     let seq = 0;
     globalThis.requestAnimationFrame = cb => { queue.set(++seq, cb); return seq; };
     globalThis.cancelAnimationFrame = id => queue.delete(id);
     const graph = buildSampleGraph();
-    const gl = createMockWebGL2Context();
+    graph.xrayMode = false;
     graph._coreLayer = new BinaryCoreLayer(createMockCanvas());
     graph.externalRendererActive = true;
-    const view = new Constellation3DView(createMockCanvas(gl), createMockCanvas(), graph);
+    const gl = createMockWebGL2Context(), disks = createMockWebGL2Context();
+    const canvas = createMockCanvas(gl);
+    canvas.ownerDocument.createElement = () => createMockCanvas(disks);
+    const overlay = createMockCanvas();
+    let clears = 0, labels = 0, time;
+    overlay.getContext("2d").clearRect = () => clears++;
+    graph._coreLayer.ctx.fillText = () => labels++;
+    disks.uniform1f = (loc, t) => { if (loc.name === "uTime") time = t; };
+    const view = new Constellation3DView(canvas, overlay, graph);
     try {
       assert.ok(view.activate());
-      view._cancelFrame();
-      view._ambientRemainingMs = 0;
-      view._tick(performance.now());
-      const weave = view._weave;
-      assert.ok(view._idleSleeping && graph._coreLayer.visible);
-      assert.ok(graph._coreLayer.width < 260);
-      const { drawArrays, bufferData } = gl._calls;
-      const advance = () => {
-        const cb = queue.get(weave.raf);
-        queue.delete(weave.raf);
-        cb(weave.last + 40);
+      const orbit = view._orbit;
+      const settle = () => {
+        view._cancelFrame();
+        view._ambientRemainingMs = 0;
+        view._tick(performance.now());
+        assert.ok(view._idleSleeping && graph._coreLayer.visible);
       };
-      advance();
-      assert.ok(weave.seconds > 0);
+      const advance = (ms = 40) => {
+        assert.equal(queue.size, 1);
+        const cb = queue.get(orbit.raf);
+        queue.delete(orbit.raf);
+        cb(orbit.last + ms);
+      };
+      settle();
+      assert.ok(graph._coreLayer.width < 300);
+      const { drawArrays, bufferData } = gl._calls;
+      const initialTime = time, initialSky = view._skySec;
+      const initialClears = clears, initialLabels = labels;
+      const initial = view._projectedNodes[0];
+      const star = view._projectedNodes[2];
+      const project = view.camera.projectPoint.bind(view.camera);
+      let projected = 0;
+      view.camera.projectPoint = (...args) => { projected++; return project(...args); };
+      advance(16);
+      assert.equal(time, initialTime);
+      for (let i = 0; i < 125; i++) advance();
+      assert.ok(Math.abs(time - initialTime - 5) < 1e-5);
+      assert.equal(projected, 250);
+      assert.equal(view._skySec, initialSky);
+      assert.equal(clears, initialClears);
+      assert.ok(labels > initialLabels);
       assert.equal(gl._calls.drawArrays, drawArrays);
       assert.equal(gl._calls.bufferData, bufferData);
+      assert.equal(disks._calls.bufferData, 1);
+      assert.equal(view._projectedNodes[2], star);
+      const moved = view._projectedNodes[0];
+      assert.ok(Math.hypot(moved.sx - initial.sx, moved.sy - initial.sy) > 4);
+      assert.equal(pickNode3D(moved.sx, moved.sy, view._projectedNodes), moved.node);
+      assert.equal(orbit.frame.projections.get(moved.node.id), moved);
+
+      // Align both centers exactly. With no light bridge left to animate,
+      // an orbit driven by bridge visibility would never emerge again.
+      const p = orbit.frame.projections.get(graph.galaxyState.core.hakimiNode.id);
+      view.camera.pitch = view.camera._goalPitch = 0;
+      view.camera.yaw = view.camera._goalYaw = Math.atan2(p.pos.y, p.pos.x) + Math.PI / 2;
+      view.camera.target = [0, 0, 0];
+      view.camera._goalTarget = [0, 0, 0];
+      view._renderFrame();
+      assert.ok(view._projectedNodes.some(q => q.occluded));
+      for (let i = 0; i < 120; i++) advance();
+      assert.ok(!view._projectedNodes.some(q => q.occluded));
+
       graph.physicsPaused = true;
+      const stopped = time;
       advance();
+      assert.equal(time, stopped);
       assert.equal(queue.size, 0);
       graph.physicsPaused = false;
       graph.reducedMotion = true;
-      weave.idle(weave.last + 40);
+      settle();
       assert.equal(queue.size, 0);
+      assert.equal(time, stopped);
       graph.reducedMotion = false;
-      weave.idle(weave.last + 40);
-      assert.equal(queue.size, 1);
+      settle();
+      advance();
+      assert.ok(time > stopped);
+      view._docHidden = true;
+      advance();
+      assert.equal(queue.size, 0);
+      view._docHidden = false;
+      settle();
       view.setSuspended(true);
       assert.equal(queue.size, 0);
+      view.setSuspended(false);
+      settle();
       view.deactivate();
+      assert.equal(queue.size, 0);
       assert.equal(graph._coreLayer.visible, false);
-      assert.equal(weave.frame, null);
+      assert.equal(orbit.frame, null);
     } finally {
       view.destroy();
       globalThis.requestAnimationFrame = oldRaf;
       globalThis.cancelAnimationFrame = oldCancel;
+    }
+  });
+
+  it("tracks moving search and focus endpoints without duplicating their hit segments", () => {
+    const graph = buildSampleGraph();
+    const edge = { id: "bound", source: "entity:boiser", target: "fact:a", kind: "episode_thread" };
+    graph.edges.push(edge);
+    graph._coreLayer = new BinaryCoreLayer(createMockCanvas());
+    graph.externalRendererActive = true;
+    const canvas = createMockCanvas(createMockWebGL2Context());
+    canvas.ownerDocument.createElement = () => createMockCanvas(createMockWebGL2Context());
+    const view = new Constellation3DView(canvas, createMockCanvas(), graph);
+    try {
+      assert.ok(view.activate());
+      const segments = () => view._projectedEdges.filter(e => e.edge === edge);
+      view._renderFrame();
+      assert.equal(segments().length, 0);
+      graph.searchPathEdges.add(edge.id);
+      view.syncFromGraph({ reason: "search" });
+      view._renderFrame();
+      const advance = () => {
+        view._clockSec += 0.1;
+        view._renderOrbit(view._orbit.frame);
+        return view._orbit.frame.projections.get(edge.source);
+      };
+      const start = segments()[0].x0;
+      for (let i = 0; i < 30; i++) {
+        const origin = advance();
+        assert.equal(segments().length, 1);
+        assert.equal(segments()[0].x0, origin.sx);
+        assert.equal(segments()[0].y0, origin.sy);
+      }
+      assert.notEqual(segments()[0].x0, start);
+      graph.searchPathEdges.clear();
+      graph.selectedId = edge.source;
+      view.syncFromGraph({ reason: "select" });
+      view._renderFrame();
+      for (let i = 0; i < 30; i++) {
+        const origin = advance();
+        const hits = segments();
+        assert.equal(hits.length, 12);
+        const first = hits[0];
+        const radius = Math.hypot(first.x0 - origin.sx, first.y0 - origin.sy);
+        assert.ok(Math.abs(radius - origin.radiusPx * 1.13) < 1e-5);
+      }
+      assert.equal(view._projectedEdges.filter(e => e.edge.kind === "duplicate").length, 6);
+    } finally {
+      view.destroy();
+    }
+  });
+
+  it("falls back to the main canvas if the browser evicts the orbit context", () => {
+    const graph = buildSampleGraph();
+    graph._coreLayer = new BinaryCoreLayer(createMockCanvas());
+    graph.externalRendererActive = true;
+    const gl = createMockWebGL2Context(), diskGl = createMockWebGL2Context();
+    const canvas = createMockCanvas(gl);
+    canvas.ownerDocument.createElement = () => createMockCanvas(diskGl);
+    const view = new Constellation3DView(canvas, createMockCanvas(), graph);
+    try {
+      assert.ok(view.activate());
+      view._renderFrame();
+      assert.equal(view._orbit.gl, diskGl);
+      diskGl._lost = true;
+      view._orbit.tile.dispatch("webglcontextlost");
+      assert.equal(view._orbit.gl, gl);
+      assert.equal(view._orbit.tile, null);
+      assert.ok(view.isActive() && !view._contextLost);
+      const count = gl._calls.drawArrays;
+      view._renderFrame();
+      assert.equal(gl._calls.drawArrays - count, view.getStats().drawCalls);
+      assert.equal(view._projectedNodes.filter(p => p.isCore).length, 2);
+    } finally {
+      view.destroy();
     }
   });
 });

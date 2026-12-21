@@ -1,6 +1,6 @@
 /**
  * Hakimi Memory — Pure WebGL2 3D Constellation Renderer (Route A)
- * Batched WebGL passes with one projected overlay. Sleeps between interactions.
+ * Batched WebGL passes. Only the central binary animates after the sky settles.
  *
  * Consumes `ConstellationGraph` (2D) as the single source of truth for nodes, edges,
  * visibility, temporal state, selection, search hits, X-Ray issues, nebulae, binary core,
@@ -13,7 +13,7 @@ import {
   createNebulaCaptions, drawNebulaLeader, nebulaKeywords, nebulaTitle, placeInlineLabels, placeLabels, sideLabels,
 } from "./nebula_labels.js";
 import { nameTopics } from "./topic_map.js";
-import { BinaryWeave, binaryOffset } from "./constellation_3d_binary.js";
+import { BinaryOrbit, binaryOffset } from "./constellation_3d_binary.js";
 import { FocusStreams } from "./constellation_3d_focus.js";
 import { STAR_TYPES, starKind } from "./star_types.js";
 import { computeStarProfile, paintStarStamp, SPRITE_DRAW_RATIO, starMarker } from "./constellation.js";
@@ -101,6 +101,21 @@ const THEME_CONFIG = {
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
+}
+
+function drawOutlinedText(ctx, cfg, isLight, text, x, y, font, fillColor, alpha = 1, align = "center") {
+  ctx.save();
+  ctx.font = font;
+  ctx.textAlign = align;
+  ctx.textBaseline = "middle";
+  ctx.globalAlpha = clamp(alpha, 0, 1);
+  ctx.lineJoin = "round";
+  ctx.lineWidth = isLight ? 3.2 : 3.6;
+  ctx.strokeStyle = cfg.labelHalo;
+  ctx.strokeText(text, x, y);
+  ctx.fillStyle = fillColor;
+  ctx.fillText(text, x, y);
+  ctx.restore();
 }
 
 function nowMs() {
@@ -361,19 +376,15 @@ precision highp float;
 
 in vec3 aPos;
 in vec4 aColor;
-in float aCore;
 
 uniform mat4 uViewProj;
 uniform float uDepthSpan;
-uniform vec3 uBoiserPos;
-uniform vec3 uHakimiPos;
 
 out vec4 vColor;
 out float vDepthFade;
 
 void main() {
-  vec3 pos = aCore < 0.5 ? aPos : aCore < 1.5 ? uBoiserPos : uHakimiPos;
-  gl_Position = uViewProj * vec4(pos, 1.0);
+  gl_Position = uViewProj * vec4(aPos, 1.0);
   float w = max(1.0, gl_Position.w);
   vDepthFade = clamp(1.22 - (w / max(10.0, uDepthSpan)) * 0.62, 0.30, 1.0);
   vColor = aColor;
@@ -568,31 +579,20 @@ const CORE_VS = `#version 300 es
 precision highp float;
 
 in vec2 aCorner;
-in float aRadius;
-in float aHoleType;
-in float aAlpha;
-
-uniform mat4 uViewProj;
-uniform vec3 uBoiserPos;
-uniform vec3 uHakimiPos;
-uniform vec3 uCamRight;
-uniform vec3 uCamUp;
-uniform float uCoreLimit;
+uniform vec3 uCenter;
+uniform vec2 uRadius;
+uniform float uAlpha;
 
 out vec2 vUv;
 out float vHoleType;
 out float vAlpha;
 
 void main() {
-  vec3 center = aHoleType < 0.5 ? uBoiserPos : uHakimiPos;
-  // Bound foreground discs in screen pixels during a close fly-by.
-  float depth = (uViewProj * vec4(center, 1.0)).w;
-  float radius = min(aRadius, max(0.0, depth) * uCoreLimit);
-  vec3 worldPos = center + (uCamRight * aCorner.x + uCamUp * aCorner.y) * radius;
-  gl_Position = uViewProj * vec4(worldPos, 1.0);
+  // Projected horizon centers and radii are shared with picking and labels.
+  gl_Position = vec4(uCenter.xy + uRadius * aCorner, 0.0, 1.0);
   vUv = aCorner;
-  vHoleType = aHoleType;
-  vAlpha = aAlpha;
+  vHoleType = uCenter.z;
+  vAlpha = uAlpha;
 }
 `;
 
@@ -844,7 +844,7 @@ export class Constellation3DView {
     this._pickableEdges = [];
     this.kindCounts = new Map();
     this._streams = new FocusStreams();
-    this._weave = new BinaryWeave();
+    this._orbit = new BinaryOrbit();
     this._previewKind = null;
     this._neighborId = null;
     this._nebulae3D = [];
@@ -859,7 +859,6 @@ export class Constellation3DView {
     this._nebulaVertCount = 0;
     this._edgeVertCount = 0;
     this._starVertCount = 0;
-    this._coreVertCount = 0;
     this._lastDrawCalls = 0;
 
     // Projection caches for magnetic picking & 2D Retina overlay
@@ -869,11 +868,12 @@ export class Constellation3DView {
     this._hoveredEdge = null;
     this._lastReportedZoom = 1;
 
-    // Animation & strict 0-FPS idle sleep state
+    // Main animation & background sleep state
     this._rafId = null;
     this._rafIsTimeout = false;
     this._lastFrameMs = null;
     this._clockSec = 0;
+    this._skySec = 0;
     this._effectSec = 0;
     this._screenShift = null;
     this._ambientRemainingMs = 0;
@@ -996,7 +996,7 @@ export class Constellation3DView {
     this._active = false;
     this._cancelFrame();
     this._clearCaptions();
-    this._weave.clear();
+    this._orbit.clear();
     this._streams.set(null, false, [], 0);
     this._screenShift = null;
     this._previewKind = null;
@@ -1267,6 +1267,7 @@ export class Constellation3DView {
     if (dur > this._ambientRemainingMs) {
       this._ambientRemainingMs = dur;
     }
+    this._orbit.stop();
     this._idleSleeping = false;
     this._requestRender();
   }
@@ -1318,8 +1319,8 @@ export class Constellation3DView {
         gl,
         LINE_VS,
         LINE_FS,
-        ["aPos", "aColor", "aCore"],
-        ["uViewProj", "uDepthSpan", "uBoiserPos", "uHakimiPos"]
+        ["aPos", "aColor"],
+        ["uViewProj", "uDepthSpan"]
       ),
       nebula: linkProgram(
         gl,
@@ -1336,14 +1337,11 @@ export class Constellation3DView {
         ["uViewProj", "uFocalPx", "uDpr", "uDepthSpan", "uBinaryScreen", "uSpriteRatio", "uAtlas", "uMoonMix",
           "uTime", "uIsLight", "uReducedMotion"]
       ),
-      core: linkProgram(
-        gl,
-        CORE_VS,
-        CORE_FS,
-        ["aCorner", "aRadius", "aHoleType", "aAlpha"],
-        ["uViewProj", "uBoiserPos", "uHakimiPos", "uCamRight", "uCamUp", "uCoreLimit", "uTime", "uCamPitch", "uPairAngle", "uIsLight", "uReducedMotion"]
-      ),
     };
+    this._orbit.init(this, context => linkProgram(
+      context, CORE_VS, CORE_FS, ["aCorner"],
+      ["uCenter", "uRadius", "uAlpha", "uTime", "uCamPitch", "uPairAngle", "uIsLight", "uReducedMotion"]
+    ));
 
     this._buffers = {
       bgStars: gl.createBuffer(),
@@ -1351,7 +1349,6 @@ export class Constellation3DView {
       nebulae: gl.createBuffer(),
       edges: gl.createBuffer(),
       stars: gl.createBuffer(),
-      core: gl.createBuffer(),
     };
 
     this._vaos = {};
@@ -1361,7 +1358,6 @@ export class Constellation3DView {
       this._vaos.nebulae = gl.createVertexArray();
       this._vaos.edges = gl.createVertexArray();
       this._vaos.stars = gl.createVertexArray();
-      this._vaos.core = gl.createVertexArray();
     }
 
     this._buildStaticBackgroundStars();
@@ -1389,18 +1385,15 @@ export class Constellation3DView {
     setAttrib(this._programs.bgStar.attribs.aSize, 1, 32, 24);
     setAttrib(this._programs.bgStar.attribs.aPhase, 1, 32, 28);
 
-    // Guides use the default 0 for aCore. Edge endpoints follow the same
-    // two animated centers as the discs without uploading new buffers.
+    // 2. Guides and static links share a layout. Moving endpoints are
+    // drawn with the focus streams on the overlay.
     const line = this._programs.line.attribs;
-    bindVao(this._vaos.guides);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.guides);
-    setAttrib(line.aPos, 3, 28, 0);
-    setAttrib(line.aColor, 4, 28, 12);
-    bindVao(this._vaos.edges);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.edges);
-    setAttrib(line.aPos, 3, 32, 0);
-    setAttrib(line.aColor, 4, 32, 12);
-    setAttrib(line.aCore, 1, 32, 28);
+    for (const key of ["guides", "edges"]) {
+      bindVao(this._vaos[key]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers[key]);
+      setAttrib(line.aPos, 3, 28, 0);
+      setAttrib(line.aColor, 4, 28, 12);
+    }
 
     // 3. Volumetric Nebulae: pos(3), rgba(4), radius(1), seed(1) = 9 floats
     bindVao(this._vaos.nebulae);
@@ -1425,14 +1418,6 @@ export class Constellation3DView {
     setAttrib(star.aMagnitude, 1, stride, 44);
     setAttrib(star.aMinRadius, 1, stride, 48);
     setAttrib(star.aDust, 1, stride, 52);
-
-    // 5. 3D Binary Black Hole Core quads: corner(2), radius(1), holeType(1), alpha(1) = 5 floats (positions via uniforms -> 0 VBO churn!)
-    bindVao(this._vaos.core);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.core);
-    setAttrib(this._programs.core.attribs.aCorner, 2, 20, 0);
-    setAttrib(this._programs.core.attribs.aRadius, 1, 20, 8);
-    setAttrib(this._programs.core.attribs.aHoleType, 1, 20, 12);
-    setAttrib(this._programs.core.attribs.aAlpha, 1, 20, 16);
 
     if (typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
   }
@@ -1487,6 +1472,7 @@ export class Constellation3DView {
   _releaseGLResources() {
     const gl = this.gl;
     if (!gl) return;
+    this._orbit.destroy();
     this._starAtlas?.destroy();
     this._starAtlas = null;
     if (this._programs) {
@@ -1654,7 +1640,6 @@ export class Constellation3DView {
     this._uploadNebulaBuffer();
     this._uploadEdgeBuffer();
     this._uploadStarBuffer();
-    this._uploadCoreBuffer();
     this._buffersDirty = false;
   }
 
@@ -1799,13 +1784,12 @@ export class Constellation3DView {
     const nodeById = this.graph?.nodeById;
 
     const verts = [];
-    const coreTypes = new Map(this._visibleCoreNodes.map(n => [
-      n.id, n.id === this.graph.galaxyState?.core?.boiserNode?.id || n.kind === "core_boiser" ? 1 : 2,
-    ]));
-    const pushSeg = (a, b, color, opacity = 1, src = 0, dst = 0) => {
+    const coreIds = new Set(this._visibleCoreNodes.map(n => n.id));
+    const highlights = [];
+    const pushSeg = (a, b, color, opacity = 1) => {
       const [r, g, blue, alpha] = color;
-      verts.push(a.x, a.y, a.z, r, g, blue, alpha * opacity, src);
-      verts.push(b.x, b.y, b.z, r, g, blue, alpha * opacity, dst);
+      verts.push(a.x, a.y, a.z, r, g, blue, alpha * opacity);
+      verts.push(b.x, b.y, b.z, r, g, blue, alpha * opacity);
     };
     const inspect = this.graph.xrayMode || this.graph.onlyIssues;
     const links = [];
@@ -1840,13 +1824,14 @@ export class Constellation3DView {
       }
 
       const context = !isDup && !isHoveredEdge && !isSearchEdge;
-      if (context && (coreTypes.has(srcId) || coreTypes.has(dstId))) continue;
+      const moving = !isDup && (coreIds.has(srcId) || coreIds.has(dstId));
+      if (moving && context) continue;
       const long = Math.abs(a.z - b.z) > 25 || Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) > 46;
       // Mirror the 2D hierarchy. Reserve long spokes through the binary and
       // knowledge ring for explicit inspection, not the resting star map.
       if (context && !inspect && this._zMode === "semantic" &&
           (long || edge.kind === "core_affinity" || edge.kind?.startsWith("knowledge_"))) continue;
-      if (isInteractiveEdge(edge)) this._pickableEdges.push(this._visibleEdges[i]);
+      if (!moving && isInteractiveEdge(edge)) this._pickableEdges.push(this._visibleEdges[i]);
 
       // X-Ray duplicate edges arch gracefully in 3D so they pop off the plane and are easy to inspect
       if (isDup) {
@@ -1886,6 +1871,15 @@ export class Constellation3DView {
         color = cfg.edgeKnowledge;
       }
 
+      if (moving) {
+        const [r, g, b, alpha] = color;
+        highlights.push({
+          edge, srcId, dstId, interactive: isInteractiveEdge(edge),
+          color: "rgba(" + [r * 255, g * 255, b * 255, alpha].join(",") + ")",
+        });
+        continue;
+      }
+
       let opacity = 1;
       if (context) {
         opacity = isLayers ? (long ? 0.11 : 0.28) : long ? 0.04 : 0.23;
@@ -1893,12 +1887,12 @@ export class Constellation3DView {
         if (inspect) opacity = this.graph.onlyIssues ? 0.7 : 0.08;
         if (focusId || hasSearch || this._previewNebula || this._previewKind) opacity *= 0.25;
       }
-      pushSeg(a, b, color, opacity, coreTypes.get(srcId), coreTypes.get(dstId));
+      pushSeg(a, b, color, opacity);
     }
 
     const arr = new Float32Array(verts);
-    this._streams.set(focusId, Boolean(this.graph.selectedId), links, this._effectSec, this._visibleEdges);
-    this._edgeVertCount = arr.length / 8;
+    this._streams.set(focusId, Boolean(this.graph.selectedId), links, this._effectSec, this._visibleEdges, highlights);
+    this._edgeVertCount = arr.length / 7;
     gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.edges);
     gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
   }
@@ -2004,9 +1998,9 @@ export class Constellation3DView {
   // Derive both the shader uniforms and the CPU hit targets from one pose.
   _projectCores(vp, basis, focalPx, capPx) {
     const core = this.graph.galaxyState?.core;
-    const paired = core && this._visibleCoreNodes.length === 2 && !this._visibleCoreNodes.some(n => n.pinnedPos);
+    const paired = core && this._visibleCoreNodes.length === 2 && !this._visibleCoreNodes.some(n => n.pinnedPos || n.fx != null);
     const pose = { gold: null, violet: null };
-    const phase = (core?.baseAngle ?? -0.42) + this._clockSec * (core?.omega ?? 0.24);
+    const phase = (core?.baseAngle ?? -0.42) + this._clockSec * (core?.omega ?? 0.048);
     const focus = this.graph.selectedId || this._hoveredId;
     for (const node of this._visibleCoreNodes) {
       const gold = node.id === core?.boiserNode?.id || node.kind === "core_boiser" || /boiser/i.test(node.label || node.id);
@@ -2036,48 +2030,21 @@ export class Constellation3DView {
     return pose;
   }
 
-  _uploadCoreBuffer() {
-    const gl = this.gl;
-    if (!gl || !this._buffers?.core) return;
-    if (!this._visibleCoreNodes.length) {
-      this._coreVertCount = 0;
-      return;
+  // With the camera still, refresh only the two projected horizons. The
+  // picking array, stream endpoints and nameplates follow this exact pose.
+  _renderOrbit(frame) {
+    const { vp, basis, focalPx, capPx, projections, off } = frame;
+    const pose = this._projectCores(vp, basis, focalPx, capPx);
+    this._orbit.draw(this, pose, frame);
+    for (const [i, node] of this._visibleCoreNodes.entries()) {
+      const point = node === pose.gold?.node ? pose.gold : pose.violet;
+      this._projectedNodes[i] = point;
+      projections.set(node.id, point);
     }
-
-    const core = this.graph?.galaxyState?.core;
-    const focusId = this.graph?.selectedId || this._hoveredId || null;
-    const coreIds = resolveCoreIds(this.graph);
-    const alpha = this._previewKind && !coreIds.has(focusId) ? 0.3 : focusId && !coreIds.has(focusId) ? 0.56 : 1.0;
-
-    this._coreAlpha = alpha;
-    // 2 triangles (6 vertices) per black hole quad; live 3D centers uploaded via uniforms (0 VBO churn!)
-    const corners = [
-      [-1, -1], [1, -1], [1, 1],
-      [-1, -1], [1, 1], [-1, 1],
-    ];
-    const verts = [];
-
-    for (const node of this._visibleCoreNodes) {
-      const isBoiser =
-        node.id === core?.boiserNode?.id ||
-        node.kind === "core_boiser" ||
-        /boiser/i.test(String(node.label || node.id || ""));
-      const holeType = isBoiser ? 0.0 : 1.0;
-      const isHoveredOrSelected = focusId === node.id || this.graph?.selectedId === node.id;
-      const radius = isHoveredOrSelected ? 13.8 : 12.4;
-
-      for (const [cx, cy] of corners) {
-        verts.push(cx, cy, radius, holeType, alpha);
-      }
-    }
-
-    const arr = new Float32Array(verts);
-    this._coreVertCount = arr.length / 5;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.core);
-    gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
+    this._drawOverlay(vp, this.width, this.height, off, projections, true);
   }
 
-  /* ---------- Render Loop & Strict 0-FPS Idle Sleep ---------- */
+  /* ---------- Main render loop and idle binary orbit ---------- */
 
   _requestRender() {
     if (!this._active || this._destroyed || this._suspended || this._docHidden || this._contextLost) {
@@ -2094,7 +2061,7 @@ export class Constellation3DView {
   }
 
   _cancelFrame() {
-    this._weave.stop();
+    this._orbit.stop();
     if (this._rafId === null) return;
     if (this._rafIsTimeout) {
       clearTimeout(this._rafId);
@@ -2164,6 +2131,8 @@ export class Constellation3DView {
 
     if (!this.graph?.reducedMotion && !this.graph?.physicsPaused) {
       this._clockSec += dt;
+      // Freeze the stars at rest so waking the camera never jumps their twinkle.
+      this._skySec += dt;
     }
 
     const camMoving = this.camera.step(dt);
@@ -2185,11 +2154,10 @@ export class Constellation3DView {
       this._idleSleeping = false;
       this._requestRender();
     } else {
-      // Stop all WebGL work. Only the small, separate plasma layer can
-      // keep animating while the rest of the galaxy is motionless.
+      // Hand the clock to the small core canvas, even during a total eclipse.
       this._lastFrameMs = null;
       this._idleSleeping = true;
-      if (this._weave.raf === null) this._weave.idle(now);
+      this._orbit.schedule(now);
     }
   }
 
@@ -2241,9 +2209,8 @@ export class Constellation3DView {
     };
 
     const capPx = Math.min(86, off.safeW * 0.17);
-    const { gold, violet, front, axis = -0.24 } = this._projectCores(vp, basis, focalPx, capPx);
-    const boiserPos = gold?.pos || { x: 0, y: 0, z: 0 };
-    const hakimiPos = violet?.pos || { x: 0, y: 0, z: 0 };
+    const pose = this._projectCores(vp, basis, focalPx, capPx);
+    const { gold, violet } = pose;
 
     let drawCalls = 0;
 
@@ -2264,7 +2231,7 @@ export class Constellation3DView {
       gl.uniformMatrix4fv(p.uniforms.uViewProj, false, vp);
       gl.uniform3f(p.uniforms.uCamTarget, this.camera.target[0], this.camera.target[1], this.camera.target[2]);
       gl.uniform1f(p.uniforms.uDpr, this.dpr);
-      gl.uniform1f(p.uniforms.uTime, this._clockSec);
+      gl.uniform1f(p.uniforms.uTime, this._skySec);
       gl.uniform1f(p.uniforms.uIsLight, isLight);
       gl.uniform1f(p.uniforms.uReducedMotion, reduced);
       bindVao(this._vaos?.bgStars);
@@ -2310,8 +2277,6 @@ export class Constellation3DView {
       gl.useProgram(p.program);
       gl.uniformMatrix4fv(p.uniforms.uViewProj, false, vp);
       gl.uniform1f(p.uniforms.uDepthSpan, depthSpan);
-      gl.uniform3f(p.uniforms.uBoiserPos, boiserPos.x, boiserPos.y, boiserPos.z);
-      gl.uniform3f(p.uniforms.uHakimiPos, hakimiPos.x, hakimiPos.y, hakimiPos.z);
       bindVao(this._vaos?.edges);
       gl.drawArrays(gl.LINES, 0, this._edgeVertCount);
       drawCalls += 1;
@@ -2327,7 +2292,7 @@ export class Constellation3DView {
       gl.uniform1f(p.uniforms.uFocalPx, focalPx);
       gl.uniform1f(p.uniforms.uDpr, this.dpr);
       gl.uniform1f(p.uniforms.uDepthSpan, depthSpan);
-      gl.uniform1f(p.uniforms.uTime, this._clockSec);
+      gl.uniform1f(p.uniforms.uTime, this._skySec);
       gl.uniform1f(p.uniforms.uIsLight, isLight);
       gl.uniform1f(p.uniforms.uReducedMotion, reduced);
       this._starAtlas.bind();
@@ -2345,41 +2310,15 @@ export class Constellation3DView {
       drawCalls += 1;
     }
 
-    // ---- Pass 5: 3D Binary Black Hole Core (BOISER x Hakimi) ----
-    if (this._coreVertCount > 0) {
-      gl.depthMask(false);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      const p = this._programs.core;
-      gl.useProgram(p.program);
-      gl.uniformMatrix4fv(p.uniforms.uViewProj, false, vp);
-      gl.uniform3f(p.uniforms.uBoiserPos, boiserPos.x, boiserPos.y, boiserPos.z);
-      gl.uniform3f(p.uniforms.uHakimiPos, hakimiPos.x, hakimiPos.y, hakimiPos.z);
-      gl.uniform3f(p.uniforms.uCamRight, basis.right[0], basis.right[1], basis.right[2]);
-      gl.uniform3f(p.uniforms.uCamUp, basis.up[0], basis.up[1], basis.up[2]);
-      gl.uniform1f(p.uniforms.uCoreLimit, capPx / focalPx);
-      gl.uniform1f(p.uniforms.uPairAngle, axis);
-      gl.uniform1f(p.uniforms.uTime, this._clockSec);
-      gl.uniform1f(p.uniforms.uCamPitch, this.camera.pitch);
-      gl.uniform1f(p.uniforms.uIsLight, isLight);
-      gl.uniform1f(p.uniforms.uReducedMotion, reduced);
-      bindVao(this._vaos?.core);
-      // Transparent accretion discs composite back-to-front. Reuse both
-      // six-vertex quads and reverse the draw order only when needed.
-      if (front && this._visibleCoreNodes[0] === front.node) {
-        gl.drawArrays(gl.TRIANGLES, 6, 6);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-        drawCalls += 1;
-      } else {
-        gl.drawArrays(gl.TRIANGLES, 0, this._coreVertCount);
-      }
-      drawCalls += 1;
-    }
-
+    // ---- Pass 5: twin accretion discs and the plasma between them ----
+    const focus = this.graph.selectedId || this._hoveredId;
+    const dim = !this._visibleCoreNodes.some(n => n.id === focus);
+    this._coreAlpha = dim && this._previewKind ? 0.3 : dim && focus ? 0.56 : 1;
+    drawCalls += this._orbit.draw(this, pose, { vp, basis, focalPx, capPx, off });
     if (typeof gl.bindVertexArray === "function") gl.bindVertexArray(null);
     this._lastDrawCalls = drawCalls;
 
-    // ---- Pass 6: Crisp 2D Retina Overlay (Labels, Reticles, Projections for Picking) ----
-    this._weave.update(this, gold, violet, this._coreAlpha);
+    // ---- Pass 6: labels, reticles and projected picking targets ----
     this._updateProjectionsAndOverlay(vp, w, h, insets, off, gold, violet);
   }
 
@@ -2576,27 +2515,86 @@ export class Constellation3DView {
       });
     }
     this._projectedEdges = projectedEdges;
+    this._staticEdgeCount = projectedEdges.length;
+    if (this._orbit.frame) this._orbit.frame.projections = projById;
+    this._drawOverlay(vp, width, height, off, projById, false);
+  }
 
-    // 2. Paint 2D Retina Overlay with ScreenOccupancyGrid de-collision
-    const ctx = this.overlayCtx;
-    if (!ctx) return;
-
+  _drawOverlay(vp, width, height, off, projById, orbitOnly) {
     const cfg = THEME_CONFIG[this._theme] || THEME_CONFIG.dark;
     const isLight = this._theme === "light";
-    const grid = this._screenGrid;
-    grid.reset(width, height);
-
-    ctx.save();
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
-
+    const selectedId = this.graph.selectedId;
+    const hoveredId = this._neighborId || this._hoveredId;
+    const searchHits = this.graph.searchHits;
+    const frame = this._orbit.frame;
+    const isolated = this._orbit.tile && frame && !selectedId && !hoveredId && !searchHits?.size &&
+      !this._streams.highlights.length && !this._streams.outgoing;
     const safeMinX = (off?.safeLeft || 0) + 6;
     const safeMaxX = width - (off?.safeRight || 0) - 6;
     const safeMinY = (off?.safeTop || 0) + 6;
     const safeMaxY = height - (off?.safeBottom || 0) - 6;
-
     const inSafe = (x, y, pad = 0) =>
       x >= safeMinX - pad && x <= safeMaxX + pad && y >= safeMinY - pad && y <= safeMaxY + pad;
+    const equivZoom = this.camera.getEquivalentZoom();
+    const namesVisible = equivZoom >= 1.75 || (safeMaxX - safeMinX >= 475 && safeMaxY - safeMinY >= 235);
+    const core = this.graph.galaxyState?.core;
+    const isGold = n => n.id === core?.boiserNode?.id || n.kind === "core_boiser" || /boiser/i.test(String(n.label || n.id));
+    const coreAccent = n => isGold(n) ? (isLight ? "#b45309" : "#ffd392") : (isLight ? "#86198f" : "#edbcff");
+    const horizons = this._visibleCoreNodes.map(n => projById.get(n.id)).filter(p => p?.visible);
+
+    // Take the direction before foreshortening, so names follow the orbit
+    // continuously even when the projected centers swap sides or coincide.
+    const drawNames = place => {
+      if (!namesVisible) return;
+      const font = "600 11.5px " + (isLight ? FONT_SERIF : FONT_SANS);
+      for (const cp of horizons) {
+        const { node, sx, sy, radiusPx } = cp;
+        if (cp.occluded || node.id === selectedId || node.id === hoveredId || !inSafe(sx, sy, 32)) continue;
+        const gold = isGold(node);
+        const label = gold ? "BOISER" : "哈基米";
+        const other = horizons.find(h => h !== cp);
+        let dx = 0, dy = 1, alpha = this._previewKind ? 0.36 : 0.96;
+        if (other) {
+          const [rx, ry] = frame.basis.right;
+          const x = cp.pos.x - other.pos.x, y = cp.pos.y - other.pos.y;
+          const length = Math.hypot(x, y) || 1;
+          const u = (x * rx + y * ry) / length;
+          const v = (x * ry - y * rx) / length * (this.camera.pitch < 0 ? -1 : 1);
+          dx = 0.8 * u + 0.6 * v;
+          dy = 0.8 * v - 0.6 * u;
+          if (cp.depth > other.depth) {
+            const gap = Math.hypot(sx - other.sx, sy - other.sy);
+            alpha *= clamp((gap / other.radiusPx - 1) * 2, 0, 1);
+          }
+        }
+        const x = sx + dx * (1.65 * radiusPx + 29);
+        const y = sy + dy * (radiusPx + 17);
+        if (!place(label, x, y, font, coreAccent(node), alpha)) {
+          place(label, sx, sy + (gold ? 1 : -1) * (radiusPx + 17), font, coreAccent(node), alpha);
+        }
+      }
+    };
+
+    if (isolated) {
+      drawNames((text, x, y, font, color, alpha) => {
+        if (!inSafe(x, y, -9) || x < safeMinX + 23 || x > safeMaxX - 23) return false;
+        drawOutlinedText(frame.layer.ctx, cfg, isLight, text, x, y, font, color, alpha);
+        return true;
+      });
+      if (orbitOnly) return;
+    }
+
+    const insets = this.graph.viewportInsets;
+    const projectedNodes = this._projectedNodes;
+    const projectedEdges = this._projectedEdges;
+    projectedEdges.length = this._staticEdgeCount;
+    const ctx = this.overlayCtx;
+    if (!ctx) return;
+    const grid = this._screenGrid;
+    grid.reset(width, height);
+    ctx.save();
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
 
     const depthAlpha = (depth) => {
       const ratio = depth / Math.max(40, this.camera.distance);
@@ -2632,21 +2630,6 @@ export class Constellation3DView {
       ctx.restore();
     };
 
-    const drawOutlinedText = (text, x, y, font, fillColor, alpha = 1, align = "center") => {
-      ctx.save();
-      ctx.font = font;
-      ctx.textAlign = align;
-      ctx.textBaseline = "middle";
-      ctx.globalAlpha = clamp(alpha, 0, 1);
-      ctx.lineJoin = "round";
-      ctx.lineWidth = isLight ? 3.2 : 3.6;
-      ctx.strokeStyle = cfg.labelHalo;
-      ctx.strokeText(text, x, y);
-      ctx.fillStyle = fillColor;
-      ctx.fillText(text, x, y);
-      ctx.restore();
-    };
-
     const tryPlaceLabel = (text, x, y, font, fillColor, alpha = 1, align = "center", force = false) => {
       if (!text) return false;
       ctx.font = font;
@@ -2659,7 +2642,7 @@ export class Constellation3DView {
         if (grid.overlapsRect(bx, by, tw, th, 6, 4)) return false;
       }
       grid.insertRect(bx, by, tw, th);
-      drawOutlinedText(text, x, y, font, fillColor, alpha, align);
+      drawOutlinedText(ctx, cfg, isLight, text, x, y, font, fillColor, alpha, align);
       return true;
     };
 
@@ -2667,18 +2650,14 @@ export class Constellation3DView {
     this._streams.draw(ctx, projById, projectedEdges, rect, this);
 
     // Priority 1: Hovered / Selected star magnetic reticle + label
-    const selectedId = this.graph?.selectedId || null;
-    const hoveredId = this._neighborId || this._hoveredId || null;
-
-    const core = this.graph?.galaxyState?.core;
-    const isGold = n => n.id === core?.boiserNode?.id || n.kind === "core_boiser" || /boiser/i.test(String(n.label || n.id));
-    const coreAccent = n => isGold(n) ? (isLight ? "#b45309" : "#ffd392") : (isLight ? "#86198f" : "#edbcff");
-    // A label on a nearby star must not cover a horizon or another reticle.
-    const horizons = [];
-    for (const node of this._visibleCoreNodes) {
-      const p = projById.get(node.id);
-      if (!p?.visible) continue;
-      horizons.push(p);
+    if (isolated && horizons.length === 2) {
+      // Reserve the moving pair's entire footprint once. The neighboring
+      // star labels then remain still until the next camera change.
+      const r = Math.max(...horizons.map(p => p.radiusPx));
+      const w = namesVisible ? 3.2 * r + 54 : 2.5 * r;
+      const h = namesVisible ? 2.5 * r + 26 : 2.5 * r;
+      grid.insertRect(frame.center.x - w, frame.center.y - h, 2 * w, 2 * h);
+    } else for (const p of horizons) {
       const r = p.radiusPx + 1;
       grid.insertRect(p.sx - r, p.sy - r, 2 * r, 2 * r);
     }
@@ -2751,29 +2730,9 @@ export class Constellation3DView {
     if (selectedId) focusLabel(selectedId, true);
     if (hoveredId && hoveredId !== selectedId) focusLabel(hoveredId, false);
 
-    // Keep the accretion discs unobstructed, especially when seen edge-on.
-    const equivZoom = this.camera.getEquivalentZoom();
-    for (const cp of horizons) {
-      const { node, sx, sy, radiusPx } = cp;
-      if (cp.occluded || node.id === selectedId || node.id === hoveredId) continue;
-      if ((safeMaxX - safeMinX < 475 || safeMaxY - safeMinY < 235) && equivZoom < 1.75) continue;
-      if (!inSafe(sx, sy, 32)) continue;
-      // Reserve a separate lane for each name, including near-vertical views
-      // where putting a caption under the upper disk would hide the lower one.
-      const other = horizons.find(h => h !== cp && !h.occluded);
-      const side = !other ? 0 : Math.sign(sx - other.sx) || (isGold(node) ? -1 : 1);
-      const x = !other ? sx : (sx + other.sx) / 2 + side * Math.max(39, Math.abs(sx - other.sx) / 2 + 14);
-      const offset = radiusPx + 16;
-      const y = other && !isGold(node) ? -offset : offset;
-      const label = isGold(node) ? "BOISER" : "哈基米";
-      const font = "600 11.5px " + (isLight ? FONT_SERIF : FONT_SANS);
-      for (const [tx, ty] of [[x, sy + y], [x, sy - y], [sx + side * (radiusPx + 40), sy]]) {
-        if (tryPlaceLabel(label, tx, ty, font, coreAccent(node), this._previewKind ? 0.36 : 0.96)) break;
-      }
-    }
+    if (!isolated) drawNames(tryPlaceLabel);
 
     // Priority 3: Search Hit Badges & Labels
-    const searchHits = this.graph?.searchHits;
     if (searchHits && searchHits.size > 0) {
       const hits = [];
       for (const [nid, info] of searchHits.entries()) {
@@ -2810,7 +2769,7 @@ export class Constellation3DView {
       }
     }
 
-    const quiet = Boolean(selectedId || hoveredId || this._previewKind || searchHits?.size);
+    const quiet = Boolean(selectedId || hoveredId || this._previewKind || searchHits?.size || this._streams.highlights.length);
     this._drawCaptions(ctx, vp, rect, equivZoom, quiet, projById);
 
     // Annotations follow the right-hand rim in the time and layer views.
@@ -3292,7 +3251,7 @@ export class Constellation3DView {
   _handleContextLost(ev) {
     ev?.preventDefault?.();
     this._contextLost = true;
-    this._weave.clear();
+    this._orbit.destroy();
     this._clearCaptions();
     this._cancelFrame();
     this._cancelHoverRaf();

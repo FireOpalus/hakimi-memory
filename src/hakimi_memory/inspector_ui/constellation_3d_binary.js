@@ -76,66 +76,168 @@ function paintWeave(ctx, half, radius, t, alpha, light) {
   ctx.fillRect(-r, -r, 2 * r, 2 * r);
 }
 
-// The graph already owns a small transparent canvas between WebGL and the
-// labels. Reuse it while 2D is suspended. Only this surface stays animated
-// at rest, without re-projecting the graph or touching the GL buffers.
-export class BinaryWeave {
+// The discs and plasma share the graph's small, transparent core layer.
+// A detached WebGL surface runs just the original lensing shader. The
+// full-size context stays asleep, including when the discs eclipse.
+export class BinaryOrbit {
   frame = null;
   raf = null;
-  seconds = 0;
   last = null;
 
-  update(view, gold, violet, alpha) {
+  init(view, createProgram) {
     const layer = view.graph._coreLayer;
-    if (!layer?.ctx || !view.graph.externalRendererActive || !gold?.visible || !violet?.visible) {
-      this.clear();
-      return;
+    if (layer?.ctx && view.canvas.ownerDocument) {
+      const tile = view.canvas.ownerDocument.createElement("canvas");
+      try {
+        const gl = tile.getContext("webgl2", {
+          alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false,
+        });
+        if (gl && !gl.isContextLost?.()) {
+          this.tile = tile;
+          this._initProgram(gl, createProgram);
+          // Browsers can evict an independent context under GPU pressure.
+          // Fall back to the main surface without interrupting the camera.
+          tile.addEventListener("webglcontextlost", () => {
+            if (this.tile !== tile) return;
+            this.destroy();
+            if (!view.gl || view._destroyed || view._contextLost || view.gl.isContextLost?.()) return;
+            this._initProgram(view.gl, createProgram);
+            view.wakeAmbient(0);
+          }, { once: true });
+          return;
+        }
+      } catch {
+        this.destroy();
+      }
     }
-    const dx = violet.sx - gold.sx, dy = violet.sy - gold.sy;
-    const half = Math.hypot(dx, dy) * 0.5;
-    const radius = (gold.radiusPx + violet.radiusPx) * 0.5;
-    if (radius < 2 || half <= radius || half > 2.6 * radius) {
-      this.clear();
-      return;
-    }
-    // Transfer the light to the two discs as the central gap closes.
-    const t = Math.min(1, (half / radius - 1) / 0.30);
-    this.frame = { view, layer, gold, violet, alpha: alpha * t * t * (3 - 2 * t), radius, half, angle: Math.atan2(dy, dx),
-      center: { x: (gold.sx + violet.sx) / 2, y: (gold.sy + violet.sy) / 2 } };
-    this.paint(performance.now());
+    this._initProgram(view.gl, createProgram);
   }
 
-  paint(now) {
-    const { view, layer, gold, violet, alpha, radius, half, angle, center } = this.frame;
-    if (!view.graph.physicsPaused && !view.graph.reducedMotion && this.last !== null) {
-      this.seconds += Math.min(0.1, Math.max(0, now - this.last) / 1000);
-    }
-    this.last = now;
-    const ctx = layer.begin(center, view.width, view.height, view.dpr, half + radius * 2.1);
-    ctx.save();
-    ctx.translate(center.x, center.y);
-    ctx.rotate(angle);
-    // Clip the central shadows so plasma never paints across a black disk.
-    const size = half + radius * 3;
-    ctx.beginPath();
-    ctx.rect(-size, -size, size * 2, size * 2);
-    ctx.moveTo(-half + gold.radiusPx, 0);
-    ctx.arc(-half, 0, gold.radiusPx, 0, 2 * Math.PI);
-    ctx.moveTo(half + violet.radiusPx, 0);
-    ctx.arc(half, 0, violet.radiusPx, 0, 2 * Math.PI);
-    ctx.clip("evenodd");
-    paintWeave(ctx, half, radius, this.seconds, alpha, view._theme === "light");
-    ctx.restore();
+  _initProgram(gl, createProgram) {
+    this.gl = gl;
+    this.program = createProgram(gl);
+    this.vao = gl.createVertexArray();
+    this.buffer = gl.createBuffer();
+    const corners = [-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1];
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corners), gl.STATIC_DRAW);
+    const loc = this.program.attribs.aCorner;
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
   }
 
-  idle = (now) => {
-    this.raf = null;
+  draw(view, pose, frame) {
+    const { gold, violet, axis = -0.24, front } = pose;
+    const holes = [gold, violet].filter(p => p?.visible);
+    if (!holes.length) {
+      this.clear();
+      return 0;
+    }
+    const { gl, tile, program } = this;
+    const layer = view.graph._coreLayer;
+    const center = { x: holes[0].sx, y: holes[0].sy };
+    let half = 0;
+    if (holes.length === 2) {
+      center.x = (gold.sx + violet.sx) / 2;
+      center.y = (gold.sy + violet.sy) / 2;
+      half = Math.hypot(gold.sx - violet.sx, gold.sy - violet.sy) * 0.5;
+    }
+    this.frame = frame;
+    frame.view = view;
+    frame.layer = layer;
+    frame.center = center;
+    let left = 0, top = 0, width = view.width, height = view.height;
+    if (tile) {
+      // One fixed envelope across the whole orbit, including the nameplates.
+      const extent = Math.max(frame.capPx + 55, half + Math.max(...holes.map(h => h.radiusPx)) * 3.25);
+      layer.begin(center, width, height, view.dpr, extent);
+      ({ left, top, width, height } = layer);
+      if (tile.width !== layer.canvas.width || tile.height !== layer.canvas.height) {
+        tile.width = layer.canvas.width;
+        tile.height = layer.canvas.height;
+      }
+      gl.viewport(0, 0, tile.width, tile.height);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    } else {
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    }
+
+    const u = program.uniforms;
+    gl.useProgram(program.program);
+    gl.uniform1f(u.uPairAngle, axis);
+    gl.uniform1f(u.uTime, view._clockSec);
+    gl.uniform1f(u.uCamPitch, view.camera.pitch);
+    gl.uniform1f(u.uIsLight, view._theme === "light" ? 1 : 0);
+    gl.uniform1f(u.uReducedMotion, view.graph.reducedMotion ? 1 : 0);
+    gl.uniform1f(u.uAlpha, view._coreAlpha);
+    gl.bindVertexArray(this.vao);
+    // Both the pointer and the shader use the same projected radius. The
+    // front horizon occludes the rear disc even when their centers coincide.
+    if (holes[0] === front) holes.reverse();
+    for (const hole of holes) {
+      const r = hole.radiusPx * 3.25;
+      gl.uniform3f(u.uCenter, (hole.sx - left) * 2 / width - 1, 1 - (hole.sy - top) * 2 / height, hole === gold ? 0 : 1);
+      gl.uniform2f(u.uRadius, r * 2 / width, r * 2 / height);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+    gl.bindVertexArray(null);
+    if (tile) layer.ctx.drawImage(tile, left, top, width, height);
+    if (layer?.ctx && view.graph.externalRendererActive) {
+      const radius = (gold?.radiusPx + violet?.radiusPx) * 0.5;
+      if (holes.length === 2 && radius >= 2 && half > radius && half <= 2.6 * radius) {
+        const ctx = tile ? layer.ctx : layer.begin(center, width, height, view.dpr, half + radius * 2.1);
+        // Fade the transfer light, never the orbit clock, at conjunction.
+        const t = Math.min(1, (half / radius - 1) / 0.30);
+        ctx.save();
+        ctx.translate(center.x, center.y);
+        ctx.rotate(Math.atan2(violet.sy - gold.sy, violet.sx - gold.sx));
+        const size = half + radius * 3;
+        ctx.beginPath();
+        ctx.rect(-size, -size, size * 2, size * 2);
+        ctx.moveTo(-half + gold.radiusPx, 0);
+        ctx.arc(-half, 0, gold.radiusPx, 0, Math.PI * 2);
+        ctx.moveTo(half + violet.radiusPx, 0);
+        ctx.arc(half, 0, violet.radiusPx, 0, Math.PI * 2);
+        ctx.clip("evenodd");
+        paintWeave(ctx, half, radius, view._clockSec, view._coreAlpha * t * t * (3 - 2 * t), view._theme === "light");
+        ctx.restore();
+      } else if (!tile) layer.hide();
+    }
+    return holes.length;
+  }
+
+  _canAnimate() {
     const view = this.frame?.view;
-    if (!view?._idleSleeping || !view._active || view._docHidden || view._suspended ||
-        view._contextLost || view.graph.reducedMotion || view.graph.physicsPaused ||
-        !view.graph.externalRendererActive || !this.frame.layer.visible) return;
-    if (now - this.last >= 1000 / 30 - 1) this.paint(now);
+    return view?._idleSleeping && view._active && !view._docHidden && !view._suspended &&
+      !view._contextLost && !view.graph.reducedMotion && !view.graph.physicsPaused &&
+      view.graph.externalRendererActive && typeof requestAnimationFrame === "function";
+  }
+
+  schedule(now) {
+    if (this.raf !== null || !this._canAnimate()) return;
+    this.last = now;
     this.raf = requestAnimationFrame(this.idle);
+  }
+
+  idle = now => {
+    this.raf = null;
+    if (!this._canAnimate()) return;
+    const { view } = this.frame;
+    const elapsed = now - this.last;
+    if (elapsed >= 1000 / 30 - 1) {
+      const dt = Math.min(0.08, elapsed / 1000);
+      view._clockSec += dt;
+      view._effectSec += dt;
+      this.last = now;
+      if (this.tile) view._renderOrbit(this.frame);
+      else view._renderFrame();
+    }
+    this.schedule(this.last);
   };
 
   stop() {
@@ -146,7 +248,18 @@ export class BinaryWeave {
 
   clear() {
     this.stop();
-    this.frame?.layer.hide();
+    this.frame?.layer?.hide();
     this.frame = null;
+  }
+
+  destroy() {
+    this.clear();
+    if (this.gl && !this.gl.isContextLost?.()) {
+      if (this.program) this.gl.deleteProgram(this.program.program);
+      if (this.buffer) this.gl.deleteBuffer(this.buffer);
+      if (this.vao) this.gl.deleteVertexArray(this.vao);
+      if (this.tile) this.gl.getExtension?.("WEBGL_lose_context")?.loseContext();
+    }
+    this.gl = this.tile = this.program = this.buffer = this.vao = null;
   }
 }

@@ -178,12 +178,14 @@ function streamColor(link, from, graph, theme) {
 export class FocusStreams {
   id = null;
   links = [];
+  highlights = [];
   basePaths = [];
   paths = [];
   started = 0;
   drawn = 0;
 
-  set(id, selected, links, now, scene) {
+  set(id, selected, links, now, scene, highlights = []) {
+    this.highlights = highlights;
     if (!scene) this.outgoing = null;
     if (id !== this.id || selected !== this.selected) {
       // Retract a settled selection once. Never leave a trail of transient
@@ -211,7 +213,7 @@ export class FocusStreams {
       this.paths = [];
       this.basePaths = [];
       this.refresh = true;
-      if (!this.outgoing) return;
+      if (!this.outgoing && !this.highlights.length) return;
     }
     ctx.save();
     ctx.lineCap = "round";
@@ -225,6 +227,22 @@ export class FocusStreams {
       ctx.moveTo(hole.sx + hole.radiusPx, hole.sy);
       ctx.arc(hole.sx, hole.sy, hole.radiusPx, 0, Math.PI * 2);
       ctx.clip("evenodd");
+    }
+    // Search paths and hovered links can touch a moving horizon even
+    // without a selected node. Keep their hit segments in the same frame.
+    for (const { edge, srcId, dstId, color, interactive } of this.highlights) {
+      const a = projected.get(srcId), b = projected.get(dstId);
+      if (!a || !b || (!a.visible && !b.visible)) continue;
+      ctx.beginPath();
+      ctx.moveTo(a.sx, a.sy);
+      ctx.lineTo(b.sx, b.sy);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      if (interactive) edges.push({
+        edge, x0: a.sx, y0: a.sy, x1: b.sx, y1: b.sy,
+        depth: (a.depth + b.depth) * 0.5, interactive: true,
+      });
     }
     if (this.outgoing) this._retract(ctx, projected, view);
     if (steady) this.started = view._effectSec - 2;

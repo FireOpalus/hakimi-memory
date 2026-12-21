@@ -238,7 +238,6 @@ export function createGraphHudController({
   const appShellEl = document.getElementById("app-shell");
   const canvas2d = document.getElementById("constellation-canvas");
   const canvas3d = document.getElementById("constellation-3d-canvas");
-  const canvasCore = document.getElementById("constellation-core-canvas");
   const nebulaLabelsEl = document.getElementById("nebula-labels");
   const topicLabelsEl = document.getElementById("topic-labels");
   const topicInfoEl = document.getElementById("topic-info");
@@ -656,9 +655,10 @@ export function createGraphHudController({
       viewMode = "3d";
       hideTooltip();
       nebulaLabels.reset();
+      // The renderers hand off their shared orbit layer. Hiding it here
+      // would blank the live binary when the 3D button is clicked twice.
       graph.setExternalRendererActive?.(true);
       if (canvas2d) canvas2d.hidden = true;
-      if (canvasCore) canvasCore.hidden = true;
       if (nebulaLabelsEl) nebulaLabelsEl.hidden = true;
       if (topicLabelsEl) topicLabelsEl.hidden = true;
       if (canvas3d) canvas3d.hidden = false;
