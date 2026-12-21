@@ -2,6 +2,14 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-21 22:32 DX4600 桌面 3D 星海沿用原版 2D 星点（`sky-atlas-20261221-96738e37`）
+
+**发布**　`96738e3` 以原版 2D 的 Canvas 星点为准。WebGL 缓存同一份星点和标记，保留会话虚线圈、置顶小本本斜线、图像文献紫色光环及公开切面。两种视图共用侧栏、图例与内外排。3D 双黑洞靠近后有交织和前后遮挡，选中时沿淡弧线显示关联，实体光晕随关联事实数增长并封顶。
+
+**验证**　原版与新版 2D 的 13 种星点 × 5 档星等 × 2 种主题 × 3 种状态共 390 组位图逐像素一致。Ruff、580 项 Python 和 194 项 JS 测试通过。3500 节点布局计时曾在并发测试中超时，单跑、串行和默认并发复测均通过。Edge 正式页实测 3D → 2D → 3D，图例、内排和节点计数一致。
+
+**运维**　只发布 12 个 UI 文件。镜像 `effc594384b6`，资源版本 `e6c95ce24eb759e7`。Git、NAS 源码、容器源码、安装包的 97 个运行文件及包内 RECORD 校验通过。正式 HTTP 资源 36/36 匹配，双端口健康检查 200，未登录星图 401，登录后 core、galaxy、full 均 200。只重建了 `hakimi-memory`，配置和数据挂载不变。需回退时在 DX4600 执行 `/volume2/docker/hakimi/memory/rollbacks/sky-atlas-20261221-96738e37/rollback.sh`，校验版本后恢复旧源码与镜像 `66bbc14480cc`，保留实时数据。
+
 ## 2026-12-21 19:55 DX4600 上线零依赖 WebGL2 3D 星图（3 种 Z 轴模式）与统一左侧边栏（`constellation-3d-20261221-d59d47f`）
 
 **发布**　在 `396a2bd` 基线上合入提交 `d59d47f`（`d59d47f806f6cfec4f8806ea76dde6fa6fcf4d8c`，14 文件：后端 `topic_layout.py` / `diagnostics.py` / `scripts/preview_galaxy_constellation.py` 向后兼容增补第 3 语义 SVD 轴 `topic_map.topic_z` 与 `topic_map.node_z`，保持 `topic_coords` 严格二维对且 `tier="galaxy"` 零 `event:*` 泄露；前端新增零依赖 WebGL2 3D 渲染与数学模块 `constellation_3d.js`、`constellation_3d_math.js`，并更新 `index.html`、`styles.css`、`studio.css`、`app.js`、`graph_hud.js`、`constellation.js`，提供 2D/3D 视图切换、3 种 Z 轴模式（语义/时间/层级）及统一左侧边栏 HUD，附 3 组新增回归测试）。通过轻量 Overlay 构建镜像 `hakimi-memory:constellation-3d-20261221-d59d47f`（`sha256:66bbc14480cc`），仅更新 10 个运行文件（含 2 个新增 JS 文件，已追加/更新 `dist-info/RECORD`）并同步 `scripts/preview_galaxy_constellation.py` 至 NAS `app/scripts/`，平滑重建 `hakimi-memory` 容器，未触碰 `.env`、`compose.yaml`、`/run/secrets`、在线数据与其余容器。
