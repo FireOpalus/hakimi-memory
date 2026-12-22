@@ -2,6 +2,14 @@
 
 [返回项目首页](../README.md) · [接口与权限](API_CONTRACT.md) · [AGY 入库与索引](AGY_CONTEXT.md) · [Hermes 接入](../clients/hermes/README.md)
 
+## 2026-12-22 11:18 DX4600 补齐 `memory_record_experience` 证据入参、校准主动经验体检豁免并补绑线上证据链（`experience-evidence-20261222-0702f61d`）
+
+**发布**　在 `c477a7b` 基线上合入提交 `0702f61`（`0702f61d0fcfb944fdbb8183b74040712047bc13`，5 文件）：`src/hakimi_memory/api/mcp_server.py` 为 `memory_record_experience` 新增可选 `evidence_event_ids` 入参（去重、限 64 条、非列表报错，仅用于 `visibility="owner_private"` 不泄露至 Zone 0）；`src/hakimi_memory/diagnostics.py` 新增 `_is_explicit_experience_fact()`，在 `_check_orphan_evidence` 中仅对非 `episode:`/`events:` 来源的主动写入 `category="experience"` 豁免空证据扣分（新增 `exempt_experience_facts_without_evidence` 指标，保留断链严查与重复/矛盾检测参与）；同步更新 `docs/API_CONTRACT.md` 与 2 组回归测试。线上数据侧对 `om_eea37b73e70848299878`（`hakimi-finance 财务系统上线`）先做 SQLite 在线热备，再经 `OwnerStore._fact_transaction(None)` 原子补绑两条 Layer 0 原话证据（`mem_ae367b4ff3502dd0da2162c47999c1b9`、`mem_90878e69d877e738289474286a21a506`）。
+
+**验证**　本地内存盘全量回归通过：`ruff check/format --check`（146 文件洁净）、`pytest -q` **581 passed, 0 failed**。DX4600 离线只读 UID `10001` 冒烟与包内 `RECORD` 校验通过（`106` 条全量 / `97` 条包内文件），容器 `(healthy)`（`RestartCount=0`），`127.0.0.1` 与 `192.168.50.116` 双端口 `12150/12151` `healthz` 与 `hakimi-bot` `12141/healthz` 均 `200`，未登录 `/api/graph/constellation?tier=galaxy` 严格 `401`。本地 Git、NAS `/app/src`、容器 `/app/src` 与 `site-packages` 全部 **97 个**运行文件四端 SHA-256 一致（聚合指纹 `a463d8c47a83`）。补绑后线上全景体检恢复 **`100 / 100 healthy`**（`8/8 ok`，`orphan_evidence` `count=0`、`penalty=0`、`exempt_log_recap=49`、`exempt_experience=0`）。
+
+**运维**　轻量 Overlay 仅更新 2 个 Python 运行文件并同步 `docs/API_CONTRACT.md`，镜像 `hakimi-memory:experience-evidence-20261222-0702f61d`（`sha256:c1bde7387e73`），仅重建 `hakimi-memory`，未改动配置、密钥与其余容器。回退脚本：`/volume2/docker/hakimi/memory/rollbacks/experience-evidence-20261222-0702f61d/rollback.sh`（恢复旧镜像 `094d35dad8d8`，保留实时数据）；补绑前 `owner.sqlite3` 热备：同目录 `owner.sqlite3.bak`（`0600`，`123 MiB`，SHA-256 `1ec80f9f2a26...`）。
+
 ## 2026-12-22 10:53 DX4600 桌面星海按需显示连线与黑洞名（`quiet-sky-20261222-cfa56e06`）
 
 **发布**　`cfa56e0` 在 3D 的语义、时空和层级三种视图中默认隐藏节点关系线，同时移除隐藏线的点击区域。悬停、选中、搜索和体检仍可查看相关连线。2D、3D 只在悬停或选中黑洞时显示对应的 `BOISER` 或 `Hakimi`。实体原名和搜索匹配保持不变。2D 单独保存黑洞半径，隐藏名称时仍能点击黑洞，连线端点继续跟随绕转。
