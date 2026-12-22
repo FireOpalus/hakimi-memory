@@ -281,3 +281,67 @@ def test_mcp_streamable_http_tools(client: TestClient) -> None:
     )
     parsed = json.loads(recall_mcp.json()["result"]["content"][0]["text"])
     assert any("DX4600" in it["text"] for it in parsed["items"])
+
+    # memory_record_experience with optional evidence_event_ids persists deduplicated refs
+    ev_resp = client.post(
+        "/v1/events",
+        headers=hdr,
+        json={
+            "id": "mem_exp_ev_01",
+            "dedupe_key": "exp-ev-01",
+            "source_client": "antigravity_mac",
+            "dialogue": {
+                "user": "确认把财务系统指针写进里程碑。",
+                "assistant": "已按分层方案落盘。",
+            },
+        },
+    )
+    assert ev_resp.status_code == 200
+
+    rec_with_ev = client.post(
+        "/mcp",
+        headers=hdr,
+        json={
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_record_experience",
+                "arguments": {
+                    "summary": "DX4600 完成财务系统隔离部署并接通只读 MCP",
+                    "topic": "hakimi_finance_launch",
+                    "entities": ["DX4600", "hakimi-finance"],
+                    "source": "antigravity",
+                    "evidence_event_ids": ["mem_exp_ev_01", " mem_exp_ev_01 ", ""],
+                },
+            },
+        },
+    )
+    assert rec_with_ev.status_code == 200
+    assert rec_with_ev.json()["result"]["isError"] is False
+    rec_payload = json.loads(rec_with_ev.json()["result"]["content"][0]["text"])
+    listed = client.get("/v1/facts", headers=hdr).json()["items"]
+    matched = next(f for f in listed if f["id"] == rec_payload["id"])
+    assert matched["category"] == "experience"
+    assert matched["evidence_event_ids"] == ["mem_exp_ev_01"]
+
+    # Non-list evidence_event_ids fails validation cleanly via MCP isError
+    rec_bad_ev = client.post(
+        "/mcp",
+        headers=hdr,
+        json={
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_record_experience",
+                "arguments": {
+                    "summary": "invalid evidence type",
+                    "topic": "bad_ev_type",
+                    "evidence_event_ids": "mem_exp_ev_01",
+                },
+            },
+        },
+    )
+    assert rec_bad_ev.status_code == 200
+    assert rec_bad_ev.json()["result"]["isError"] is True

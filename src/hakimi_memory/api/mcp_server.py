@@ -147,6 +147,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "default": "owner_private",
                 },
                 "dedupe_key": {"type": "string"},
+                "evidence_event_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 64,
+                    "description": (
+                        "Optional Layer 0 event IDs supporting this experience "
+                        "(used when visibility='owner_private')."
+                    ),
+                },
             },
         },
     },
@@ -444,6 +453,18 @@ async def _dispatch_tool(
         tags = list(args.get("tags") or [])
         visibility = str(args.get("visibility") or "owner_private")
         dedupe_key = args.get("dedupe_key")
+        raw_ev = args.get("evidence_event_ids")
+        if raw_ev is not None and not isinstance(raw_ev, list):
+            raise ValueError("evidence_event_ids must be a list of strings")
+        evidence_event_ids = (
+            list(
+                dict.fromkeys(
+                    ev.strip()[:128] for ev in raw_ev if isinstance(ev, str) and ev.strip()
+                )
+            )[:64]
+            if isinstance(raw_ev, list)
+            else []
+        )
         if visibility == "public":
             return await asyncio.to_thread(
                 svc.world.record_world_event,
@@ -481,6 +502,7 @@ async def _dispatch_tool(
             tags=tags,
             entities=entities,
             entity_origins=origins,
+            evidence_event_ids=evidence_event_ids,
             dedupe_key=dedupe_key,
             embedding=emb,
         )

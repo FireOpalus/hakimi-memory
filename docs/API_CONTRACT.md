@@ -803,7 +803,7 @@ hakimi-memory migrate-self-v2 --rollback <manifest_path>
 | `memory_review_conversation` | `event_id` | *(none)* | Request a [cited review](#reviewing-a-whole-conversation) of all turns in the conversation. Repeat with the same ID while processing |
 | `memory_get_evidence` | `ids` (`list[str]`) | `include_amendments` (true) | Fetch original turns (`mem_*`) or surviving legacy summaries by ID |
 | `memory_add_note` | `section`, `content` | `title`, `tags`, `slug` | Add evergreen memo (`pinned_contract`/`manual_memo`/`preference`) or categorized `/notes` entry (`note_doc`) |
-| `memory_record_experience` | `summary` | `topic`, `entities`, `tags`, `source` (`hermes`), `visibility` (`owner_private`\|`public`), `dedupe_key` | Record cross-client milestone/discovery into Zone 2 `semantic_facts` (or Zone 0 `world_events` if `public`) |
+| `memory_record_experience` | `summary` | `topic`, `entities`, `tags`, `source` (`hermes`), `visibility` (`owner_private`\|`public`), `dedupe_key`, `evidence_event_ids` | Record cross-client milestone/discovery into Zone 2 `semantic_facts` (or Zone 0 `world_events` if `public`) |
 | `memory_list_recent` | *(none)* | `limit` (20), `source_filter`, `archive_state` (`active`) | Chronological cross-client interaction timeline with `[AGY]`/`[AGY-Cloud]`/`[QQ]`/`[TG]`/`[Voice]`/`[Hermes]` badges |
 | `memory_status` | *(none)* | *(none)* | Unified memory health, counts, vector coverage, archive progress, per-client last active time |
 | `memory_amend_event` | `event_id`, `content` | `kind` (`note`\|`correction`\|`tag_override`\|`retraction_note`) | Attach non-destructive annotation to an immutable Layer 0 event |

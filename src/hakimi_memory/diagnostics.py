@@ -681,6 +681,13 @@ def _is_log_or_recap_fact(fact: dict[str, Any]) -> bool:
     )
 
 
+def _is_explicit_experience_fact(fact: dict[str, Any]) -> bool:
+    """Return True for explicitly recorded cross-client experiences not distilled from Layer 0."""
+    category = str(fact.get("category") or "").strip().casefold()
+    source = str(fact.get("source") or "").strip().casefold()
+    return category == "experience" and not source.startswith(("episode:", "events:"))
+
+
 def _is_valid_superseded_ref(
     sup: str,
     facts_by_id: dict[str, Any],
@@ -3636,6 +3643,7 @@ class MemoryDiagnostics:
         missing_ep_refs = 0
         empty_ev_facts = 0
         exempt_empty_ev_facts = 0
+        exempt_experience_empty_ev_facts = 0
 
         for r in conn.execute("SELECT fact_id, event_id FROM fact_evidence").fetchall():
             fid = str(r["fact_id"])
@@ -3672,6 +3680,9 @@ class MemoryDiagnostics:
                 if _is_log_or_recap_fact(fact):
                     exempt_empty_ev_facts += 1
                     continue
+                if _is_explicit_experience_fact(fact):
+                    exempt_experience_empty_ev_facts += 1
+                    continue
                 empty_ev_facts += 1
                 items.append(
                     {
@@ -3695,10 +3706,13 @@ class MemoryDiagnostics:
             severity = "info"
 
         penalty = min(15, broken_total * 4 + min(6, empty_ev_facts))
+        exempt_parts: list[str] = []
+        if exempt_empty_ev_facts > 0:
+            exempt_parts.append(f"{exempt_empty_ev_facts} 条日志/会话流水记录")
+        if exempt_experience_empty_ev_facts > 0:
+            exempt_parts.append(f"{exempt_experience_empty_ev_facts} 条主动写入经验记录")
         exempt_note = (
-            f"（另有 {exempt_empty_ev_facts} 条日志/会话流水记录已豁免原话证据校验）"
-            if exempt_empty_ev_facts > 0
-            else ""
+            f"（另有 {'、'.join(exempt_parts)}已豁免原话证据校验）" if exempt_parts else ""
         )
         return {
             "id": "orphan_evidence",
@@ -3722,6 +3736,7 @@ class MemoryDiagnostics:
                 "missing_episode_evidence_refs": missing_ep_refs,
                 "active_facts_without_evidence": empty_ev_facts,
                 "exempt_log_recap_facts_without_evidence": exempt_empty_ev_facts,
+                "exempt_experience_facts_without_evidence": exempt_experience_empty_ev_facts,
             },
             "items": items[:100],
             "can_autofix": False,

@@ -1719,3 +1719,90 @@ def test_extract_repo_slugs_and_disjoint_owner_repo_facet_guard(
         dup_chk2["items"][0]["duplicate_fact_id"],
         dup_chk2["items"][0]["canonical_fact_id"],
     } == {"om_repo_trpg", "om_repo_trpg_dup"}
+
+
+# ---------------------------------------------------------------------------
+# 14. Explicit Experience Empty-Evidence Exemption in orphan_evidence
+# ---------------------------------------------------------------------------
+
+
+def test_orphan_evidence_exempts_explicit_experience_empty_but_catches_broken_and_distilled(
+    tmp_path: Path, vault_key: str
+) -> None:
+    emb = SyntheticSemanticEmbedder(dim=EMBEDDING_DIM)
+    svc = _make_service(tmp_path, vault_key, embedder=emb)
+
+    # Positive: explicit cross-client experience (via memory_record_experience) without evidence
+    svc.owner.record_fact(
+        fact_id="om_exp_explicit_empty",
+        source="antigravity",
+        topic="hakimi-finance 财务系统上线",
+        text="在 DX4600 上完成个人财务知识库独立隔离部署并接入只读 MCP。",
+        category="experience",
+        evidence_event_ids=(),
+        embedding=emb.embed_sync("DX4600 财务系统 上线"),
+        now=BASE_TS - 2 * DAY,
+    )
+
+    diag = MemoryDiagnostics(svc)
+    rep = diag.run_checkup(now=BASE_TS)
+    _assert_ui_schema_contract(rep)
+    oe = next(c for c in rep["checks"] if c["id"] == "orphan_evidence")
+    assert oe["status"] == "ok"
+    assert oe["count"] == 0
+    assert oe["score_penalty"] == 0
+    assert oe["metrics"]["active_facts_without_evidence"] == 0
+    assert oe["metrics"]["exempt_log_recap_facts_without_evidence"] == 0
+    assert oe["metrics"]["exempt_experience_facts_without_evidence"] == 1
+    assert "1 条主动写入经验记录" in oe["summary"]
+
+    # Negative 1: explicit experience with a BROKEN evidence ref MUST still be caught strictly
+    svc.owner.record_fact(
+        fact_id="om_exp_broken_ref",
+        source="hermes",
+        topic="DX4600 巡检断链测试",
+        text="用于验证主动写入的经验若携带不存在的 Layer 0 事件引用仍会被严格捕获。",
+        category="experience",
+        evidence_event_ids=("ev_missing_exp_404",),
+        embedding=emb.embed_sync("巡检 断链 测试"),
+        now=BASE_TS - DAY,
+    )
+    # Negative 2: distilled fact from Layer 0 (events:/episode:) with empty evidence MUST be caught
+    svc.owner.record_fact(
+        fact_id="om_exp_distilled_empty",
+        source="events:raw_batch_01",
+        topic="提炼阶段空证据体验记录",
+        text="来自 Layer 0 提炼批次的空证据事实即使标记为 experience 也不可豁免。",
+        category="experience",
+        evidence_event_ids=(),
+        embedding=emb.embed_sync("提炼 批次 空证据"),
+        now=BASE_TS - DAY,
+    )
+
+    rep2 = diag.run_checkup(now=BASE_TS)
+    oe2 = next(c for c in rep2["checks"] if c["id"] == "orphan_evidence")
+    assert oe2["status"] == "warn"
+    assert oe2["score_penalty"] == 5  # 1 * 4 (broken ref) + 1 (empty distilled fact)
+    assert oe2["metrics"]["missing_fact_evidence_refs"] == 1
+    assert oe2["metrics"]["active_facts_without_evidence"] == 1
+    assert oe2["metrics"]["exempt_experience_facts_without_evidence"] == 1
+    assert {it["kind"] for it in oe2["items"]} == {"missing_event_ref_fact", "fact_empty_evidence"}
+
+    # Non-regression: explicit experience facts still participate in duplicate detection
+    svc.owner.record_fact(
+        fact_id="om_exp_explicit_dup",
+        source="hermes",
+        topic="hakimi-finance 财务系统上线",
+        text="在 DX4600 上完成个人财务知识库独立隔离部署并接入只读 MCP。",
+        category="experience",
+        evidence_event_ids=(),
+        embedding=emb.embed_sync("DX4600 财务系统 上线"),
+        now=BASE_TS - 12 * 3600,
+    )
+    rep3 = diag.run_checkup(now=BASE_TS)
+    dup_chk = next(c for c in rep3["checks"] if c["id"] == "duplicate_facts")
+    assert any(
+        {it["duplicate_fact_id"], it["canonical_fact_id"]}
+        == {"om_exp_explicit_empty", "om_exp_explicit_dup"}
+        for it in dup_chk["items"]
+    )
