@@ -25,7 +25,7 @@ import { activityLift, paintFlight, searchTrace, startFlight } from "./sky_motio
 import { SpatialNodeGrid, ScreenOccupancyGrid, computeAdaptiveDpr } from "./spatial_index.js";
 import { GalaxyLayoutWorkerClient, hydrateGalaxyLayoutSnapshot } from "./galaxy_worker_client.js";
 import { GalaxyEdgeIndex, labelsByPriority, OverlayDamage } from "./constellation_render.js";
-import { BinaryCoreLayer, DISK_EXTENT, drawDiskFlow, drawEngravedLensing, paintDiskTexture } from "./constellation_core.js";
+import { BinaryCoreLayer, CORE_NAMES, DISK_EXTENT, drawDiskFlow, drawEngravedLensing, paintDiskTexture } from "./constellation_core.js";
 
 const KIND_ORDER = [
   "entity",
@@ -2250,6 +2250,7 @@ export class ConstellationGraph {
       this.overlayCtx ? document.getElementById("constellation-core-canvas") : null
     );
     this._coreLabels = [];
+    this._coreDisks = null;
     this._coreRaf = null;
     this._coreClock = 0;
     this._boundCoreFrame = (now) => this._onCoreFrame(now);
@@ -2905,6 +2906,7 @@ export class ConstellationGraph {
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
     this._coreLayer?.hide();
+    this._coreDisks = null;
     if (this._coreLabels) this._coreLabels.length = 0;
     if (this.overlayCanvas) {
       this.overlayCanvas.width = this.canvas.width;
@@ -3461,6 +3463,7 @@ export class ConstellationGraph {
     if (!preservePositions || !rawNodes.length) {
       this._setHovered(null, null, 0, 0);
       this.atlasLabels = [];
+      this._coreDisks = null;
       if (this._coreLabels) this._coreLabels.length = 0;
       this.nebulaHitTargets = [];
       this.hoveredNebula = null;
@@ -5117,7 +5120,7 @@ export class ConstellationGraph {
       this.cam.scale,
       (n) => this.isNodeVisible(n),
       coreIds?.size
-        ? (n) => Math.max(28 * coreScale, (this._coreLabels?.find(l => l.node === n)?.radius ?? coreRH) * 1.35, n.radius || 22)
+        ? (n) => Math.max(28 * coreScale, (this._coreDisks?.find(disk => disk.node === n)?.rH ?? coreRH) * 1.35, n.radius || 22)
         : null
     );
   }
@@ -6096,6 +6099,7 @@ export class ConstellationGraph {
 
   _paintCoreLayer(placedLabelRects = null, starBounds = null) {
     const layer = this._coreLayer;
+    this._coreDisks = null;
     (this._coreLabels ??= []).length = 0;
     if (!this._coreView || this.atlas?.enabled || !this.galaxyState?.core?.coreIds?.size) {
       layer.hide();
@@ -6114,7 +6118,7 @@ export class ConstellationGraph {
     let pinned = false;
     let magnification = 1;
     let maxTw = 0;
-    for (const [n, label] of [[core.boiserNode, "BOISER"], [core.hakimiNode, "哈基米"]]) {
+    for (const [n, label] of [[core.boiserNode, CORE_NAMES.boiser], [core.hakimiNode, CORE_NAMES.hakimi]]) {
       if (!n || !this.isNodeVisible(n)) continue;
       visible++;
       magnification = Math.max(magnification, n.renderScale || 1);
@@ -6124,10 +6128,11 @@ export class ConstellationGraph {
       } else {
         unpinnedVisible++;
       }
+      if (n.id !== this.hoveredId && n.id !== this.selectedId) continue;
       const tw = measureCtx ? this._measureTextWidth(measureCtx, font, label, spacing) : 60;
       if (tw > maxTw) maxTw = tw;
     }
-    // Bound the glow, the two outward facing nameplates and the central
+    // Bound the glow, any active nameplates and the central
     // collar for all angles. A pinned or filtered pair need not be symmetric.
     const r = reach * scale;
     const centered = visible === 2 && !pinned;
@@ -6135,8 +6140,7 @@ export class ConstellationGraph {
     const horizon = Math.min(centered ? r * 0.68 : Infinity, Math.max(14, 23 * unit)) * magnification;
     const collar = (centered ? 0 : r) + Math.max(162 * unit, 2.25 * r);
     const glow = r + Math.max(1.35 * r, 90 * unit, DISK_EXTENT * horizon);
-    const maxPillW = maxTw + 14;
-    const nameplateReach = r + 2.4 * horizon + (compact ? 4 : 7) + maxPillW + 2;
+    const nameplateReach = maxTw ? r + 2.4 * horizon + (compact ? 4 : 7) + maxTw + 16 : 0;
     const extent = Math.max(collar, glow, nameplateReach) + 3;
     if (!visible || x + extent < 0 || y + extent < 0 || x - extent > this.width || y - extent > this.height) {
       layer.hide();
@@ -6611,8 +6615,8 @@ export class ConstellationGraph {
     // 3. Individual Supermassive Black Holes (Gargantua Dark / Engraved Eclipse Light)
     const starplates = [];
     const members = [
-      boiser ? { node: boiser, isBoiser: true, label: "BOISER" } : null,
-      hakimi ? { node: hakimi, isBoiser: false, label: "哈基米" } : null,
+      boiser ? { node: boiser, isBoiser: true, label: CORE_NAMES.boiser } : null,
+      hakimi ? { node: hakimi, isBoiser: false, label: CORE_NAMES.hakimi } : null,
     ].filter(Boolean);
 
     for (const m of members) {
@@ -6753,7 +6757,7 @@ export class ConstellationGraph {
 
       ctx.restore();
 
-      // Outward unit vector from binary midpoint so BOISER & 哈基米 starplates NEVER collide
+      // Separate a selected nameplate from a hovered one on the opposite side.
       let ux = hasBoth ? n.x - mx : 0;
       let uy = hasBoth ? n.y - my : 1;
       const uLen = Math.hypot(ux, uy) || 1;
@@ -6780,7 +6784,7 @@ export class ConstellationGraph {
     const dy = starEnd.y - coreEnd.y;
     const dist = Math.hypot(dx, dy) || 1;
     const coreScale = getBinaryCoreScale(this.galaxyState?.core);
-    const rH = this._coreLabels?.find(label => label.node === coreEnd)?.radius
+    const rH = this._coreDisks?.find(disk => disk.node === coreEnd)?.rH
       ?? Math.max(23 * coreScale, 13 / Math.max(0.05, this.cam.scale));
     const startGap = rH * 1.14;
     const endGap = (starEnd.visualRadius || 4.5) * 1.35 + 5.5;
@@ -7631,12 +7635,17 @@ export class ConstellationGraph {
   }
 
   _drawCoreStarplates(ctx, pal, isDark, starplates, placedLabelRects, starBounds) {
+    // Picking and the ends of tidal rays need the live horizon even when
+    // its name is hidden. Only drawn names should have clickable rectangles.
+    this._coreDisks = starplates;
     if (!starplates?.length) return;
     const labels = this._coreLabels ??= [];
     const { compact, font, spacing, ph } = this._coreStarplateStyle(isDark);
     for (const sp of starplates) {
       const sc = this.worldToScreen(sp.node.x, sp.node.y);
       const r = sp.rH * this.cam.scale;
+      if (starBounds) starBounds.push(sc.x, sc.y, r + 10);
+      if (!sp.isHovered && !sp.isSelected) continue;
       const tw = this._measureTextWidth(ctx, font, sp.label, spacing);
       const pw = tw + 14;
       // Distance to the edge of a horizontal rectangle along the radial
@@ -7647,18 +7656,15 @@ export class ConstellationGraph {
       const cy = sc.y + sp.uy * offset;
       const bx = cx - pw * 0.5;
       const by = cy - ph * 0.5;
-      const active = sp.isHovered || sp.isSelected;
       const accent = isDark ? (sp.isBoiser ? "#ffcb80" : "#d8afff") : (sp.isBoiser ? "#913f10" : "#6b2da5");
 
       ctx.save();
       ctx.globalAlpha = clamp(sp.alpha, 0.25, 1);
       drawRoundedRect(ctx, bx, by, pw, ph, ph * 0.5);
-      ctx.fillStyle = isDark
-        ? (active ? "rgba(7,12,27,0.95)" : "rgba(5,11,25,0.61)")
-        : (active ? "rgba(255,251,241,0.98)" : "rgba(252,248,238,0.72)");
+      ctx.fillStyle = isDark ? "rgba(7,12,27,0.95)" : "rgba(255,251,241,0.98)";
       ctx.fill();
-      ctx.strokeStyle = hexToRgba(accent, active ? 0.82 : 0.17);
-      ctx.lineWidth = active ? 1.15 : 0.8;
+      ctx.strokeStyle = hexToRgba(accent, 0.82);
+      ctx.lineWidth = 1.15;
       ctx.stroke();
       ctx.font = font;
       setCtxLetterSpacing(ctx, spacing);
@@ -7668,8 +7674,7 @@ export class ConstellationGraph {
       ctx.fillText(sp.label, cx, cy + 0.5);
       ctx.restore();
 
-      labels.push({ node: sp.node, bx, by, bw: pw, bh: ph, radius: sp.rH });
-      if (starBounds) starBounds.push(sc.x, sc.y, r + 10);
+      labels.push({ node: sp.node, bx, by, bw: pw, bh: ph });
       if (placedLabelRects) placedLabelRects.push({ x: bx - 4, y: by - 4, w: pw + 8, h: ph + 8 });
     }
   }
@@ -7943,6 +7948,7 @@ export class ConstellationGraph {
 
     const isGalaxy = !this.atlas?.enabled && Boolean(this.galaxyState);
     const separateCore = Boolean(this._coreLayer?.ctx);
+    this._coreDisks = null;
     if (this._coreLabels) this._coreLabels.length = 0;
     if (!separateCore && isGalaxy && this.galaxyState.core?.coreIds?.size) this._advanceCoreOrbit();
 

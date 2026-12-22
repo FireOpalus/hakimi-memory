@@ -869,7 +869,7 @@ describe("3D entity magnitude and binary plasma", () => {
     }
   });
 
-  it("keeps orbit, textures, names and picking live without waking the star map, including through an eclipse", () => {
+  it("keeps orbit, textures and picking live with hidden names without waking the star map, including through an eclipse", () => {
     const oldRaf = globalThis.requestAnimationFrame, oldCancel = globalThis.cancelAnimationFrame;
     const queue = new Map();
     let seq = 0;
@@ -907,7 +907,7 @@ describe("3D entity magnitude and binary plasma", () => {
       assert.ok(graph._coreLayer.width < 300);
       const { drawArrays, bufferData } = gl._calls;
       const initialTime = time, initialSky = view._skySec;
-      const initialClears = clears, initialLabels = labels;
+      const initialClears = clears;
       const initial = view._projectedNodes[0];
       const star = view._projectedNodes[2];
       const project = view.camera.projectPoint.bind(view.camera);
@@ -920,7 +920,7 @@ describe("3D entity magnitude and binary plasma", () => {
       assert.equal(projected, 250);
       assert.equal(view._skySec, initialSky);
       assert.equal(clears, initialClears);
-      assert.ok(labels > initialLabels);
+      assert.equal(labels, 0);
       assert.equal(gl._calls.drawArrays, drawArrays);
       assert.equal(gl._calls.bufferData, bufferData);
       assert.equal(disks._calls.bufferData, 1);
@@ -1234,7 +1234,53 @@ describe("Constellation3DView lifecycle, shaders, Z-morph, interactions & 0-FPS 
     view.destroy();
   });
 
-  it("omits hidden spokes from picking and restores them on focus, search and X-ray", () => {
+  it("hides even short interactive edges across all 3D modes and clears their targets after focus", () => {
+    const graph = buildSampleGraph();
+    graph.xrayMode = false;
+    const edge = graph.edges[0];
+    edge.meta = { conversation_key: "abc" };
+    const view = new Constellation3DView(createMockCanvas(createMockWebGL2Context()), createMockCanvas(), graph);
+    try {
+      assert.ok(view.activate());
+      const draw = () => {
+        view._uploadEdgeBuffer();
+        view._renderFrame();
+      };
+      const quiet = () => {
+        assert.equal(view._edgeVertCount, 0);
+        assert.deepEqual(view._pickableEdges, []);
+        assert.deepEqual(view._projectedEdges, []);
+        assert.equal(view._streams.drawn, 0);
+        assert.equal(view._streams.highlights.length, 0);
+        assert.equal(view.getStats().edgeCount, graph.edges.length);
+      };
+      for (const mode of ["semantic", "timeline", "layers"]) {
+        view.setZMode(mode);
+        draw();
+        quiet();
+        view._setHovered(graph.nodeById.get(edge.source), null, 0, 0, 0, 0);
+        draw();
+        assert.ok(view._streams.links.length);
+        assert.ok(view._streams.links.every(link => link.edge.source === edge.source || link.edge.target === edge.source));
+        assert.equal(view._edgeVertCount, 0);
+        view._setHovered(null, null, 0, 0, 0, 0);
+        draw();
+        quiet();
+        graph.searchHits.set(edge.source, { rank: 1 });
+        graph.traceLight = { links: new Map([[edge.id, {}]]) };
+        draw();
+        assert.equal(view._edgeVertCount, 2);
+        assert.equal(view._pickableEdges[0].edge, edge);
+        graph.searchHits.clear();
+        draw();
+        quiet();
+      }
+    } finally {
+      view.destroy();
+    }
+  });
+
+  it("only restores focused or searched spokes and limits X-ray to duplicate arches", () => {
     const graph = buildSampleGraph();
     graph.xrayMode = false;
     const edge = graph.edges.find(e => e.kind === "knowledge_memory");
@@ -1261,7 +1307,9 @@ describe("Constellation3DView lifecycle, shaders, Z-morph, interactions & 0-FPS 
       assert.equal(hasSpoke(), false);
       graph.xrayMode = true;
       view.syncFromGraph({ reason: "xray_mode" });
-      assert.equal(hasSpoke(), true);
+      assert.equal(hasSpoke(), false);
+      assert.equal(view._projectedEdges.length, 6);
+      assert.ok(view._projectedEdges.every(hit => hit.edge.kind === "duplicate"));
     } finally {
       view.destroy();
     }
@@ -1615,22 +1663,32 @@ describe("Constellation3DView lifecycle, shaders, Z-morph, interactions & 0-FPS 
         return origFillText.call(this, text, x, y);
       };
 
-      // Force near-coincident edge-on viewing angle where BOISER & 哈基米 project close together
+      // A name is drawn only for the target, including at a shallow viewing angle.
       view.setTheme("light");
-      view.camera.yaw = 1.15;
-      view.camera._goalYaw = 1.15;
-      view.camera.pitch = 0.02;
-      view.camera._goalPitch = 0.02;
-      drawnLabels.length = 0;
-      view._renderFrame();
-      const boiserLbl = drawnLabels.find((d) => d.text === "BOISER");
-      const hakimiLbl = drawnLabels.find((d) => d.text === "哈基米");
-      assert.ok(boiserLbl && hakimiLbl, "both Binary Core labels should be drawn");
-      assert.ok(
-        Math.abs(boiserLbl.x - hakimiLbl.x) >= 68,
-        `BOISER (${boiserLbl.x}) and 哈基米 (${hakimiLbl.x}) labels must stay separated by >=68px at edge-on angles`
-      );
-      assert.equal(hakimiLbl.fillStyle, "#86198f", "Light Theme 哈基米 core label must use deepened #86198f tint");
+      view.camera.yaw = view.camera._goalYaw = 1.15;
+      view.camera.pitch = view.camera._goalPitch = 0.02;
+      const { boiserNode, hakimiNode } = graph.galaxyState.core;
+      const names = (hover, select) => {
+        graph.selectedId = select?.id || null;
+        view._setHovered(hover, null, 0, 0, 0, 0);
+        view.syncFromGraph({ reason: "select" });
+        drawnLabels.length = 0;
+        view._renderFrame();
+        return drawnLabels.filter(d => /BOISER|哈基米|Hakimi/.test(d.text)).map(d => d.text);
+      };
+      assert.deepEqual(names(null, null), []);
+      assert.deepEqual(names(hakimiNode, null), ["Hakimi"]);
+      assert.equal(drawnLabels.find(d => d.text === "Hakimi").fillStyle, "#86198f");
+      assert.deepEqual(names(null, hakimiNode), ["Hakimi"]);
+      assert.deepEqual(names(boiserNode, null), ["BOISER"]);
+      assert.deepEqual(names(boiserNode, boiserNode), ["BOISER"]);
+      assert.deepEqual(names(hakimiNode, boiserNode), ["BOISER", "Hakimi"]);
+      const a = drawnLabels.find(d => d.text === "BOISER");
+      const b = drawnLabels.find(d => d.text === "Hakimi");
+      assert.ok(Math.abs(a.x - b.x) > 44 || Math.abs(a.y - b.y) > 15, "active labels must not overlap");
+      assert.deepEqual(names(null, null), []);
+      graph.searchHits.set(hakimiNode.id, { rank: 1 });
+      assert.deepEqual(names(null, null), [], "a search badge should not restore a permanent core name");
 
       // destroy() unbinds context listeners too
       view.destroy();

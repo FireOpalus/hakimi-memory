@@ -13,14 +13,14 @@ import {
   createNebulaCaptions, drawNebulaLeader, nebulaKeywords, nebulaTitle, placeInlineLabels, placeLabels, sideLabels,
 } from "./nebula_labels.js";
 import { nameTopics } from "./topic_map.js";
-import { BinaryOrbit, binaryOffset } from "./constellation_3d_binary.js";
+import { CORE_NAMES } from "./constellation_core.js";
+import { BinaryOrbit, binaryOffset, DISK_RADIUS } from "./constellation_3d_binary.js";
 import { FocusStreams } from "./constellation_3d_focus.js";
 import { STAR_TYPES, starKind } from "./star_types.js";
 import { computeStarProfile, paintStarStamp, SPRITE_DRAW_RATIO, starMarker } from "./constellation.js";
 import {
   computeNode3DCoords,
   computeViewportNdcOffset,
-  LAYER_Z_SPAN,
   OrbitCamera3D,
   pickEdge3D,
   pickNode3D,
@@ -61,16 +61,11 @@ const THEME_CONFIG = {
     searchBadgeBg: "rgba(7, 16, 34, 0.90)",
     searchBadgeBorder: "#38bdf8",
     searchBadgeText: "#cceeff",
-    edgeBase: [0.54, 0.65, 0.82, 0.24],
     edgeFocus: [0.78, 0.88, 1.0, 0.86],
     edgeSearch: [0.22, 0.74, 0.97, 0.92],
     edgeDuplicate: [0.99, 0.56, 0.24, 0.92],
     edgeSupersedes: [0.98, 0.44, 0.52, 0.76],
     edgeProjection: [0.37, 0.92, 0.83, 0.78],
-    edgeEpisode: [0.38, 0.65, 0.98, 0.74],
-    edgeCrossLayer: [0.34, 0.86, 0.82, 0.44],
-    edgeCrossLayerTop: [0.98, 0.78, 0.34, 0.46],
-    edgeKnowledge: [0.49, 0.83, 0.99, 0.34],
   },
   light: {
     clearRgba: [0xf4 / 255, 0xef / 255, 0xe1 / 255, 1.0], // #f4efe1 archival paper
@@ -84,16 +79,11 @@ const THEME_CONFIG = {
     searchBadgeBg: "rgba(244, 239, 225, 0.96)",
     searchBadgeBorder: "#0284c7",
     searchBadgeText: "#03537d",
-    edgeBase: [0.32, 0.42, 0.56, 0.25],
     edgeFocus: [0.11, 0.20, 0.34, 0.86],
     edgeSearch: [0.01, 0.52, 0.78, 0.92],
     edgeDuplicate: [0.83, 0.31, 0.05, 0.92],
     edgeSupersedes: [0.75, 0.11, 0.26, 0.74],
     edgeProjection: [0.06, 0.46, 0.43, 0.78],
-    edgeEpisode: [0.14, 0.43, 0.57, 0.74],
-    edgeCrossLayer: [0.05, 0.52, 0.48, 0.44],
-    edgeCrossLayerTop: [0.72, 0.42, 0.06, 0.46],
-    edgeKnowledge: [0.02, 0.42, 0.64, 0.34],
   },
 };
 
@@ -1780,37 +1770,40 @@ export class Constellation3DView {
     const searchHits = this.graph?.searchHits;
     const hasSearch = Boolean(searchHits && searchHits.size > 0);
     const searchPathEdges = this.graph?.searchPathEdges;
-    const isLayers = this._zMode === "layers";
-    const nodeById = this.graph?.nodeById;
+    const searchLinks = hasSearch && !focusId ? this.graph.traceLight?.links : null;
+    const inspect = this.graph.xrayMode || this.graph.onlyIssues;
+    const hoveredEdge = this._hoveredEdge;
+
+    // As on the 2D chart, keep all relations for counts and navigation.
+    // Only live paths belong to the draw buffer and the pointer hit list.
+    this._pickableEdges = [];
+    this._edgeVertCount = 0;
+    if (!focusId && !hoveredEdge && !hasSearch && !searchPathEdges?.size && !inspect) {
+      this._streams.set(null, false, [], this._effectSec, this._visibleEdges);
+      return;
+    }
 
     const verts = [];
     const coreIds = new Set(this._visibleCoreNodes.map(n => n.id));
     const highlights = [];
-    const pushSeg = (a, b, color, opacity = 1) => {
-      const [r, g, blue, alpha] = color;
-      verts.push(a.x, a.y, a.z, r, g, blue, alpha * opacity);
-      verts.push(b.x, b.y, b.z, r, g, blue, alpha * opacity);
+    const pushSeg = (a, b, color) => {
+      verts.push(a.x, a.y, a.z, ...color, b.x, b.y, b.z, ...color);
     };
-    const inspect = this.graph.xrayMode || this.graph.onlyIssues;
     const links = [];
-    this._pickableEdges = [];
 
     for (let i = 0; i < this._visibleEdges.length; i += 1) {
       const { edge, srcId, dstId } = this._visibleEdges[i];
+      const isFocusEdge = focusId && (srcId === focusId || dstId === focusId);
+      const isSearchEdge = Boolean(
+        searchPathEdges?.has(edge.id) || searchLinks?.has(edge.id) ||
+        (hasSearch && searchHits.has(srcId) && searchHits.has(dstId))
+      );
+      const isDup = edge.kind === "duplicate";
+      const isHoveredEdge = hoveredEdge && hoveredEdge.id === edge.id;
+      if (!isFocusEdge && !isSearchEdge && !isHoveredEdge && !(inspect && isDup)) continue;
       const a = this._currentCoords.get(srcId);
       const b = this._currentCoords.get(dstId);
       if (!a || !b) continue;
-
-      const isFocusEdge = Boolean(focusId && (srcId === focusId || dstId === focusId));
-      const isSearchEdge = Boolean(
-        searchPathEdges?.has?.(edge.id) ||
-          (hasSearch && searchHits.has(srcId) && searchHits.has(dstId))
-      );
-      const isDup = edge.kind === "duplicate";
-      const isSup = edge.kind === "supersedes";
-      const isProj = edge.kind === "projection" || Boolean(edge.meta?.projected_conversation);
-      const isEp = edge.kind === "episode_thread";
-      const isHoveredEdge = Boolean(this._hoveredEdge && this._hoveredEdge.id === edge.id);
 
       // Keep the complete neighbor set available. Focus links are drawn
       // once, on the overlay, after both moving endpoints are projected.
@@ -1823,14 +1816,7 @@ export class Constellation3DView {
         continue;
       }
 
-      const context = !isDup && !isHoveredEdge && !isSearchEdge;
       const moving = !isDup && (coreIds.has(srcId) || coreIds.has(dstId));
-      if (moving && context) continue;
-      const long = Math.abs(a.z - b.z) > 25 || Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) > 46;
-      // Mirror the 2D hierarchy. Reserve long spokes through the binary and
-      // knowledge ring for explicit inspection, not the resting star map.
-      if (context && !inspect && this._zMode === "semantic" &&
-          (long || edge.kind === "core_affinity" || edge.kind?.startsWith("knowledge_"))) continue;
       if (!moving && isInteractiveEdge(edge)) this._pickableEdges.push(this._visibleEdges[i]);
 
       // X-Ray duplicate edges arch gracefully in 3D so they pop off the plane and are easy to inspect
@@ -1847,30 +1833,10 @@ export class Constellation3DView {
         continue;
       }
 
-      let color = cfg.edgeBase;
-
-      if (isSearchEdge) {
-        color = cfg.edgeSearch;
-      } else if (isHoveredEdge) {
-        color = isSup ? cfg.edgeSupersedes : isProj ? cfg.edgeProjection : cfg.edgeFocus;
-      } else if (isSup) {
-        color = cfg.edgeSupersedes;
-      } else if (isProj) {
-        color = cfg.edgeProjection;
-      } else if (isEp) {
-        color = cfg.edgeEpisode;
-      } else if (isLayers && Math.abs(a.z - b.z) > LAYER_Z_SPAN * 0.55) {
-        // Highlight vertical cross-layer evidence/knowledge beams in Layers mode
-        const srcNode = edge.srcNode || nodeById?.get?.(srcId);
-        const dstNode = edge.dstNode || nodeById?.get?.(dstId);
-        const touchesTop =
-          (a.z > LAYER_Z_SPAN * 0.5) || (b.z > LAYER_Z_SPAN * 0.5) ||
-          isKnowledgeNode(srcNode) || isKnowledgeNode(dstNode);
-        color = touchesTop ? cfg.edgeCrossLayerTop : cfg.edgeCrossLayer;
-      } else if (edge.kind === "knowledge_evidence" || edge.kind === "knowledge_entity" || edge.kind === "knowledge_memory") {
-        color = cfg.edgeKnowledge;
-      }
-
+      let color = cfg.edgeFocus;
+      if (isSearchEdge) color = cfg.edgeSearch;
+      else if (edge.kind === "supersedes") color = cfg.edgeSupersedes;
+      else if (edge.kind === "projection" || edge.meta?.projected_conversation) color = cfg.edgeProjection;
       if (moving) {
         const [r, g, b, alpha] = color;
         highlights.push({
@@ -1880,18 +1846,12 @@ export class Constellation3DView {
         continue;
       }
 
-      let opacity = 1;
-      if (context) {
-        opacity = isLayers ? (long ? 0.11 : 0.28) : long ? 0.04 : 0.23;
-        if (isProj || isEp || isSup) opacity *= 0.4;
-        if (inspect) opacity = this.graph.onlyIssues ? 0.7 : 0.08;
-        if (focusId || hasSearch || this._previewNebula || this._previewKind) opacity *= 0.25;
-      }
-      pushSeg(a, b, color, opacity);
+      pushSeg(a, b, color);
     }
 
-    const arr = new Float32Array(verts);
     this._streams.set(focusId, Boolean(this.graph.selectedId), links, this._effectSec, this._visibleEdges, highlights);
+    if (!verts.length) return;
+    const arr = new Float32Array(verts);
     this._edgeVertCount = arr.length / 7;
     gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.edges);
     gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
@@ -2012,7 +1972,7 @@ export class Constellation3DView {
         pos = { x: x * s, y: y * s, z: base.z + z * s };
       }
       const pr = this.camera.projectPoint(pos.x, pos.y, pos.z, this.width, this.height, null, vp);
-      const radiusPx = Math.min((node.id === focus ? 13.8 : 12.4) * pr.scale, capPx) / 3.25;
+      const radiusPx = Math.min((node.id === focus ? 13.8 : DISK_RADIUS) * pr.scale, capPx) / 3.25;
       pose[gold ? "gold" : "violet"] = { ...pr, pos, node, radiusPx, isCore: true };
     }
     const { gold, violet } = pose;
@@ -2031,7 +1991,7 @@ export class Constellation3DView {
   }
 
   // With the camera still, refresh only the two projected horizons. The
-  // picking array, stream endpoints and nameplates follow this exact pose.
+  // picking array, stream endpoints and active label follow this exact pose.
   _renderOrbit(frame) {
     const { vp, basis, focalPx, capPx, projections, off } = frame;
     const pose = this._projectCores(vp, basis, focalPx, capPx);
@@ -2521,14 +2481,16 @@ export class Constellation3DView {
   }
 
   _drawOverlay(vp, width, height, off, projById, orbitOnly) {
-    const cfg = THEME_CONFIG[this._theme] || THEME_CONFIG.dark;
-    const isLight = this._theme === "light";
     const selectedId = this.graph.selectedId;
     const hoveredId = this._neighborId || this._hoveredId;
     const searchHits = this.graph.searchHits;
     const frame = this._orbit.frame;
     const isolated = this._orbit.tile && frame && !selectedId && !hoveredId && !searchHits?.size &&
       !this._streams.highlights.length && !this._streams.outgoing;
+    if (orbitOnly && isolated) return;
+
+    const cfg = THEME_CONFIG[this._theme] || THEME_CONFIG.dark;
+    const isLight = this._theme === "light";
     const safeMinX = (off?.safeLeft || 0) + 6;
     const safeMaxX = width - (off?.safeRight || 0) - 6;
     const safeMinY = (off?.safeTop || 0) + 6;
@@ -2536,53 +2498,10 @@ export class Constellation3DView {
     const inSafe = (x, y, pad = 0) =>
       x >= safeMinX - pad && x <= safeMaxX + pad && y >= safeMinY - pad && y <= safeMaxY + pad;
     const equivZoom = this.camera.getEquivalentZoom();
-    const namesVisible = equivZoom >= 1.75 || (safeMaxX - safeMinX >= 475 && safeMaxY - safeMinY >= 235);
     const core = this.graph.galaxyState?.core;
     const isGold = n => n.id === core?.boiserNode?.id || n.kind === "core_boiser" || /boiser/i.test(String(n.label || n.id));
     const coreAccent = n => isGold(n) ? (isLight ? "#b45309" : "#ffd392") : (isLight ? "#86198f" : "#edbcff");
     const horizons = this._visibleCoreNodes.map(n => projById.get(n.id)).filter(p => p?.visible);
-
-    // Take the direction before foreshortening, so names follow the orbit
-    // continuously even when the projected centers swap sides or coincide.
-    const drawNames = place => {
-      if (!namesVisible) return;
-      const font = "600 11.5px " + (isLight ? FONT_SERIF : FONT_SANS);
-      for (const cp of horizons) {
-        const { node, sx, sy, radiusPx } = cp;
-        if (cp.occluded || node.id === selectedId || node.id === hoveredId || !inSafe(sx, sy, 32)) continue;
-        const gold = isGold(node);
-        const label = gold ? "BOISER" : "哈基米";
-        const other = horizons.find(h => h !== cp);
-        let dx = 0, dy = 1, alpha = this._previewKind ? 0.36 : 0.96;
-        if (other) {
-          const [rx, ry] = frame.basis.right;
-          const x = cp.pos.x - other.pos.x, y = cp.pos.y - other.pos.y;
-          const length = Math.hypot(x, y) || 1;
-          const u = (x * rx + y * ry) / length;
-          const v = (x * ry - y * rx) / length * (this.camera.pitch < 0 ? -1 : 1);
-          dx = 0.8 * u + 0.6 * v;
-          dy = 0.8 * v - 0.6 * u;
-          if (cp.depth > other.depth) {
-            const gap = Math.hypot(sx - other.sx, sy - other.sy);
-            alpha *= clamp((gap / other.radiusPx - 1) * 2, 0, 1);
-          }
-        }
-        const x = sx + dx * (1.65 * radiusPx + 29);
-        const y = sy + dy * (radiusPx + 17);
-        if (!place(label, x, y, font, coreAccent(node), alpha)) {
-          place(label, sx, sy + (gold ? 1 : -1) * (radiusPx + 17), font, coreAccent(node), alpha);
-        }
-      }
-    };
-
-    if (isolated) {
-      drawNames((text, x, y, font, color, alpha) => {
-        if (!inSafe(x, y, -9) || x < safeMinX + 23 || x > safeMaxX - 23) return false;
-        drawOutlinedText(frame.layer.ctx, cfg, isLight, text, x, y, font, color, alpha);
-        return true;
-      });
-      if (orbitOnly) return;
-    }
 
     const insets = this.graph.viewportInsets;
     const projectedNodes = this._projectedNodes;
@@ -2654,9 +2573,8 @@ export class Constellation3DView {
       // Reserve the moving pair's entire footprint once. The neighboring
       // star labels then remain still until the next camera change.
       const r = Math.max(...horizons.map(p => p.radiusPx));
-      const w = namesVisible ? 3.2 * r + 54 : 2.5 * r;
-      const h = namesVisible ? 2.5 * r + 26 : 2.5 * r;
-      grid.insertRect(frame.center.x - w, frame.center.y - h, 2 * w, 2 * h);
+      const extent = 2.5 * r;
+      grid.insertRect(frame.center.x - extent, frame.center.y - extent, 2 * extent, 2 * extent);
     } else for (const p of horizons) {
       const r = p.radiusPx + 1;
       grid.insertRect(p.sx - r, p.sy - r, 2 * r, 2 * r);
@@ -2700,7 +2618,7 @@ export class Constellation3DView {
       const accent = isCore ? coreAccent(node) : primary ? cfg.reticleSelect : cfg.reticleHover;
       const r = Math.max(9, radiusPx + (primary ? 7 : 6));
       const kind = STAR_TYPES[starKind(node, this.graph.domainView)];
-      const text = isCore ? (isGold(node) ? "BOISER" : "哈基米")
+      const text = isCore ? (isGold(node) ? CORE_NAMES.boiser : CORE_NAMES.hakimi)
         : kind.label + " · " + shortLabel(node.label || node.raw_id || node.id, 18);
       const font = (primary ? "600 12px " : "550 11.5px ") + FONT_SANS;
       ctx.font = font;
@@ -2730,8 +2648,6 @@ export class Constellation3DView {
     if (selectedId) focusLabel(selectedId, true);
     if (hoveredId && hoveredId !== selectedId) focusLabel(hoveredId, false);
 
-    if (!isolated) drawNames(tryPlaceLabel);
-
     // Priority 3: Search Hit Badges & Labels
     if (searchHits && searchHits.size > 0) {
       const hits = [];
@@ -2743,7 +2659,7 @@ export class Constellation3DView {
       hits.sort((a, b) => a.rank - b.rank);
       for (const { sp, rank } of hits.slice(0, 12)) {
         drawReticle(sp.sx, sp.sy, sp.radiusPx + 6, cfg.searchRing, false);
-        const text = `#${rank} ${shortLabel(sp.node.label || sp.node.id, 14)}`;
+        const text = sp.isCore ? `#${rank}` : `#${rank} ${shortLabel(sp.node.label || sp.node.id, 14)}`;
         const font = `600 11px ${FONT_SANS}`;
         ctx.font = font;
         const tw = Math.ceil(ctx.measureText(text).width) + 12;

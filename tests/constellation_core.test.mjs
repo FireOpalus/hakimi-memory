@@ -57,8 +57,46 @@ test("twin canvas uses a bounded, stable backing store with fractional camera co
   assert.equal(layer.ctx, null);
 });
 
+test("quiet cores keep their hit radii but only the active names have text and hit boxes", () => {
+  const g = pair();
+  const [boiser, hakimi] = g.nodes;
+  const text = [];
+  g._coreLayer.ctx.fillText = name => text.push(name);
+  const draw = (hoveredId, selectedId) => {
+    text.length = 0;
+    g.hoveredId = hoveredId;
+    g.selectedId = selectedId;
+    g._paintCoreLayer();
+    assert.equal(g._coreLayer.visible, true);
+    assert.equal(g._coreLabels.length, text.length);
+    assert.equal(g._coreDisks.length, 2);
+    return text.slice();
+  };
+  assert.deepEqual(draw(null, null), []);
+  const radii = g._coreDisks.map(d => d.rH);
+  for (const n of g.nodes) {
+    const p = g.worldToScreen(n.x, n.y);
+    assert.equal(g._hitTestNode(p.x, p.y), n);
+  }
+  assert.deepEqual(draw(hakimi.id, null), ["Hakimi"]);
+  assert.deepEqual(g._coreDisks.map(d => d.rH), radii);
+  const { bx, by, bw, bh } = g._coreLabels[0];
+  assert.equal(g._hitTestLabel(bx + bw / 2, by + bh / 2), hakimi);
+  assert.deepEqual(draw(null, hakimi.id), ["Hakimi"]);
+  assert.deepEqual(draw(null, null), []);
+  assert.equal(g._hitTestLabel(bx + bw / 2, by + bh / 2), undefined);
+  assert.deepEqual(draw("fact:a", "fact:b"), []);
+  assert.deepEqual(draw(boiser.id, null), ["BOISER"]);
+  assert.deepEqual(draw(boiser.id, hakimi.id), ["BOISER", "Hakimi"]);
+  g.physicsPaused = true;
+  assert.deepEqual(draw(null, boiser.id), ["BOISER"]);
+  assert.deepEqual(draw(null, null), []);
+});
+
 test("twin names remain clickable, upright and inside the same crop for a complete orbit", () => {
   const g = pair();
+  g.selectedId = g.nodes[0].id;
+  g.hoveredId = g.nodes[1].id;
   const core = g.galaxyState.core;
   for (const [width, scale, isDark] of [[1280, 0.06, true], [1280, 0.88, true], [410, 0.42, false]]) {
     g.width = width;
@@ -145,6 +183,8 @@ test("twin idle frames skip the base, grid and overlay and hand control back on 
 
 test("twin layer clears stale hit targets on filtering, leaving the viewport or entering atlas", () => {
   const g = pair();
+  g.selectedId = g.nodes[0].id;
+  g.hoveredId = g.nodes[1].id;
   g._paintCoreLayer();
   const first = g._coreLabels[0];
   g.nodes[0].hidden = true;
@@ -266,6 +306,8 @@ test("paintDiskTexture preserves caller globalAlpha < 1 across all fills and str
 
 test("wide serif nameplates in light mode stay inside the core canvas crop across a full orbit", () => {
   const g = pair();
+  g.selectedId = g.nodes[0].id;
+  g.hoveredId = g.nodes[1].id;
   const core = g.galaxyState.core;
   g._measureTextWidth = () => 62;
   g._coreView.isDark = false;
@@ -316,12 +358,14 @@ test("setData clears _coreLabels and hides _coreLayer immediately before the nex
       edges: [],
       callbacks: {},
       viewportInsets: { top: 0, right: 0, bottom: 0, left: 0 },
-      atlas: { enabled: false, key: "galaxy", saved: new Map(), update() {}, measure() { return false; } },
+      atlas: { enabled: false, key: "galaxy", saved: new Map(), update() {}, reveal() {}, measure() { return false; } },
       _requestRender() {},
     });
   };
 
   const g1 = setup();
+  g1.selectedId = g1.nodes[0].id;
+  g1.hoveredId = g1.nodes[1].id;
   g1._paintCoreLayer();
   assert.equal(g1._coreLabels.length, 2);
   assert.equal(g1._coreLayer.visible, true);
@@ -329,6 +373,7 @@ test("setData clears _coreLabels and hides _coreLayer immediately before the nex
   assert.equal(g1._coreLabels.length, 0);
 
   const g2 = setup();
+  g2.hoveredId = g2.nodes[0].id;
   g2._paintCoreLayer();
   const stale = g2._coreLabels[0];
   assert.equal(g2._coreLayer.visible, true);
@@ -486,6 +531,8 @@ test("double-click pins overview core at canonical binaryRadius and single-pinne
   assert.ok(Math.abs(Math.atan2(boiser.fy, boiser.fx) - angleBefore) < 1e-6);
 
   // With 1 of 2 cores pinned, the partner still orbits so _paintCoreLayer reserves the full orbital sweep.
+  g.selectedId = boiser.id;
+  g.hoveredId = hakimi.id;
   const reserved = [];
   g._paintCoreLayer(reserved);
   assert.equal(reserved.length, 1);

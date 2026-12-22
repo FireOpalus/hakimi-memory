@@ -1,10 +1,15 @@
+// Use the same world-space orbit and zoom limit for projection and cropping.
+const ORBIT_RADIUS = 5.72;
+export const DISK_RADIUS = 12.4;
+const ORBIT_TO_DISK = ORBIT_RADIUS / DISK_RADIUS;
+
 // Fix the orbital plane in galaxy coordinates. Looking down the orbital
 // radius now puts one horizon in front of the other, even at close zoom.
 export function binaryOffset(basis, phase, z, focalPx, maxRadiusPx) {
   const { forward, eye } = basis;
   const depth = (z - eye[2]) * forward[2] - eye[0] * forward[0] - eye[1] * forward[1];
   // Match the same near-camera cap as the two WebGL disk billboards.
-  const radius = Math.min(5.72, Math.max(0, depth) * maxRadiusPx / focalPx * (5.72 / 12.4));
+  const radius = Math.min(ORBIT_RADIUS, Math.max(0, depth) * maxRadiusPx / focalPx * ORBIT_TO_DISK);
   const a = 0.54 - phase;
   return [radius * Math.cos(a), radius * Math.sin(a), 0];
 }
@@ -150,8 +155,8 @@ export class BinaryOrbit {
     frame.center = center;
     let left = 0, top = 0, width = view.width, height = view.height;
     if (tile) {
-      // One fixed envelope across the whole orbit, including the nameplates.
-      const extent = Math.max(frame.capPx + 55, half + Math.max(...holes.map(h => h.radiusPx)) * 3.25);
+      // Cover one orbital radius plus the disc, including its outer glow.
+      const extent = Math.max(frame.capPx * (1 + ORBIT_TO_DISK), half + Math.max(...holes.map(h => h.radiusPx)) * 3.25);
       layer.begin(center, width, height, view.dpr, extent);
       ({ left, top, width, height } = layer);
       if (tile.width !== layer.canvas.width || tile.height !== layer.canvas.height) {

@@ -4,6 +4,9 @@
  */
 const TAU = Math.PI * 2;
 
+// Display names only. Identity and search still use the original entities.
+export const CORE_NAMES = Object.freeze({ boiser: "BOISER", hakimi: "Hakimi" });
+
 export class BinaryCoreLayer {
   constructor(canvas) {
     this.canvas = canvas;
